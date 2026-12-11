@@ -1257,6 +1257,15 @@ export default function App() {
 
     if (signal?.aborted) return;
 
+    await ClientCache.clearDynamicData().catch(() => {});
+    const freshStats = await EngineService.getStats().catch(() => null);
+    if (freshStats) {
+      setStats(freshStats);
+      if (freshStats.sqliteGate) {
+        setSqliteGate(freshStats.sqliteGate);
+      }
+    }
+
     if (Array.isArray(catalog)) {
       setLeaguesCatalog(catalog);
     }
@@ -1306,7 +1315,9 @@ export default function App() {
         skipNextDateFilterFetchRef.current = true;
         setDateFilter(resolvedDate);
       }
-      skipNextAutoFixturesFetchRef.current = true;
+    } else {
+      hasInitializedDateFilterRef.current = false;
+      forceNextFixturesRefreshRef.current = true;
     }
 
     setTotalDatabaseCount(

@@ -190,6 +190,7 @@ settingsRouter.get('/browser-db-export', async (req, res) => {
     res.setHeader('x-db-size', String(fileSizeBytes));
     res.setHeader('x-table-counts', JSON.stringify(stats.tableCounts || {}));
     res.setHeader('x-updated-at', new Date().toISOString());
+    res.setHeader('Access-Control-Expose-Headers', 'x-db-size, x-table-counts, x-updated-at');
 
     if (isDownload) {
       res.setHeader('Content-Disposition', 'attachment; filename="football_engine.db"');

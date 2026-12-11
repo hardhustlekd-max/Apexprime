@@ -205,12 +205,28 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   };
 
   useEffect(() => {
+    if (!isOpen || activeTab !== 'DATA') return;
+    void fetchBrowserDbMeta();
+    void fetchStorageStatus();
+    void fetchFreshStats();
+  }, [isOpen, activeTab]);
+
+  useEffect(() => {
     void fetchBrowserDbMeta();
     const onSynced = (e: any) => {
       if (e.detail) setBrowserDbMeta(e.detail);
     };
+    const onCleared = () => {
+      setBrowserDbMeta(null);
+    };
     window.addEventListener('browser-db-synced', onSynced);
-    return () => window.removeEventListener('browser-db-synced', onSynced);
+    window.addEventListener('browser-db-restored', onSynced);
+    window.addEventListener('browser-db-cleared', onCleared);
+    return () => {
+      window.removeEventListener('browser-db-synced', onSynced);
+      window.removeEventListener('browser-db-restored', onSynced);
+      window.removeEventListener('browser-db-cleared', onCleared);
+    };
   }, []);
 
   const handleSaveToBrowser = async () => {

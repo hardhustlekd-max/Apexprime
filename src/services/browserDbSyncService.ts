@@ -66,6 +66,19 @@ export class BrowserDbSyncService {
         }
       } catch {}
 
+      if (Object.keys(tableCounts).length === 0) {
+        try {
+          const statusRes = await fetch('/api/settings/browser-db-status', {
+            cache: 'no-store',
+            credentials: 'include',
+            headers: buildClientAuthHeaders({ Accept: 'application/json' }),
+          }).then((r) => r.json());
+          if (statusRes?.success && statusRes.tableCounts) {
+            tableCounts = statusRes.tableCounts;
+          }
+        } catch {}
+      }
+
       const metadata = await saveBrowserSqlite(buffer, {
         tableCounts,
         predictionsCount: tableCounts['predictions'] || 0,
