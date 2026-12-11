@@ -1,0 +1,521 @@
+import { isFavoriteLeagueMatch } from './favoriteLeagues.js';
+import { isSimulationLeague } from './leagueMapper.js';
+import { evaluateMarketOutcome } from './marketEvaluator.js';
+import { isSqliteEnabled, notifyDbMutation, sqliteDb } from './sqliteClient.js';
+import { rankTopWinningLeagues, TopWinningLeagueInput } from './topWinningLeagues.js';
+import { LeaguePerformanceRankingsResponse, PersistedLeaguePerformanceRecord } from './types.js';
+
+const IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY = 'imported_league_evaluation_outcomes';
+
+export interface ImportedLeagueOutcomeAggregate {
+  leagueCode: string;
+  leagueName: string;
+  country?: string;
+  won: number;
+  lost: number;
+  voidCount: number;
+  updatedAt: string;
+}
+
+function parseCountryAndName(rawName: string): { name: string; country?: string } {
+  const trimmed = String(rawName || '').trim();
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = trimmed.slice(0, colonIdx).trim();
+    const suffix = trimmed.slice(colonIdx + 1).trim();
+    if (suffix) {
+      return {
+        country: prefix.replace(/\b\w/g, (c) => c.toUpperCase()),
+        name: suffix,
+      };
+    }
+  }
+  return { name: trimmed };
+}
+
+function buildCanonicalLeagueKey(code: string, name: string, country?: string): string {
+  const c = String(country || '').trim().toLowerCase();
+  const n = String(name || code || '').trim().toLowerCase();
+  const cd = String(code || '').trim().toLowerCase();
+  if (c && n) return `${c}::${n}`;
+  if (n) return n;
+  return cd || 'unknown_league';
+}
+
+function safeParseJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+class LeaguePerformanceDatabase {
+  private readImportedOutcomesMap(): Map<string, ImportedLeagueOutcomeAggregate> {
+    const map = new Map<string, ImportedLeagueOutcomeAggregate>();
+    if (!isSqliteEnabled()) return map;
+    try {
+      const row = sqliteDb
+        .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+        .get(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY) as { value?: string } | undefined;
+      const parsed = safeParseJson<Record<string, ImportedLeagueOutcomeAggregate>>(row?.value, {});
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v === 'object' && v.leagueName) {
+            map.set(k, {
+              leagueCode: String(v.leagueCode || v.leagueName),
+              leagueName: String(v.leagueName),
+              country: v.country ? String(v.country) : undefined,
+              won: Number(v.won || 0),
+              lost: Number(v.lost || 0),
+              voidCount: Number(v.voidCount || 0),
+              updatedAt: String(v.updatedAt || new Date().toISOString()),
+            });
+          }
+        }
+      }
+    } catch {}
+    return map;
+  }
+
+  private writeImportedOutcomesMap(map: Map<string, ImportedLeagueOutcomeAggregate>): void {
+    if (!isSqliteEnabled()) return;
+    try {
+      const obj: Record<string, ImportedLeagueOutcomeAggregate> = {};
+      for (const [k, v] of map.entries()) {
+        obj[k] = v;
+      }
+      sqliteDb
+        .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
+        .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY, JSON.stringify(obj));
+    } catch (err: any) {
+      console.warn('[LeaguePerformanceDB] Failed to persist imported league outcomes:', err?.message);
+    }
+  }
+
+  private collectDbLeagueOutcomes(): Array<{
+    code: string;
+    name: string;
+    country?: string;
+    won: number;
+    lost: number;
+    voidCount: number;
+  }> {
+    if (!isSqliteEnabled()) return [];
+    const grouped = new Map<
+      string,
+      { code: string; name: string; country?: string; won: number; lost: number; voidCount: number }
+    >();
+
+    try {
+      const rows = sqliteDb
+        .prepare(
+          `SELECT league, league_name, tip_key, home_score, away_score, full_fixture_json
+           FROM predictions
+           WHERE UPPER(status) = 'FINISHED'
+             AND home_score IS NOT NULL
+             AND away_score IS NOT NULL`
+        )
+        .all() as any[];
+
+      for (const r of rows) {
+        if (isSimulationLeague(r.league, r.league_name)) continue;
+
+        let tipKey = String(r.tip_key || '').trim();
+        let leagueCode = String(r.league || '').trim();
+        let rawLeagueName = String(r.league_name || leagueCode || '').trim();
+
+        if (!tipKey && r.full_fixture_json) {
+          try {
+            const parsed = JSON.parse(r.full_fixture_json);
+            tipKey =
+              parsed?.mostLikelyOutcome?.marketKey ||
+              parsed?.prediction?.mostLikelyOutcome?.marketKey ||
+              'HOME_WIN';
+            if (!leagueCode && parsed?.league) leagueCode = String(parsed.league);
+            if (!rawLeagueName && parsed?.leagueName) rawLeagueName = String(parsed.leagueName);
+          } catch {
+            tipKey = 'HOME_WIN';
+          }
+        }
+        if (!tipKey) tipKey = 'HOME_WIN';
+
+        const outcome = evaluateMarketOutcome(tipKey, Number(r.home_score), Number(r.away_score));
+        if (outcome !== 'WON' && outcome !== 'LOST' && outcome !== 'VOID') continue;
+
+        const parsed = parseCountryAndName(rawLeagueName || leagueCode || 'Unknown League');
+        const name = parsed.name || leagueCode || 'Unknown League';
+        const country = parsed.country;
+        const code = leagueCode || name;
+
+        let existing = Array.from(grouped.values()).find((item) =>
+          isFavoriteLeagueMatch(
+            { code: item.code || item.name, name: item.name, country: item.country },
+            code,
+            name,
+            country
+          )
+        );
+        if (!existing) {
+          const k = buildCanonicalLeagueKey(code, name, country);
+          existing = { code, name, country, won: 0, lost: 0, voidCount: 0 };
+          grouped.set(k, existing);
+        }
+        if (outcome === 'WON') existing.won += 1;
+        else if (outcome === 'LOST') existing.lost += 1;
+        else existing.voidCount += 1;
+      }
+    } catch (err: any) {
+      console.warn('[LeaguePerformanceDB] Error collecting DB league outcomes:', err?.message);
+    }
+
+    return Array.from(grouped.values());
+  }
+
+  public recordImportedOutcomes(evaluatedItems: any[]): PersistedLeaguePerformanceRecord[] {
+    if (!isSqliteEnabled() || !Array.isArray(evaluatedItems) || evaluatedItems.length === 0) {
+      return this.recomputeAndPersistRankings();
+    }
+
+    const now = new Date().toISOString();
+    const map = this.readImportedOutcomesMap();
+
+    // Aggregate counts by league for this imported evaluation batch and replace matched leagues' imported counts cleanly
+    // so re-importing the same evaluation file updates counts idempotently instead of double-counting.
+    const batchMap = new Map<string, ImportedLeagueOutcomeAggregate>();
+
+    for (const item of evaluatedItems) {
+      const state = String(item?.evaluationState || '').toUpperCase();
+      if (state !== 'WON' && state !== 'LOST' && state !== 'VOID') continue;
+      if (isSimulationLeague(item?.league, item?.leagueName)) continue;
+
+      const rawName = String(item?.leagueName || item?.league || 'Unknown League').trim();
+      const parsed = parseCountryAndName(rawName);
+      const name = parsed.name || String(item?.league || 'Unknown League').trim();
+      const code = String(item?.league || name).trim();
+      const country = parsed.country;
+
+      let existingBatch = Array.from(batchMap.values()).find((entry) =>
+        isFavoriteLeagueMatch(
+          { code: entry.leagueCode || entry.leagueName, name: entry.leagueName, country: entry.country },
+          code,
+          name,
+          country
+        )
+      );
+      if (!existingBatch) {
+        const key = buildCanonicalLeagueKey(code, name, country);
+        existingBatch = {
+          leagueCode: code,
+          leagueName: name,
+          country,
+          won: 0,
+          lost: 0,
+          voidCount: 0,
+          updatedAt: now,
+        };
+        batchMap.set(key, existingBatch);
+      }
+
+      if (state === 'WON') existingBatch.won += 1;
+      else if (state === 'LOST') existingBatch.lost += 1;
+      else existingBatch.voidCount += 1;
+    }
+
+    for (const [, batchEntry] of batchMap.entries()) {
+      const matchedKey = Array.from(map.entries()).find(([, cur]) =>
+        isFavoriteLeagueMatch(
+          { code: cur.leagueCode || cur.leagueName, name: cur.leagueName, country: cur.country },
+          batchEntry.leagueCode,
+          batchEntry.leagueName,
+          batchEntry.country
+        )
+      )?.[0];
+
+      const key =
+        matchedKey ||
+        buildCanonicalLeagueKey(batchEntry.leagueCode, batchEntry.leagueName, batchEntry.country);
+      map.set(key, batchEntry);
+    }
+
+    this.writeImportedOutcomesMap(map);
+    return this.recomputeAndPersistRankings();
+  }
+
+  public clearImportedOutcomes(): PersistedLeaguePerformanceRecord[] {
+    if (!isSqliteEnabled()) return [];
+    try {
+      sqliteDb
+        .prepare('DELETE FROM app_settings WHERE key = ?')
+        .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY);
+    } catch {}
+    return this.recomputeAndPersistRankings();
+  }
+
+  public clearAllRankings(): void {
+    if (!isSqliteEnabled()) return;
+    try {
+      sqliteDb.exec('DELETE FROM league_performance_rankings;');
+      sqliteDb
+        .prepare('DELETE FROM app_settings WHERE key = ?')
+        .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY);
+      notifyDbMutation();
+    } catch (err: any) {
+      console.warn('[LeaguePerformanceDB] Failed clearing rankings:', err?.message);
+    }
+  }
+
+  public recomputeAndPersistRankings(): PersistedLeaguePerformanceRecord[] {
+    if (!isSqliteEnabled()) return [];
+
+    const dbList = this.collectDbLeagueOutcomes();
+    const importedMap = this.readImportedOutcomesMap();
+    const importedList = Array.from(importedMap.values());
+
+    interface MergedLeagueEntry {
+      leagueKey: string;
+      code: string;
+      name: string;
+      country?: string;
+      dbWon: number;
+      dbLost: number;
+      dbVoid: number;
+      importedWon: number;
+      importedLost: number;
+      importedVoid: number;
+    }
+
+    const merged: MergedLeagueEntry[] = [];
+
+    for (const d of dbList) {
+      merged.push({
+        leagueKey: buildCanonicalLeagueKey(d.code, d.name, d.country),
+        code: d.code,
+        name: d.name,
+        country: d.country,
+        dbWon: d.won,
+        dbLost: d.lost,
+        dbVoid: d.voidCount,
+        importedWon: 0,
+        importedLost: 0,
+        importedVoid: 0,
+      });
+    }
+
+    for (const imp of importedList) {
+      const existing = merged.find((item) =>
+        isFavoriteLeagueMatch(
+          { code: item.code || item.name, name: item.name, country: item.country },
+          imp.leagueCode,
+          imp.leagueName,
+          imp.country
+        )
+      );
+      if (existing) {
+        existing.importedWon += imp.won;
+        existing.importedLost += imp.lost;
+        existing.importedVoid += imp.voidCount;
+      } else {
+        merged.push({
+          leagueKey: buildCanonicalLeagueKey(imp.leagueCode, imp.leagueName, imp.country),
+          code: imp.leagueCode,
+          name: imp.leagueName,
+          country: imp.country,
+          dbWon: 0,
+          dbLost: 0,
+          dbVoid: 0,
+          importedWon: imp.won,
+          importedLost: imp.lost,
+          importedVoid: imp.voidCount,
+        });
+      }
+    }
+
+    if (merged.length === 0) {
+      try {
+        sqliteDb.exec('DELETE FROM league_performance_rankings;');
+        notifyDbMutation();
+      } catch {}
+      return [];
+    }
+
+    const rankInputs: Array<TopWinningLeagueInput & { _merged: MergedLeagueEntry }> = merged.map((m) => ({
+      code: m.code,
+      name: m.name,
+      country: m.country,
+      won: m.dbWon + m.importedWon,
+      lost: m.dbLost + m.importedLost,
+      voidCount: m.dbVoid + m.importedVoid,
+      _merged: m,
+    }));
+
+    const ranked = rankTopWinningLeagues(rankInputs);
+    const now = new Date().toISOString();
+
+    const records: PersistedLeaguePerformanceRecord[] = ranked.map((r) => ({
+      leagueKey: r._merged.leagueKey,
+      leagueCode: r._merged.code,
+      leagueName: r._merged.name,
+      country: r._merged.country,
+      dbWon: r._merged.dbWon,
+      dbLost: r._merged.dbLost,
+      dbVoid: r._merged.dbVoid,
+      importedWon: r._merged.importedWon,
+      importedLost: r._merged.importedLost,
+      importedVoid: r._merged.importedVoid,
+      totalWon: r.won,
+      totalLost: r.lost,
+      totalVoid: r.voidCount,
+      settledCount: r.settled,
+      winRate: r.winRate,
+      lossRate: r.lossRate,
+      wilsonScore: r.wilsonScore,
+      lossWilsonScore: r.lossWilsonScore,
+      isTopWinning: r.isTopWinning,
+      topWinningRank: r.topWinningRank,
+      isMostLosing: r.isMostLosing,
+      mostLosingRank: r.mostLosingRank,
+      updatedAt: now,
+    }));
+
+    try {
+      const insertStmt = sqliteDb.prepare(`
+        INSERT INTO league_performance_rankings (
+          league_key, league_code, league_name, country,
+          db_won, db_lost, db_void,
+          imported_won, imported_lost, imported_void,
+          total_won, total_lost, total_void,
+          settled_count, win_rate, loss_rate, wilson_score, loss_wilson_score,
+          is_top_winning, top_winning_rank, is_most_losing, most_losing_rank,
+          updated_at
+        ) VALUES (
+          ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?
+        )
+      `);
+
+      const tx = sqliteDb.transaction(() => {
+        sqliteDb.exec('DELETE FROM league_performance_rankings;');
+        for (const rec of records) {
+          insertStmt.run(
+            rec.leagueKey,
+            rec.leagueCode,
+            rec.leagueName,
+            rec.country ?? null,
+            rec.dbWon,
+            rec.dbLost,
+            rec.dbVoid,
+            rec.importedWon,
+            rec.importedLost,
+            rec.importedVoid,
+            rec.totalWon,
+            rec.totalLost,
+            rec.totalVoid,
+            rec.settledCount,
+            rec.winRate,
+            rec.lossRate,
+            rec.wilsonScore,
+            rec.lossWilsonScore,
+            rec.isTopWinning ? 1 : 0,
+            rec.topWinningRank ?? null,
+            rec.isMostLosing ? 1 : 0,
+            rec.mostLosingRank ?? null,
+            rec.updatedAt
+          );
+        }
+      });
+      tx();
+      notifyDbMutation();
+    } catch (err: any) {
+      console.warn('[LeaguePerformanceDB] Error persisting rankings:', err?.message);
+    }
+
+    return records;
+  }
+
+  public getPersistedRankings(ensurePopulated = true): PersistedLeaguePerformanceRecord[] {
+    if (!isSqliteEnabled()) return [];
+    try {
+      const rows = sqliteDb
+        .prepare(
+          `SELECT * FROM league_performance_rankings
+           ORDER BY is_top_winning DESC, COALESCE(top_winning_rank, 999) ASC,
+                    is_most_losing DESC, COALESCE(most_losing_rank, 999) ASC,
+                    win_rate DESC, settled_count DESC`
+        )
+        .all() as any[];
+
+      if (rows.length === 0 && ensurePopulated) {
+        return this.recomputeAndPersistRankings();
+      }
+
+      return rows.map((r) => ({
+        leagueKey: String(r.league_key),
+        leagueCode: String(r.league_code || r.league_name),
+        leagueName: String(r.league_name),
+        country: r.country ? String(r.country) : undefined,
+        dbWon: Number(r.db_won || 0),
+        dbLost: Number(r.db_lost || 0),
+        dbVoid: Number(r.db_void || 0),
+        importedWon: Number(r.imported_won || 0),
+        importedLost: Number(r.imported_lost || 0),
+        importedVoid: Number(r.imported_void || 0),
+        totalWon: Number(r.total_won || 0),
+        totalLost: Number(r.total_lost || 0),
+        totalVoid: Number(r.total_void || 0),
+        settledCount: Number(r.settled_count || 0),
+        winRate: Number(r.win_rate || 0),
+        lossRate: Number(r.loss_rate || 0),
+        wilsonScore: Number(r.wilson_score || 0),
+        lossWilsonScore: Number(r.loss_wilson_score || 0),
+        isTopWinning: Boolean(r.is_top_winning),
+        topWinningRank:
+          r.top_winning_rank !== null && r.top_winning_rank !== undefined
+            ? Number(r.top_winning_rank)
+            : undefined,
+        isMostLosing: Boolean(r.is_most_losing),
+        mostLosingRank:
+          r.most_losing_rank !== null && r.most_losing_rank !== undefined
+            ? Number(r.most_losing_rank)
+            : undefined,
+        updatedAt: String(r.updated_at || ''),
+      }));
+    } catch (err: any) {
+      console.warn('[LeaguePerformanceDB] Failed loading persisted rankings:', err?.message);
+      return [];
+    }
+  }
+
+  public getResponse(): LeaguePerformanceRankingsResponse {
+    if (!isSqliteEnabled()) {
+      return {
+        success: true,
+        sqliteBlocked: true,
+        totalLeagues: 0,
+        topWinningCount: 0,
+        mostLosingCount: 0,
+        importedLeaguesCount: 0,
+        rankings: [],
+      };
+    }
+    const rankings = this.getPersistedRankings(true);
+    const importedLeaguesCount = this.readImportedOutcomesMap().size;
+    return {
+      success: true,
+      sqliteBlocked: false,
+      totalLeagues: rankings.length,
+      topWinningCount: rankings.filter((r) => r.isTopWinning).length,
+      mostLosingCount: rankings.filter((r) => r.isMostLosing).length,
+      importedLeaguesCount,
+      rankings,
+    };
+  }
+}
+
+export const leaguePerformanceDb = new LeaguePerformanceDatabase();

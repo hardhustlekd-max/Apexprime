@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <title>Football Betting Tips (FREE): Today &amp; This Weekend</title>
+    <meta name="description" content="Football Betting Tips (FREE): Today &amp; This Weekend - Implementation-ready, token-driven predictions, accumulators, and football analytics dashboard." />
+    <meta property="og:title" content="Football Betting Tips (FREE): Today &amp; This Weekend" />
+    <meta property="og:description" content="Football Betting Tips (FREE): Today &amp; This Weekend - Implementation-ready, token-driven predictions, accumulators, and football analytics dashboard." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <!-- PWA & Mobile App Shell Support -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ApexTips" />
+
+    <!-- Decouple browser and OS theme enforcement via explicit color-scheme -->
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#060a08" id="meta-theme-color" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,800;1,900&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      crossorigin="anonymous"
+    />
+
+    <!-- Neutralize Vite HMR WebSocket connection errors in cloud dev iframe where HMR is disabled -->
+    <script>
+      (function() {
+        if (typeof window === 'undefined') return;
+
+        function isHmrError(msg, src) {
+          var str = (String(msg || '') + ' ' + String(src || '')).toLowerCase();
+          return (
+            str.indexOf('websocket closed without opened') !== -1 ||
+            str.indexOf('vite:ws') !== -1 ||
+            str.indexOf('vite-hmr') !== -1 ||
+            str.indexOf('/@vite/client') !== -1 ||
+            (str.indexOf('[vite]') !== -1 && str.indexOf('websocket') !== -1)
+          );
+        }
+
+        // 1. Intercept uncaught window errors & promise rejections during early capture phase
+        window.addEventListener('error', function(event) {
+          var msg = (event && (event.message || (event.error && event.error.message))) || '';
+          var src = (event && (event.filename || (event.error && event.error.stack))) || '';
+          if (isHmrError(msg, src)) {
+            if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+            if (event.preventDefault) event.preventDefault();
+            return true;
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(event) {
+          var reason = event && event.reason;
+          var msg = (reason && (reason.message || String(reason))) || '';
+          var src = (reason && reason.stack) || '';
+          if (isHmrError(msg, src)) {
+            if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+            if (event.preventDefault) event.preventDefault();
+            return true;
+          }
+        }, true);
+
+        // 2. Filter harmless Vite HMR WebSocket connection notices from console.error/warn
+        var origConsoleError = console.error;
+        console.error = function() {
+          var args = Array.prototype.slice.call(arguments);
+          var full = args.map(function(a) { return String((a && a.message) || a || ''); }).join(' ');
+          if (isHmrError(full, '')) return;
+          return origConsoleError.apply(console, arguments);
+        };
+
+        var origConsoleWarn = console.warn;
+        console.warn = function() {
+          var args = Array.prototype.slice.call(arguments);
+          var full = args.map(function(a) { return String((a && a.message) || a || ''); }).join(' ');
+          if (isHmrError(full, '')) return;
+          return origConsoleWarn.apply(console, arguments);
+        };
+      })();
+    </script>
+
+    <!--
+      CRITICAL: Blocking Inline Theme Hydration Script.
+      Prevents Flash of Unstyled Theme (FOUT) / White Flash before first layout paint.
+      1. Reads saved mode from localStorage ('theme').
+      2. 100% System and Browser Independent: Defaults to 'dark' regardless of OS or browser settings.
+      3. Synchronously applies 'data-theme' attribute, style.colorScheme, and 'dark' class to <html>.
+    -->
+    <script>
+      (function() {
+        try {
+          var savedMode = localStorage.getItem('theme');
+          var effectiveTheme = (savedMode === 'light' || savedMode === 'dark') ? savedMode : 'dark';
+          var savedColorTheme = localStorage.getItem('app_color_theme') || 'opta-emerald';
+
+          document.documentElement.setAttribute('data-theme', effectiveTheme);
+          document.documentElement.setAttribute('data-color-theme', savedColorTheme);
+          document.documentElement.style.colorScheme = effectiveTheme;
+          if (effectiveTheme === 'dark') {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+
+          var metaMap = {
+            'opta-emerald': { dark: '#060a08', light: '#f3f6f4' },
+            'champions-crimson': { dark: '#07090e', light: '#f3f5f9' },
+            'ballon-gold': { dark: '#070907', light: '#f6f3ec' },
+            'volt-lime': { dark: '#070907', light: '#f2f5f0' }
+          };
+          var palette = metaMap[savedColorTheme] || metaMap['opta-emerald'];
+          var metaTheme = document.getElementById('meta-theme-color');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', effectiveTheme === 'dark' ? palette.dark : palette.light);
+          }
+        } catch (e) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+          document.documentElement.setAttribute('data-color-theme', 'opta-emerald');
+          document.documentElement.style.colorScheme = 'dark';
+          document.documentElement.classList.add('dark');
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistrations().then(function(regs) {
+          regs.forEach(function(reg) {
+            var swUrl =
+              (reg.active && reg.active.scriptURL) ||
+              (reg.installing && reg.installing.scriptURL) ||
+              (reg.waiting && reg.waiting.scriptURL) ||
+              '';
+            if (swUrl.indexOf('dev-sw') !== -1) {
+              reg.unregister();
+            }
+          });
+        }).catch(function() {});
+      }
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

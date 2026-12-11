@@ -1,0 +1,685 @@
+import { Router } from 'express';
+import { requireAuth } from '../core/auth.js';
+import { db } from '../core/db.js';
+import { predictionsDb } from '../core/predictionsDb.js';
+import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
+import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
+import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
+import { cleanFixtureId } from '../core/types.js';
+import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
+import { loggerService } from '../services/loggerService.js';
+import { OnDemandParser } from '../core/onDemandParser.js';
+import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
+import { getMatchDetailById } from '../services/matchDetailService.js';
+import {
+  buildHistoryCsvExport,
+  buildHistoryJsonExport,
+  buildHistorySqliteBufferExport,
+  HistoryExportFormat,
+  HistoryExportMode,
+  HistoryExportScope,
+  hydrateHistoryExportRecords,
+} from '../services/historyExportService.js';
+
+export const fixturesRouter = Router();
+fixturesRouter.use(requireAuth);
+
+function isEtagMatch(clientEtag: string | undefined, serverEtag: string): boolean {
+  if (!clientEtag) return false;
+  return clientEtag === serverEtag || clientEtag === `W/${serverEtag}`;
+}
+
+function parseFavoriteLeaguesParam(raw: unknown): any[] | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  return trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+fixturesRouter.get('/', async (req, res) => {
+  try {
+    const leagueFilter = req.query.league as string | undefined;
+    const favoriteLeagues = parseFavoriteLeaguesParam(req.query.favLeagues);
+    const dateFilter = req.query.dateFilter as string | undefined;
+    const dateParam = req.query.date as string | undefined;
+    const startDate = req.query.startDate as string | undefined;
+    const endDate = req.query.endDate as string | undefined;
+    const search = req.query.search as string | undefined;
+    const sortBy = req.query.sortBy as string | undefined;
+    const marketFilter = req.query.marketFilter as string | undefined;
+    const popularMarketsRaw = typeof req.query.popularMarkets === 'string' ? req.query.popularMarkets : undefined;
+    const popularMarkets = popularMarketsRaw
+      ? popularMarketsRaw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 3)
+      : undefined;
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+
+    const result = await fixturesWorkerService.queryUpcomingFixtures({
+      league: leagueFilter,
+      favoriteLeagues,
+      date: dateParam,
+      dateFilter,
+      startDate,
+      endDate,
+      search,
+      sortBy,
+      marketFilter,
+      popularMarkets,
+      forceRefresh,
+    });
+
+    res.setHeader('ETag', result.etag);
+    res.setHeader('Cache-Control', 'private, no-cache, stale-while-revalidate=60');
+
+    if (isEtagMatch(req.headers['if-none-match'], result.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(result.jsonPayload);
+  } catch (err: any) {
+    loggerService.addLog({
+      level: 'ERROR',
+      category: 'DATA_FETCH',
+      source: 'FixturesRouter',
+      message: `Error fetching fixtures: ${err?.message}`,
+    });
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch predictions' });
+  }
+});
+
+fixturesRouter.get('/leagues', async (_req, res) => {
+  try {
+    const catalog = await fixturesWorkerService.getSortedLeaguesCatalog();
+    res.setHeader('ETag', catalog.etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+
+    if (isEtagMatch(_req.headers['if-none-match'], catalog.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(catalog.jsonPayload);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to load leagues catalog' });
+  }
+});
+
+fixturesRouter.get('/leagues/performance', async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.json({
+        success: true,
+        sqliteBlocked: true,
+        totalLeagues: 0,
+        topWinningCount: 0,
+        mostLosingCount: 0,
+        importedLeaguesCount: 0,
+        rankings: [],
+      });
+    }
+    await db.init().catch(() => {});
+    await predictionsDb.init().catch(() => {});
+    const force = req.query.force === '1' || req.query.force === 'true';
+    if (force) {
+      leaguePerformanceDb.recomputeAndPersistRankings();
+    }
+    return res.json(leaguePerformanceDb.getResponse());
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to load league performance rankings' });
+  }
+});
+
+fixturesRouter.post('/leagues/performance/recompute', async (_req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        error: 'SQLite database is switched off. Enable Load Data before recomputing league rankings.',
+      });
+    }
+    await db.init();
+    await predictionsDb.init();
+    await predictionsDb.reconcileAndSyncResults({ force: true }).catch(() => {});
+    leaguePerformanceDb.recomputeAndPersistRankings();
+    fixturesWorkerService.invalidate();
+    return res.json(leaguePerformanceDb.getResponse());
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to recompute league performance rankings' });
+  }
+});
+
+fixturesRouter.post('/leagues/performance/clear-imported', async (_req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        error: 'SQLite database is switched off. Enable Load Data before clearing imported rankings.',
+      });
+    }
+    await db.init();
+    await predictionsDb.init();
+    leaguePerformanceDb.clearImportedOutcomes();
+    fixturesWorkerService.invalidate();
+    return res.json(leaguePerformanceDb.getResponse());
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to clear imported league outcomes' });
+  }
+});
+
+fixturesRouter.get('/featured-tips', async (req, res) => {
+  try {
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    const result = await fixturesWorkerService.getFeaturedHighConfidenceTips(forceRefresh);
+
+    res.setHeader('ETag', result.etag);
+    res.setHeader('Cache-Control', 'private, no-cache, stale-while-revalidate=60');
+
+    if (isEtagMatch(req.headers['if-none-match'], result.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(result.jsonPayload);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to load featured tips' });
+  }
+});
+
+fixturesRouter.get('/featured-tips/evaluation', async (req, res) => {
+  try {
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    const result = await fixturesWorkerService.getFeaturedTipsEvaluation(forceRefresh);
+
+    res.setHeader('ETag', result.etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+
+    if (isEtagMatch(req.headers['if-none-match'], result.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(result.jsonPayload);
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to load featured tips evaluation',
+    });
+  }
+});
+
+fixturesRouter.get('/value-bets/evaluation', async (req, res) => {
+  try {
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    const result = await fixturesWorkerService.getValueEdgeEvaluation(forceRefresh);
+
+    res.setHeader('ETag', result.etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+
+    if (isEtagMatch(req.headers['if-none-match'], result.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(result.jsonPayload);
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to load Melbet value edge evaluation',
+    });
+  }
+});
+
+fixturesRouter.post('/value-bets/reconcile', async (_req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        error: 'Load Data is switched off.',
+      });
+    }
+    const counts = await fixturesWorkerService.reconcileValueEdgeEvaluation();
+    const report = await fixturesWorkerService.getValueEdgeEvaluation(true);
+    const parsedReport = JSON.parse(report.jsonPayload);
+    return res.json({
+      ...parsedReport,
+      reconcileCounts: counts,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to reconcile value edge outcomes',
+    });
+  }
+});
+
+fixturesRouter.get('/live', async (req, res) => {
+  try {
+    const league = req.query.league as string | undefined;
+    const favoriteLeagues = parseFavoriteLeaguesParam(req.query.favLeagues);
+    const search = req.query.search as string | undefined;
+    const sortBy = req.query.sortBy as string | undefined;
+    const marketFilter = req.query.marketFilter as string | undefined;
+    const popularMarketsRaw = typeof req.query.popularMarkets === 'string' ? req.query.popularMarkets : undefined;
+    const popularMarkets = popularMarketsRaw
+      ? popularMarketsRaw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 3)
+      : undefined;
+    const limit = parseInt((req.query.limit as string) || '200', 10);
+
+    const result = await fixturesWorkerService.queryLiveFixtures({
+      league,
+      favoriteLeagues,
+      search,
+      sortBy,
+      marketFilter,
+      popularMarkets,
+      limit,
+    });
+
+    res.setHeader('ETag', result.etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+
+    if (isEtagMatch(req.headers['if-none-match'], result.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(result.jsonPayload);
+  } catch (err: any) {
+    console.error('Error fetching live predictions from predictions db:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch live predictions' });
+  }
+});
+
+fixturesRouter.get('/history', async (req, res) => {
+  try {
+    const league = req.query.league as string | undefined;
+    const favoriteLeagues = parseFavoriteLeaguesParam(req.query.favLeagues);
+    const search = req.query.search as string | undefined;
+    const sortBy = req.query.sortBy as string | undefined;
+    const marketFilter = req.query.marketFilter as string | undefined;
+    const popularMarketsRaw = typeof req.query.popularMarkets === 'string' ? req.query.popularMarkets : undefined;
+    const popularMarkets = popularMarketsRaw
+      ? popularMarketsRaw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 3)
+      : undefined;
+    const dateFilter = req.query.dateFilter as string | undefined;
+    const rawLimit = req.query.limit;
+    const parsedLimit = rawLimit !== undefined ? parseInt(String(rawLimit), 10) : 300;
+    const limit = !isNaN(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 300;
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
+
+    const result = await fixturesWorkerService.queryHistoryFixtures({
+      league,
+      favoriteLeagues,
+      search,
+      sortBy,
+      marketFilter,
+      popularMarkets,
+      dateFilter,
+      limit,
+      forceRefresh,
+    });
+
+    res.setHeader('ETag', result.etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+    if (isEtagMatch(req.headers['if-none-match'], result.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(result.jsonPayload);
+  } catch (err: any) {
+    console.error('Error fetching historical matches from predictions db:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch history' });
+  }
+});
+
+fixturesRouter.post('/history/export', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawFormat = typeof body.format === 'string' ? body.format.trim().toLowerCase() : 'json';
+    if (rawFormat !== 'json' && rawFormat !== 'csv' && rawFormat !== 'sqlite') {
+      return res.status(400).json({
+        success: false,
+        error: 'Unsupported export format. Allowed formats: json, csv, sqlite.',
+      });
+    }
+    const format: HistoryExportFormat = rawFormat;
+
+    const rawMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : 'database';
+    if (rawMode !== 'database' && rawMode !== 'imported') {
+      return res.status(400).json({
+        success: false,
+        error: 'Unsupported export mode. Allowed modes: database, imported.',
+      });
+    }
+    const mode: HistoryExportMode = rawMode;
+
+    const rawScope = typeof body.scope === 'string' ? body.scope.trim().toLowerCase() : 'filtered';
+    if (rawScope !== 'filtered' && rawScope !== 'all') {
+      return res.status(400).json({
+        success: false,
+        error: 'Unsupported export scope. Allowed scopes: filtered, all.',
+      });
+    }
+    const scope: HistoryExportScope = rawScope;
+
+    if (mode === 'database' && !isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        error: 'Load Data (SQLite DB) is turned off. Turn on Load Data to export database prediction history.',
+      });
+    }
+
+    const selections = Array.isArray(body.selections)
+      ? body.selections.filter((s: any) => s && typeof s.fixtureId === 'string' && s.fixtureId.trim().length > 0)
+      : undefined;
+    const importedItems = Array.isArray(body.importedItems) ? body.importedItems : undefined;
+
+    if (mode === 'imported' && (!importedItems || importedItems.length === 0)) {
+      return res.status(400).json({
+        success: false,
+        error: 'No imported evaluation rows provided to export.',
+      });
+    }
+
+    if (mode === 'database' && scope === 'filtered' && (!selections || selections.length === 0)) {
+      return res.status(400).json({
+        success: false,
+        error: 'No filtered matches selected for export.',
+      });
+    }
+
+    const hydrated = await hydrateHistoryExportRecords({
+      format,
+      mode,
+      scope,
+      selections,
+      importedItems,
+      importedFileName: typeof body.importedFileName === 'string' ? body.importedFileName.slice(0, 180) : undefined,
+      filterSummary: body.filterSummary && typeof body.filterSummary === 'object' ? body.filterSummary : undefined,
+    });
+
+    if (hydrated.predictions.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'No matching historical records found to export.',
+      });
+    }
+
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const modePrefix = mode === 'imported' ? 'imported_evaluation' : 'history_evaluation';
+    const scopeSuffix = scope === 'all' ? 'all' : 'filtered';
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Export-Count', String(hydrated.predictions.length));
+    res.setHeader('X-Export-Format', format);
+
+    if (format === 'json') {
+      const jsonText = buildHistoryJsonExport(hydrated);
+      const filename = `apex_${modePrefix}_${scopeSuffix}_${dateStamp}.json`;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.status(200).send(jsonText);
+    }
+
+    if (format === 'csv') {
+      const csvText = buildHistoryCsvExport(hydrated);
+      const filename = `apex_${modePrefix}_${scopeSuffix}_${dateStamp}.csv`;
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.status(200).send(csvText);
+    }
+
+    const sqliteBuffer = buildHistorySqliteBufferExport(hydrated);
+    const filename = `apex_${modePrefix}_${scopeSuffix}_${dateStamp}.db`;
+    res.setHeader('Content-Type', 'application/vnd.sqlite3');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.status(200).send(sqliteBuffer);
+  } catch (err: any) {
+    console.error('Error exporting historical prediction evaluation:', err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to export historical prediction evaluation',
+    });
+  }
+});
+
+fixturesRouter.get('/predictions/export', async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        error: 'SQLite database is switched off. Enable SQLite DB manually before exporting predictions.',
+      });
+    }
+    await db.init();
+    await predictionsDb.init();
+    const sortByProb = req.query.sortByProb as 'desc' | 'asc' | undefined;
+    const payload = predictionsDb.export1X2Predictions(sortByProb);
+
+    if (req.query.download === '1' || req.query.download === 'true') {
+      const filename = `apex_1x2_predictions_${new Date().toISOString().slice(0, 10)}.json`;
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.send(JSON.stringify(payload, null, 2));
+    }
+
+    res.json({
+      success: true,
+      ...payload,
+    });
+  } catch (err: any) {
+    console.error('Error exporting predictions:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to export predictions' });
+  }
+});
+
+fixturesRouter.post('/predictions/evaluate-imported', async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        error: 'SQLite database is switched off. Enable SQLite DB manually before evaluating imported predictions.',
+      });
+    }
+    await db.init();
+    await predictionsDb.init();
+    const result = predictionsDb.evaluateImportedPredictions(req.body);
+    fixturesWorkerService.invalidate();
+    res.json(result);
+  } catch (err: any) {
+    console.error('Error evaluating imported predictions:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to evaluate imported predictions' });
+  }
+});
+
+fixturesRouter.get('/standings/catalog', async (req, res) => {
+  try {
+    const catalog = await fixturesWorkerService.getStandingsCatalog();
+    res.setHeader('ETag', catalog.etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+
+    if (isEtagMatch(req.headers['if-none-match'], catalog.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(catalog.jsonPayload);
+  } catch (err: any) {
+    console.error('Error loading standings catalog:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch standings catalog' });
+  }
+});
+
+fixturesRouter.get('/standings/:league', async (req, res) => {
+  try {
+    const league = req.params.league || 'england_premier_league';
+    const leagueUrl = typeof req.query.leagueUrl === 'string' ? req.query.leagueUrl : undefined;
+    const leagueName = typeof req.query.leagueName === 'string' ? req.query.leagueName : undefined;
+    const homeTeam = typeof req.query.homeTeam === 'string' ? req.query.homeTeam : undefined;
+    const awayTeam = typeof req.query.awayTeam === 'string' ? req.query.awayTeam : undefined;
+    if (!isSqliteEnabled()) {
+      return res.json({
+        success: true,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        scrapingBlocked: !isScrapingEnabled(),
+        scrapingGate: getScrapingGateState(),
+        league,
+        standings: {
+          leagueCode: league,
+          leagueName: leagueName || league.replace(/_/g, ' ').toUpperCase(),
+          country: 'LEAGUE',
+          season: '',
+          updatedAt: '',
+          source: 'FLASHSCORE_SCRAPED',
+          table: [],
+          groups: [],
+        },
+      });
+    }
+    const standings = await flashscoreScraperService.getLeagueStandings(league, {
+      leagueUrl,
+      leagueName,
+      homeTeam,
+      awayTeam,
+    });
+    res.json({
+      success: true,
+      scrapingBlocked: !isScrapingEnabled(),
+      scrapingGate: getScrapingGateState(),
+      league,
+      standings,
+    });
+  } catch (err: any) {
+    console.error('Error fetching league standings:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch league standings' });
+  }
+});
+
+fixturesRouter.get('/:id/h2h', async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.json({
+        success: true,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        scrapingBlocked: !isScrapingEnabled(),
+        scrapingGate: getScrapingGateState(),
+        h2h: null,
+      });
+    }
+    const fixtureId = req.params.id;
+    let homeTeam = req.query.home as string | undefined;
+    let awayTeam = req.query.away as string | undefined;
+    const cleanId = cleanFixtureId(fixtureId);
+
+    // If home or away team not provided in query params, resolve from DB when SQLite is enabled
+    if ((!homeTeam || !awayTeam) && isSqliteEnabled()) {
+      await db.init();
+      await predictionsDb.init();
+      const stored =
+        predictionsDb.getPredictionById(fixtureId) ||
+        predictionsDb.getPredictionById(cleanId) ||
+        db.getFixtureById(fixtureId) ||
+        db.getFixtureById(cleanId);
+      if (stored) {
+        homeTeam = homeTeam || stored.homeTeam;
+        awayTeam = awayTeam || stored.awayTeam;
+      }
+    }
+
+    let h2h = await flashscoreScraperService.getMatchHeadToHead(cleanId, homeTeam, awayTeam);
+    if (
+      !h2h ||
+      (!h2h.matchesCount &&
+        !h2h.homeRecentMatches?.length &&
+        !h2h.awayRecentMatches?.length &&
+        !h2h.recentH2H?.length)
+    ) {
+      h2h = await OnDemandParser.getParsedH2H(fixtureId, homeTeam, awayTeam);
+    }
+    res.json({
+      success: true,
+      scrapingBlocked: !isScrapingEnabled(),
+      scrapingGate: getScrapingGateState(),
+      h2h,
+    });
+  } catch (err: any) {
+    console.error('Error fetching fixture H2H:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch H2H' });
+  }
+});
+
+fixturesRouter.get('/teams/suggest', async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string'
+      ? req.query.q
+      : typeof req.query.search === 'string'
+      ? req.query.search
+      : '';
+    const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 8;
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 8;
+
+    const result = await fixturesWorkerService.suggestTeams(q, limit);
+    res.setHeader('ETag', result.etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+
+    if (isEtagMatch(req.headers['if-none-match'], result.etag)) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(200).send(result.jsonPayload);
+  } catch (err: any) {
+    console.error('Error suggesting teams:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to suggest teams' });
+  }
+});
+
+fixturesRouter.get('/:id', async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.json({
+        success: true,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        fixture: null,
+      });
+    }
+    const fixture = await getMatchDetailById(req.params.id);
+    if (!fixture) {
+      return res.status(404).json({ success: false, error: 'Fixture not found in database' });
+    }
+    return res.json({ success: true, fixture });
+  } catch (err: any) {
+    loggerService.addLog({
+      level: 'ERROR',
+      category: 'DATA_FETCH',
+      source: 'MatchDetail',
+      message: `Error fetching fixture detail for ${req.params.id}: ${err?.message}`,
+    });
+    console.error('Error fetching fixture detail:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch fixture detail' });
+  }
+});

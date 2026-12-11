@@ -1,0 +1,1241 @@
+import { db } from './db.js';
+import { predictionsDb } from './predictionsDb.js';
+import { valueEdgeDb } from './valueEdgeDb.js';
+import {
+  DEFAULT_ENGINE_SETTINGS,
+  Fixture,
+  EngineSettings,
+  HistoricalMatch,
+  HeadToHeadMeasurement,
+  TeamFormMatch,
+  LeagueStandingTable,
+  LeagueRuleContext,
+  LeagueRuleProfile,
+  LeagueVolatilityRecord,
+} from './types.js';
+import { ApexEngine, StandingsStrengthIndex } from './poisson.js';
+import { loggerService } from '../services/loggerService.js';
+import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
+import { matchesLeague, getLeagueAliases, cleanStr, isSimulationLeague } from './leagueMapper.js';
+import { GLOBAL_LEAGUES_DATASET } from './globalLeaguesDataset.js';
+import { getRelativeDateStr, getCurrentSeason, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
+import { OnDemandParser } from './onDemandParser.js';
+import { parseHeadToHeadFeedText, getTeamHistoricalMatches, teamMatchScore } from './feedParser.js';
+import { checkpointSqliteWal, isSqliteEnabled, sqliteDb } from './sqliteClient.js';
+import { runtimeConstraints } from './runtimeProfile.js';
+import {
+  buildLeagueVolatilityLookup,
+  computeLeagueVolatilities,
+  LeagueVolatilityLookup,
+  resolveLeagueVolatility,
+} from './leagueVolatility.js';
+import {
+  buildLeagueRuleLookup,
+  learnLeagueRules,
+  LeagueRuleLookup,
+  resolveLeagueRule,
+} from './leagueRules.js';
+import { CalibrationProfile, getActiveCalibrationProfile, setActiveCalibrationProfile } from './calibration.js';
+import { recalibrateAndSaveLiveProfile } from './backtestEngine.js';
+
+interface StandingsLookupIndex {
+  byUrl: Map<string, LeagueStandingTable>;
+  byKey: Map<string, LeagueStandingTable[]>;
+  allTables: LeagueStandingTable[];
+}
+
+export class ServerEngine {
+  public static getUnifiedHistoricalUniverse(scrapedMatchesOverride?: any[]): HistoricalMatch[] {
+    const rawHist = db.getAllHistoricalMatches();
+    const scrapedMatches = scrapedMatchesOverride ?? db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
+    const scrapedShotsMap = scrapedMatchesOverride ? null : db.getScrapedMatchShotsMap();
+    const seenIds = new Set<string>();
+    const seenKeys = new Set<string>();
+    for (const m of rawHist) {
+      if (m.id) {
+        seenIds.add(m.id.replace(/^fs_hist_/, '').replace(/^fs_/, '').replace(/^hist_/, ''));
+      }
+      const d = normalizeDateStr(m.matchDate);
+      const hk = m.homeTeam.toLowerCase().trim();
+      const ak = m.awayTeam.toLowerCase().trim();
+      if (d && hk && ak) {
+        seenKeys.add(`${d}__${hk}__${ak}`);
+      }
+    }
+
+    const scrapedAsHistorical: HistoricalMatch[] = [];
+    for (let idx = 0; idx < scrapedMatches.length; idx++) {
+      const sm = scrapedMatches[idx];
+      if (sm.status !== 'FINISHED') continue;
+      const h = sm.result?.home;
+      const a = sm.result?.away;
+      if (
+        h === undefined ||
+        h === null ||
+        h === '' ||
+        a === undefined ||
+        a === null ||
+        a === '' ||
+        isNaN(Number(h)) ||
+        isNaN(Number(a))
+      ) {
+        continue;
+      }
+      const cleanSmId = String(sm.matchId || '').replace(/^fs_hist_/, '').replace(/^fs_/, '').replace(/^hist_/, '');
+      const dateStr = sm.date ? normalizeDateStr(sm.date.slice(0, 10)) : getRelativeDateStr(-30);
+      const homeName = sm.home?.name || '';
+      const awayName = sm.away?.name || '';
+      if (!homeName || !awayName) continue;
+      const key = `${dateStr}__${homeName.toLowerCase().trim()}__${awayName.toLowerCase().trim()}`;
+      if ((cleanSmId && seenIds.has(cleanSmId)) || seenKeys.has(key)) {
+        continue;
+      }
+      if (cleanSmId) seenIds.add(cleanSmId);
+      seenKeys.add(key);
+
+      const homeScore = parseInt(String(h), 10);
+      const awayScore = parseInt(String(a), 10);
+      const ftr: 'H' | 'D' | 'A' = homeScore > awayScore ? 'H' : homeScore < awayScore ? 'A' : 'D';
+      const rawLeagueLabel = String(sm.leagueName || sm.stage || 'FLASHSCORE').trim();
+      let canonicalDiv = rawLeagueLabel;
+      let canonicalLeagueName = rawLeagueLabel;
+      if (rawLeagueLabel && rawLeagueLabel !== 'FLASHSCORE') {
+        const colonIdx = rawLeagueLabel.indexOf(':');
+        if (sm.country || (colonIdx > 0 && colonIdx <= 24)) {
+          const parsedCountry = String(sm.country || rawLeagueLabel.slice(0, colonIdx)).trim();
+          const parsedTournament = colonIdx > 0 && !sm.country ? rawLeagueLabel.slice(colonIdx + 1).trim() : rawLeagueLabel;
+          const mapped = flashscoreScraperService.mapToLeagueCode(parsedTournament, parsedCountry);
+          canonicalDiv = mapped.code || rawLeagueLabel;
+          canonicalLeagueName = mapped.name || rawLeagueLabel;
+        } else {
+          const exactMatches = GLOBAL_LEAGUES_DATASET.filter(
+            (l) => l.name.toLowerCase() === rawLeagueLabel.toLowerCase()
+          );
+          if (exactMatches.length === 1) {
+            canonicalDiv = exactMatches[0].code;
+            canonicalLeagueName = exactMatches[0].name;
+          }
+        }
+      }
+
+      let shotStats = cleanSmId && scrapedShotsMap ? scrapedShotsMap.get(cleanSmId) : undefined;
+      if (!shotStats && Array.isArray(sm.statistics) && sm.statistics.length > 0) {
+        let hs: number | undefined;
+        let asShots: number | undefined;
+        let hst: number | undefined;
+        let ast: number | undefined;
+        for (const st of sm.statistics) {
+          const cat = String(st?.category || '').toLowerCase();
+          const hRaw = String(st?.homeValue ?? '').trim();
+          const aRaw = String(st?.awayValue ?? '').trim();
+          if (!cat) continue;
+          if (cat.includes('shots on goal') || cat.includes('shots on target')) {
+            const pH = parseInt(hRaw, 10);
+            const pA = parseInt(aRaw, 10);
+            if (Number.isFinite(pH)) hst = pH;
+            if (Number.isFinite(pA)) ast = pA;
+          } else if (cat.includes('goal attempts') || cat === 'shots' || cat.includes('total shots')) {
+            const pH = parseInt(hRaw, 10);
+            const pA = parseInt(aRaw, 10);
+            if (Number.isFinite(pH)) hs = pH;
+            if (Number.isFinite(pA)) asShots = pA;
+          }
+        }
+        if (hs !== undefined || asShots !== undefined || hst !== undefined || ast !== undefined) {
+          shotStats = { hs, asShots, hst, ast };
+        }
+      }
+
+      scrapedAsHistorical.push({
+        id: sm.matchId || `scraped_${idx}`,
+        div: canonicalDiv,
+        season: sm.season || getCurrentSeason(),
+        leagueName: canonicalLeagueName,
+        matchDate: dateStr,
+        homeTeam: homeName,
+        awayTeam: awayName,
+        fthg: homeScore,
+        ftag: awayScore,
+        ftr,
+        ...(shotStats?.hs !== undefined ? { hs: shotStats.hs } : {}),
+        ...(shotStats?.asShots !== undefined ? { asShots: shotStats.asShots } : {}),
+        ...(shotStats?.hst !== undefined ? { hst: shotStats.hst } : {}),
+        ...(shotStats?.ast !== undefined ? { ast: shotStats.ast } : {}),
+      });
+    }
+    const universe = [...rawHist, ...scrapedAsHistorical];
+    const currentSeason = getCurrentSeason();
+    const parts = currentSeason.split('/');
+    const prevStart = parseInt(parts[0], 10) - 1;
+    const prevEnd = parseInt(parts[1], 10) - 1;
+    const prevSeason = `${prevStart}/${prevEnd}`;
+    const twoYearsAgoMs = Date.now() - 2 * 365 * 24 * 60 * 60 * 1000;
+
+    const filteredUniverse = universe.filter((m) => {
+      if (isSimulationLeague(m.div, m.leagueName, undefined, undefined, undefined, m.homeTeam, m.awayTeam)) {
+        return false;
+      }
+      const s = m.season;
+      if (s && (s === currentSeason || s === prevSeason)) return true;
+      if (m.matchDate) {
+        const d = parseDateMsNoon(m.matchDate);
+        if (!isNaN(d) && d >= twoYearsAgoMs) return true;
+      }
+      return !s;
+    });
+
+    loggerService.addLog({
+      level: 'INFO',
+      category: 'ENGINE',
+      source: 'ServerEngine',
+      message: `Retrieved unified historical universe (last 2 seasons strictly enforced): ${filteredUniverse.length} matches (from ${universe.length} total)`,
+    });
+    return filteredUniverse;
+  }
+
+  /**
+   * Dynamically calculates rest days from scraped match calendars & timestamps
+   */
+  public static calculateDynamicRestDays(
+    teamName: string,
+    fixtureDateStr: string,
+    allMatches: HistoricalMatch[],
+    recentFormMatches?: TeamFormMatch[]
+  ): number {
+    if (!fixtureDateStr || !teamName) return undefined as any;
+    const fixtureTime = parseDateMsNoon(fixtureDateStr);
+    if (isNaN(fixtureTime)) return undefined as any;
+
+    // 1. Inspect recent matches from H2H scraped feed (find the actual latest prior match regardless of array order)
+    if (recentFormMatches && recentFormMatches.length > 0) {
+      let latestRecentPriorTime = 0;
+      for (const rm of recentFormMatches) {
+        if (rm.date) {
+          const matchTime = parseDateMsNoon(rm.date);
+          if (!isNaN(matchTime) && matchTime < fixtureTime && matchTime > latestRecentPriorTime) {
+            latestRecentPriorTime = matchTime;
+          }
+        }
+      }
+      if (latestRecentPriorTime > 0) {
+        const diffDays = Math.round((fixtureTime - latestRecentPriorTime) / (1000 * 3600 * 24));
+        if (diffDays >= 1) {
+          return Math.min(28, diffDays);
+        }
+      }
+    }
+
+    // 2. Fallback to unified historical universe (O(1) WeakMap-indexed lookup)
+    let latestPriorTime = 0;
+    const teamHistory = getTeamHistoricalMatches(teamName, allMatches);
+
+    for (const m of teamHistory) {
+      if (m.matchDate) {
+        const mt = parseDateMsNoon(m.matchDate);
+        if (!isNaN(mt) && mt < fixtureTime && mt > latestPriorTime) {
+          latestPriorTime = mt;
+        }
+      }
+    }
+
+    if (latestPriorTime > 0) {
+      const diffDays = Math.round((fixtureTime - latestPriorTime) / (1000 * 3600 * 24));
+      if (diffDays >= 1) {
+        return Math.min(28, diffDays);
+      }
+    }
+
+    return undefined as any;
+  }
+
+  private static normalizeStandingsUrl(url?: string): string {
+    if (!url) return '';
+    return url
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\/[^/]+/, '')
+      .replace(/\/+$/, '');
+  }
+
+  private static tableContainsFixtureTeam(table: LeagueStandingTable, homeTeam: string, awayTeam: string): boolean {
+    if (!table || !Array.isArray(table.table) || table.table.length === 0) return false;
+    for (const row of table.table) {
+      if (
+        (homeTeam && teamMatchScore(homeTeam, row.teamName) > 0) ||
+        (awayTeam && teamMatchScore(awayTeam, row.teamName) > 0)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static tableContainsBothTeams(table: LeagueStandingTable, homeTeam: string, awayTeam: string): boolean {
+    if (!table || !Array.isArray(table.table) || table.table.length === 0 || !homeTeam || !awayTeam) return false;
+    let hasHome = false;
+    let hasAway = false;
+    for (const row of table.table) {
+      if (!hasHome && teamMatchScore(homeTeam, row.teamName) > 0) hasHome = true;
+      if (!hasAway && teamMatchScore(awayTeam, row.teamName) > 0) hasAway = true;
+      if (hasHome && hasAway) return true;
+    }
+    return false;
+  }
+
+  public static buildStandingsLookup(tables: LeagueStandingTable[]): StandingsLookupIndex {
+    const byUrl = new Map<string, LeagueStandingTable>();
+    const byKey = new Map<string, LeagueStandingTable[]>();
+    const allTables: LeagueStandingTable[] = [];
+
+    const addKey = (rawKey: string | undefined, table: LeagueStandingTable) => {
+      if (!rawKey) return;
+      const k = rawKey.trim().toLowerCase();
+      if (!k) return;
+      const list = byKey.get(k);
+      if (!list) {
+        byKey.set(k, [table]);
+      } else if (!list.includes(table)) {
+        list.push(table);
+      }
+    };
+
+    for (const table of tables) {
+      if (!table || !Array.isArray(table.table) || table.table.length === 0) continue;
+      allTables.push(table);
+
+      const normUrl = this.normalizeStandingsUrl(table.leagueUrl);
+      if (normUrl && !byUrl.has(normUrl)) {
+        byUrl.set(normUrl, table);
+      }
+
+      addKey(table.leagueCode, table);
+      addKey(cleanStr(table.leagueCode), table);
+
+      if (table.leagueName) {
+        addKey(table.leagueName, table);
+        addKey(cleanStr(table.leagueName), table);
+      }
+      if (table.country && table.leagueName) {
+        addKey(`${table.country}_${table.leagueName}`, table);
+        addKey(cleanStr(`${table.country}_${table.leagueName}`), table);
+      }
+
+      for (const alias of getLeagueAliases(table.leagueCode)) {
+        addKey(alias, table);
+        addKey(cleanStr(alias), table);
+      }
+      if (table.leagueName) {
+        for (const alias of getLeagueAliases(table.leagueName)) {
+          addKey(alias, table);
+          addKey(cleanStr(alias), table);
+        }
+      }
+    }
+
+    return { byUrl, byKey, allTables };
+  }
+
+  public static resolveStandingsForFixture(
+    fixture: Pick<Fixture, 'league' | 'leagueName' | 'leagueUrl' | 'homeTeam' | 'awayTeam'>,
+    lookup: StandingsLookupIndex
+  ): LeagueStandingTable | null {
+    // 1. Exact tournament URL path match
+    const normUrl = this.normalizeStandingsUrl(fixture.leagueUrl);
+    if (normUrl) {
+      const urlHit = lookup.byUrl.get(normUrl);
+      if (urlHit) return urlHit;
+    }
+
+    // 2. Canonical code, cleaned slug, and alias lookup with team verification
+    const probeKeys = new Set<string>();
+    const pushKey = (val?: string) => {
+      if (!val || val === 'ALL') return;
+      const trimmed = val.trim().toLowerCase();
+      if (trimmed) probeKeys.add(trimmed);
+      const cleaned = cleanStr(val);
+      if (cleaned) probeKeys.add(cleaned);
+    };
+
+    pushKey(fixture.league);
+    pushKey(fixture.leagueName);
+    if (fixture.league) {
+      for (const a of getLeagueAliases(fixture.league)) pushKey(a);
+    }
+    if (fixture.leagueName) {
+      for (const a of getLeagueAliases(fixture.leagueName)) pushKey(a);
+    }
+
+    let firstCandidate: LeagueStandingTable | null = null;
+    let singleTeamCandidate: LeagueStandingTable | null = null;
+    for (const key of probeKeys) {
+      const candidates = lookup.byKey.get(key);
+      if (!candidates) continue;
+      for (const cand of candidates) {
+        if (!firstCandidate) firstCandidate = cand;
+        if (this.tableContainsBothTeams(cand, fixture.homeTeam, fixture.awayTeam)) {
+          return cand;
+        }
+        if (!singleTeamCandidate && this.tableContainsFixtureTeam(cand, fixture.homeTeam, fixture.awayTeam)) {
+          singleTeamCandidate = cand;
+        }
+      }
+    }
+
+    if (singleTeamCandidate) return singleTeamCandidate;
+
+    // 3. Fallback team-pair resolution across domestic league standings tables (skip knockout/inter-league cups)
+    const compStr = `${fixture.league || ''} ${fixture.leagueName || ''}`.toLowerCase();
+    const isCupCompetition = /\b(cup|copa|coupe|coppa|pokal|taça|taca|trophy|shield|super cup|supercup|champions league|europa league|conference league|libertadores|sudamericana|friendly|world cup|euro|nations league|qualif)\b/i.test(compStr);
+    if (!isCupCompetition) {
+      for (const cand of lookup.allTables) {
+        if (this.tableContainsBothTeams(cand, fixture.homeTeam, fixture.awayTeam)) {
+          return cand;
+        }
+      }
+    }
+
+    return firstCandidate;
+  }
+
+  public static refreshAndPersistLeagueRules(
+    matchesOverride?: HistoricalMatch[],
+    volatilityRecordsOverride?: LeagueVolatilityRecord[]
+  ): LeagueRuleProfile[] {
+    const allMatches = matchesOverride ?? this.getUnifiedHistoricalUniverse();
+    const volatilityRecords = volatilityRecordsOverride ?? (isSqliteEnabled() ? db.getAllLeagueVolatilities() : []);
+    let settledPredictions: Fixture[] = [];
+    if (isSqliteEnabled()) {
+      try {
+        settledPredictions = predictionsDb.getPredictions({ state: 'completed', skipSort: true });
+      } catch {}
+    }
+    const rules = learnLeagueRules(allMatches, {
+      volatilityRecords,
+      settledPredictions,
+    });
+    if (isSqliteEnabled() && rules.length > 0) {
+      db.saveLeagueRulesBatch(rules);
+    }
+    return rules;
+  }
+
+  public static predictFixtureUnified(
+    fixture: Fixture,
+    allMatches: HistoricalMatch[],
+    settings: EngineSettings,
+    cachedH2H?: HeadToHeadMeasurement | null,
+    tacticalInput?: any,
+    scrapedMap?: Map<string, any>,
+    historicalContextOverride?: HistoricalMatch[],
+    eloRatingsMap?: Map<string, number>,
+    standingsOverride?: LeagueStandingTable | null,
+    volatilityLookup?: LeagueVolatilityLookup | null,
+    standingsStrengthIndexOverride?: StandingsStrengthIndex | null,
+    options?: {
+      effectiveMinDepth?: number;
+      calibrationProfile?: CalibrationProfile | null;
+      beforeDate?: string;
+      excludeFixtureId?: string;
+      leagueRuleLookup?: LeagueRuleLookup | null;
+      leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
+    }
+  ): Fixture {
+    // Standardize date/time for the incoming fixture
+    const f = {
+      ...fixture,
+      matchDate: normalizeDateStr(fixture.matchDate),
+      kickOffTime: normalizeTimeStr(fixture.kickOffTime)
+    };
+    let historicalContext: HistoricalMatch[];
+    if (historicalContextOverride !== undefined) {
+      historicalContext = historicalContextOverride;
+    } else {
+      historicalContext = allMatches.filter((m) =>
+        matchesLeague(m.div, (m as any).leagueName, f.league) ||
+        matchesLeague(m.div, (m as any).leagueName, f.leagueName)
+      );
+    }
+
+    // Dynamically calculate rest days if not already provided
+    const restDaysHome = tacticalInput?.restDaysHome ?? f.restDaysHome ?? this.calculateDynamicRestDays(
+      f.homeTeam,
+      f.matchDate,
+      allMatches,
+      cachedH2H?.homeRecentMatches
+    );
+    const restDaysAway = tacticalInput?.restDaysAway ?? f.restDaysAway ?? this.calculateDynamicRestDays(
+      f.awayTeam,
+      f.matchDate,
+      allMatches,
+      cachedH2H?.awayRecentMatches
+    );
+
+    const infoItems = tacticalInput?.information || f.information;
+    let parsedHomeMissing = 0;
+    let parsedAwayMissing = 0;
+    if (Array.isArray(infoItems) && infoItems.length > 0) {
+      const homeLower = (f.homeTeam || '').toLowerCase();
+      const awayLower = (f.awayTeam || '').toLowerCase();
+      for (const item of infoItems) {
+        const cat = String(item?.category || '').toLowerCase();
+        const val = String(item?.value || '');
+        if (!cat.includes('missing') && !cat.includes('injury') && !cat.includes('suspension')) continue;
+        const valLower = val.toLowerCase();
+        const colonIdx = val.indexOf(':');
+        const listPart = colonIdx >= 0 ? val.slice(colonIdx + 1) : val;
+        const count = listPart
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 2).length;
+        if (count <= 0) continue;
+        if (homeLower && valLower.includes(homeLower)) {
+          parsedHomeMissing += count;
+        }
+        if (awayLower && valLower.includes(awayLower)) {
+          parsedAwayMissing += count;
+        }
+      }
+    }
+
+    const mergedTacticalInput = {
+      ...tacticalInput,
+      restDaysHome,
+      restDaysAway,
+      information: infoItems,
+      stage: tacticalInput?.stage || f.stage,
+      homeMissingCount:
+        typeof tacticalInput?.homeMissingCount === 'number'
+          ? tacticalInput.homeMissingCount
+          : parsedHomeMissing > 0
+          ? parsedHomeMissing
+          : undefined,
+      awayMissingCount:
+        typeof tacticalInput?.awayMissingCount === 'number'
+          ? tacticalInput.awayMissingCount
+          : parsedAwayMissing > 0
+          ? parsedAwayMissing
+          : undefined,
+    };
+
+    const effectiveBeforeDate = options?.beforeDate ? normalizeDateStr(options.beforeDate) : f.matchDate;
+    const todayStr = getRelativeDateStr(0);
+    const isHistoricalEvalDate = Boolean(effectiveBeforeDate && todayStr && effectiveBeforeDate < todayStr);
+
+    const resolvedStandings =
+      standingsOverride !== undefined
+        ? standingsOverride
+        : isHistoricalEvalDate
+        ? null
+        : ((db.getLeagueStandings(f.league, f.leagueUrl, f.leagueName) as LeagueStandingTable | null) || null);
+
+    let volCfg: {
+      leagueId?: string;
+      leagueName?: string;
+      volatilityCoefficient?: number;
+      temperatureAlpha?: number;
+      dixonColesRho?: number;
+      isFallback?: boolean;
+    };
+    if (volatilityLookup) {
+      const resolvedVol = resolveLeagueVolatility(volatilityLookup, f.league, f.leagueName);
+      volCfg = {
+        leagueId: resolvedVol.record?.league_id || f.league || 'DEFAULT',
+        leagueName: resolvedVol.record?.league_name || f.leagueName,
+        volatilityCoefficient: resolvedVol.volatilityCoefficient,
+        temperatureAlpha: resolvedVol.temperatureAlpha,
+        dixonColesRho: resolvedVol.dixonColesRho,
+        isFallback: resolvedVol.isFallback,
+      };
+    } else {
+      const singleRec = db.getLeagueVolatility(f.league, f.leagueName);
+      volCfg = singleRec
+        ? {
+            leagueId: singleRec.league_id,
+            leagueName: singleRec.league_name,
+            volatilityCoefficient: singleRec.volatility_coefficient,
+            temperatureAlpha: singleRec.temperature_alpha ?? settings?.volatilityTemperatureAlpha ?? 1.0,
+            dixonColesRho: singleRec.dixon_coles_rho,
+            isFallback: singleRec.is_fallback,
+          }
+        : {
+            leagueId: f.league || 'DEFAULT',
+            leagueName: f.leagueName,
+            volatilityCoefficient: 1.0,
+            temperatureAlpha: settings?.volatilityTemperatureAlpha ?? 1.0,
+            isFallback: true,
+          };
+    }
+
+    const resolvedStandingsStrengthIndex =
+      standingsStrengthIndexOverride !== undefined
+        ? standingsStrengthIndexOverride
+        : isHistoricalEvalDate
+        ? null
+        : ApexEngine.buildStandingsStrengthIndex(
+            isSqliteEnabled()
+              ? db.getAllLeagueStandingsTables()
+              : (resolvedStandings ? [resolvedStandings] : [])
+          );
+
+    const resolvedLeagueRule =
+      options?.leagueRule ??
+      (options?.leagueRuleLookup
+        ? resolveLeagueRule(options.leagueRuleLookup, f.league, f.leagueName, mergedTacticalInput.stage)
+        : isSqliteEnabled()
+        ? db.getLeagueRule(f.league, f.leagueName)
+        : null);
+
+    const { prediction, homeStats, awayStats } = ApexEngine.predictMatch(
+      f.homeTeam,
+      f.awayTeam,
+      historicalContext,
+      settings,
+      cachedH2H,
+      allMatches,
+      mergedTacticalInput,
+      resolvedStandings,
+      eloRatingsMap,
+      f.marketOdds,
+      {
+        ...volCfg,
+        leagueRule: resolvedLeagueRule,
+      },
+      resolvedStandingsStrengthIndex,
+      {
+        ...options,
+        leagueRule: resolvedLeagueRule,
+        beforeDate: options?.beforeDate ?? f.matchDate,
+        excludeFixtureId: options?.excludeFixtureId ?? f.id,
+      }
+    );
+
+    const { markets, mostLikelyOutcome, bestValueBet } = ApexEngine.calculateMarkets(
+      prediction,
+      settings,
+      f.homeTeam,
+      f.awayTeam,
+      f.marketOdds,
+      {
+        effectiveMinDepth: options?.effectiveMinDepth,
+        leagueRule: resolvedLeagueRule,
+      }
+    );
+
+    const sm = scrapedMap
+      ? (scrapedMap.get(f.id) ||
+         scrapedMap.get(f.id.replace('fs_', '')) ||
+         scrapedMap.get(`${f.homeTeam.toLowerCase()}__${f.awayTeam.toLowerCase()}`))
+      : undefined;
+
+    const stage = sm?.stage || f.stage;
+    const homeBadge = sm?.home?.image || f.homeBadge;
+    const awayBadge = sm?.away?.image || f.awayBadge;
+    const information = sm?.information && sm.information.length > 0 ? sm.information : f.information;
+    const statistics = sm?.statistics && sm.statistics.length > 0 ? sm.statistics : f.statistics;
+    const resultDetails = sm?.result
+      ? {
+          regulationTime: sm.result.regulationTime,
+          penalties: sm.result.penalties,
+        }
+      : f.resultDetails;
+
+    const enrichedPrediction = {
+      ...prediction,
+      mostLikelyOutcome,
+      bestValueBet,
+    };
+
+    return {
+      ...f,
+      stage,
+      homeBadge,
+      awayBadge,
+      information,
+      statistics,
+      resultDetails,
+      restDaysHome,
+      restDaysAway,
+      prediction: enrichedPrediction,
+      markets,
+      mostLikelyOutcome,
+      homeStats,
+      awayStats,
+      measurements: prediction.measurements,
+    };
+  }
+
+  /**
+   * Deterministic 5-Pillar Data Availability Gatekeeper.
+   * Only matches with >= 70% data availability across required analytical dimensions
+   * and valid home/away historical depth are eligible for Poisson model predictions.
+   */
+  public static calculateDataAvailability(
+    fixture: Fixture,
+    allMatches: HistoricalMatch[],
+    cachedH2H?: HeadToHeadMeasurement | null,
+    scrapedMap?: Map<string, any>,
+    precomputed?: {
+      leagueCountCache?: Map<string, number>;
+      standingsTable?: LeagueStandingTable | null;
+      quiet?: boolean;
+    }
+  ): { score: number; isEligible: boolean; missingFields: string[]; effectiveMinDepth?: number } {
+    let score = 0;
+    const missingFields: string[] = [];
+
+    // 1. Core Match Identification & Metadata & Team Info Availability (Weight: 20% = 0.20)
+    const hasHome = Boolean(
+      fixture.homeTeam &&
+      fixture.homeTeam.trim().length >= 2 &&
+      !/^home|tbd|unknown|tba$/i.test(fixture.homeTeam.trim())
+    );
+    const hasAway = Boolean(
+      fixture.awayTeam &&
+      fixture.awayTeam.trim().length >= 2 &&
+      !/^away|tbd|unknown|tba$/i.test(fixture.awayTeam.trim())
+    );
+    const hasDate = Boolean(fixture.matchDate && fixture.matchDate.trim().length >= 4);
+    const hasLeague = Boolean((fixture.league && fixture.league !== 'ALL') || fixture.leagueName);
+
+    if (hasHome && hasAway && hasDate && hasLeague) {
+      score += 0.20;
+    } else {
+      if (!hasHome) missingFields.push('homeTeam_info_unavailable');
+      if (!hasAway) missingFields.push('awayTeam_info_unavailable');
+      if (!hasDate) missingFields.push('matchDate');
+      if (!hasLeague) missingFields.push('league');
+    }
+
+    if (!hasHome || !hasAway) {
+      return {
+        score: Number(score.toFixed(2)),
+        isEligible: false,
+        missingFields,
+        effectiveMinDepth: 0,
+      };
+    }
+
+    // Resolve standings depth per team if standings table exists
+    const standingsPair = precomputed?.standingsTable
+      ? ApexEngine.findMatchedStandingsPair(fixture.homeTeam, fixture.awayTeam, precomputed.standingsTable)
+      : { homeMatch: null, awayMatch: null };
+    const homeStandingsPlayed = standingsPair.homeMatch?.entry?.played || 0;
+    const awayStandingsPlayed = standingsPair.awayMatch?.entry?.played || 0;
+
+    // 2. Home Team Historical Depth (Weight: 25% = 0.25) - O(1) WeakMap-indexed lookup
+    const homeClean = (fixture.homeTeam || '').toLowerCase().trim();
+    const homeMatchesCount = fixture.homeTeam ? getTeamHistoricalMatches(fixture.homeTeam, allMatches).length : 0;
+
+    const scrapedHome = scrapedMap ? (scrapedMap.get(homeClean) || scrapedMap.get(fixture.id)) : null;
+    const homeRecentCount = Math.max(
+      cachedH2H?.homeRecentMatches?.length || 0,
+      scrapedHome?.homeRecentMatches?.length || 0
+    );
+    const effectiveHomeDepth = Math.max(homeMatchesCount, homeRecentCount, homeStandingsPlayed);
+
+    // 3. Away Team Historical Depth (Weight: 25% = 0.25) - O(1) WeakMap-indexed lookup
+    const awayClean = (fixture.awayTeam || '').toLowerCase().trim();
+    const awayMatchesCount = fixture.awayTeam ? getTeamHistoricalMatches(fixture.awayTeam, allMatches).length : 0;
+
+    const scrapedAway = scrapedMap ? (scrapedMap.get(awayClean) || scrapedMap.get(fixture.id)) : null;
+    const awayRecentCount = Math.max(
+      cachedH2H?.awayRecentMatches?.length || 0,
+      scrapedAway?.awayRecentMatches?.length || 0
+    );
+    const effectiveAwayDepth = Math.max(awayMatchesCount, awayRecentCount, awayStandingsPlayed);
+
+    const hasTeamInfoOrStanding =
+      effectiveHomeDepth >= 1 || effectiveAwayDepth >= 1 || Boolean(standingsPair.homeMatch || standingsPair.awayMatch);
+    if (!hasTeamInfoOrStanding) {
+      missingFields.push('team_info_or_league_standing_missing');
+    }
+
+    const hasValidHomeHistory = effectiveHomeDepth >= 2;
+    if (effectiveHomeDepth >= 6) {
+      score += 0.25;
+    } else if (hasValidHomeHistory) {
+      score += 0.20;
+    } else {
+      missingFields.push('home_historical_depth');
+    }
+
+    const hasValidAwayHistory = effectiveAwayDepth >= 2;
+    if (effectiveAwayDepth >= 6) {
+      score += 0.25;
+    } else if (hasValidAwayHistory) {
+      score += 0.20;
+    } else {
+      missingFields.push('away_historical_depth');
+    }
+
+    // 4. League & Baseline Scoring Context (Weight: 15% = 0.15) - Memoized per league
+    const leagueName = (fixture.league && fixture.league !== 'ALL' ? fixture.league : '') || fixture.leagueName || '';
+    const leagueCacheKey = `${fixture.league || ''}::${fixture.leagueName || ''}`;
+    let leagueMatchesCount: number;
+    if (!leagueName || leagueName === 'ALL') {
+      leagueMatchesCount = 0;
+    } else if (precomputed?.leagueCountCache?.has(leagueCacheKey)) {
+      leagueMatchesCount = precomputed.leagueCountCache.get(leagueCacheKey)!;
+    } else {
+      leagueMatchesCount = 0;
+      for (const m of allMatches) {
+        if (matchesLeague(m.div, (m as any).leagueName, leagueName)) {
+          leagueMatchesCount++;
+          break; // Availability only checks >= 1 match in league
+        }
+      }
+      precomputed?.leagueCountCache?.set(leagueCacheKey, leagueMatchesCount);
+    }
+
+    const hasStandingsBaseline = Boolean(
+      precomputed?.standingsTable &&
+      Array.isArray(precomputed.standingsTable.table) &&
+      precomputed.standingsTable.table.some((r) => r.played > 0)
+    );
+
+    if (leagueMatchesCount >= 1 || hasStandingsBaseline) {
+      score += 0.15;
+    } else {
+      missingFields.push('league_scoring_baselines');
+    }
+
+    // 5. Market Odds / Context / H2H Data (Weight: 15% = 0.15)
+    const hasOdds = Boolean(fixture.marketOdds);
+    const hasH2H = Boolean(
+      (cachedH2H && cachedH2H.matchesCount > 0) ||
+      (fixture.prediction?.measurements?.h2h && fixture.prediction.measurements.h2h.matchesCount > 0)
+    );
+    const hasTactical = Boolean(fixture.restDaysHome !== undefined || fixture.information || fixture.stage || fixture.statistics);
+
+    if (hasOdds || hasH2H || hasTactical) {
+      score += 0.15;
+    } else {
+      missingFields.push('market_or_h2h_context');
+    }
+
+    const effectiveMinDepth = Math.min(effectiveHomeDepth, effectiveAwayDepth);
+    const roundedScore = Number(score.toFixed(2));
+    const isEligible = roundedScore >= 0.70 && hasValidHomeHistory && hasValidAwayHistory && hasTeamInfoOrStanding && hasHome && hasAway;
+
+    if (!isEligible && fixture.id && !precomputed?.quiet) {
+      console.warn(`[ServerEngine] Match ${fixture.id} (${fixture.homeTeam} vs ${fixture.awayTeam}) ineligible for prediction: score ${roundedScore}, minDepth=${effectiveMinDepth}, missing: ${missingFields.join(', ')}`);
+    }
+
+    return {
+      score: roundedScore,
+      isEligible,
+      missingFields,
+      effectiveMinDepth,
+    };
+  }
+
+  public static async recalculateUpcomingFromDbInChunks(
+    upcomingFixtures: Fixture[],
+    chunkSize = 150,
+    onProgress?: (processed: number, total: number, predicted: number, skipped: number) => void,
+    options?: {
+      skipRemoteH2H?: boolean;
+      shouldCancel?: () => boolean;
+      alreadyClearedUpcoming?: boolean;
+      collectFixtures?: boolean;
+    }
+  ): Promise<{ predictedCount: number; skippedCount: number; fixtures: Fixture[] }> {
+    const skipRemoteH2H = options?.skipRemoteH2H ?? false;
+    const collectFixtures = options?.collectFixtures ?? true;
+    const settings: EngineSettings = db.getSettings() || { ...DEFAULT_ENGINE_SETTINGS };
+
+    const seenIds = new Set<string>();
+    const validFixtures: Fixture[] = [];
+    for (let i = 0; i < upcomingFixtures.length; i++) {
+      const f = upcomingFixtures[i];
+      if (!f?.id || seenIds.has(f.id)) continue;
+      if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+        continue;
+      }
+      seenIds.add(f.id);
+      validFixtures.push(f);
+    }
+
+    const scrapedMatches = db.getFlashscoreScrapedMatches();
+    const allMatches = this.getUnifiedHistoricalUniverse(scrapedMatches);
+
+    console.log(`[ServerEngine] Recalculating ${validFixtures.length} upcoming fixtures with ${allMatches.length} historical matches in universe.`);
+
+    const scrapedMap = new Map<string, any>();
+    for (const sm of scrapedMatches) {
+      if (sm.matchId) {
+        scrapedMap.set(sm.matchId, sm);
+        scrapedMap.set(`fs_${sm.matchId}`, sm);
+      }
+      if (sm.home?.name && sm.away?.name) {
+        scrapedMap.set(`${sm.home.name.toLowerCase()}__${sm.away.name.toLowerCase()}`, sm);
+      }
+    }
+
+    db.purgeNonMelbetOddsCache();
+    const cachedH2HMap = db.getAllPredictionMeasurements();
+    const cachedOddsMap = db.getAllMatchOddsCache();
+    const rawFeedPaths = db.getRawFeedPathsSet();
+    const allStandingsTables = db.getAllLeagueStandingsTables();
+    const standingsLookup = this.buildStandingsLookup(allStandingsTables);
+    const standingsStrengthIndex = ApexEngine.buildStandingsStrengthIndex(allStandingsTables);
+
+    // Load persisted League Volatility Coefficients (refresh if missing, fallback-only, or >24h stale)
+    let volatilityRecords = db.getAllLeagueVolatilities();
+    const volNewestMs = volatilityRecords.reduce((mx, r) => {
+      const t = r.updated_at ? Date.parse(r.updated_at) : 0;
+      return Number.isFinite(t) && t > mx ? t : mx;
+    }, 0);
+    const volIsStale = volNewestMs > 0 && Date.now() - volNewestMs > 24 * 60 * 60 * 1000;
+    const volMissingRho =
+      volatilityRecords.length > 0 &&
+      volatilityRecords.some((r) => !r.is_fallback && r.dixon_coles_rho === undefined);
+    if (
+      allMatches.length > 0 &&
+      (volatilityRecords.length === 0 ||
+        (allMatches.length >= 50 && volatilityRecords.every((r) => r.is_fallback)) ||
+        (allMatches.length >= 150 && (volIsStale || volMissingRho)))
+    ) {
+      const calibrated = computeLeagueVolatilities(allMatches, {
+        temperatureAlpha: settings.volatilityTemperatureAlpha ?? 1.0,
+      });
+      volatilityRecords = calibrated.records;
+      if (volatilityRecords.length > 0) {
+        db.saveLeagueVolatilitiesBatch(volatilityRecords);
+      }
+    }
+    const volatilityLookup = buildLeagueVolatilityLookup(volatilityRecords);
+
+    // Recompute empirical + tier-based league rules automatically during prediction recalculation
+    const learnedLeagueRules = this.refreshAndPersistLeagueRules(allMatches, volatilityRecords);
+    const leagueRuleLookup = buildLeagueRuleLookup(learnedLeagueRules);
+
+    // Ensure an out-of-sample CalibrationProfile exists & stays fresh (<72h) for calibrated probabilities
+    let activeCalProfile = db.getCalibrationProfile() || getActiveCalibrationProfile();
+    const calAgeMs = activeCalProfile?.fittedAt ? Date.now() - Date.parse(activeCalProfile.fittedAt) : Infinity;
+    if (allMatches.length >= 250 && (!activeCalProfile || !Number.isFinite(calAgeMs) || calAgeMs > 72 * 60 * 60 * 1000)) {
+      try {
+        activeCalProfile = recalibrateAndSaveLiveProfile(allMatches);
+      } catch {}
+    }
+    if (activeCalProfile) {
+      setActiveCalibrationProfile(activeCalProfile);
+    }
+
+    // Build augmented match graph (base historical universe + cached H2H form feeds) so international & cup teams get real Elo ratings (Point A: K_eff = K / V_L)
+    const eloUniverse = ApexEngine.augmentHistoricalMatchesWithH2H(allMatches, cachedH2HMap.values());
+    const eloRatingsMap = ApexEngine.computeAugmentedEloRatings(
+      eloUniverse,
+      (div, lName) => resolveLeagueVolatility(volatilityLookup, div, lName).volatilityCoefficient
+    );
+    const leagueContextCache = new Map<string, HistoricalMatch[]>();
+    const leagueCountCache = new Map<string, number>();
+    const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
+    const getLeagueContext = (league?: string, leagueName?: string): HistoricalMatch[] => {
+      const key = `${league || ''}::${leagueName || ''}`;
+      const cached = leagueContextCache.get(key);
+      if (cached !== undefined) return cached;
+      const targetLeague = league && league !== 'ALL' ? league : '';
+      const targetLeagueName = leagueName && leagueName !== 'ALL' ? leagueName : '';
+      const filtered = (targetLeague || targetLeagueName)
+        ? allMatches.filter((m) =>
+            (targetLeague && matchesLeague(m.div, (m as any).leagueName, targetLeague)) ||
+            (targetLeagueName && matchesLeague(m.div, (m as any).leagueName, targetLeagueName))
+          )
+        : [];
+      leagueCountCache.set(key, filtered.length);
+      // Pass strictly league-specific matches so ApexEngine.predictMatch shrinks cleanly toward clean tier baseline priors
+      leagueContextCache.set(key, filtered);
+      return filtered;
+    };
+
+    let predictedCount = 0;
+    let skippedCount = 0;
+    let processed = 0;
+    const allEnriched: Fixture[] = [];
+    const effectiveChunkSize = runtimeConstraints.isLowMemoryMode
+      ? Math.max(10, Math.min(chunkSize, runtimeConstraints.workerChunkSize))
+      : chunkSize;
+    const yieldEveryMs = runtimeConstraints.isLowMemoryMode ? 20 : 35;
+
+    await predictionsDb.init().catch(() => {});
+
+    for (let i = 0; i < validFixtures.length; i += effectiveChunkSize) {
+      if (options?.shouldCancel?.()) {
+        loggerService.addLog({
+          level: 'WARN',
+          category: 'PREDICTION',
+          source: 'ServerEngine',
+          message: `Aborted chunked prediction calculation at ${processed}/${validFixtures.length} matches`,
+        });
+        break;
+      }
+
+      const chunk = validFixtures.slice(i, i + effectiveChunkSize);
+      const predictedChunk: Fixture[] = [];
+      const unpredictedToUpdate: Fixture[] = [];
+      const clearUpcomingPredictionIds: string[] = [];
+      const skippedIds: string[] = [];
+      const newMeasurementsBatch: Array<{ fixtureId: string; h2h: HeadToHeadMeasurement }> = [];
+
+      let sliceStartMs = Date.now();
+
+      for (let j = 0; j < chunk.length; j++) {
+        if (options?.shouldCancel?.()) break;
+        const f = chunk[j];
+        const cleanId = (f.id || '').replace(/^fs_/, '');
+        const hasExistingPred = Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined;
+
+        try {
+          let cachedH2H =
+            cachedH2HMap.get(cleanId) ||
+            cachedH2HMap.get(f.id) ||
+            (f.prediction?.measurements?.h2h &&
+            ((f.prediction.measurements.h2h.homeRecentMatches && f.prediction.measurements.h2h.homeRecentMatches.length > 0) ||
+              (f.prediction.measurements.h2h.awayRecentMatches && f.prediction.measurements.h2h.awayRecentMatches.length > 0))
+              ? f.prediction.measurements.h2h
+              : null);
+
+          if (!cachedH2H && (rawFeedPaths.has(cleanId) || rawFeedPaths.has(`df_hh_1_${cleanId}`))) {
+            // Check local raw SQLite H2H feed only when feed_path is known to exist
+            const rawStored = db.getRawFeed(cleanId, true);
+            if (rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))) {
+              const parsedLocal = parseHeadToHeadFeedText(rawStored.rawText, cleanId, f.homeTeam, f.awayTeam);
+              if (parsedLocal) {
+                cachedH2H = parsedLocal;
+                newMeasurementsBatch.push({ fixtureId: cleanId, h2h: parsedLocal });
+                cachedH2HMap.set(cleanId, parsedLocal);
+              }
+            }
+          }
+
+          if (!cachedH2H && !skipRemoteH2H) {
+            try {
+              cachedH2H = await flashscoreScraperService.getMatchHeadToHead(cleanId, f.homeTeam, f.awayTeam);
+              if (
+                cachedH2H &&
+                (cachedH2H.matchesCount > 0 ||
+                  (cachedH2H.homeRecentMatches && cachedH2H.homeRecentMatches.length > 0) ||
+                  (cachedH2H.awayRecentMatches && cachedH2H.awayRecentMatches.length > 0))
+              ) {
+                cachedH2HMap.set(cleanId, cachedH2H);
+              }
+            } catch {}
+          }
+
+          const tacticalInput = {
+            information: f.information,
+            restDaysHome: f.restDaysHome,
+            restDaysAway: f.restDaysAway,
+            stage: f.stage,
+          };
+
+          const cachedMapOdds = cachedOddsMap.get(cleanId) || cachedOddsMap.get(f.id);
+          const cachedOdds =
+            cachedMapOdds?.provider === 'MELBET'
+              ? cachedMapOdds
+              : f.marketOdds?.provider === 'MELBET'
+              ? f.marketOdds
+              : undefined;
+          const fWithOdds = cachedOdds ? { ...f, marketOdds: cachedOdds } : { ...f, marketOdds: undefined };
+
+          const leagueHistoricalContext = getLeagueContext(f.league, f.leagueName);
+          const todayBatchStr = getRelativeDateStr(0);
+          const normMatchDate = f.matchDate ? normalizeDateStr(f.matchDate) : '';
+          const isPastEvalDate = Boolean(normMatchDate && todayBatchStr && normMatchDate < todayBatchStr);
+          const standingsCacheKey = `${f.league || ''}::${f.leagueUrl || ''}::${f.homeTeam}::${f.awayTeam}`;
+          let fixtureStandings = isPastEvalDate ? null : fixtureStandingsCache.get(standingsCacheKey);
+          if (fixtureStandings === undefined) {
+            fixtureStandings = this.resolveStandingsForFixture(fWithOdds, standingsLookup);
+            fixtureStandingsCache.set(standingsCacheKey, fixtureStandings);
+          }
+          const availability = this.calculateDataAvailability(fWithOdds, allMatches, cachedH2H, scrapedMap, {
+            leagueCountCache,
+            standingsTable: fixtureStandings,
+            quiet: true,
+          });
+
+          if (availability.isEligible) {
+            const enriched = this.predictFixtureUnified(
+              fWithOdds,
+              allMatches,
+              settings,
+              cachedH2H,
+              tacticalInput,
+              scrapedMap,
+              leagueHistoricalContext,
+              eloRatingsMap,
+              fixtureStandings,
+              volatilityLookup,
+              isPastEvalDate ? null : standingsStrengthIndex,
+              {
+                effectiveMinDepth: availability.effectiveMinDepth,
+                calibrationProfile: activeCalProfile,
+                leagueRuleLookup,
+                beforeDate: f.matchDate,
+                excludeFixtureId: f.id,
+              }
+            );
+            if (cachedOdds) {
+              enriched.marketOdds = cachedOdds;
+              if (enriched.prediction) {
+                enriched.prediction.marketOdds = cachedOdds;
+              }
+            }
+            predictedChunk.push(enriched);
+            if (collectFixtures) allEnriched.push(enriched);
+            predictedCount++;
+          } else {
+            if (hasExistingPred) {
+              clearUpcomingPredictionIds.push(f.id);
+            } else if (cachedOdds && !f.marketOdds) {
+              unpredictedToUpdate.push({ ...fWithOdds, prediction: undefined });
+            }
+            if (collectFixtures) {
+              allEnriched.push({ ...fWithOdds, prediction: undefined });
+            }
+            skippedIds.push(f.id);
+            skippedCount++;
+          }
+        } catch (fixtureErr: any) {
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'PREDICTION',
+            source: 'ServerEngine',
+            message: `Skipped fixture ${f.id} (${f.homeTeam} vs ${f.awayTeam}) during prediction calculation: ${fixtureErr?.message || fixtureErr}`,
+          });
+          if (hasExistingPred) {
+            clearUpcomingPredictionIds.push(f.id);
+          }
+          if (collectFixtures) {
+            allEnriched.push({ ...f, prediction: undefined });
+          }
+          skippedIds.push(f.id);
+          skippedCount++;
+        }
+
+        // Yield cooperatively during heavy CPU chunks so HTTP polling & healthchecks never stall on 1 vCPU
+        if ((j & 7) === 7 && Date.now() - sliceStartMs >= yieldEveryMs) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          sliceStartMs = Date.now();
+        }
+      }
+
+      if (
+        newMeasurementsBatch.length > 0 ||
+        predictedChunk.length > 0 ||
+        clearUpcomingPredictionIds.length > 0 ||
+        unpredictedToUpdate.length > 0 ||
+        (skippedIds.length > 0 && !options?.alreadyClearedUpcoming)
+      ) {
+        try {
+          const persistChunkTx = sqliteDb.transaction(() => {
+            if (newMeasurementsBatch.length > 0) {
+              db.savePredictionMeasurementsBatch(newMeasurementsBatch);
+            }
+            if (predictedChunk.length > 0) {
+              db.saveUpcomingFixturesSync(predictedChunk);
+              predictionsDb.savePredictionsSync(predictedChunk, { quiet: true });
+            }
+            if (clearUpcomingPredictionIds.length > 0) {
+              db.clearPredictionsOnUpcomingFixtures(clearUpcomingPredictionIds);
+            }
+            if (unpredictedToUpdate.length > 0) {
+              db.saveUpcomingFixturesSync(unpredictedToUpdate);
+            }
+            if (skippedIds.length > 0 && !options?.alreadyClearedUpcoming) {
+              predictionsDb.removePredictionsSync(skippedIds);
+            }
+          });
+          persistChunkTx();
+          if (predictedChunk.length > 0) {
+            valueEdgeDb.saveValueEdgeRecommendations(predictedChunk);
+          }
+        } catch (saveErr: any) {
+          loggerService.addLog({
+            level: 'ERROR',
+            category: 'DATABASE',
+            source: 'ServerEngine',
+            message: `Failed to save prediction chunk (${predictedChunk.length} predicted): ${saveErr?.message}`,
+          });
+          console.error('[ServerEngine] Prediction chunk save error:', saveErr);
+        }
+      }
+
+      processed += chunk.length;
+      if (onProgress) {
+        onProgress(processed, validFixtures.length, predictedCount, skippedCount);
+      }
+
+      // Yield to the Node.js event loop between chunks so HTTP polls remain instant
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+
+    checkpointSqliteWal('PASSIVE');
+
+    loggerService.addLog({
+      level: 'INFO',
+      category: 'PREDICTION',
+      source: 'ServerEngine',
+      message: `All-market & combo prediction update completed for ${validFixtures.length} matches: ${predictedCount} predicted (>=70% data), ${skippedCount} skipped (<70% data)`,
+      details: { total: validFixtures.length, predictedCount, skippedCount },
+    });
+
+    return {
+      predictedCount,
+      skippedCount,
+      fixtures: allEnriched,
+    };
+  }
+
+  private static calibrationBootstrapInFlight = false;
+
+  /**
+   * Non-blocking background bootstrap that populates league_volatility and
+   * fits an out-of-sample CalibrationProfile whenever SQLite is enabled and either is missing.
+   */
+  public static scheduleCalibrationBootstrapIfNeeded(): void {
+    if (this.calibrationBootstrapInFlight || !isSqliteEnabled()) return;
+    const existingVol = db.getAllLeagueVolatilities();
+    const existingCal = db.getCalibrationProfile() || getActiveCalibrationProfile();
+    const existingRules = db.getAllLeagueRules();
+    if (existingVol.length > 0 && existingCal && existingRules.length > 0) return;
+
+    this.calibrationBootstrapInFlight = true;
+    setTimeout(() => {
+      try {
+        if (!isSqliteEnabled()) return;
+        const allMatches = this.getUnifiedHistoricalUniverse();
+        if (allMatches.length < 50) return;
+
+        let volRecords = db.getAllLeagueVolatilities();
+        if (allMatches.length >= 150 && volRecords.length === 0) {
+          const settings = db.getSettings() || { ...DEFAULT_ENGINE_SETTINGS };
+          const calibrated = computeLeagueVolatilities(allMatches, {
+            temperatureAlpha: settings.volatilityTemperatureAlpha ?? 1.0,
+          });
+          if (calibrated.records.length > 0) {
+            db.saveLeagueVolatilitiesBatch(calibrated.records);
+            volRecords = calibrated.records;
+          }
+        }
+
+        if (db.getAllLeagueRules().length === 0) {
+          this.refreshAndPersistLeagueRules(allMatches, volRecords);
+        }
+
+        if (allMatches.length >= 250 && !(db.getCalibrationProfile() || getActiveCalibrationProfile())) {
+          const profile = recalibrateAndSaveLiveProfile(allMatches);
+          if (profile) {
+            setActiveCalibrationProfile(profile);
+          }
+        }
+      } catch (err: any) {
+        console.warn('[ServerEngine] Background calibration bootstrap notice:', err?.message || err);
+      } finally {
+        this.calibrationBootstrapInFlight = false;
+      }
+    }, 1200);
+  }
+
+}

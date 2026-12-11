@@ -1,0 +1,437 @@
+// Canonical mapping between legacy codes, popular codes, and native Flashscore slugs
+const MAPPING: Record<string, string> = {
+  'E0': 'england_premier_league',
+  'ENG-PL': 'england_premier_league',
+  'E1': 'england_championship',
+  'SP1': 'spain_la_liga',
+  'ESP-LL': 'spain_la_liga',
+  'D1': 'germany_bundesliga',
+  'GER-BL': 'germany_bundesliga',
+  'D2': 'germany_2_bundesliga',
+  'D3': 'germany_3_liga',
+  'I1': 'italy_serie_a',
+  'ITA-SA': 'italy_serie_a',
+  'F1': 'france_ligue_1',
+  'FRA-L1': 'france_ligue_1',
+  'N1': 'netherlands_eredivisie',
+  'P1': 'portugal_primeira_liga',
+
+  'UCL': 'europe_champions_league_league_phase',
+  'EUR-CL': 'europe_champions_league_league_phase',
+  'UEL': 'europe_europa_league_league_phase',
+  'EUR-EL': 'europe_europa_league_league_phase',
+  'UECL': 'europe_uefa_conference_league',
+  'EUR-ECL': 'europe_uefa_conference_league',
+  'BE1': 'belgium_jupiler_pro_league',
+  'BEL2': 'belgium_challenger_pro_league',
+  'ALG1': 'algeria_ligue_1',
+  'ARG1': 'argentina_liga_profesional_clausura',
+  'AUS1': 'australia_a_league',
+  'SE1': 'sweden_allsvenskan',
+  'A1': 'austria_bundesliga',
+  'TUR1': 'turkey_super_lig',
+  'SCO1': 'scotland_premiership',
+};
+
+// Synonym groups representing the same competition
+const ALIAS_GROUPS: string[][] = [
+  [
+    'UCL',
+    'EUR-CL',
+    'EUROPE_CHAMPIONS_LEAGUE_LEAGUE_PHASE',
+    'EUROPE_UEFA_CHAMPIONS_LEAGUE',
+    'EUROPE_CHAMPIONS_LEAGUE',
+    'CHAMPIONS_LEAGUE',
+    'CHAMPIONS LEAGUE',
+  ],
+  [
+    'UEL',
+    'EUR-EL',
+    'EUROPE_EUROPA_LEAGUE_LEAGUE_PHASE',
+    'EUROPE_UEFA_EUROPA_LEAGUE',
+    'EUROPE_EUROPA_LEAGUE',
+    'EUROPA_LEAGUE',
+    'EUROPA LEAGUE',
+  ],
+  [
+    'UECL',
+    'EUR-ECL',
+    'EUROPE_UEFA_CONFERENCE_LEAGUE',
+    'EUROPE_CONFERENCE_LEAGUE',
+    'CONFERENCE_LEAGUE',
+    'CONFERENCE LEAGUE',
+  ],
+  [
+    'E0',
+    'ENG-PL',
+    'ENGLAND_PREMIER_LEAGUE',
+    'PREMIER_LEAGUE',
+    'PREMIER LEAGUE',
+    'ENGLISH PREMIER LEAGUE',
+  ],
+  [
+    'E1',
+    'ENGLAND_CHAMPIONSHIP',
+    'CHAMPIONSHIP',
+    'ENGLISH CHAMPIONSHIP',
+  ],
+  [
+    'SP1',
+    'ESP-LL',
+    'SPAIN_LA_LIGA',
+    'SPAIN_LALIGA',
+    'LA_LIGA',
+    'LA LIGA',
+    'LALIGA',
+  ],
+  [
+    'D1',
+    'GER-BL',
+    'GERMANY_BUNDESLIGA',
+    'BUNDESLIGA',
+    'GERMAN BUNDESLIGA',
+  ],
+  [
+    'D2',
+    'GERMANY_2_BUNDESLIGA',
+    '2_BUNDESLIGA',
+    '2. BUNDESLIGA',
+  ],
+  [
+    'I1',
+    'ITA-SA',
+    'ITALY_SERIE_A',
+    'SERIE_A',
+    'SERIE A',
+    'ITALIAN SERIE A',
+  ],
+  [
+    'F1',
+    'FRA-L1',
+    'FRANCE_LIGUE_1',
+    'LIGUE_1',
+    'LIGUE 1',
+    'FRENCH LIGUE 1',
+  ],
+  [
+    'N1',
+    'NETHERLANDS_EREDIVISIE',
+    'EREDIVISIE',
+    'DUTCH EREDIVISIE',
+  ],
+  [
+    'P1',
+    'PORTUGAL_PRIMEIRA_LIGA',
+    'PORTUGAL_LIGA_PORTUGAL',
+    'PRIMEIRA_LIGA',
+    'PRIMEIRA LIGA',
+    'LIGA PORTUGAL',
+  ],
+  [
+    'BE1',
+    'BELGIUM_JUPILER_PRO_LEAGUE',
+    'BELGIAN_PRO_LEAGUE',
+    'BELGIAN PRO LEAGUE',
+    'JUPILER PRO LEAGUE',
+  ],
+];
+
+// Reverse map
+const REVERSE_MAPPING: Record<string, string> = Object.fromEntries(
+  Object.entries(MAPPING).map(([k, v]) => [v, k])
+);
+
+const CLEAN_STR_CACHE = new Map<string, string>();
+
+export function cleanStr(val: string): string {
+  const cached = CLEAN_STR_CACHE.get(val);
+  if (cached !== undefined) return cached;
+  const cleaned = val
+    .toLowerCase()
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (CLEAN_STR_CACHE.size > 20000) {
+    CLEAN_STR_CACHE.clear();
+  }
+  CLEAN_STR_CACHE.set(val, cleaned);
+  return cleaned;
+}
+
+export function getSlugForCode(code: string): string {
+  const norm = cleanStr(code);
+  const up = code.toUpperCase().trim();
+  return MAPPING[up] || norm;
+}
+
+export function getCodeForSlug(slug: string): string {
+  const norm = cleanStr(slug);
+  return REVERSE_MAPPING[norm] || slug.toUpperCase();
+}
+
+import { GLOBAL_LEAGUES_DATASET } from './globalLeaguesDataset.js';
+import { isKnownVolatileLeague } from './volatileLeagues.js';
+import { isSimulationLeague } from './simulationLeagues.js';
+
+export { isSimulationLeague };
+
+// Pre-index global leagues for fast O(1) lookup
+const DATASET_BY_CODE = new Map<string, typeof GLOBAL_LEAGUES_DATASET[0]>();
+const DATASET_BY_CLEAN_NAME = new Map<string, typeof GLOBAL_LEAGUES_DATASET[0]>();
+
+for (const l of GLOBAL_LEAGUES_DATASET) {
+  if (l.code) DATASET_BY_CODE.set(l.code.toUpperCase(), l);
+  if (l.name) DATASET_BY_CLEAN_NAME.set(cleanStr(l.name), l);
+}
+
+/**
+ * Returns all uppercase string aliases and permutations for a given league code or name
+ */
+export function getLeagueAliases(query: string): string[] {
+  if (!query || query === 'ALL') return [];
+  const cleanQ = cleanStr(query).toUpperCase();
+  const rawUp = query.toUpperCase().trim();
+  const found = new Set<string>([cleanQ, rawUp]);
+
+  const mappedSlug = getSlugForCode(query).toUpperCase();
+  if (mappedSlug) found.add(mappedSlug);
+
+  const mappedCode = getCodeForSlug(query);
+  if (mappedCode) found.add(mappedCode.toUpperCase());
+
+  // Check in Global Leagues Dataset
+  const fromCode = DATASET_BY_CODE.get(rawUp);
+  if (fromCode) {
+    found.add(fromCode.code.toUpperCase());
+    found.add(cleanStr(fromCode.name).toUpperCase());
+    if (fromCode.country) {
+      found.add(cleanStr(`${fromCode.country}_${fromCode.name}`).toUpperCase());
+    }
+    if (fromCode.reep_id) found.add(fromCode.reep_id.toUpperCase());
+  }
+
+  const fromName = DATASET_BY_CLEAN_NAME.get(cleanStr(query));
+  if (fromName) {
+    found.add(fromName.code.toUpperCase());
+    found.add(cleanStr(fromName.name).toUpperCase());
+    if (fromName.country) {
+      found.add(cleanStr(`${fromName.country}_${fromName.name}`).toUpperCase());
+    }
+  }
+
+  for (const group of ALIAS_GROUPS) {
+    const matchesGroup = group.some((item) => {
+      const it = cleanStr(item).toUpperCase();
+      return it === cleanQ;
+    });
+    if (matchesGroup) {
+      for (const g of group) {
+        found.add(g.toUpperCase());
+        found.add(cleanStr(g).toUpperCase());
+      }
+    }
+  }
+
+  return Array.from(found).filter(Boolean);
+}
+
+const CLEAN_ALIASES_CACHE = new Map<string, string[]>();
+
+function getCleanLeagueAliases(query: string): string[] {
+  const cached = CLEAN_ALIASES_CACHE.get(query);
+  if (cached) return cached;
+  const cleaned = getLeagueAliases(query).map((a) => cleanStr(a)).filter(Boolean);
+  if (CLEAN_ALIASES_CACHE.size > 5000) {
+    CLEAN_ALIASES_CACHE.clear();
+  }
+  CLEAN_ALIASES_CACHE.set(query, cleaned);
+  return cleaned;
+}
+
+/**
+ * Tests whether a fixture/match belongs to the requested league query
+ */
+export function matchesLeague(
+  itemLeague: string | undefined,
+  itemLeagueName: string | undefined,
+  targetQuery: string | undefined
+): boolean {
+  if (!targetQuery || targetQuery === 'ALL') return true;
+
+  const cleanTarget = cleanStr(targetQuery);
+  const cleanItem = itemLeague ? cleanStr(itemLeague) : '';
+  const cleanName = itemLeagueName ? cleanStr(itemLeagueName) : '';
+
+  if ((cleanItem && cleanItem === cleanTarget) || (cleanName && cleanName === cleanTarget)) return true;
+
+  const aliases = getCleanLeagueAliases(targetQuery);
+  for (const alias of aliases) {
+    if (cleanItem && cleanItem === alias) return true;
+    if (cleanName && cleanName === alias) return true;
+    if (alias.length >= 3 && cleanItem && (cleanItem.includes(alias) || alias.includes(cleanItem))) return true;
+    if (alias.length >= 3 && cleanName && (cleanName.includes(alias) || alias.includes(cleanName))) return true;
+  }
+
+  // Check if target matches global dataset reference
+  const ref = DATASET_BY_CODE.get(targetQuery.toUpperCase().trim()) || DATASET_BY_CLEAN_NAME.get(cleanTarget);
+  if (ref) {
+    const refName = cleanStr(ref.name);
+    const refCountryName = ref.country ? cleanStr(`${ref.country}_${ref.name}`) : '';
+    if (refCountryName && ((cleanItem && cleanItem === refCountryName) || (cleanName && cleanName === refCountryName))) {
+      return true;
+    }
+    if (!ref.country && refName && ((cleanItem && cleanItem === refName) || (cleanName && cleanName === refName))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a league/tournament belongs to an excluded competition (simulation/virtual/esports, USA MLS, or known volatile leagues).
+ */
+export function isExcludedLeague(
+  league?: string,
+  leagueName?: string,
+  country?: string,
+  leagueUrl?: string,
+  stage?: string,
+  homeTeam?: string,
+  awayTeam?: string
+): boolean {
+  if (isSimulationLeague(league, leagueName, country, leagueUrl, stage, homeTeam, awayTeam)) {
+    return true;
+  }
+
+  if (isKnownVolatileLeague(league) || isKnownVolatileLeague(leagueName)) {
+    return true;
+  }
+
+  const codeLower = (league || '').trim().toLowerCase();
+  const nameLower = (leagueName || '').trim().toLowerCase();
+  const countryLower = (country || '').trim().toLowerCase();
+  const urlLower = (leagueUrl || '').trim().toLowerCase();
+
+  if (
+    codeLower === 'mls' ||
+    codeLower === 'mls1' ||
+    codeLower.startsWith('usa_mls') ||
+    codeLower.startsWith('usa_msl') ||
+    codeLower.startsWith('usa_major_league_soccer')
+  ) {
+    return true;
+  }
+
+  if (urlLower.includes('/football/usa/mls')) {
+    return true;
+  }
+
+  if (
+    nameLower.includes('major league soccer') ||
+    nameLower.includes('usa: mls') ||
+    nameLower.includes('usa: msl')
+  ) {
+    return true;
+  }
+
+  if (
+    countryLower === 'usa' &&
+    (/\bmls\b/i.test(nameLower) || /\bmsl\b/i.test(nameLower) || nameLower.includes('major league soccer'))
+  ) {
+    return true;
+  }
+
+  // Completely exclude Brazil, Liberia, Cameroon, and Iraq everywhere
+  if (
+    countryLower === 'brazil' ||
+    countryLower === 'liberia' ||
+    countryLower === 'cameroon' ||
+    countryLower === 'iraq' ||
+    codeLower.startsWith('bra') ||
+    codeLower.startsWith('lbr') ||
+    codeLower.startsWith('cmr') ||
+    codeLower.startsWith('irq') ||
+    urlLower.includes('/football/brazil') ||
+    urlLower.includes('/football/liberia') ||
+    urlLower.includes('/football/cameroon') ||
+    urlLower.includes('/football/iraq') ||
+    nameLower.includes('brazil') ||
+    nameLower.includes('brasileirao') ||
+    nameLower.includes('campeonato brasileiro') ||
+    nameLower.includes('liberia') ||
+    nameLower.includes('cameroon') ||
+    nameLower.includes('iraq')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export type LeagueScoringTier =
+  | 'SENIOR_11V11'
+  | 'WOMEN_SENIOR'
+  | 'YOUTH_ACADEMY'
+  | 'NOVELTY_SMALL_SIDED';
+
+const NOVELTY_SMALL_SIDED_PATTERN =
+  /\b(?:kings?\s*(?:league|cup|world)|baller\s*league|icon\s*league|7v7|6v6|futsal|indoor)\b/i;
+const YOUTH_ACADEMY_PATTERN =
+  /\b(?:u\s*1[4-9]|u\s*2[0-3]|under\s*1[4-9]|under\s*2[0-3]|youth|junior|academy|reserve(?:s|\s+league)?|primavera|next\s*gen|development\s+league|elite\s+league\s+u20)\b/i;
+const WOMEN_SENIOR_PATTERN =
+  /\b(?:women|woman|femenina|feminin[ae]?|frauen|vrouwen|damer|kvinner|nwsl|wsl|sznl\s+women|liga\s*f|we\s+league)\b/i;
+
+/**
+ * Segregates high-variance novelty small-sided leagues, youth/reserve tiers,
+ * and women's competitions from standard senior 11v11 men's baselines.
+ */
+export function classifyLeagueTier(
+  league?: string | null,
+  leagueName?: string | null,
+  stage?: string | null
+): LeagueScoringTier {
+  const text = [league, leagueName, stage]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text) return 'SENIOR_11V11';
+  if (NOVELTY_SMALL_SIDED_PATTERN.test(text)) return 'NOVELTY_SMALL_SIDED';
+  if (YOUTH_ACADEMY_PATTERN.test(text)) return 'YOUTH_ACADEMY';
+  if (WOMEN_SENIOR_PATTERN.test(text) || /\bw$/i.test(text)) return 'WOMEN_SENIOR';
+  return 'SENIOR_11V11';
+}
+
+const FRIENDLY_COMP_PATTERN = /\b(?:friendly|friendlies|club\s+friendly)\b/i;
+const NEUTRAL_OR_CUP_COMP_PATTERN =
+  /\b(?:nations\s+league|qualification|qualifiers|world\s+cup|euro\s+u|afcon|africa\s+cup|asian\s+cup|concacaf|copa\s+america|play\s*offs?|play-?in|preliminary|trophy|fa\s+cup|copa|pokal|coupe|coppa)\b/i;
+
+/**
+ * Returns empirical home-advantage dampening scale by competition format.
+ * Standard domestic home/away leagues = 1.00; cups & qualifiers = 0.72; friendlies = 0.50.
+ */
+export function getCompetitionHomeAdvantageScale(
+  league?: string | null,
+  leagueName?: string | null,
+  stage?: string | null
+): number {
+  const text = [league, leagueName, stage]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text) return 1.0;
+  if (FRIENDLY_COMP_PATTERN.test(text)) return 0.50;
+  if (NEUTRAL_OR_CUP_COMP_PATTERN.test(text)) return 0.72;
+  return 1.0;
+}
+

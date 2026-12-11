@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+data/*.db-wal
+data/*.db-shm
+data/*.corrupt.*
+data/.better-auth-secret
