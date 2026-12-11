@@ -97,11 +97,18 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   const localSuggestions = useMemo<TeamSuggestionDTO[]>(() => {
     if (deferredNormalizedQuery.length < 1) return [];
 
+    const normTeam = (name?: string) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const liveMap = new Map<string, LiveScore>();
+    const liveByPair = new Map<string, LiveScore>();
     for (const ls of liveScores) {
       if (ls.fixtureId) {
         liveMap.set(ls.fixtureId, ls);
         liveMap.set(cleanFixtureId(ls.fixtureId), ls);
+      }
+      const h = normTeam(ls.homeTeam);
+      const a = normTeam(ls.awayTeam);
+      if (h && a && !liveByPair.has(`${h}__${a}`)) {
+        liveByPair.set(`${h}__${a}`, ls);
       }
     }
 
@@ -120,7 +127,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       if (cid && seenFixtureIds.has(cid)) continue;
       if (cid) seenFixtureIds.add(cid);
 
-      const ls = liveMap.get(f.id) || liveMap.get(cid);
+      const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
+      const ls = liveMap.get(f.id) || liveMap.get(cid) || liveByPair.get(pairKey);
       const isLive = Boolean(
         f.status === 'LIVE' || (ls && ls.status !== 'FINISHED')
       );

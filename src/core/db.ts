@@ -527,7 +527,7 @@ export class FootballDB {
       const stmt = sqliteDb.prepare(`
         UPDATE upcoming_fixtures
         SET information_json = ?, updated_at = ?
-        WHERE id IN (?, ?)
+        WHERE id IN (?, ?, ?, ?)
       `);
       const now = new Date().toISOString();
       let updated = 0;
@@ -535,7 +535,7 @@ export class FootballDB {
         for (const item of items) {
           if (!item.id || !Array.isArray(item.information) || item.information.length === 0) continue;
           const cleanId = cleanFixtureId(item.id);
-          const res = stmt.run(JSON.stringify(item.information), now, item.id, `fs_${cleanId}`);
+          const res = stmt.run(JSON.stringify(item.information), now, item.id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
           if (res.changes > 0) updated++;
         }
       });
@@ -551,7 +551,7 @@ export class FootballDB {
   }
 
   updateUpcomingFixtureStatuses(
-    updates: Array<{ id: string; status: string; kickOffTime?: string; score?: { home: number; away: number } }>
+    updates: Array<{ id: string; status: string; kickOffTime?: string; score?: { home: number; away: number }; homeTeam?: string; awayTeam?: string }>
   ): void {
     if (!isSqliteEnabled() || !updates || updates.length === 0) return;
     try {
@@ -561,7 +561,7 @@ export class FootballDB {
             kick_off_time = COALESCE(?, kick_off_time),
             score_json = COALESCE(?, score_json),
             updated_at = ?
-        WHERE id IN (?, ?)
+        WHERE id IN (?, ?, ?, ?)
       `);
       const syncPredStmt = sqliteDb.prepare(`
         UPDATE predictions
@@ -569,28 +569,128 @@ export class FootballDB {
             match_state = CASE WHEN ? IN ('FINISHED', 'CANCELLED', 'POSTPONED') THEN 'completed' ELSE match_state END,
             home_score = COALESCE(?, home_score),
             away_score = COALESCE(?, away_score)
-        WHERE fixture_id IN (?, ?)
+        WHERE fixture_id IN (?, ?, ?, ?)
       `);
+      const stmtByExactId = sqliteDb.prepare(`
+        UPDATE upcoming_fixtures
+        SET status = ?,
+            kick_off_time = COALESCE(?, kick_off_time),
+            score_json = COALESCE(?, score_json),
+            updated_at = ?
+        WHERE id = ?
+      `);
+      const syncPredByExactId = sqliteDb.prepare(`
+        UPDATE predictions
+        SET status = ?,
+            match_state = CASE WHEN ? IN ('FINISHED', 'CANCELLED', 'POSTPONED') THEN 'completed' ELSE match_state END,
+            home_score = COALESCE(?, home_score),
+            away_score = COALESCE(?, away_score)
+        WHERE fixture_id = ?
+      `);
+
+      const normTeam = (name?: string) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
       const now = new Date().toISOString();
+
+      let activeUpcomingRows: Array<{ id: string; home_team: string; away_team: string; homeNorm: string; awayNorm: string }> | null = null;
+      let activePredRows: Array<{ fixture_id: string; home_team: string; away_team: string; homeNorm: string; awayNorm: string }> | null = null;
+
+      const ensureActiveCandidates = () => {
+        if (activeUpcomingRows === null) {
+          const rows = sqliteDb
+            .prepare(`
+              SELECT id, home_team, away_team
+              FROM upcoming_fixtures
+              WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
+            `)
+            .all() as Array<{ id: string; home_team: string; away_team: string }>;
+          activeUpcomingRows = rows.map((r) => ({
+            ...r,
+            homeNorm: normTeam(r.home_team),
+            awayNorm: normTeam(r.away_team),
+          }));
+        }
+        if (activePredRows === null) {
+          const rows = sqliteDb
+            .prepare(`
+              SELECT fixture_id, home_team, away_team
+              FROM predictions
+              WHERE match_state != 'completed'
+                AND UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
+            `)
+            .all() as Array<{ fixture_id: string; home_team: string; away_team: string }>;
+          activePredRows = rows.map((r) => ({
+            ...r,
+            homeNorm: normTeam(r.home_team),
+            awayNorm: normTeam(r.away_team),
+          }));
+        }
+      };
+
       const applyUpdates = sqliteDb.transaction((items: typeof updates) => {
         for (const u of items) {
           const cleanId = cleanFixtureId(u.id);
-          stmt.run(
+          const fsId = `fs_${cleanId}`;
+          const mbId = `mb_${cleanId}`;
+          const scoreStr = u.score ? JSON.stringify(u.score) : null;
+          const upRes = stmt.run(
             u.status,
             u.kickOffTime || null,
-            u.score ? JSON.stringify(u.score) : null,
+            scoreStr,
             now,
             u.id,
-            `fs_${cleanId}`
+            cleanId,
+            fsId,
+            mbId
           );
-          syncPredStmt.run(
+          const predRes = syncPredStmt.run(
             u.status,
             u.status,
             u.score?.home ?? null,
             u.score?.away ?? null,
+            u.id,
             cleanId,
-            `fs_${cleanId}`
+            fsId,
+            mbId
           );
+
+          if ((upRes.changes === 0 || predRes.changes === 0) && u.homeTeam && u.awayTeam) {
+            ensureActiveCandidates();
+            const uHomeNorm = normTeam(u.homeTeam);
+            const uAwayNorm = normTeam(u.awayTeam);
+            if (!uHomeNorm || !uAwayNorm) continue;
+
+            if (upRes.changes === 0 && activeUpcomingRows) {
+              for (const cand of activeUpcomingRows) {
+                const exactPair = cand.homeNorm === uHomeNorm && cand.awayNorm === uAwayNorm;
+                const fuzzyPair =
+                  !exactPair &&
+                  teamMatchScore(cand.home_team, u.homeTeam) >= 0.78 &&
+                  teamMatchScore(cand.away_team, u.awayTeam) >= 0.78;
+                if (exactPair || fuzzyPair) {
+                  stmtByExactId.run(u.status, u.kickOffTime || null, scoreStr, now, cand.id);
+                }
+              }
+            }
+
+            if (predRes.changes === 0 && activePredRows) {
+              for (const cand of activePredRows) {
+                const exactPair = cand.homeNorm === uHomeNorm && cand.awayNorm === uAwayNorm;
+                const fuzzyPair =
+                  !exactPair &&
+                  teamMatchScore(cand.home_team, u.homeTeam) >= 0.78 &&
+                  teamMatchScore(cand.away_team, u.awayTeam) >= 0.78;
+                if (exactPair || fuzzyPair) {
+                  syncPredByExactId.run(
+                    u.status,
+                    u.status,
+                    u.score?.home ?? null,
+                    u.score?.away ?? null,
+                    cand.fixture_id
+                  );
+                }
+              }
+            }
+          }
         }
       });
       applyUpdates(updates);
@@ -819,13 +919,86 @@ export class FootballDB {
     }
   }
 
+  purgeUnstartedLegacyUpcomingFixtures(): { removedUpcoming: number; removedPredictions: number } {
+    if (!isSqliteEnabled()) return { removedUpcoming: 0, removedPredictions: 0 };
+    try {
+      let removedUpcoming = 0;
+      let removedPredictions = 0;
+
+      // Protect any fixture referenced in user bets so bet evaluation and history never break
+      const protectedIds = new Set<string>();
+      try {
+        const betRows = sqliteDb.prepare('SELECT selections_json FROM bets').all() as Array<{ selections_json: string }>;
+        for (const r of betRows) {
+          const sels = safeJsonParse<BetSelection[]>(r.selections_json, []);
+          for (const sel of sels) {
+            if (!sel?.fixtureId) continue;
+            const raw = String(sel.fixtureId).trim();
+            const clean = cleanFixtureId(raw);
+            if (raw) protectedIds.add(raw);
+            if (clean) {
+              protectedIds.add(clean);
+              protectedIds.add(`fs_${clean}`);
+              protectedIds.add(`mb_${clean}`);
+            }
+          }
+        }
+      } catch {}
+
+      const tx = sqliteDb.transaction(() => {
+        const legacyUpcomingRows = sqliteDb
+          .prepare(
+            "SELECT id FROM upcoming_fixtures WHERE (id LIKE 'fs_%' OR UPPER(COALESCE(provider_id, '')) != 'MELBET') AND UPPER(COALESCE(status, 'SCHEDULED')) = 'SCHEDULED'"
+          )
+          .all() as Array<{ id: string }>;
+
+        const delUpcoming = sqliteDb.prepare('DELETE FROM upcoming_fixtures WHERE id = ?');
+        for (const r of legacyUpcomingRows) {
+          const clean = cleanFixtureId(r.id);
+          if (protectedIds.has(r.id) || (clean && protectedIds.has(clean))) continue;
+          const info = delUpcoming.run(r.id);
+          removedUpcoming += info.changes || 0;
+        }
+
+        const legacyPredRows = sqliteDb
+          .prepare(
+            "SELECT fixture_id FROM predictions WHERE COALESCE(match_state, 'upcoming') = 'upcoming' AND UPPER(COALESCE(status, 'SCHEDULED')) = 'SCHEDULED' AND (fixture_id LIKE 'fs_%' OR fixture_id NOT LIKE 'mb_%')"
+          )
+          .all() as Array<{ fixture_id: string }>;
+
+        const delPred = sqliteDb.prepare('DELETE FROM predictions WHERE fixture_id = ?');
+        for (const r of legacyPredRows) {
+          const clean = cleanFixtureId(r.fixture_id);
+          if (protectedIds.has(r.fixture_id) || (clean && protectedIds.has(clean))) continue;
+          const info = delPred.run(r.fixture_id);
+          removedPredictions += info.changes || 0;
+        }
+      });
+
+      tx();
+      if (removedUpcoming > 0 || removedPredictions > 0) {
+        notifyDbMutation();
+        loggerService.addLog({
+          level: 'INFO',
+          category: 'DATABASE',
+          source: 'FootballDB',
+          message: `Purged ${removedUpcoming} unstarted legacy Flashscore upcoming fixtures and ${removedPredictions} unstarted legacy upcoming predictions (Melbet cutover)`,
+        });
+      }
+      return { removedUpcoming, removedPredictions };
+    } catch (err: any) {
+      console.warn('[FootballDB] Notice purging unstarted legacy upcoming fixtures:', err?.message);
+      return { removedUpcoming: 0, removedPredictions: 0 };
+    }
+  }
+
   getFixtureById(id: string): Fixture | null {
     if (!isSqliteEnabled() || !id) return null;
-    const cleanId = id.replace(/^fs_/, '').replace(/^hist_/, '').replace(/^scraped_/, '');
+    const cleanId = cleanFixtureId(id);
     
     try {
       // 1. Check upcoming_fixtures
-      const row = sqliteDb.prepare("SELECT * FROM upcoming_fixtures WHERE id = ? OR id = ? OR id = ?").get(id, cleanId, `fs_${cleanId}`) as any;
+      const row = sqliteDb.prepare("SELECT * FROM upcoming_fixtures WHERE id IN (?, ?, ?, ?) LIMIT 1").get(id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`) as any;
       if (row) {
         if (isSimulationLeague(row.league, row.league_name, undefined, row.league_url, row.stage, row.home_team, row.away_team)) {
           return null;
@@ -1698,7 +1871,7 @@ export class FootballDB {
 
   savePredictionMeasurement(fixtureId: string, h2h: HeadToHeadMeasurement): void {
     if (!isSqliteEnabled() || !fixtureId) return;
-    const cleanId = fixtureId.replace(/^fs_/, '').trim();
+    const cleanId = cleanFixtureId(fixtureId);
     const versioned: HeadToHeadMeasurement = {
       ...h2h,
       parserVersion: h2h.parserVersion ?? 2,
@@ -1731,7 +1904,7 @@ export class FootballDB {
       const now = new Date().toISOString();
       const saveTx = sqliteDb.transaction((entries: typeof items) => {
         for (const item of entries) {
-          const cleanId = item.fixtureId.replace(/^fs_/, '').trim();
+          const cleanId = cleanFixtureId(item.fixtureId);
           if (!cleanId) continue;
           const versioned: HeadToHeadMeasurement = {
             ...item.h2h,
@@ -1748,12 +1921,12 @@ export class FootballDB {
 
   getPredictionMeasurement(fixtureId: string): HeadToHeadMeasurement | null {
     if (!isSqliteEnabled() || !fixtureId) return null;
-    const cleanId = fixtureId.replace(/^fs_/, '').replace(/^hist_/, '').trim();
+    const cleanId = cleanFixtureId(fixtureId);
 
     try {
       const row = sqliteDb.prepare(
-        "SELECT h2h_json FROM prediction_measurements_cache WHERE fixture_id = ? OR fixture_id = ?"
-      ).get(cleanId, fixtureId) as any;
+        "SELECT h2h_json FROM prediction_measurements_cache WHERE fixture_id IN (?, ?, ?, ?) LIMIT 1"
+      ).get(cleanId, fixtureId, `fs_${cleanId}`, `mb_${cleanId}`) as any;
       if (row && row.h2h_json) {
         const parsed = JSON.parse(row.h2h_json) as HeadToHeadMeasurement;
         // Invalidate legacy cached entries parsed before KU/KT & KA÷ subtab fixes
@@ -1837,7 +2010,7 @@ export class FootballDB {
     if (!cleanId) return null;
     const now = new Date().toISOString();
     const idVariants = Array.from(
-      new Set([cleanId, fixtureId.trim(), `fs_${cleanId}`, `hist_${cleanId}`, `fs_hist_${cleanId}`])
+      new Set([cleanId, fixtureId.trim(), `mb_${cleanId}`, `fs_${cleanId}`, `hist_${cleanId}`, `fs_hist_${cleanId}`])
     );
 
     try {
@@ -1882,7 +2055,7 @@ export class FootballDB {
     const now = new Date().toISOString();
     try {
       const selectStmt = sqliteDb.prepare(
-        "SELECT odds_json FROM match_odds_cache WHERE fixture_id IN (?, ?, ?, ?) LIMIT 1"
+        "SELECT odds_json FROM match_odds_cache WHERE fixture_id IN (?, ?, ?, ?, ?) LIMIT 1"
       );
       const cacheStmt = sqliteDb.prepare(`
         INSERT INTO match_odds_cache (fixture_id, odds_json, fetched_at)
@@ -1894,22 +2067,23 @@ export class FootballDB {
       const upStmt = sqliteDb.prepare(`
         UPDATE upcoming_fixtures
         SET market_odds_json = ?, updated_at = ?
-        WHERE id IN (?, ?, ?, ?)
+        WHERE id IN (?, ?, ?, ?, ?)
       `);
 
       const saveTx = sqliteDb.transaction((entries: Array<{ fixtureId: string; odds: ScrapedMarketOdds }>) => {
         for (const item of entries) {
           const cleanId = cleanFixtureId(item.fixtureId);
           if (!cleanId || !item.odds || item.odds.provider !== 'MELBET') continue;
+          const mbId = `mb_${cleanId}`;
           const fsId = `fs_${cleanId}`;
           const histId = `hist_${cleanId}`;
           const fsHistId = `fs_hist_${cleanId}`;
-          const existingRow = selectStmt.get(cleanId, fsId, histId, fsHistId) as { odds_json?: string } | undefined;
+          const existingRow = selectStmt.get(cleanId, mbId, fsId, histId, fsHistId) as { odds_json?: string } | undefined;
           const merged = this.mergeOddsLineMovement(existingRow?.odds_json, item.odds, now);
           mergedMap.set(cleanId, merged);
           const serialized = JSON.stringify(merged);
           cacheStmt.run(cleanId, serialized, now);
-          upStmt.run(serialized, now, cleanId, fsId, histId, fsHistId);
+          upStmt.run(serialized, now, cleanId, mbId, fsId, histId, fsHistId);
         }
       });
       saveTx(items);
@@ -1925,7 +2099,7 @@ export class FootballDB {
     const cleanId = cleanFixtureId(fixtureId);
     if (!cleanId) return null;
     const idVariants = Array.from(
-      new Set([cleanId, fixtureId.trim(), `fs_${cleanId}`, `hist_${cleanId}`, `fs_hist_${cleanId}`, `scraped_${cleanId}`])
+      new Set([cleanId, fixtureId.trim(), `mb_${cleanId}`, `fs_${cleanId}`, `hist_${cleanId}`, `fs_hist_${cleanId}`, `scraped_${cleanId}`])
     );
     const placeholders = idVariants.map(() => '?').join(', ');
 
@@ -2105,7 +2279,7 @@ export class FootballDB {
 
   getRawFeed(fixtureId: string, directOnly = false): { rawText: string } | null {
     if (!isSqliteEnabled() || !fixtureId) return null;
-    const cleanId = fixtureId.replace(/^fs_/, '').replace(/^hist_/, '').replace(/^scraped_/, '').trim();
+    const cleanId = cleanFixtureId(fixtureId);
 
     try {
       // Check direct feed_path match
@@ -2896,7 +3070,7 @@ export class FootballDB {
           const k = String(rawKey).trim();
           if (!k) continue;
           const clean = cleanFixtureId(k);
-          for (const candidateKey of [k, clean, clean ? `fs_${clean}` : '']) {
+          for (const candidateKey of [k, clean, clean ? `fs_${clean}` : '', clean ? `mb_${clean}` : '']) {
             if (!candidateKey) continue;
             const prev = scoreMap.get(candidateKey);
             if (!prev || (!prev.isFinished && (entry.isFinished || entry.matchStatus === 'LIVE')) || entry.isFinished) {
@@ -3075,6 +3249,7 @@ export class FootballDB {
         const directHit =
           scoreMap.get(cleanId) ||
           scoreMap.get(String(sel.fixtureId)) ||
+          scoreMap.get(`mb_${cleanId}`) ||
           scoreMap.get(`fs_${cleanId}`);
         if (directHit && directHit.isFinished && typeof directHit.home === 'number' && typeof directHit.away === 'number') {
           return directHit;

@@ -1,6 +1,7 @@
-import { Fixture, MarketKey, ScrapedMarketOdds } from '../core/types.js';
+import { cleanFixtureId, Fixture, LeagueCode, MarketKey, ScrapedMarketOdds } from '../core/types.js';
+import { getUtcDateStr, matchesDateFilter } from '../core/dateUtils.js';
 import { foldLatinAccents, teamMatchScore } from '../core/feedParser.js';
-import { isSimulationLeague } from '../core/leagueMapper.js';
+import { isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
@@ -50,6 +51,8 @@ interface MelbetGameSummary {
   O1E?: string;
   O2?: string;
   O2E?: string;
+  O1IMG?: string[];
+  O2IMG?: string[];
   L?: string;
   LE?: string;
   CN?: string;
@@ -57,7 +60,16 @@ interface MelbetGameSummary {
   SI?: number;
   TG?: string;
   EC?: number;
+  MIO?: { TSt?: string; Loc?: string };
   isLive?: boolean;
+}
+
+interface MelbetChampSummary {
+  LI?: number;
+  L?: string;
+  LE?: string;
+  CN?: string;
+  GC?: number;
 }
 
 function slimGameSummary(item: MelbetGameSummary, isLive: boolean): MelbetGameSummary {
@@ -92,6 +104,8 @@ interface MelbetMarketGroup {
 }
 
 const CYBER_OR_VIRTUAL_PATTERN = /\b(cyber|esports?|e-football|efootball|simulated|srl|virtual|3x3|4x4|5x5|short football|volta|fc\s*2[456])\b/i;
+const NON_MATCH_CHAMPIONSHIP_PATTERN = /\b(cyber|esports?|e-football|efootball|simulated|srl|virtual|3x3|4x4|5x5|short football|volta|fc\s*2[456]|specials?|enhanced|daily specials?|alternative|corners?|yellow cards?|red cards?|bookings?|fouls?|shots?|offsides?|throw-ins?|penalties|statistics|stats|player|to score|outright|winner|top scorer|transfers?|fantasy)\b/i;
+const MELBET_TEAM_LOGO_BASE = 'https://v2l.cdnsfree.com/sfiles/logo_teams/';
 
 function isValidDecimalOdds(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val) && val > 1.01 && val <= 1000;
@@ -154,6 +168,8 @@ function pickLongestToken(teamName: string): string {
 export class MelbetOddsService {
   private listingCache: { fetchedAt: number; games: MelbetGameSummary[] } | null = null;
   private listingPromise: Promise<MelbetGameSummary[]> | null = null;
+  private upcomingSyncPromise: Promise<Fixture[]> | null = null;
+  private lastUpcomingSyncAt = 0;
   private searchCache = new Map<string, { fetchedAt: number; games: MelbetGameSummary[] }>();
   private inFlightSearches = new Map<string, Promise<MelbetGameSummary[]>>();
   private gameMatchCache = new Map<string, { resolvedAt: number; gameId: number | null; isLive: boolean }>();
@@ -442,12 +458,322 @@ export class MelbetOddsService {
     return best;
   }
 
+  private extractDirectMelbetGameId(matchId?: string): number | null {
+    const raw = String(matchId || '').trim();
+    if (!raw) return null;
+    if (raw.startsWith('fs_') || raw.startsWith('hist_') || raw.startsWith('fs_hist_')) {
+      return null;
+    }
+    const clean = cleanFixtureId(raw);
+    if ((raw.startsWith('mb_') || /^\d{6,12}$/.test(clean)) && /^\d{5,12}$/.test(clean)) {
+      const parsed = Number(clean);
+      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+    }
+    return null;
+  }
+
+  private hasMelbetUpcomingCoverage(): boolean {
+    if (!isSqliteEnabled()) return false;
+    if (db.hasCyrillicUpcomingData()) {
+      db.purgeCyrillicFixtures();
+      return false;
+    }
+    const day0 = getUtcDateStr(0);
+    const day1 = getUtcDateStr(1);
+    const day2 = getUtcDateStr(2);
+    const counts = db.getUpcomingDateCounts([day0, day1, day2]);
+    const hasDays = (counts[day1] || 0) > 0 && (counts[day2] || 0) > 0;
+    if (!hasDays) return false;
+    const sample = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 25 });
+    return sample.some((f) => f.providerId === 'MELBET' || String(f.id || '').startsWith('mb_'));
+  }
+
+  public async ensureUpcomingMultiDayCoverage(): Promise<void> {
+    if (!isScrapingEnabled() || !isSqliteEnabled()) {
+      return;
+    }
+    if (this.hasMelbetUpcomingCoverage()) {
+      return;
+    }
+    if (Date.now() - this.lastUpcomingSyncAt < 5 * 60 * 1000 && !this.upcomingSyncPromise) {
+      return;
+    }
+    try {
+      await this.scrapeUpcomingFixtures({ forceRefresh: true });
+    } catch {
+      // Non-fatal fallback; DB returns whatever is currently stored
+    }
+  }
+
+  private async fetch7DayChampionships(
+    horizonMinutes = 10080,
+    signal?: AbortSignal
+  ): Promise<MelbetChampSummary[]> {
+    const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
+      `/service-api/LineFeed/GetChampsZip?sport=1&lng=en&tf=${horizonMinutes}`,
+      signal
+    );
+    const rawList = Array.isArray(res?.Value) ? res.Value : [];
+    const seenIds = new Set<number>();
+    const filtered: MelbetChampSummary[] = [];
+
+    for (const champ of rawList) {
+      if (!champ || typeof champ.LI !== 'number' || champ.LI <= 0) continue;
+      if (seenIds.has(champ.LI)) continue;
+      if (typeof champ.GC === 'number' && champ.GC <= 0) continue;
+
+      const title = String(champ.LE || champ.L || '').trim();
+      const country = String(champ.CN || '').trim();
+      if (!title) continue;
+      if (
+        NON_MATCH_CHAMPIONSHIP_PATTERN.test(title) ||
+        CYBER_OR_VIRTUAL_PATTERN.test(title) ||
+        isSimulationLeague(undefined, title, country || undefined, undefined, title)
+      ) {
+        continue;
+      }
+
+      seenIds.add(champ.LI);
+      filtered.push(champ);
+    }
+
+    return filtered;
+  }
+
+  /**
+   * Scrapes all real football upcoming fixtures across Melbet championships within the next 7 days,
+   * clears unstarted legacy Flashscore upcoming rows upon successful discovery, and persists into SQLite.
+   */
+  public async scrapeUpcomingFixtures(options?: {
+    dateFilter?: string;
+    forceRefresh?: boolean;
+    horizonDays?: number;
+    shouldStop?: () => boolean;
+    signal?: AbortSignal;
+  }): Promise<Fixture[]> {
+    const dateFilter = options?.dateFilter;
+    const filterUpper = (dateFilter || '').trim().toUpperCase();
+    const isSingleDayFilter = Boolean(dateFilter) && !['ALL', 'NEXT_3_DAYS', 'THIS_WEEK'].includes(filterUpper);
+
+    if (!isScrapingEnabled()) {
+      return isSqliteEnabled() ? db.getUpcomingFixtures(undefined, dateFilter) : [];
+    }
+    if (!isSqliteEnabled()) {
+      return [];
+    }
+
+    if (!options?.forceRefresh) {
+      const sqliteUpcoming = db.getUpcomingFixtures(undefined, dateFilter);
+      const hasCoverage = isSingleDayFilter
+        ? sqliteUpcoming.some((f) => f.providerId === 'MELBET' || String(f.id || '').startsWith('mb_'))
+        : sqliteUpcoming.length > 0 && this.hasMelbetUpcomingCoverage();
+      if (hasCoverage) {
+        return sqliteUpcoming;
+      }
+    }
+
+    const runMelbetUpcomingScrape = async (): Promise<Fixture[]> => {
+      const horizonDays = Math.min(7, Math.max(1, options?.horizonDays ?? 7));
+      const horizonMinutes = horizonDays * 1440;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const minKickoffSec = nowSec - 15 * 60;
+      const maxKickoffSec = nowSec + horizonDays * 86_400 + 3600;
+      const isStopped = () =>
+        Boolean(
+          options?.signal?.aborted ||
+            options?.shouldStop?.() ||
+            !isScrapingEnabled() ||
+            !isSqliteEnabled() ||
+            this.areAllOriginsHardBlocked()
+        );
+
+      const scrapedFixtures: Fixture[] = [];
+      const seenGameIds = new Set<number>();
+
+      const ingestGame = (g: MelbetGameSummary, champContext?: MelbetChampSummary) => {
+        if (!g || typeof g.I !== 'number' || g.I <= 0) return;
+        if (seenGameIds.has(g.I)) return;
+        if (g.SI !== undefined && g.SI !== 1) return;
+        if (g.TG && g.TG.trim().length > 0) return;
+        if (typeof g.S !== 'number' || g.S < minKickoffSec || g.S > maxKickoffSec) return;
+
+        const homeTeam = String(g.O1E || g.O1 || '').trim();
+        const awayTeam = String(g.O2E || g.O2 || '').trim();
+        if (!homeTeam || !awayTeam) return;
+
+        const rawLeague = String(g.LE || g.L || champContext?.LE || champContext?.L || '').trim();
+        const rawCountry = String(g.CN || champContext?.CN || '').trim();
+        if (
+          !rawLeague ||
+          NON_MATCH_CHAMPIONSHIP_PATTERN.test(rawLeague) ||
+          CYBER_OR_VIRTUAL_PATTERN.test(rawLeague) ||
+          CYBER_OR_VIRTUAL_PATTERN.test(homeTeam) ||
+          CYBER_OR_VIRTUAL_PATTERN.test(awayTeam)
+        ) {
+          return;
+        }
+
+        const { code, name } = mapTournamentToLeagueCode(rawLeague, rawCountry);
+        if (
+          isSimulationLeague(
+            code,
+            name,
+            rawCountry || undefined,
+            undefined,
+            rawLeague,
+            homeTeam,
+            awayTeam
+          )
+        ) {
+          return;
+        }
+
+        seenGameIds.add(g.I);
+        const dt = new Date(g.S * 1000);
+        const matchDate = dt.toISOString().slice(0, 10);
+        const kickOffTime = dt.toISOString().slice(11, 16);
+
+        const homeImg = g.O1IMG?.[0];
+        const awayImg = g.O2IMG?.[0];
+        const homeBadge =
+          homeImg && homeImg !== 'teamdefault.png' ? `${MELBET_TEAM_LOGO_BASE}${homeImg}` : undefined;
+        const awayBadge =
+          awayImg && awayImg !== 'teamdefault.png' ? `${MELBET_TEAM_LOGO_BASE}${awayImg}` : undefined;
+
+        const information: Array<{ category: string; value: string }> = [
+          { category: 'Source', value: 'Melbet Upcoming Feed' },
+          ...(rawCountry ? [{ category: 'Country', value: rawCountry }] : []),
+          { category: 'Competition', value: name },
+        ];
+        if (g.MIO?.Loc) {
+          information.push({ category: 'Venue', value: String(g.MIO.Loc).trim() });
+        }
+        if (g.MIO?.TSt) {
+          information.push({ category: 'Stage', value: String(g.MIO.TSt).trim() });
+        }
+
+        scrapedFixtures.push({
+          id: `mb_${g.I}`,
+          providerId: 'MELBET',
+          league: code as LeagueCode,
+          leagueName: name,
+          matchDate,
+          kickOffTime,
+          timestamp: g.S,
+          homeTeam,
+          awayTeam,
+          homeBadge,
+          awayBadge,
+          status: 'SCHEDULED',
+          stage: g.MIO?.TSt ? `${rawLeague} - ${g.MIO.TSt}` : rawLeague,
+          information,
+          statistics: [],
+        });
+      };
+
+      const champs = await this.fetch7DayChampionships(horizonMinutes, options?.signal).catch(
+        () => [] as MelbetChampSummary[]
+      );
+
+      if (champs.length > 0 && !isStopped()) {
+        const poolConcurrency = runtimeConstraints.isLowMemoryMode ? 6 : 10;
+        let nextIdx = 0;
+        let processedChamps = 0;
+        const worker = async () => {
+          while (!isStopped()) {
+            const idx = nextIdx++;
+            if (idx >= champs.length) break;
+            const champ = champs[idx];
+            try {
+              const res = await this.fetchMelbetJson<{ Value?: MelbetGameSummary[] }>(
+                `/service-api/LineFeed/Get1x2_VZip?sports=1&champs=${encodeURIComponent(
+                  String(champ.LI)
+                )}&count=500&lng=en&tf=${horizonMinutes}&mode=4&getEmpty=true`,
+                options?.signal
+              );
+              const games = Array.isArray(res?.Value) ? res.Value : [];
+              for (const g of games) {
+                ingestGame(g, champ);
+              }
+            } catch {}
+            processedChamps++;
+            if (processedChamps % 20 === 0) {
+              await new Promise((resolve) => setImmediate(resolve));
+            }
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(poolConcurrency, champs.length) }, () => worker())
+        );
+      }
+
+      // Supplement with top featured LineFeed listing (captures featured clashes even if a champ lagged)
+      if (!isStopped()) {
+        const featuredRes = await this.fetchMelbetJson<{ Value?: MelbetGameSummary[] }>(
+          '/service-api/LineFeed/Get1x2_VZip?sports=1&count=1000&lng=en&mode=4&getEmpty=true',
+          options?.signal
+        ).catch(() => null);
+        for (const g of featuredRes?.Value || []) {
+          ingestGame(g);
+        }
+      }
+
+      if (scrapedFixtures.length > 0) {
+        db.purgeUnstartedLegacyUpcomingFixtures();
+        await db.saveUpcomingFixtures(scrapedFixtures);
+
+        loggerService.addLog({
+          level: 'SUCCESS',
+          category: 'DATA_FETCH',
+          source: 'MelbetScraper',
+          message: `Scraped ${scrapedFixtures.length} upcoming fixtures across ${champs.length} Melbet championships (${horizonDays}-day window)`,
+          details: {
+            count: scrapedFixtures.length,
+            championships: champs.length,
+            horizonDays,
+            dateFilter: dateFilter || 'All',
+          },
+        });
+
+        return scrapedFixtures;
+      }
+
+      return db.getUpcomingFixtures();
+    };
+
+    if (!this.upcomingSyncPromise || options?.forceRefresh) {
+      if (this.upcomingSyncPromise && options?.forceRefresh) {
+        await this.upcomingSyncPromise.catch(() => []);
+      }
+      if (!this.upcomingSyncPromise) {
+        this.upcomingSyncPromise = runMelbetUpcomingScrape().finally(() => {
+          this.lastUpcomingSyncAt = Date.now();
+          this.upcomingSyncPromise = null;
+        });
+      }
+    }
+
+    const allFixtures = await this.upcomingSyncPromise;
+    if (dateFilter && filterUpper !== 'ALL') {
+      return allFixtures.filter((f) => matchesDateFilter(f, dateFilter));
+    }
+    return allFixtures;
+  }
+
   private async resolveMelbetGame(
     lookup: MelbetFixtureLookup,
     forceRefresh = false,
     signal?: AbortSignal
   ): Promise<{ gameId: number; isLive: boolean } | null> {
-    if (!isScrapingEnabled() || signal?.aborted || !lookup.homeTeam || !lookup.awayTeam) return null;
+    if (!isScrapingEnabled() || signal?.aborted) return null;
+
+    // Step 0: Direct numeric Melbet game ID fast path (skips top listing & Web_SearchZip completely)
+    const directId = this.extractDirectMelbetGameId(lookup.matchId);
+    if (directId !== null) {
+      return { gameId: directId, isLive: lookup.status === 'LIVE' };
+    }
+
+    if (!lookup.homeTeam || !lookup.awayTeam) return null;
 
     const matchCacheKey = `${lookup.matchId || ''}|${lookup.homeTeam.toLowerCase()}|${lookup.awayTeam.toLowerCase()}|${lookup.matchDate || ''}`;
     if (!forceRefresh) {
@@ -828,26 +1154,44 @@ export class MelbetOddsService {
     signal?: AbortSignal
   ): Promise<ScrapedMarketOdds | null> {
     if (!isScrapingEnabled() || signal?.aborted) return null;
+    const directId = this.extractDirectMelbetGameId(lookup.matchId);
     const resolved = await this.resolveMelbetGame(lookup, forceRefresh, signal);
     if (!resolved || signal?.aborted) return null;
 
-    const feedType = resolved.isLive ? 'LiveFeed' : 'LineFeed';
-    const path =
-      `/service-api/${feedType}/GetGameZip?id=${encodeURIComponent(String(resolved.gameId))}` +
-      `&lng=en&cfview=0&isSubGames=true&GroupEvents=true&allEventsGroupSubGames=true&countevents=2500`;
-
-    let gz = await this.fetchMelbetJson<{ Value?: any }>(path, signal);
-    // Fallback to LineFeed if LiveFeed returned empty or vice-versa
-    if (!gz?.Value?.GE && !signal?.aborted) {
-      const altFeedType = resolved.isLive ? 'LineFeed' : 'LiveFeed';
-      const altPath =
-        `/service-api/${altFeedType}/GetGameZip?id=${encodeURIComponent(String(resolved.gameId))}` +
+    const fetchGameZipById = async (gameId: number, preferLive: boolean) => {
+      const primaryType = preferLive ? 'LiveFeed' : 'LineFeed';
+      const primaryPath =
+        `/service-api/${primaryType}/GetGameZip?id=${encodeURIComponent(String(gameId))}` +
         `&lng=en&cfview=0&isSubGames=true&GroupEvents=true&allEventsGroupSubGames=true&countevents=2500`;
-      gz = await this.fetchMelbetJson<{ Value?: any }>(altPath, signal);
+      let resp = await this.fetchMelbetJson<{ Value?: any }>(primaryPath, signal);
+      if (!resp?.Value?.GE && !signal?.aborted) {
+        const altType = preferLive ? 'LineFeed' : 'LiveFeed';
+        const altPath =
+          `/service-api/${altType}/GetGameZip?id=${encodeURIComponent(String(gameId))}` +
+          `&lng=en&cfview=0&isSubGames=true&GroupEvents=true&allEventsGroupSubGames=true&countevents=2500`;
+        resp = await this.fetchMelbetJson<{ Value?: any }>(altPath, signal);
+      }
+      return resp;
+    };
+
+    let activeGameId = resolved.gameId;
+    let gz = await fetchGameZipById(activeGameId, resolved.isLive);
+
+    // Fallback to team-name resolution if direct mb_ game ID rotated or expired on upstream
+    if (!gz?.Value?.GE && directId !== null && !signal?.aborted && lookup.homeTeam && lookup.awayTeam) {
+      const fallbackResolved = await this.resolveMelbetGame(
+        { ...lookup, matchId: undefined },
+        true,
+        signal
+      );
+      if (fallbackResolved && fallbackResolved.gameId !== activeGameId && !signal?.aborted) {
+        activeGameId = fallbackResolved.gameId;
+        gz = await fetchGameZipById(activeGameId, fallbackResolved.isLive);
+      }
     }
 
     if (!gz?.Value) return null;
-    return this.parseGameZipToOdds(gz.Value, resolved.gameId, lookup);
+    return this.parseGameZipToOdds(gz.Value, activeGameId, lookup);
   }
 
   public getOddsTtlMsForFixture(info?: {
@@ -914,7 +1258,8 @@ export class MelbetOddsService {
       signal?: AbortSignal;
     }
   ): Promise<ScrapedMarketOdds | null> {
-    const cleanId = String(matchId || '').replace(/^fs_/, '').replace(/^hist_/, '').trim();
+    const rawId = String(matchId || '').trim();
+    const cleanId = cleanFixtureId(rawId);
     if (!cleanId) return null;
     if (!isSqliteEnabled() && !isScrapingEnabled()) return null;
 
@@ -951,7 +1296,7 @@ export class MelbetOddsService {
       let status = options?.status;
 
       if (isSqliteEnabled() && (!homeTeam || !awayTeam)) {
-        const dbFixture = db.getFixtureById(cleanId);
+        const dbFixture = db.getFixtureById(rawId) || db.getFixtureById(cleanId);
         if (dbFixture) {
           homeTeam = homeTeam || dbFixture.homeTeam;
           awayTeam = awayTeam || dbFixture.awayTeam;
@@ -979,15 +1324,16 @@ export class MelbetOddsService {
         }
       }
 
-      if (!homeTeam || !awayTeam) {
+      const hasDirectMelbetId = this.extractDirectMelbetGameId(rawId) !== null;
+      if (!hasDirectMelbetId && (!homeTeam || !awayTeam)) {
         return null;
       }
 
       const result = await this.fetchAllMarketsForFixture(
         {
-          matchId: cleanId,
-          homeTeam,
-          awayTeam,
+          matchId: rawId,
+          homeTeam: homeTeam || '',
+          awayTeam: awayTeam || '',
           matchDate,
           kickOffTime,
           timestamp,
@@ -1038,7 +1384,7 @@ export class MelbetOddsService {
 
     // Hydrate any already-cached Melbet odds onto incoming fixtures first
     for (const f of upcoming) {
-      const cleanId = f.id.replace(/^fs_/, '').replace(/^hist_/, '').trim();
+      const cleanId = cleanFixtureId(f.id);
       const cached = existingOddsMap.get(cleanId) || existingOddsMap.get(f.id);
       if (cached && cached.provider === 'MELBET') {
         f.marketOdds = cached;
@@ -1050,7 +1396,7 @@ export class MelbetOddsService {
     const candidateEntries = upcoming
       .map((f) => {
         if (f.status === 'FINISHED' || f.status === 'CANCELLED' || f.status === 'POSTPONED') return null;
-        const cleanId = f.id.replace(/^fs_/, '').replace(/^hist_/, '').trim();
+        const cleanId = cleanFixtureId(f.id);
         if (!cleanId) return null;
 
         // Skip past-kickoff non-LIVE matches (>15m after scheduled kickoff)
@@ -1095,9 +1441,12 @@ export class MelbetOddsService {
 
     if (candidates.length === 0 || isStopped()) return 0;
 
-    // Preload top listing games in bulk once before processing the candidate pool
-    await this.getTopListingGames().catch(() => []);
-    if (isStopped()) return 0;
+    // Only preload search listing cache if any candidate lacks a direct mb_ game ID
+    const needsNameSearch = candidates.some((f) => this.extractDirectMelbetGameId(f.id) === null);
+    if (needsNameSearch) {
+      await this.getTopListingGames().catch(() => []);
+      if (isStopped()) return 0;
+    }
 
     let fetchedCount = 0;
     let processedCount = 0;
@@ -1149,8 +1498,8 @@ export class MelbetOddsService {
         const idx = nextIndex++;
         if (idx >= candidates.length) break;
         const f = candidates[idx];
-        const cleanId = f.id.replace(/^fs_/, '').replace(/^hist_/, '').trim();
-        const odds = await this.fetchMatchOdds(cleanId, {
+        const cleanId = cleanFixtureId(f.id);
+        const odds = await this.fetchMatchOdds(f.id, {
           homeTeam: f.homeTeam,
           awayTeam: f.awayTeam,
           matchDate: f.matchDate,

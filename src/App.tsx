@@ -427,10 +427,10 @@ export default function App() {
         return highValue || fixtures.find((f) => Boolean(f.prediction)) || fixtures[0];
       }
       if (!prev) return prev;
-      const cleanPrevId = (prev.id || '').replace(/^fs_/, '');
+      const cleanPrevId = cleanFixtureId(prev.id);
       const updated =
-        fixtures.find((f) => f.id === prev.id || (f.id || '').replace(/^fs_/, '') === cleanPrevId) ||
-        liveFixtures.find((f) => f.id === prev.id || (f.id || '').replace(/^fs_/, '') === cleanPrevId);
+        fixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId)) ||
+        liveFixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId));
       return updated || prev;
     });
   }, [fixtures, liveFixtures]);

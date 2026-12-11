@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { Ban, Calendar, ChevronDown, Flame, Star, Trophy } from 'lucide-react';
-import { BetSelection, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
+import { BetSelection, cleanFixtureId, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import {
   getUtcDateStr,
@@ -402,8 +402,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     activeScope === 'UPCOMING' && isLoadDataEnabled
   );
 
-  const { liveScoresMap, liveTeamPairSet } = useMemo(() => {
+  const { liveScoresMap, liveScoresByPair, liveTeamPairSet } = useMemo(() => {
     const map = new Map<string, LiveScore>();
+    const byPair = new Map<string, LiveScore>();
     const pairs = new Set<string>();
     const normTeam = (name?: string) =>
       String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -412,18 +413,23 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       for (const s of liveScores) {
         if (s.fixtureId) {
           map.set(s.fixtureId, s);
-          const clean = s.fixtureId.replace(/^fs_/, '');
+          const clean = cleanFixtureId(s.fixtureId);
           map.set(clean, s);
           map.set(`fs_${clean}`, s);
+          map.set(`mb_${clean}`, s);
         }
         const h = normTeam(s.homeTeam);
         const a = normTeam(s.awayTeam);
         if (h && a) {
-          pairs.add(`${h}__${a}`);
+          const pairKey = `${h}__${a}`;
+          pairs.add(pairKey);
+          if (!byPair.has(pairKey)) {
+            byPair.set(pairKey, s);
+          }
         }
       }
     }
-    return { liveScoresMap: map, liveTeamPairSet: pairs };
+    return { liveScoresMap: map, liveScoresByPair: byPair, liveTeamPairSet: pairs };
   }, [liveScores]);
 
   const displayedFixtures = useMemo(() => {
@@ -435,8 +441,12 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     if (activeScope === 'LIVE') {
       if (liveScoresMap.size === 0) return propLiveFixtures;
       return propLiveFixtures.map((f) => {
-        const cleanId = (f.id || '').replace(/^fs_/, '');
-        const ls = liveScoresMap.get(f.id) || liveScoresMap.get(cleanId);
+        const cleanId = cleanFixtureId(f.id);
+        const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
+        const ls =
+          liveScoresMap.get(f.id) ||
+          liveScoresMap.get(cleanId) ||
+          liveScoresByPair.get(pairKey);
         if (!ls) return f;
         return {
           ...f,
@@ -450,7 +460,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 
     void upcomingTimeBucket;
     return fixtures.filter((f) => {
-      const cleanId = (f.id || '').replace(/^fs_/, '');
+      const cleanId = cleanFixtureId(f.id);
       if (liveScoresMap.has(f.id) || liveScoresMap.has(cleanId)) {
         return false;
       }
@@ -463,7 +473,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       }
       return true;
     });
-  }, [activeScope, fixtures, propLiveFixtures, historyFixtures, liveScoresMap, liveTeamPairSet, upcomingTimeBucket]);
+  }, [activeScope, fixtures, propLiveFixtures, historyFixtures, liveScoresMap, liveScoresByPair, liveTeamPairSet, upcomingTimeBucket]);
 
   const activeGroups = useMemo(() => {
     if (activeScope === 'LIVE') return liveGroups;

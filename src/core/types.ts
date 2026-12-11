@@ -965,6 +965,7 @@ export function cleanFixtureId(id?: string): string {
   return String(id || '')
     .replace(/^fs_hist_/, '')
     .replace(/^fs_/, '')
+    .replace(/^mb_/, '')
     .replace(/^hist_/, '')
     .replace(/^scraped_/, '')
     .trim();

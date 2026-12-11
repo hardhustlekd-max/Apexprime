@@ -2,6 +2,7 @@ import { db } from './db.js';
 import { predictionsDb } from './predictionsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import {
+  cleanFixtureId,
   DEFAULT_ENGINE_SETTINGS,
   Fixture,
   EngineSettings,
@@ -983,7 +984,7 @@ export class ServerEngine {
       for (let j = 0; j < chunk.length; j++) {
         if (options?.shouldCancel?.()) break;
         const f = chunk[j];
-        const cleanId = (f.id || '').replace(/^fs_/, '');
+        const cleanId = cleanFixtureId(f.id);
         const hasExistingPred = Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined;
 
         try {

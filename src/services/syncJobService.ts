@@ -43,29 +43,48 @@ function attachPredictionsToLiveScores(liveScores: LiveScore[]): Fixture[] {
   const todayStr = getRelativeDateStr(0);
   const predMap = predictionsDb.getPredictionsByIds(filteredScores.map((s) => s.fixtureId));
 
+  const normTeam = (name?: string) =>
+    String(name || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+  const predByTeamPair = new Map<string, Fixture>();
+  try {
+    const upcomingPreds = predictionsDb.getPredictions({ state: 'upcoming', skipSort: true });
+    for (const p of upcomingPreds) {
+      const h = normTeam(p.homeTeam);
+      const a = normTeam(p.awayTeam);
+      if (h && a && !predByTeamPair.has(`${h}__${a}`)) {
+        predByTeamPair.set(`${h}__${a}`, p);
+      }
+    }
+  } catch {}
+
   return filteredScores.map((s) => {
+    const cleanId = cleanFixtureId(s.fixtureId);
+    const pairKey = `${normTeam(s.homeTeam)}__${normTeam(s.awayTeam)}`;
+    const stored = predMap.get(s.fixtureId) || predMap.get(cleanId) || predByTeamPair.get(pairKey);
+
     const lf: Fixture = {
-      id: s.fixtureId,
-      providerId: 'FLASHSCORE',
-      league: s.league || 'ALL',
-      leagueName: s.leagueName || 'Live In-Play',
-      matchDate: todayStr,
+      id: stored?.id || s.fixtureId,
+      providerId: stored?.providerId || 'FLASHSCORE',
+      league: stored?.league || s.league || 'ALL',
+      leagueName: stored?.leagueName || s.leagueName || 'Live In-Play',
+      matchDate: stored?.matchDate || todayStr,
       kickOffTime: s.status === 'FINISHED' ? 'FT' : `${s.minute}'`,
-      homeTeam: s.homeTeam,
-      awayTeam: s.awayTeam,
+      homeTeam: stored?.homeTeam || s.homeTeam,
+      awayTeam: stored?.awayTeam || s.awayTeam,
       status: 'LIVE' as const,
       minute: s.minute,
       score: { home: s.homeScore, away: s.awayScore },
     };
 
-    const cleanId = cleanFixtureId(lf.id);
-    const stored = predMap.get(lf.id) || predMap.get(cleanId);
     if (stored && stored.prediction) {
       return {
         ...lf,
         prediction: stored.prediction,
         markets: stored.markets,
         mostLikelyOutcome: stored.mostLikelyOutcome,
+        marketOdds: stored.marketOdds,
       };
     }
     return lf;
@@ -512,19 +531,25 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 4: Scrape upcoming fixtures
+      // Step 4: Scrape all upcoming fixtures exclusively from Melbet (7-day championship discovery)
       this.updateProgress(jobId, {
         progress: 40,
         stepIndex: 4,
         totalSteps: 8,
         matchesCount: syncRes.matchesCount,
-        currentStep: 'Scraping upcoming fixtures raw feeds and saving to database...',
+        currentStep: 'Scraping upcoming fixtures across all Melbet football championships (7-day window)...',
       });
       const upcoming = await this.runStepWithTimeout(
         jobId,
-        'Upcoming fixtures scrape',
-        60_000,
-        () => flashscoreScraperService.getUpcomingFixtures(undefined, true)
+        'Melbet upcoming fixtures scrape',
+        75_000,
+        () =>
+          melbetOddsService.scrapeUpcomingFixtures({
+            forceRefresh: true,
+            horizonDays: 7,
+            shouldStop: () => this.isTerminated(jobId),
+            signal: this.abortControllers.get(jobId)?.signal,
+          })
       );
 
       if (this.isTerminated(jobId)) return;
@@ -568,13 +593,13 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 6: Scrape and store prioritized Head-to-Head (H2H) raw feeds & tactical absences for upcoming games
+      // Step 6: Hydrate H2H & recent form (SQLite historical for Melbet fixtures, Flashscore feeds where applicable)
       this.updateProgress(jobId, {
         progress: 70,
         stepIndex: 6,
         totalSteps: 8,
         upcomingCount: upcoming.length,
-        currentStep: 'Scraping prioritized Head-to-Head (H2H) feeds & tactical injury/lineup metadata...',
+        currentStep: 'Building Head-to-Head (H2H) & recent form profiles for upcoming matches...',
       });
       await this.runStepWithTimeout(
         jobId,

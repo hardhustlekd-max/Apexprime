@@ -59,6 +59,7 @@ import {
 } from '../core/marketEvaluator.js';
 import { DEFAULT_POPULAR_MARKET_KEYS } from '../core/marketActivity.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
+import { melbetOddsService } from './melbetOddsService.js';
 import { LiveScore } from '../providers/types.js';
 
 export type SortByOption = 'DEFAULT' | 'PROB_DESC' | 'PROB_ASC' | 'HOME_DESC' | 'DRAW_DESC' | 'AWAY_DESC';
@@ -457,7 +458,11 @@ function computePrecomputedFields(
     calibrationVersion: pred.calibrationVersion,
     volatilityContext: pred.volatilityContext
       ? {
+          leagueId: pred.volatilityContext.leagueId,
+          leagueName: pred.volatilityContext.leagueName,
           volatilityCoefficient: pred.volatilityContext.volatilityCoefficient,
+          temperature: pred.volatilityContext.temperature,
+          isFallback: pred.volatilityContext.isFallback,
         }
       : undefined,
   } as Fixture['prediction'];
@@ -706,6 +711,7 @@ class FixturesWorkerService {
 
   private records: WorkerIndexedRecord[] = [];
   private byCleanId = new Map<string, WorkerIndexedRecord>();
+  private byTeamPair = new Map<string, WorkerIndexedRecord>();
 
   private queryCache = new Map<string, CachedSerializedResponse>();
   private featuredTipsCache: CachedSerializedResponse | null = null;
@@ -731,6 +737,7 @@ class FixturesWorkerService {
     this.indexBuiltAt = 0;
     this.records = [];
     this.byCleanId.clear();
+    this.byTeamPair.clear();
     this.queryCache.clear();
     this.featuredTipsCache = null;
     this.featuredEvaluationCache = null;
@@ -750,6 +757,7 @@ class FixturesWorkerService {
     if (!isSqliteEnabled() || runtimeConstraints.isLowMemoryMode) {
       this.records = [];
       this.byCleanId.clear();
+      this.byTeamPair.clear();
     }
     this.queryCache.clear();
     this.featuredTipsCache = null;
@@ -847,7 +855,7 @@ class FixturesWorkerService {
 
         // Run multi-day coverage sync asynchronously only when remote data scraping & SQLite are enabled
         if (isScrapingEnabled() && isSqliteEnabled()) {
-          void flashscoreScraperService.ensureUpcomingMultiDayCoverage().catch(() => {});
+          void melbetOddsService.ensureUpcomingMultiDayCoverage().catch(() => {});
         }
 
         const normTeamKey = (name?: string) =>
@@ -881,7 +889,7 @@ class FixturesWorkerService {
             const cleanId = cleanFixtureId(f.id);
             const teamDateKey = `${normalizeDateStr(f.matchDate || '')}__${normTeamKey(f.homeTeam)}__${normTeamKey(f.awayTeam)}`;
             const p = predMap.get(f.id) || predMap.get(cleanId) || predByTeamDateMap.get(teamDateKey);
-            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(f.id);
+            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(f.id) || oddsMap.get(`mb_${cleanId}`);
             const fallbackOdds =
               f.marketOdds?.provider === 'MELBET'
                 ? f.marketOdds
@@ -953,7 +961,7 @@ class FixturesWorkerService {
               const pTimestamp =
                 p.timestamp ||
                 (fallbackMs ? Math.floor(fallbackMs / 1000) : undefined);
-              const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id);
+              const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id) || oddsMap.get(`mb_${cleanId}`);
               const fallbackOdds =
                 p.marketOdds?.provider === 'MELBET'
                   ? p.marketOdds
@@ -988,7 +996,7 @@ class FixturesWorkerService {
             const pTimestamp =
               p.timestamp ||
               (fallbackMs ? Math.floor(fallbackMs / 1000) : undefined);
-            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id);
+            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id) || oddsMap.get(`mb_${cleanId}`);
             const fallbackOdds =
               p.marketOdds?.provider === 'MELBET'
                 ? p.marketOdds
@@ -1021,10 +1029,19 @@ class FixturesWorkerService {
 
         this.records = sortedFixtures.map((f) => recByObj.get(f)!);
         this.byCleanId.clear();
+        this.byTeamPair.clear();
         for (const rec of this.records) {
           this.byCleanId.set(rec.cleanId, rec);
           if (rec.slimFixture.id) {
             this.byCleanId.set(rec.slimFixture.id, rec);
+          }
+          const hKey = normTeamKey(rec.slimFixture.homeTeam);
+          const aKey = normTeamKey(rec.slimFixture.awayTeam);
+          if (hKey && aKey) {
+            const pairKey = `${hKey}__${aKey}`;
+            if (!this.byTeamPair.has(pairKey)) {
+              this.byTeamPair.set(pairKey, rec);
+            }
           }
         }
 
@@ -1073,9 +1090,13 @@ class FixturesWorkerService {
       const liveIdSet = new Set<string>();
       for (const s of this.liveScoresCache.scores) {
         if (s.fixtureId) {
+          const clean = cleanFixtureId(s.fixtureId);
           liveIdSet.add(s.fixtureId);
-          liveIdSet.add(s.fixtureId.replace(/^fs_/, ''));
-          liveIdSet.add(`fs_${s.fixtureId.replace(/^fs_/, '')}`);
+          if (clean) {
+            liveIdSet.add(clean);
+            liveIdSet.add(`fs_${clean}`);
+            liveIdSet.add(`mb_${clean}`);
+          }
         }
       }
       return {
@@ -1099,6 +1120,8 @@ class FixturesWorkerService {
       try {
         const updates = scores.map((s) => ({
           id: s.fixtureId,
+          homeTeam: s.homeTeam,
+          awayTeam: s.awayTeam,
           status: s.status === 'FINISHED' ? 'FINISHED' : 'LIVE',
           kickOffTime: s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live',
           score: { home: s.homeScore, away: s.awayScore },
@@ -1123,9 +1146,13 @@ class FixturesWorkerService {
     const liveIdSet = new Set<string>();
     for (const s of scores) {
       if (s.fixtureId) {
+        const clean = cleanFixtureId(s.fixtureId);
         liveIdSet.add(s.fixtureId);
-        liveIdSet.add(s.fixtureId.replace(/^fs_/, ''));
-        liveIdSet.add(`fs_${s.fixtureId.replace(/^fs_/, '')}`);
+        if (clean) {
+          liveIdSet.add(clean);
+          liveIdSet.add(`fs_${clean}`);
+          liveIdSet.add(`mb_${clean}`);
+        }
       }
     }
 
@@ -1144,7 +1171,7 @@ class FixturesWorkerService {
         success: true,
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
-        provider: 'FLASHSCORE',
+        provider: 'MELBET',
         count: 0,
         totalDatabaseCount: 0,
         resolvedDateFilter: params.dateFilter || 'ALL',
@@ -1357,7 +1384,7 @@ class FixturesWorkerService {
 
     const payloadObj = {
       success: true,
-      provider: 'FLASHSCORE',
+      provider: 'MELBET',
       count: sorted.length,
       totalDatabaseCount: nonLiveRecords.length,
       resolvedDateFilter,
@@ -1464,12 +1491,22 @@ class FixturesWorkerService {
 
     let rawLive: Fixture[] = [];
 
+    const normPair = (h?: string, a?: string) => {
+      const hk = String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const ak = String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      return hk && ak ? `${hk}__${ak}` : '';
+    };
+
     if (liveData.scores.length > 0) {
       const todayResolved = resolveDateFilter('TODAY');
       const todayTargetDate = todayResolved.kind === 'SINGLE' ? todayResolved.targetDate : '';
       rawLive = liveData.scores.map((s) => {
         const cleanId = cleanFixtureId(s.fixtureId);
-        const existing = this.byCleanId.get(s.fixtureId) || this.byCleanId.get(cleanId);
+        const pairKey = normPair(s.homeTeam, s.awayTeam);
+        const existing =
+          this.byCleanId.get(s.fixtureId) ||
+          this.byCleanId.get(cleanId) ||
+          (pairKey ? this.byTeamPair.get(pairKey) : undefined);
 
         if (existing) {
           return {
@@ -1482,7 +1519,7 @@ class FixturesWorkerService {
         }
 
         const baseLive: Fixture = {
-          id: s.fixtureId.startsWith('fs_') ? s.fixtureId : `fs_${s.fixtureId}`,
+          id: s.fixtureId.startsWith('fs_') || s.fixtureId.startsWith('mb_') ? s.fixtureId : `fs_${s.fixtureId}`,
           providerId: 'FLASHSCORE',
           league: s.league || 'ALL',
           leagueName: s.leagueName || 'Live In-Play',
@@ -1521,7 +1558,11 @@ class FixturesWorkerService {
         if (!blob.includes(search)) continue;
       }
       const cleanId = cleanFixtureId(f.id);
-      const existingRec = this.byCleanId.get(f.id) || this.byCleanId.get(cleanId);
+      const pairKey = normPair(f.homeTeam, f.awayTeam);
+      const existingRec =
+        this.byCleanId.get(f.id) ||
+        this.byCleanId.get(cleanId) ||
+        (pairKey ? this.byTeamPair.get(pairKey) : undefined);
       const activeMarketPick = resolveMarketPickForMarkets(existingRec?.fullMarkets, marketFilter, popularMarkets, existingRec?.marketOdds);
       if (activeMarketPick === null) continue;
       filtered.push(activeMarketPick ? { ...f, activeMarketPick } : f);
@@ -2515,6 +2556,7 @@ class FixturesWorkerService {
         cachedOddsMap.get(cleanId) ||
         cachedOddsMap.get(m.id) ||
         cachedOddsMap.get(`fs_${cleanId}`) ||
+        cachedOddsMap.get(`mb_${cleanId}`) ||
         cachedOddsMap.get(`hist_${cleanId}`) ||
         cachedOddsMap.get(`fs_hist_${cleanId}`) ||
         cachedOddsMap.get(`scraped_${cleanId}`) ||
@@ -2998,12 +3040,19 @@ class FixturesWorkerService {
     await this.ensureIndexReady(false);
     const liveData = await this.getCachedLiveScores(false);
 
+    const normTeamKey = (name?: string) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const liveScoreMap = new Map<string, LiveScore>();
+    const liveScoreByPair = new Map<string, LiveScore>();
     for (const ls of liveData.scores || []) {
       if (ls.fixtureId) {
         const clean = cleanFixtureId(ls.fixtureId);
         liveScoreMap.set(ls.fixtureId, ls);
-        liveScoreMap.set(clean, ls);
+        if (clean) liveScoreMap.set(clean, ls);
+      }
+      const h = normTeamKey(ls.homeTeam);
+      const a = normTeamKey(ls.awayTeam);
+      if (h && a && !liveScoreByPair.has(`${h}__${a}`)) {
+        liveScoreByPair.set(`${h}__${a}`, ls);
       }
     }
 
@@ -3056,7 +3105,8 @@ class FixturesWorkerService {
         continue;
       }
 
-      const liveScore = liveScoreMap.get(f.id) || liveScoreMap.get(rec.cleanId);
+      const pairKey = `${normTeamKey(f.homeTeam)}__${normTeamKey(f.awayTeam)}`;
+      const liveScore = liveScoreMap.get(f.id) || liveScoreMap.get(rec.cleanId) || liveScoreByPair.get(pairKey);
       const isLive = Boolean(
         rec.isLiveInDb ||
           liveData.liveIdSet.has(rec.cleanId) ||

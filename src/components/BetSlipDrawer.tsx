@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { BetSelection, SlipBet } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
@@ -28,6 +28,14 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
   const [isGeneratingPoster, setIsGeneratingPoster] = useState<boolean>(false);
   const [isPosterMounted, setIsPosterMounted] = useState<boolean>(false);
   const posterRef = useRef<HTMLDivElement>(null);
+  const isUnmountedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    return () => {
+      isUnmountedRef.current = true;
+    };
+  }, []);
 
   if (selections.length === 0) return null;
 
@@ -170,19 +178,32 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
   };
 
   const handleDownloadPoster = async () => {
-    if (isGeneratingPoster) return;
+    if (isGeneratingPoster || isPlacing) return;
     setIsGeneratingPoster(true);
     setIsPosterMounted(true);
     try {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      await new Promise((r) => setTimeout(r, 120));
-      if (!posterRef.current) return;
       if (typeof document !== 'undefined' && 'fonts' in document && document.fonts?.ready) {
-        await document.fonts.ready;
+        await Promise.race([
+          document.fonts.ready,
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
       }
+
+      // Wait for React commit and paint so posterRef attaches reliably even under throttled frames
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (isUnmountedRef.current) return;
+        await new Promise<void>((resolve) => setTimeout(resolve, attempt === 0 ? 120 : 40));
+        if (posterRef.current && posterRef.current.isConnected) break;
+      }
+
+      const posterEl = posterRef.current;
+      if (isUnmountedRef.current || !posterEl || !posterEl.isConnected) {
+        return;
+      }
+
       const exportWidth = 540;
       const minPosterHeight = rowCount <= 4 ? 700 : rowCount <= 6 ? 780 : 860;
-      const exportHeight = Math.max(minPosterHeight, posterRef.current.scrollHeight || minPosterHeight);
+      const exportHeight = Math.max(minPosterHeight, posterEl.scrollHeight || minPosterHeight);
       const exportOpts = {
         cacheBust: true,
         quality: 1.0,
@@ -192,10 +213,12 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
       };
       let dataUrl: string;
       try {
-        dataUrl = await toPng(posterRef.current, exportOpts);
+        dataUrl = await toPng(posterEl, exportOpts);
       } catch {
-        dataUrl = await toPng(posterRef.current, { ...exportOpts, skipFonts: true });
+        if (isUnmountedRef.current || !posterEl.isConnected) return;
+        dataUrl = await toPng(posterEl, { ...exportOpts, skipFonts: true });
       }
+      if (isUnmountedRef.current) return;
       const link = document.createElement('a');
       link.download = `todays-top-${selections.length}-predictions-${Date.now()}.png`;
       link.href = dataUrl;
@@ -205,8 +228,10 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
       console.error('Failed to generate poster:', err);
       showToast('Failed to generate poster image', 'info');
     } finally {
-      setIsPosterMounted(false);
-      setIsGeneratingPoster(false);
+      if (!isUnmountedRef.current) {
+        setIsPosterMounted(false);
+        setIsGeneratingPoster(false);
+      }
     }
   };
 
@@ -365,7 +390,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                     variant="subtle"
                     size="sm"
                     onClick={onClearSelections}
-                    disabled={isPlacing || selections.length === 0}
+                    disabled={isPlacing || isGeneratingPoster || selections.length === 0}
                     className="flex-1"
                   >
                     Clear All
@@ -374,7 +399,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                     variant="primary"
                     size="sm"
                     onClick={() => void handlePlaceBet()}
-                    disabled={isPlacing || selections.length === 0}
+                    disabled={isPlacing || isGeneratingPoster || selections.length === 0}
                     className="flex-1"
                   >
                     <span>{isPlacing ? 'Placing...' : 'Place Bet'}</span>
@@ -385,7 +410,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                   size="sm"
                   fullWidth
                   onClick={() => void handleDownloadPoster()}
-                  disabled={isGeneratingPoster || selections.length === 0}
+                  disabled={isGeneratingPoster || isPlacing || selections.length === 0}
                   className="font-semibold cursor-pointer"
                 >
                   <span>{isGeneratingPoster ? 'Generating Poster...' : 'Download Social Poster'}</span>
