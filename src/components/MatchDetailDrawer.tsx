@@ -598,7 +598,8 @@ const MatchDetailDrawerContent: React.FC<{
         !fixture.markets?.length ||
         !fixture.prediction?.topCorrectScores?.length ||
         !fixture.marketOdds ||
-        fixture.marketOdds.provider !== 'MELBET'
+        fixture.marketOdds.provider !== 'MELBET' ||
+        !resolvedTeamForm
       ) {
         setIsParsing(true);
         try {
