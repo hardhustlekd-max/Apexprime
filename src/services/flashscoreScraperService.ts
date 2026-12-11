@@ -229,6 +229,40 @@ export class FlashscoreScraperService {
   private CACHE_TTL_MS = 60000; // 1 minute in-memory cache
   private upcomingMultiDaySyncPromise: Promise<Fixture[]> | null = null;
   private lastMultiDaySyncAt = 0;
+  private preferredFeedMirrorIdx = runtimeConstraints.isRailwayRuntime ? 1 : 0;
+  private feedMirrorCooldownUntil = [0, 0, 0, 0, 0];
+  private preferredStandingsMirrorIdx = 0;
+  private standingsMirrorCooldownUntil = [0, 0, 0];
+  private htmlEndpointCooldownUntil = 0;
+  private consecutiveHtmlBlocks = 0;
+
+  private getOrderedMirrorIndices(cooldowns: number[], preferredIdx: number): number[] {
+    const now = Date.now();
+    return cooldowns
+      .map((_, idx) => idx)
+      .sort((a, b) => {
+        const aCool = cooldowns[a] > now ? 1 : 0;
+        const bCool = cooldowns[b] > now ? 1 : 0;
+        if (aCool !== bCool) return aCool - bCool;
+        if (a === preferredIdx && b !== preferredIdx) return -1;
+        if (b === preferredIdx && a !== preferredIdx) return 1;
+        return a - b;
+      });
+  }
+
+  private recordHtmlOk(): void {
+    this.consecutiveHtmlBlocks = 0;
+    this.htmlEndpointCooldownUntil = 0;
+  }
+
+  private recordHtmlBlock(status?: number): void {
+    if (status === 403 || status === 429) {
+      this.consecutiveHtmlBlocks++;
+      if (this.consecutiveHtmlBlocks >= 4) {
+        this.htmlEndpointCooldownUntil = Date.now() + 2 * 60 * 1000;
+      }
+    }
+  }
 
   /**
    * Fetch raw feed string from Flashscore feed endpoint
@@ -244,22 +278,28 @@ export class FlashscoreScraperService {
       `https://www.flashscore.co.uk/x/feed/${path}`,
       `https://www.flashscore.in/x/feed/${path}`,
     ];
+    const requestTimeoutMs = runtimeConstraints.isRailwayRuntime ? 4500 : 6000;
 
     let lastError: any = null;
 
     try {
       return await scraperCircuitBreaker.execute(async () => {
-        for (let attempt = 0; attempt < urls.length; attempt++) {
-          const url = urls[attempt];
+        const orderedMirrors = this.getOrderedMirrorIndices(
+          this.feedMirrorCooldownUntil,
+          this.preferredFeedMirrorIdx
+        );
+        for (let attempt = 0; attempt < orderedMirrors.length; attempt++) {
+          const mirrorIdx = orderedMirrors[attempt];
+          const url = urls[mirrorIdx];
           let timeout: NodeJS.Timeout | null = null;
           try {
             if (attempt > 0) {
-              const backoffMs = Math.min(2000, Math.pow(2, attempt - 1) * 300) + Math.random() * 150;
+              const backoffMs = Math.min(700, attempt * 200) + Math.random() * 100;
               await new Promise((r) => setTimeout(r, backoffMs));
             }
 
             const controller = new AbortController();
-            timeout = setTimeout(() => controller.abort(), 6000);
+            timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
 
             const res = await fetch(url, {
               headers: {
@@ -279,16 +319,25 @@ export class FlashscoreScraperService {
               // Flashscore responses can sometimes be very short (e.g., A1÷¬~)
               if (text && text.length > 0) {
                 if (CYRILLIC_REGEX.test(text)) {
+                  this.feedMirrorCooldownUntil[mirrorIdx] = Date.now() + 60_000;
                   lastError = new Error(`Non-English (Cyrillic) feed returned by ${url}`);
                   continue;
                 }
+                this.preferredFeedMirrorIdx = mirrorIdx;
+                this.feedMirrorCooldownUntil[mirrorIdx] = 0;
                 return text;
               }
               lastError = new Error(`Flashscore feed response empty on ${url}`);
             } else {
+              if (res.status === 403 || res.status === 429) {
+                this.feedMirrorCooldownUntil[mirrorIdx] = Date.now() + 180_000;
+              } else if (res.status >= 500) {
+                this.feedMirrorCooldownUntil[mirrorIdx] = Date.now() + 20_000;
+              }
               lastError = new Error(`Flashscore HTTP ${res.status} on ${url}`);
             }
           } catch (err: any) {
+            this.feedMirrorCooldownUntil[mirrorIdx] = Date.now() + 20_000;
             const isAbort = err?.name === 'AbortError' || err?.message?.includes('aborted');
             lastError = isAbort
               ? new Error(`Feed connection timed out (${url})`)
@@ -1064,9 +1113,15 @@ export class FlashscoreScraperService {
     baseLeaguePath: string,
     leagueCode: string,
     maxSeasons = 2,
-    allowPlaywrightFallback = false
+    allowPlaywrightFallback = false,
+    shouldStop?: () => boolean
   ): Promise<HistoricalMatch[]> {
-    if (!isScrapingEnabled() || isSimulationLeague(leagueCode, undefined, undefined, baseLeaguePath)) {
+    if (
+      !isScrapingEnabled() ||
+      shouldStop?.() ||
+      Date.now() < this.htmlEndpointCooldownUntil ||
+      isSimulationLeague(leagueCode, undefined, undefined, baseLeaguePath)
+    ) {
       return [];
     }
     const historicalMatches: HistoricalMatch[] = [];
@@ -1089,12 +1144,15 @@ export class FlashscoreScraperService {
         });
 
         if (res.ok) {
+          this.recordHtmlOk();
           const html = await res.text();
           const seasonMatches = Array.from(html.matchAll(/href=["'](\/football\/[a-z0-9-]+\/[a-z0-9-]+-[0-9]{4}-[0-9]{4}\/results\/)["']/g));
           const extractedUrls = Array.from(new Set(seasonMatches.map((m) => `https://www.flashscore.com${m[1]}`)));
           if (extractedUrls.length > 0) {
             seasonUrls = [...seasonUrls, ...extractedUrls].slice(0, maxSeasons);
           }
+        } else {
+          this.recordHtmlBlock(res.status);
         }
       } catch (err) {
         loggerService.addLog({
@@ -1109,7 +1167,7 @@ export class FlashscoreScraperService {
 
       // 2. Scrape results for each discovered season
       for (const seasonUrl of seasonUrls) {
-        if (!isScrapingEnabled()) break;
+        if (!isScrapingEnabled() || shouldStop?.() || Date.now() < this.htmlEndpointCooldownUntil) break;
         let seasonMatchesExtracted = 0;
         let seasonTimeout: ReturnType<typeof setTimeout> | null = null;
         try {
@@ -1123,6 +1181,7 @@ export class FlashscoreScraperService {
           });
 
           if (res.ok) {
+            this.recordHtmlOk();
             const html = await res.text();
             const resultsMatch = html.match(/cjs\.initialFeeds\[['"](?:summary-)?results['"]\]\s*=\s*\{\s*data:\s*[`"']([\s\S]*?)[`"']\s*\}/);
 
@@ -1182,6 +1241,8 @@ export class FlashscoreScraperService {
                 seasonMatchesExtracted++;
               }
             }
+          } else {
+            this.recordHtmlBlock(res.status);
           }
         } catch (err) {
           if (allowPlaywrightFallback) {
@@ -1225,8 +1286,9 @@ export class FlashscoreScraperService {
   async syncHistoricalData(
     daysBack = 7,
     _shouldClear = false,
-    options?: { skipUpcomingRefresh?: boolean; skipStandings?: boolean }
+    options?: { skipUpcomingRefresh?: boolean; skipStandings?: boolean; shouldStop?: () => boolean }
   ): Promise<{ success: boolean; matchesCount: number; message: string }> {
+    const isStopped = () => !isScrapingEnabled() || !isSqliteEnabled() || Boolean(options?.shouldStop?.());
     if (!isScrapingEnabled() || !isSqliteEnabled()) {
       return {
         success: false,
@@ -1252,7 +1314,7 @@ export class FlashscoreScraperService {
     const seenHistIds = new Set<string>();
 
     for (const offset of historyDayOffsets) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
+      if (isStopped()) break;
       const feedPath = `f_1_${offset}_3_en_1`;
       const feedText = await this.fetchAndPersistRawFeed(feedPath);
       if (!feedText) continue;
@@ -1366,43 +1428,55 @@ export class FlashscoreScraperService {
       { path: '/football/south-korea/k-league-1/results/', code: 'south_korea_k_league_1' },
     ];
 
-    const archiveBatchSize = 5;
-    for (let i = 0; i < tournamentPages.length; i += archiveBatchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
-      const batch = tournamentPages.slice(i, i + archiveBatchSize);
-      await Promise.allSettled(
-        batch.map(async (t) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return;
-          const archivedMatches = await this.scrapeLeagueArchive(t.path, t.code, 3, false);
+    const archiveConcurrency = Math.min(6, tournamentPages.length);
+    let nextArchiveIdx = 0;
+    const archiveWorker = async () => {
+      while (!isStopped()) {
+        const idx = nextArchiveIdx++;
+        if (idx >= tournamentPages.length) break;
+        const t = tournamentPages[idx];
+        try {
+          const archivedMatches = await this.scrapeLeagueArchive(
+            t.path,
+            t.code,
+            3,
+            false,
+            options?.shouldStop
+          );
           for (const am of archivedMatches) {
             if (!seenHistIds.has(am.id)) {
               seenHistIds.add(am.id);
               historicalMatches.push(am);
             }
           }
-        })
-      );
-    }
+        } catch {}
+      }
+    };
+    await Promise.all(Array.from({ length: archiveConcurrency }, () => archiveWorker()));
 
-    if (historicalMatches.length > 0 && isSqliteEnabled()) {
+    const historicalCount = historicalMatches.length;
+    if (historicalCount > 0 && isSqliteEnabled()) {
       inserted = db.insertHistoricalMatches(historicalMatches);
     }
+    // Release archive array immediately so Railway 352 MB heap is free for Steps 4–8
+    historicalMatches.length = 0;
+    seenHistIds.clear();
 
     // Refresh upcoming fixtures across all multi-day feeds (unless Step 4 will execute it immediately after)
     const upcoming =
-      options?.skipUpcomingRefresh || !isScrapingEnabled() || !isSqliteEnabled()
+      options?.skipUpcomingRefresh || isStopped()
         ? []
         : await this.getUpcomingFixtures(undefined, true);
 
     // Scrape and save standings for discovered & catalog leagues unless deferred to dedicated Full Sync step
-    if (!options?.skipStandings && isScrapingEnabled() && isSqliteEnabled()) {
-      await this.syncAllCatalogStandings();
+    if (!options?.skipStandings && !isStopped()) {
+      await this.syncAllCatalogStandings(undefined, { shouldStop: options?.shouldStop });
     }
 
     return {
       success: true,
-      matchesCount: historicalMatches.length + upcoming.length,
-      message: `FlashscoreScraping synchronized ${historicalMatches.length} historical results and ${upcoming.length} upcoming fixtures into database.`,
+      matchesCount: historicalCount + upcoming.length,
+      message: `FlashscoreScraping synchronized ${historicalCount} historical results and ${upcoming.length} upcoming fixtures into database.`,
     };
   }
 
@@ -1539,7 +1613,12 @@ export class FlashscoreScraperService {
    * Skips already-fresh H2H caches (parserVersion >= H2H_PARSER_VERSION) and finished matches,
    * prioritizing top competitions and imminent kickoffs.
    */
-  async prefetchH2HForUpcomingFixtures(upcoming: Fixture[], limit = 140, concurrency = 6): Promise<number> {
+  async prefetchH2HForUpcomingFixtures(
+    upcoming: Fixture[],
+    limit = 140,
+    concurrency = 6,
+    shouldStop?: () => boolean
+  ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
 
     const existingH2H = db.getAllPredictionMeasurements();
@@ -1566,23 +1645,26 @@ export class FlashscoreScraperService {
     if (candidates.length === 0) return 0;
 
     let count = 0;
-    const batchSize = Math.max(1, Math.min(runtimeConstraints.scraperMaxConcurrency, concurrency));
-    for (let i = 0; i < candidates.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
-      const slice = candidates.slice(i, i + batchSize);
-      const settled = await Promise.allSettled(
-        slice.map(async (f) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return false;
-          const cleanId = cleanFixtureId(f.id);
-          if (!cleanId) return false;
+    let nextIdx = 0;
+    const isStopped = () => !isScrapingEnabled() || !isSqliteEnabled() || Boolean(shouldStop?.());
+    const poolSize = Math.min(
+      candidates.length,
+      Math.max(1, Math.min(Math.max(4, runtimeConstraints.scraperMaxConcurrency), concurrency))
+    );
+    const worker = async () => {
+      while (!isStopped()) {
+        const idx = nextIdx++;
+        if (idx >= candidates.length) break;
+        const f = candidates[idx];
+        const cleanId = cleanFixtureId(f.id);
+        if (!cleanId) continue;
+        try {
           await this.getMatchHeadToHead(cleanId, f.homeTeam, f.awayTeam);
-          return true;
-        })
-      );
-      for (const r of settled) {
-        if (r.status === 'fulfilled' && r.value) count++;
+          count++;
+        } catch {}
       }
-    }
+    };
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
     return count;
   }
 
@@ -1593,7 +1675,8 @@ export class FlashscoreScraperService {
   async prefetchTacticalSummariesForUpcomingFixtures(
     upcoming: Fixture[],
     limit = 80,
-    concurrency = 6
+    concurrency = 6,
+    shouldStop?: () => boolean
   ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
 
@@ -1624,18 +1707,23 @@ export class FlashscoreScraperService {
 
     if (candidates.length === 0) return 0;
 
-    const batchSize = Math.max(1, Math.min(runtimeConstraints.scraperMaxConcurrency, concurrency));
     const updatesToPersist: Array<{ id: string; information: Array<{ category: string; value: string }> }> = [];
+    let nextIdx = 0;
+    const isStopped = () => !isScrapingEnabled() || !isSqliteEnabled() || Boolean(shouldStop?.());
+    const poolSize = Math.min(
+      candidates.length,
+      Math.max(1, Math.min(Math.max(4, runtimeConstraints.scraperMaxConcurrency), concurrency))
+    );
 
-    for (let i = 0; i < candidates.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
-      const slice = candidates.slice(i, i + batchSize);
-      const settled = await Promise.allSettled(
-        slice.map(async (f) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return null;
+    const worker = async () => {
+      while (!isStopped()) {
+        const idx = nextIdx++;
+        if (idx >= candidates.length) break;
+        const f = candidates[idx];
+        try {
           const cleanId = cleanFixtureId(f.id);
           const tactical = await this.getMatchTacticalSummary(cleanId, f.homeTeam, f.awayTeam);
-          if (!tactical || tactical.information.length === 0) return null;
+          if (!tactical || tactical.information.length === 0) continue;
 
           const existingInfo = Array.isArray(f.information) ? [...f.information] : [];
           for (const entry of tactical.information) {
@@ -1649,16 +1737,12 @@ export class FlashscoreScraperService {
             }
           }
           f.information = existingInfo;
-          return { id: f.id, information: existingInfo };
-        })
-      );
-
-      for (const r of settled) {
-        if (r.status === 'fulfilled' && r.value) {
-          updatesToPersist.push(r.value);
-        }
+          updatesToPersist.push({ id: f.id, information: existingInfo });
+        } catch {}
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
 
     if (updatesToPersist.length > 0 && isSqliteEnabled()) {
       db.updateUpcomingFixturesInformationBatch(updatesToPersist);
@@ -1736,7 +1820,8 @@ export class FlashscoreScraperService {
   public async enrichHistoricalShotStatsForUpcomingTeams(
     upcoming: Fixture[],
     limit = 70,
-    concurrency = 6
+    concurrency = 6,
+    shouldStop?: () => boolean
   ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
 
@@ -1766,34 +1851,36 @@ export class FlashscoreScraperService {
       ast?: number;
       statistics?: Array<{ category: string; homeValue?: string; awayValue?: string }>;
     }> = [];
-    const batchSize = Math.max(1, Math.min(runtimeConstraints.scraperMaxConcurrency, concurrency));
+    let nextIdx = 0;
+    const isStopped = () => !isScrapingEnabled() || !isSqliteEnabled() || Boolean(shouldStop?.());
+    const poolSize = Math.min(
+      missingTargets.length,
+      Math.max(1, Math.min(Math.max(4, runtimeConstraints.scraperMaxConcurrency), concurrency))
+    );
 
-    for (let i = 0; i < missingTargets.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
-      const slice = missingTargets.slice(i, i + batchSize);
-      const settled = await Promise.allSettled(
-        slice.map(async (item) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return null;
+    const worker = async () => {
+      while (!isStopped()) {
+        const idx = nextIdx++;
+        if (idx >= missingTargets.length) break;
+        const item = missingTargets[idx];
+        try {
           const parsed = await this.fetchMatchStatisticsFeed(item.matchId);
           if (!parsed || (parsed.hs === undefined && parsed.hst === undefined && parsed.statistics.length === 0)) {
-            return null;
+            continue;
           }
-          return {
+          updates.push({
             matchId: item.matchId,
             hs: parsed.hs,
             asShots: parsed.asShots,
             hst: parsed.hst,
             ast: parsed.ast,
             statistics: parsed.statistics,
-          };
-        })
-      );
-      for (const r of settled) {
-        if (r.status === 'fulfilled' && r.value) {
-          updates.push(r.value);
-        }
+          });
+        } catch {}
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
 
     if (updates.length > 0 && isSqliteEnabled()) {
       db.updateHistoricalAndScrapedShotStatsBatch(updates);
@@ -2003,12 +2090,17 @@ export class FlashscoreScraperService {
       `https://global.flashscore.ninja/2/x/feed/${path}`,
       `${FLASHSCORE_FEED_BASE}/${path}`,
     ];
+    const orderedMirrors = this.getOrderedMirrorIndices(
+      this.standingsMirrorCooldownUntil,
+      this.preferredStandingsMirrorIdx
+    );
 
-    for (const url of urls) {
+    for (const mirrorIdx of orderedMirrors) {
+      const url = urls[mirrorIdx];
       let timeout: ReturnType<typeof setTimeout> | null = null;
       try {
         const controller = new AbortController();
-        timeout = setTimeout(() => controller.abort(), 5000);
+        timeout = setTimeout(() => controller.abort(), 4500);
         const res = await fetch(url, {
           headers: {
             'x-fsign': FSIGN_HEADER,
@@ -2023,16 +2115,26 @@ export class FlashscoreScraperService {
         });
 
         if (res.status === 404) return null;
-        if (!res.ok) continue;
+        if (!res.ok) {
+          if (res.status === 403 || res.status === 429) {
+            this.standingsMirrorCooldownUntil[mirrorIdx] = Date.now() + 180_000;
+          } else if (res.status >= 500) {
+            this.standingsMirrorCooldownUntil[mirrorIdx] = Date.now() + 20_000;
+          }
+          continue;
+        }
 
         const text = await res.text();
         if (!text || CYRILLIC_REGEX.test(text)) continue;
+        this.preferredStandingsMirrorIdx = mirrorIdx;
+        this.standingsMirrorCooldownUntil[mirrorIdx] = 0;
         if (text.includes('TR÷') || text.includes('¬TR÷')) {
           return text;
         }
         // Valid 200 with no TR÷ means knockout cup / no standings table available on this stage
         return null;
       } catch {
+        this.standingsMirrorCooldownUntil[mirrorIdx] = Date.now() + 20_000;
         // Try next mirror
       } finally {
         if (timeout) {
@@ -2054,7 +2156,7 @@ export class FlashscoreScraperService {
     tournamentStageId?: string;
     initialFeed?: string;
   } | null> {
-    if (!isScrapingEnabled()) return null;
+    if (!isScrapingEnabled() || Date.now() < this.htmlEndpointCooldownUntil) return null;
     let timeout: ReturnType<typeof setTimeout> | null = null;
     try {
       const cleanPath = standingsPath.endsWith('/standings/')
@@ -2062,7 +2164,7 @@ export class FlashscoreScraperService {
         : `${standingsPath.replace(/\/$/, '')}/standings/`;
       const pageUrl = `https://www.flashscore.com${cleanPath}`;
       const controller = new AbortController();
-      timeout = setTimeout(() => controller.abort(), 6500);
+      timeout = setTimeout(() => controller.abort(), 4500);
 
       const res = await fetch(pageUrl, {
         headers: {
@@ -2073,7 +2175,11 @@ export class FlashscoreScraperService {
         signal: controller.signal,
       });
 
-      if (!res.ok) return null;
+      if (!res.ok) {
+        this.recordHtmlBlock(res.status);
+        return null;
+      }
+      this.recordHtmlOk();
       const html = await res.text();
 
       const standingsMatch = html.match(/cjs\.initialFeeds\['standings'\]\s*=\s*\{\s*data:\s*[`"']([\s\S]*?)[`"']\s*\}/);
@@ -2237,8 +2343,10 @@ export class FlashscoreScraperService {
    * upcoming fixtures, and the global catalog during Full Sync.
    */
   async syncAllCatalogStandings(
-    onProgress?: (processed: number, total: number, saved: number) => void
+    onProgress?: (processed: number, total: number, saved: number) => void,
+    options?: { shouldStop?: () => boolean }
   ): Promise<{ totalAttempted: number; savedCount: number }> {
+    const isStopped = () => !isScrapingEnabled() || !isSqliteEnabled() || Boolean(options?.shouldStop?.());
     if (!isScrapingEnabled() || !isSqliteEnabled()) {
       return { totalAttempted: 0, savedCount: 0 };
     }
@@ -2356,33 +2464,47 @@ export class FlashscoreScraperService {
     }
 
     const targets = Array.from(dedupMap.values());
-    // Direct ZE+ZC feed targets execute in <200ms each; HTML-only fallback targets run afterwards
+    // Direct ZE+ZC feed targets execute in <200ms each; HTML-only fallback targets run afterwards, prioritized by known/marquee URLs
     const directTargets = targets.filter((t) => Boolean(t.tournamentId && t.tournamentStageId));
-    const htmlTargets = targets.filter((t) => !(t.tournamentId && t.tournamentStageId));
+    const htmlTargets = targets
+      .filter((t) => !(t.tournamentId && t.tournamentStageId))
+      .sort((a, b) => {
+        const aKnown = a.leagueUrl || urlMap[a.leagueCode] ? 1 : 0;
+        const bKnown = b.leagueUrl || urlMap[b.leagueCode] ? 1 : 0;
+        return bKnown - aKnown;
+      });
 
     const totalAttempted = targets.length;
     let processed = 0;
     let savedCount = 0;
 
-    const runBatches = async (list: CatalogTarget[], concurrency: number) => {
-      for (let i = 0; i < list.length; i += concurrency) {
-        if (!isScrapingEnabled() || !isSqliteEnabled()) break;
-        const batch = list.slice(i, i + concurrency);
-        const results = await Promise.allSettled(
-          batch.map((t) => this.fetchAndSaveLeagueStandings(t))
-        );
-        for (const r of results) {
+    const runPool = async (list: CatalogTarget[], concurrency: number) => {
+      if (list.length === 0 || isStopped()) return;
+      let nextIdx = 0;
+      const poolSize = Math.min(list.length, Math.max(1, concurrency));
+      const worker = async () => {
+        while (!isStopped()) {
+          const idx = nextIdx++;
+          if (idx >= list.length) break;
+          const t = list[idx];
+          try {
+            const res = await this.fetchAndSaveLeagueStandings(t);
+            if (res && res.table.length > 0) {
+              savedCount++;
+            }
+          } catch {}
           processed++;
-          if (r.status === 'fulfilled' && r.value && r.value.table.length > 0) {
-            savedCount++;
+          if (processed % 4 === 0 || processed === totalAttempted) {
+            onProgress?.(processed, totalAttempted, savedCount);
           }
         }
-        onProgress?.(processed, totalAttempted, savedCount);
-      }
+      };
+      await Promise.all(Array.from({ length: poolSize }, () => worker()));
+      onProgress?.(processed, totalAttempted, savedCount);
     };
 
-    await runBatches(directTargets, 8);
-    await runBatches(htmlTargets, 5);
+    await runPool(directTargets, 8);
+    await runPool(htmlTargets, 5);
 
     loggerService.addLog({
       level: 'SUCCESS',

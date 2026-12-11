@@ -1913,9 +1913,6 @@ export class FootballDB {
         }
       });
       saveTx(items);
-      if (items.length >= 10) {
-        checkpointSqliteWal('PASSIVE');
-      }
       notifyDbMutation();
     } catch (err: any) {
       console.error('[FootballDB] Error batch saving match odds cache:', err?.message);

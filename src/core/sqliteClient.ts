@@ -237,7 +237,7 @@ function createRawDbInstance(): Database.Database {
   const db = new Database(DB_PATH, { timeout: 10000 });
   db.pragma('busy_timeout = 10000');
   db.pragma('journal_mode = DELETE');
-  db.pragma('synchronous = FULL');
+  db.pragma(runtimeConstraints.isRailwayRuntime ? 'synchronous = NORMAL' : 'synchronous = FULL');
   db.pragma(runtimeConstraints.isLowMemoryMode ? 'temp_store = FILE' : 'temp_store = MEMORY');
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
   db.pragma('mmap_size = 0');
