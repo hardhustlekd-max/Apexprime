@@ -43,15 +43,18 @@ async function startServer() {
     `[Storage] Persistent directory resolved: ${storageInfo.dataDir} (source=${storageInfo.source}, railwayVolume=${storageInfo.isRailwayVolume})`
   );
 
-  // Synchronously restore persisted Load Data gate flags (without running blocking SQLite quick_check/migrations yet)
-  // so early /api/settings/storage-status requests immediately reflect the persisted ON/OFF state.
+  // Automatically enable SQLite and Load Data by default so server db data storage is primary
   let restored = { enabled: false, sqliteGate: { enabled: false }, scrapingGate: { enabled: false } } as ReturnType<
     typeof restoreLoadDataGateIfPersisted
   >;
   try {
-    restored = restoreLoadDataGateIfPersisted({ deferSchemaInit: true });
+    const { enableLoadDataManually } = await import('./src/core/sqliteClient.js');
+    restored = enableLoadDataManually();
   } catch (err: any) {
-    console.warn('[Server] Gate restore notice:', err?.message || err);
+    console.warn('[Server] Auto-enable gate notice:', err?.message || err);
+    try {
+      restored = restoreLoadDataGateIfPersisted({ deferSchemaInit: false });
+    } catch {}
   }
 
   const distPath = path.join(process.cwd(), 'dist');
