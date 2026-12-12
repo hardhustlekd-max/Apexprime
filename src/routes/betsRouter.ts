@@ -1,4 +1,5 @@
 import { Router, Response } from 'express';
+import { PUBLIC_ACCESS_MODE, PUBLIC_WORKSPACE_USER } from '../core/accessConfig.js';
 import { AuthenticatedRequest, requireAuth } from '../core/auth.js';
 import { db } from '../core/db.js';
 import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
@@ -155,7 +156,7 @@ async function evaluateAndSyncBets(forceLive: boolean): Promise<{ count: number;
               const hasScore =
                 probe.homeScore !== undefined && probe.awayScore !== undefined;
               statusUpdates.push({
-                id: fid.startsWith('fs_') ? fid : `fs_${cid}`,
+                id: fid.startsWith('fs_') || fid.startsWith('mb_') ? fid : `fs_${cid}`,
                 status: probe.status,
                 kickOffTime:
                   probe.status === 'FINISHED'
@@ -224,7 +225,8 @@ async function evaluateAndSyncBets(forceLive: boolean): Promise<{ count: number;
 }
 
 router.get('/', async (req: AuthenticatedRequest, res: Response) => {
-  const userId = req.authUser!.id;
+  const isPublicMode = PUBLIC_ACCESS_MODE || !req.authSession;
+  const userId = req.authUser?.id || PUBLIC_WORKSPACE_USER.id;
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     if (!isSqliteEnabled()) {
@@ -240,26 +242,30 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     const forceLive = req.query.live === '1' || req.query.force === '1';
     const now = Date.now();
 
-    // Fast path: Return cached evaluation filtered to the current user
+    // Fast path: Return cached evaluation filtered to the current user (or all in public mode)
     if (!forceLive && lastEvaluatedBetsResponse && (now - lastEvaluatedBetsTime < BETS_CACHE_TTL_MS)) {
-      const userBets = lastEvaluatedBetsResponse.bets.filter((b) => b.userId === userId);
+      const visibleBets = isPublicMode
+        ? lastEvaluatedBetsResponse.bets
+        : lastEvaluatedBetsResponse.bets.filter((b) => b.userId === userId);
       return res.json({
         success: true,
         cached: true,
-        count: userBets.length,
-        bets: userBets,
+        count: visibleBets.length,
+        bets: visibleBets,
       });
     }
 
     // Coalesce concurrent requests into a single in-flight evaluation
     if (inFlightBetsEvaluation) {
       const coalesced = await inFlightBetsEvaluation;
-      const userBets = coalesced.bets.filter((b) => b.userId === userId);
+      const visibleBets = isPublicMode
+        ? coalesced.bets
+        : coalesced.bets.filter((b) => b.userId === userId);
       return res.json({
         success: true,
         coalesced: true,
-        count: userBets.length,
-        bets: userBets,
+        count: visibleBets.length,
+        bets: visibleBets,
       });
     }
 
@@ -285,17 +291,19 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
       });
 
     const result = await inFlightBetsEvaluation;
-    const userBets = result.bets.filter((b) => b.userId === userId);
+    const visibleBets = isPublicMode
+      ? result.bets
+      : result.bets.filter((b) => b.userId === userId);
     return res.json({
       success: true,
-      count: userBets.length,
-      bets: userBets,
+      count: visibleBets.length,
+      bets: visibleBets,
     });
   } catch (err: any) {
     console.error('[BetsRouter] Error in bets get handler:', err);
-    // Graceful fallback to existing user bets rather than throwing 500
+    // Graceful fallback to existing bets rather than throwing 500
     try {
-      const fallbackBets = isSqliteEnabled() ? db.getAllBets(userId) : [];
+      const fallbackBets = isSqliteEnabled() ? db.getAllBets(isPublicMode ? undefined : userId) : [];
       return res.json({
         success: true,
         degraded: true,
@@ -324,7 +332,7 @@ router.post('/', (req: AuthenticatedRequest, res: Response) => {
     }
     db.saveBet({
       ...bet,
-      userId: req.authUser!.id,
+      userId: req.authUser?.id || PUBLIC_WORKSPACE_USER.id,
     });
     db.evaluateBets();
 
@@ -349,9 +357,10 @@ router.delete('/:id', (req: AuthenticatedRequest, res: Response) => {
       });
     }
     const { id } = req.params;
-    const deleted = db.deleteBet(id, req.authUser!.id);
+    const isPublicMode = PUBLIC_ACCESS_MODE || !req.authSession;
+    const deleted = db.deleteBet(id, isPublicMode ? undefined : req.authUser!.id);
     if (!deleted) {
-      return res.status(404).json({ success: false, error: 'Bet slip not found for this account' });
+      return res.status(404).json({ success: false, error: 'Bet slip not found' });
     }
 
     // Invalidate evaluation cache

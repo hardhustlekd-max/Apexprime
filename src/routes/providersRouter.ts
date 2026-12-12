@@ -15,13 +15,22 @@ providersRouter.use(requireAuth);
 
 providersRouter.get('/', (req, res) => {
   try {
-    const list = flashscoreScraperService.getProviderStatus();
+    const flashscoreProvider = flashscoreScraperService.getProviderStatus();
+    const melbetProvider = {
+      id: 'MELBET',
+      name: 'Melbet Upcoming & All-Markets Odds',
+      type: 'REST' as const,
+      status: isScrapingEnabled() ? ('ONLINE' as const) : ('STANDBY' as const),
+      latencyMs: 0,
+      description: 'Scrapes all real football upcoming fixtures (7-day championship discovery) and full pre-match/live decimal market odds.',
+      features: ['7-Day Championship Discovery', 'Direct GameZip Odds', 'Correct Scores & Combo Markets', 'Opening/Closing Line Steam'],
+    };
     res.json({
       success: true,
-      activeProviderId: 'FLASHSCORE',
+      activeProviderId: 'MELBET',
       scrapingBlocked: !isScrapingEnabled(),
       scrapingGate: getScrapingGateState(),
-      providers: [list],
+      providers: [melbetProvider, flashscoreProvider],
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to list providers' });

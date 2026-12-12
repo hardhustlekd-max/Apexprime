@@ -1,84 +1,14 @@
 import {
   EngineSettings,
-  FeaturedTipsEvaluationResponse,
-  FeaturedTipsResponse,
-  Fixture,
   FixturesQueryResponse,
+  FeaturedTipsResponse,
+  FeaturedTipsEvaluationResponse,
+  LiveFixturesResponse,
   LeagueOptionDTO,
   LeaguePerformanceRankingsResponse,
-  LeagueRuleProfile,
-  LiveFixturesResponse,
-  PersistedLeaguePerformanceRecord,
   ValueEdgeEvaluationResponse,
 } from './types.js';
 import { LiveScore } from '../providers/types.js';
-
-export interface CachedPredictionEvaluationSummary {
-  upcomingFixturesInDb: number;
-  totalPredictions: number;
-  upcomingPredictions: number;
-  livePredictions: number;
-  completedWithScore: number;
-  completedAwaitingScore: number;
-}
-
-export interface CachedCalibrationTelemetry {
-  settledCount: number;
-  overallHitRate: number;
-  gatedActionableHitRate: number;
-  gatedActionableCount: number;
-  wfEce?: number;
-  wfTipHit?: number;
-  clvSampleCount?: number;
-  avgHomeClvPct?: number;
-  beatClosingLineRate?: number;
-  tipWithOddsCount?: number;
-  tipFlatRoiPct?: number;
-  bestValueCount?: number;
-  bestValueFlatRoiPct?: number;
-}
-
-export interface CachedLeagueRulesImpact {
-  baselineTipHitRate: number;
-  ruleTipHitRate: number;
-  tipHitDeltaPct: number;
-  baselineActionableCount: number;
-  ruleActionableCount: number;
-  baselineActionableHitRate: number;
-  ruleActionableHitRate: number;
-  baselineOneX2LogLoss: number;
-  ruleOneX2LogLoss: number;
-  baselineEce: number;
-  ruleEce: number;
-}
-
-export interface CachedPredictionEvaluationSnapshot {
-  history: Fixture[];
-  summary: CachedPredictionEvaluationSummary | null;
-  persistedLeagueRankings: PersistedLeaguePerformanceRecord[];
-  calibrationTelemetry: CachedCalibrationTelemetry | null;
-  leagueRules: LeagueRuleProfile[];
-  leagueRulesImpact: CachedLeagueRulesImpact | null;
-  completedAt: number;
-}
-
-export interface CachedImportedEvaluationSnapshot {
-  fileName: string;
-  summary: {
-    totalImported: number;
-    evaluatedCount: number;
-    pendingCount: number;
-    wonCount: number;
-    lostCount: number;
-    voidCount?: number;
-    accuracy: number;
-    homePicksCount: number;
-    drawPicksCount: number;
-    awayPicksCount: number;
-  };
-  evaluated: any[];
-  evaluatedAt: number;
-}
 
 const DB_NAME = 'football_engine_client_cache';
 const DB_VERSION = 3;
@@ -242,6 +172,24 @@ async function setToStore<T>(key: string, data: T, etag?: string): Promise<void>
   });
 }
 
+async function removeFromStore(key: string): Promise<void> {
+  memoryCache.delete(key);
+  const db = await openDatabase();
+  if (!db) return;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export class ClientCache {
   public static trimMemoryCache(): void {
     memoryCache.clear();
@@ -261,12 +209,26 @@ export class ClientCache {
     } catch {}
   }
 
+  public static async removeEntry(key: string): Promise<void> {
+    try {
+      await removeFromStore(key);
+    } catch {}
+  }
+
   public static async getCachedQueryResponse(key: string): Promise<CacheEntry<FixturesQueryResponse> | null> {
     return this.getEntry<FixturesQueryResponse>(key);
   }
 
   public static async setCachedQueryResponse(key: string, data: FixturesQueryResponse, etag?: string): Promise<void> {
     await this.setEntry<FixturesQueryResponse>(key, data, etag);
+  }
+
+  public static async getCachedFullUpcomingSnapshot(): Promise<CacheEntry<FixturesQueryResponse> | null> {
+    return this.getEntry<FixturesQueryResponse>('full_upcoming_snapshot_v1');
+  }
+
+  public static async setCachedFullUpcomingSnapshot(data: FixturesQueryResponse, etag?: string): Promise<void> {
+    await this.setEntry<FixturesQueryResponse>('full_upcoming_snapshot_v1', data, etag);
   }
 
   public static async getCachedFeaturedTips(): Promise<CacheEntry<FeaturedTipsResponse> | null> {
@@ -301,20 +263,49 @@ export class ClientCache {
     await this.setEntry<LeagueOptionDTO[]>('leagues_catalog', data, etag);
   }
 
-  public static async invalidateLeaguesCache(): Promise<void> {
-    memoryCache.delete('leagues_catalog');
-    const db = await openDatabase();
-    if (!db) return;
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).delete('leagues_catalog');
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
+  public static async getCachedLeaguePerformanceRankings(): Promise<CacheEntry<LeaguePerformanceRankingsResponse> | null> {
+    return this.getEntry<LeaguePerformanceRankingsResponse>('league_performance_rankings_v1');
+  }
+
+  public static async setCachedLeaguePerformanceRankings(
+    data: LeaguePerformanceRankingsResponse,
+    etag?: string
+  ): Promise<void> {
+    await this.setEntry<LeaguePerformanceRankingsResponse>('league_performance_rankings_v1', data, etag);
+  }
+
+  public static async getCachedFeaturedTipsEvaluation(): Promise<CacheEntry<FeaturedTipsEvaluationResponse> | null> {
+    return this.getEntry<FeaturedTipsEvaluationResponse>('eval_featured_tips_v1');
+  }
+
+  public static async setCachedFeaturedTipsEvaluation(
+    data: FeaturedTipsEvaluationResponse,
+    etag?: string
+  ): Promise<void> {
+    await this.setEntry<FeaturedTipsEvaluationResponse>('eval_featured_tips_v1', data, etag);
+  }
+
+  public static async getCachedValueEdgeEvaluation(): Promise<CacheEntry<ValueEdgeEvaluationResponse> | null> {
+    return this.getEntry<ValueEdgeEvaluationResponse>('eval_value_edge_v1');
+  }
+
+  public static async setCachedValueEdgeEvaluation(
+    data: ValueEdgeEvaluationResponse,
+    etag?: string
+  ): Promise<void> {
+    await this.setEntry<ValueEdgeEvaluationResponse>('eval_value_edge_v1', data, etag);
+  }
+
+  public static async getCachedImportedEvaluation<T = any>(): Promise<CacheEntry<T> | null> {
+    return this.getEntry<T>('eval_imported_v1');
+  }
+
+  public static async setCachedImportedEvaluation<T = any>(data: T): Promise<void> {
+    await this.setEntry<T>('eval_imported_v1', data);
+  }
+
+  public static async clearCachedImportedEvaluation(): Promise<void> {
+    await this.removeEntry('eval_imported_v1');
   }
 
   public static async getCachedSettings(): Promise<EngineSettings | null> {
@@ -332,119 +323,14 @@ export class ClientCache {
     } catch {}
   }
 
-  public static async getCachedPredictionEvaluation(): Promise<CacheEntry<CachedPredictionEvaluationSnapshot> | null> {
-    return this.getEntry<CachedPredictionEvaluationSnapshot>('prediction_evaluation_snapshot_v1');
-  }
-
-  public static async setCachedPredictionEvaluation(
-    data: CachedPredictionEvaluationSnapshot
-  ): Promise<void> {
-    await this.setEntry<CachedPredictionEvaluationSnapshot>('prediction_evaluation_snapshot_v1', data);
-  }
-
-  public static async getCachedImportedEvaluation(): Promise<CacheEntry<CachedImportedEvaluationSnapshot> | null> {
-    return this.getEntry<CachedImportedEvaluationSnapshot>('imported_prediction_evaluation_v1');
-  }
-
-  public static async setCachedImportedEvaluation(
-    data: CachedImportedEvaluationSnapshot
-  ): Promise<void> {
-    await this.setEntry<CachedImportedEvaluationSnapshot>('imported_prediction_evaluation_v1', data);
-  }
-
-  public static async clearCachedImportedEvaluation(): Promise<void> {
-    memoryCache.delete('imported_prediction_evaluation_v1');
-    const db = await openDatabase();
-    if (!db) return;
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).delete('imported_prediction_evaluation_v1');
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-  }
-
-  public static async getCachedFeaturedTipsEvaluation(): Promise<CacheEntry<FeaturedTipsEvaluationResponse> | null> {
-    return this.getEntry<FeaturedTipsEvaluationResponse>('featured_tips_evaluation_v1');
-  }
-
-  public static async setCachedFeaturedTipsEvaluation(
-    data: FeaturedTipsEvaluationResponse,
-    etag?: string
-  ): Promise<void> {
-    await this.setEntry<FeaturedTipsEvaluationResponse>('featured_tips_evaluation_v1', data, etag);
-  }
-
-  public static async getCachedValueEdgeEvaluation(): Promise<CacheEntry<ValueEdgeEvaluationResponse> | null> {
-    return this.getEntry<ValueEdgeEvaluationResponse>('value_edge_evaluation_v1');
-  }
-
-  public static async setCachedValueEdgeEvaluation(
-    data: ValueEdgeEvaluationResponse,
-    etag?: string
-  ): Promise<void> {
-    await this.setEntry<ValueEdgeEvaluationResponse>('value_edge_evaluation_v1', data, etag);
-  }
-
-  public static async getCachedLeagueRankings(): Promise<CacheEntry<LeaguePerformanceRankingsResponse> | null> {
-    return this.getEntry<LeaguePerformanceRankingsResponse>('league_rankings_v1');
-  }
-
-  public static async setCachedLeagueRankings(
-    data: LeaguePerformanceRankingsResponse
-  ): Promise<void> {
-    await this.setEntry<LeaguePerformanceRankingsResponse>('league_rankings_v1', data);
-  }
-
-  public static async getCachedCalibrationStats(): Promise<CacheEntry<any> | null> {
-    return this.getEntry<any>('calibration_stats_v1');
-  }
-
-  public static async setCachedCalibrationStats(data: any): Promise<void> {
-    await this.setEntry<any>('calibration_stats_v1', data);
-  }
-
-  public static async invalidateFixturesCaches(): Promise<void> {
-    const shouldDelete = (key: string) =>
-      key.startsWith('upcoming_') ||
-      key.startsWith('live_') ||
-      key === 'featured_tips_v4' ||
-      key === 'live_scores';
-
-    for (const key of Array.from(memoryCache.keys())) {
-      if (shouldDelete(key)) {
-        memoryCache.delete(key);
-      }
-    }
-    const db = await openDatabase();
-    if (!db) return;
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.openCursor();
-        req.onsuccess = (event) => {
-          const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
-          if (!cursor) return;
-          if (shouldDelete(String(cursor.key))) {
-            cursor.delete();
-          }
-          cursor.continue();
-        };
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-  }
-
   public static async clearDynamicData(): Promise<void> {
-    const keepKeys = new Set(['engine_settings', 'leagues_catalog']);
+    const keepKeys = new Set([
+      'engine_settings',
+      'leagues_catalog',
+      'league_performance_rankings_v1',
+      'full_upcoming_snapshot_v1',
+      'eval_imported_v1',
+    ]);
     for (const key of Array.from(memoryCache.keys())) {
       if (!keepKeys.has(key)) {
         memoryCache.delete(key);

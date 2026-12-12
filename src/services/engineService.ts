@@ -1346,7 +1346,9 @@ export class EngineService {
     if (this.isClientLoadDataBlocked()) {
       return null;
     }
-    const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`);
+    const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`, {
+      cache: 'no-store',
+    });
     if (serverData?.sqliteBlocked) {
       return null;
     }
@@ -1369,20 +1371,35 @@ export class EngineService {
     if (awayTeam) params.set('away', awayTeam);
     const query = params.toString() ? `?${params.toString()}` : '';
 
-    const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}/h2h${query}`);
+    const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}/h2h${query}`, {
+      cache: 'no-store',
+    });
     if (serverData?.sqliteBlocked) {
       return null;
     }
-    if (serverData && serverData.success && serverData.h2h) {
-      return serverData.h2h;
+    const h2h = serverData?.success ? (serverData.h2h as HeadToHeadMeasurement | null) : null;
+    const hasPopulatedH2H = Boolean(
+      h2h &&
+        (h2h.matchesCount > 0 ||
+          (h2h.homeRecentMatches?.length ?? 0) > 0 ||
+          (h2h.awayRecentMatches?.length ?? 0) > 0 ||
+          (h2h.recentH2H?.length ?? 0) > 0)
+    );
+    if (hasPopulatedH2H) {
+      return h2h;
     }
 
-    const detailData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`);
-    if (detailData && detailData.success && detailData.fixture?.prediction?.measurements?.h2h) {
-      return detailData.fixture.prediction.measurements.h2h;
+    const detailData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`, {
+      cache: 'no-store',
+    });
+    const detailH2H =
+      detailData?.success &&
+      (detailData.fixture?.measurements?.h2h || detailData.fixture?.prediction?.measurements?.h2h);
+    if (detailH2H) {
+      return detailH2H;
     }
 
-    return null;
+    return h2h || null;
   }
 
   public static async queryLiveFixtures(params?: {

@@ -2,6 +2,7 @@ import { db } from './db.js';
 import { predictionsDb } from './predictionsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import {
+  cleanFixtureId,
   DEFAULT_ENGINE_SETTINGS,
   Fixture,
   EngineSettings,
@@ -22,6 +23,7 @@ import { getRelativeDateStr, getCurrentSeason, normalizeDateStr, normalizeTimeSt
 import { OnDemandParser } from './onDemandParser.js';
 import { parseHeadToHeadFeedText, getTeamHistoricalMatches, teamMatchScore } from './feedParser.js';
 import { checkpointSqliteWal, isSqliteEnabled, sqliteDb } from './sqliteClient.js';
+import { runtimeConstraints } from './runtimeProfile.js';
 import {
   buildLeagueVolatilityLookup,
   computeLeagueVolatilities,
@@ -952,10 +954,14 @@ export class ServerEngine {
     let skippedCount = 0;
     let processed = 0;
     const allEnriched: Fixture[] = [];
+    const effectiveChunkSize = runtimeConstraints.isLowMemoryMode
+      ? Math.max(10, Math.min(chunkSize, runtimeConstraints.workerChunkSize))
+      : chunkSize;
+    const yieldEveryMs = runtimeConstraints.isLowMemoryMode ? 20 : 35;
 
     await predictionsDb.init().catch(() => {});
 
-    for (let i = 0; i < validFixtures.length; i += chunkSize) {
+    for (let i = 0; i < validFixtures.length; i += effectiveChunkSize) {
       if (options?.shouldCancel?.()) {
         loggerService.addLog({
           level: 'WARN',
@@ -966,7 +972,7 @@ export class ServerEngine {
         break;
       }
 
-      const chunk = validFixtures.slice(i, i + chunkSize);
+      const chunk = validFixtures.slice(i, i + effectiveChunkSize);
       const predictedChunk: Fixture[] = [];
       const unpredictedToUpdate: Fixture[] = [];
       const clearUpcomingPredictionIds: string[] = [];
@@ -978,7 +984,7 @@ export class ServerEngine {
       for (let j = 0; j < chunk.length; j++) {
         if (options?.shouldCancel?.()) break;
         const f = chunk[j];
-        const cleanId = (f.id || '').replace(/^fs_/, '');
+        const cleanId = cleanFixtureId(f.id);
         const hasExistingPred = Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined;
 
         try {
@@ -1109,8 +1115,8 @@ export class ServerEngine {
           skippedCount++;
         }
 
-        // Yield cooperatively during heavy CPU chunks so HTTP polling & watchdog never stall
-        if ((j & 15) === 15 && Date.now() - sliceStartMs >= 35) {
+        // Yield cooperatively during heavy CPU chunks so HTTP polling & healthchecks never stall on 1 vCPU
+        if ((j & 7) === 7 && Date.now() - sliceStartMs >= yieldEveryMs) {
           await new Promise<void>((resolve) => setTimeout(resolve, 0));
           sliceStartMs = Date.now();
         }
@@ -1131,7 +1137,6 @@ export class ServerEngine {
             if (predictedChunk.length > 0) {
               db.saveUpcomingFixturesSync(predictedChunk);
               predictionsDb.savePredictionsSync(predictedChunk, { quiet: true });
-              valueEdgeDb.saveValueEdgeRecommendations(predictedChunk);
             }
             if (clearUpcomingPredictionIds.length > 0) {
               db.clearPredictionsOnUpcomingFixtures(clearUpcomingPredictionIds);
@@ -1144,6 +1149,9 @@ export class ServerEngine {
             }
           });
           persistChunkTx();
+          if (predictedChunk.length > 0) {
+            valueEdgeDb.saveValueEdgeRecommendations(predictedChunk);
+          }
         } catch (saveErr: any) {
           loggerService.addLog({
             level: 'ERROR',
@@ -1223,8 +1231,6 @@ export class ServerEngine {
             setActiveCalibrationProfile(profile);
           }
         }
-
-        predictionsDb.ensureLeagueRankingsPersisted();
       } catch (err: any) {
         console.warn('[ServerEngine] Background calibration bootstrap notice:', err?.message || err);
       } finally {

@@ -1,11 +1,12 @@
 import crypto from 'crypto';
 import { db } from '../core/db.js';
-import { predictionsDb } from '../core/predictionsDb.js';
-import { findPersistedLeagueRanking } from '../core/leaguePerformanceDb.js';
+import { LeagueModelAccuracyRecord, predictionsDb } from '../core/predictionsDb.js';
 import { createEmptyFeaturedEvaluationSummary, featuredTipsDb } from '../core/featuredTipsDb.js';
-import { valueEdgeDb } from '../core/valueEdgeDb.js';
+import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
+import { createEmptyValueEdgeSummary, valueEdgeDb } from '../core/valueEdgeDb.js';
 import { getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
+import { runtimeConstraints } from '../core/runtimeProfile.js';
 import {
   AccumulatorTier,
   cleanFixtureId,
@@ -22,7 +23,6 @@ import {
   LeagueGroupDTO,
   LeagueOptionDTO,
   MarketOption,
-  PersistedLeaguePerformanceRecord,
   ScrapedMarketOdds,
   StandingsCatalogItem,
 } from '../core/types.js';
@@ -33,10 +33,15 @@ import { cleanStr, getLeagueAliases, isSimulationLeague, matchesLeague } from '.
 import { teamMatchScore } from '../core/feedParser.js';
 import { isFavoriteLeagueMatch, matchesAnyFavoriteLeague } from '../core/favoriteLeagues.js';
 import {
+  extractMostLosingRefs,
+  extractTopWinningRefs,
   matchesMostLosingLeagueRefs,
   matchesTopWinningLeagueRefs,
   MostLosingLeagueRef,
+  rankTopWinningLeagues,
+  TopWinningLeagueInput,
   TopWinningLeagueRef,
+  TopWinningLeagueStat,
 } from '../core/topWinningLeagues.js';
 import { GLOBAL_LEAGUES_DATASET } from '../core/globalLeaguesDataset.js';
 import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
@@ -54,6 +59,7 @@ import {
 } from '../core/marketEvaluator.js';
 import { DEFAULT_POPULAR_MARKET_KEYS } from '../core/marketActivity.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
+import { melbetOddsService } from './melbetOddsService.js';
 import { LiveScore } from '../providers/types.js';
 
 export type SortByOption = 'DEFAULT' | 'PROB_DESC' | 'PROB_ASC' | 'HOME_DESC' | 'DRAW_DESC' | 'AWAY_DESC';
@@ -87,6 +93,8 @@ interface CachedSerializedResponse {
   jsonPayload: string;
   etag: string;
   timestamp: number;
+  resolvedDateFilter?: string;
+  count?: number;
 }
 
 function round1(val: number): number {
@@ -450,7 +458,11 @@ function computePrecomputedFields(
     calibrationVersion: pred.calibrationVersion,
     volatilityContext: pred.volatilityContext
       ? {
+          leagueId: pred.volatilityContext.leagueId,
+          leagueName: pred.volatilityContext.leagueName,
           volatilityCoefficient: pred.volatilityContext.volatilityCoefficient,
+          temperature: pred.volatilityContext.temperature,
+          isFallback: pred.volatilityContext.isFallback,
         }
       : undefined,
   } as Fixture['prediction'];
@@ -694,14 +706,17 @@ class FixturesWorkerService {
   private indexBuiltAt = 0;
   private indexPromise: Promise<void> | null = null;
   private indexVersion = 0;
+  private indexBuiltVersion = -1;
+  private indexBuildStartedVersion = -1;
 
   private records: WorkerIndexedRecord[] = [];
   private byCleanId = new Map<string, WorkerIndexedRecord>();
+  private byTeamPair = new Map<string, WorkerIndexedRecord>();
 
   private queryCache = new Map<string, CachedSerializedResponse>();
   private featuredTipsCache: CachedSerializedResponse | null = null;
   private featuredEvaluationCache: CachedSerializedResponse | null = null;
-  private valueEdgeEvaluationCache = new Map<string, CachedSerializedResponse>();
+  private valueEdgeEvaluationCache: CachedSerializedResponse | null = null;
   private leaguesCatalogCache: CachedSerializedResponse | null = null;
   private standingsCatalogCache: CachedSerializedResponse | null = null;
   private liveQueryCache = new Map<string, CachedSerializedResponse>();
@@ -710,8 +725,28 @@ class FixturesWorkerService {
   private liveScoresPromise: Promise<LiveScore[]> | null = null;
 
   private readonly INDEX_TTL_MS = 5 * 60 * 1000; // Warm 5m index, auto-invalidated on DB writes
-  private readonly QUERY_CACHE_MAX = 64;
+  private readonly QUERY_CACHE_MAX = runtimeConstraints.workerQueryCacheMax;
+  private readonly LIVE_QUERY_CACHE_MAX = runtimeConstraints.workerLiveQueryCacheMax;
   private readonly LIVE_SCORES_TTL_MS = 8 * 1000; // 8s live cache deduplicates concurrent pollers while keeping 10s polls fresh
+
+  /**
+   * Releases transient worker caches and materialized fixture index during idle periods
+   * to keep Railway Free container RSS comfortably below 505 MB. Rebuilds transparently on next request.
+   */
+  public trimIdleMemory(): void {
+    this.indexBuiltAt = 0;
+    this.records = [];
+    this.byCleanId.clear();
+    this.byTeamPair.clear();
+    this.queryCache.clear();
+    this.featuredTipsCache = null;
+    this.featuredEvaluationCache = null;
+    this.valueEdgeEvaluationCache = null;
+    this.leaguesCatalogCache = null;
+    this.standingsCatalogCache = null;
+    this.liveQueryCache.clear();
+    this.liveScoresCache = null;
+  }
 
   /**
    * Invalidates all materialized server projections & response caches immediately on DB mutation.
@@ -719,14 +754,15 @@ class FixturesWorkerService {
   public invalidate(): void {
     this.indexBuiltAt = 0;
     this.indexVersion++;
-    if (!isSqliteEnabled()) {
+    if (!isSqliteEnabled() || runtimeConstraints.isLowMemoryMode) {
       this.records = [];
       this.byCleanId.clear();
+      this.byTeamPair.clear();
     }
     this.queryCache.clear();
     this.featuredTipsCache = null;
     this.featuredEvaluationCache = null;
-    this.valueEdgeEvaluationCache.clear();
+    this.valueEdgeEvaluationCache = null;
     this.leaguesCatalogCache = null;
     this.standingsCatalogCache = null;
     this.liveQueryCache.clear();
@@ -739,19 +775,36 @@ class FixturesWorkerService {
     this.queryCache.clear();
   }
 
-  private getRankedHistoricalLeagues(): PersistedLeaguePerformanceRecord[] {
+  private getRankedHistoricalLeagues(): Array<TopWinningLeagueInput & TopWinningLeagueStat> {
     if (!isSqliteEnabled()) return [];
-    return predictionsDb.getPersistedLeagueRankings();
+    const persisted = leaguePerformanceDb.getPersistedRankings(true);
+    if (persisted.length === 0) return [];
+
+    return persisted.map((rec) => ({
+      code: rec.leagueCode,
+      name: rec.leagueName,
+      country: rec.country,
+      won: rec.totalWon,
+      lost: rec.totalLost,
+      voidCount: rec.totalVoid,
+      settled: rec.settledCount,
+      winRate: rec.winRate,
+      lossRate: rec.lossRate,
+      wilsonScore: rec.wilsonScore,
+      lossWilsonScore: rec.lossWilsonScore,
+      isTopWinning: rec.isTopWinning,
+      topWinningRank: rec.topWinningRank,
+      isMostLosing: rec.isMostLosing,
+      mostLosingRank: rec.mostLosingRank,
+    }));
   }
 
   private getTopWinningLeagueRefs(): TopWinningLeagueRef[] {
-    if (!isSqliteEnabled()) return [];
-    return predictionsDb.getPersistedTopWinningRefs();
+    return extractTopWinningRefs(this.getRankedHistoricalLeagues());
   }
 
   private getMostLosingLeagueRefs(): MostLosingLeagueRef[] {
-    if (!isSqliteEnabled()) return [];
-    return predictionsDb.getPersistedMostLosingRefs();
+    return extractMostLosingRefs(this.getRankedHistoricalLeagues());
   }
 
   /**
@@ -762,37 +815,67 @@ class FixturesWorkerService {
       this.records = [];
       this.byCleanId.clear();
       this.indexBuiltAt = 0;
+      this.indexBuiltVersion = -1;
+      this.indexBuildStartedVersion = -1;
       return;
     }
 
     const now = Date.now();
-    if (!forceRefresh && this.indexBuiltAt > 0 && now - this.indexBuiltAt < this.INDEX_TTL_MS) {
+    if (
+      !forceRefresh &&
+      this.indexBuiltAt > 0 &&
+      this.indexBuiltVersion === this.indexVersion &&
+      now - this.indexBuiltAt < this.INDEX_TTL_MS
+    ) {
       return;
     }
 
-    if (this.indexPromise && !forceRefresh) {
-      return this.indexPromise;
+    // Coalesce onto active build when it already reflects the latest DB state (or non-forced read)
+    if (this.indexPromise) {
+      if (!forceRefresh || this.indexBuildStartedVersion === this.indexVersion) {
+        return this.indexPromise;
+      }
+      await this.indexPromise.catch(() => {});
+      // Re-check after awaiting previous build in case another request already rebuilt the latest version
+      if (this.indexBuiltAt > 0 && this.indexBuiltVersion === this.indexVersion) {
+        return;
+      }
     }
 
-    this.indexPromise = (async () => {
+    const buildVersion = this.indexVersion;
+    this.indexBuildStartedVersion = buildVersion;
+    const activePromise = (async () => {
       try {
         await db.init();
         await predictionsDb.init();
 
-        const upcomingList = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true });
+        const upcomingList = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: false });
         const predictionsList = await predictionsDb.getPredictionsAsync({ state: 'all', skipSort: true });
         const oddsMap = db.getAllMatchOddsCache();
 
         // Run multi-day coverage sync asynchronously only when remote data scraping & SQLite are enabled
         if (isScrapingEnabled() && isSqliteEnabled()) {
-          void flashscoreScraperService.ensureUpcomingMultiDayCoverage().catch(() => {});
+          void melbetOddsService.ensureUpcomingMultiDayCoverage().catch(() => {});
         }
 
+        const normTeamKey = (name?: string) =>
+          String(name || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, '');
+
         const predMap = new Map<string, Fixture>();
+        const predByTeamDateMap = new Map<string, Fixture>();
         for (const p of predictionsList) {
           if (p.id) {
             predMap.set(p.id, p);
-            predMap.set(p.id.replace(/^fs_/, ''), p);
+            const cId = cleanFixtureId(p.id);
+            if (cId) predMap.set(cId, p);
+          }
+          const hKey = normTeamKey(p.homeTeam);
+          const aKey = normTeamKey(p.awayTeam);
+          const dKey = normalizeDateStr(p.matchDate || '');
+          if (hKey && aKey && dKey) {
+            predByTeamDateMap.set(`${dKey}__${hKey}__${aKey}`, p);
           }
         }
 
@@ -804,8 +887,9 @@ class FixturesWorkerService {
               continue;
             }
             const cleanId = cleanFixtureId(f.id);
-            const p = predMap.get(f.id) || predMap.get(cleanId);
-            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(f.id);
+            const teamDateKey = `${normalizeDateStr(f.matchDate || '')}__${normTeamKey(f.homeTeam)}__${normTeamKey(f.awayTeam)}`;
+            const p = predMap.get(f.id) || predMap.get(cleanId) || predByTeamDateMap.get(teamDateKey);
+            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(f.id) || oddsMap.get(`mb_${cleanId}`);
             const fallbackOdds =
               f.marketOdds?.provider === 'MELBET'
                 ? f.marketOdds
@@ -824,25 +908,31 @@ class FixturesWorkerService {
               p?.timestamp ||
               (fallbackMs ? Math.floor(fallbackMs / 1000) : undefined);
 
-            const mergedSource: Fixture =
-              p && p.prediction
-                ? {
-                    ...f,
-                    timestamp: resolvedTimestamp,
-                    marketOdds: resolvedOdds,
-                    prediction: p.prediction,
-                    markets: p.markets || f.markets,
-                    mostLikelyOutcome: p.mostLikelyOutcome || f.mostLikelyOutcome,
-                    homeStats: p.homeStats || f.homeStats,
-                    awayStats: p.awayStats || f.awayStats,
-                    measurements: p.measurements || f.measurements,
-                  }
-                : {
-                    ...f,
-                    timestamp: resolvedTimestamp,
-                    marketOdds: resolvedOdds,
-                    prediction: undefined,
-                  };
+            const resolvedPrediction = p?.prediction || f.prediction;
+            const resolvedMarkets = p?.markets || f.markets;
+            const resolvedMlo = p?.mostLikelyOutcome || f.mostLikelyOutcome;
+            const resolvedHomeStats = p?.homeStats || f.homeStats;
+            const resolvedAwayStats = p?.awayStats || f.awayStats;
+            const resolvedMeasurements = p?.measurements || f.measurements;
+
+            const mergedSource: Fixture = resolvedPrediction
+              ? {
+                  ...f,
+                  timestamp: resolvedTimestamp,
+                  marketOdds: resolvedOdds,
+                  prediction: resolvedPrediction,
+                  markets: resolvedMarkets,
+                  mostLikelyOutcome: resolvedMlo,
+                  homeStats: resolvedHomeStats,
+                  awayStats: resolvedAwayStats,
+                  measurements: resolvedMeasurements,
+                }
+              : {
+                  ...f,
+                  timestamp: resolvedTimestamp,
+                  marketOdds: resolvedOdds,
+                  prediction: undefined,
+                };
 
             const { slimFixture, computed } = buildSlimFixture(mergedSource, resolvedTimestamp);
             const rec: WorkerIndexedRecord = {
@@ -871,7 +961,7 @@ class FixturesWorkerService {
               const pTimestamp =
                 p.timestamp ||
                 (fallbackMs ? Math.floor(fallbackMs / 1000) : undefined);
-              const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id);
+              const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id) || oddsMap.get(`mb_${cleanId}`);
               const fallbackOdds =
                 p.marketOdds?.provider === 'MELBET'
                   ? p.marketOdds
@@ -899,7 +989,14 @@ class FixturesWorkerService {
               continue;
             }
             const cleanId = cleanFixtureId(p.id);
-            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id);
+            const fallbackMs = getFixtureKickoffMs({
+              matchDate: p.matchDate,
+              kickOffTime: p.kickOffTime,
+            });
+            const pTimestamp =
+              p.timestamp ||
+              (fallbackMs ? Math.floor(fallbackMs / 1000) : undefined);
+            const cachedMapOdds = oddsMap.get(cleanId) || oddsMap.get(p.id) || oddsMap.get(`mb_${cleanId}`);
             const fallbackOdds =
               p.marketOdds?.provider === 'MELBET'
                 ? p.marketOdds
@@ -907,7 +1004,7 @@ class FixturesWorkerService {
                 ? p.prediction.marketOdds
                 : undefined;
             const resolvedOdds = cachedMapOdds?.provider === 'MELBET' ? cachedMapOdds : fallbackOdds;
-            const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, p.timestamp);
+            const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, pTimestamp);
             const rec: WorkerIndexedRecord = {
               slimFixture,
               fullMarkets: computed.resolvedMarkets || p.markets,
@@ -932,24 +1029,43 @@ class FixturesWorkerService {
 
         this.records = sortedFixtures.map((f) => recByObj.get(f)!);
         this.byCleanId.clear();
+        this.byTeamPair.clear();
         for (const rec of this.records) {
           this.byCleanId.set(rec.cleanId, rec);
           if (rec.slimFixture.id) {
             this.byCleanId.set(rec.slimFixture.id, rec);
           }
+          const hKey = normTeamKey(rec.slimFixture.homeTeam);
+          const aKey = normTeamKey(rec.slimFixture.awayTeam);
+          if (hKey && aKey) {
+            const pairKey = `${hKey}__${aKey}`;
+            if (!this.byTeamPair.has(pairKey)) {
+              this.byTeamPair.set(pairKey, rec);
+            }
+          }
         }
 
         this.indexBuiltAt = Date.now();
+        if (this.indexVersion === buildVersion) {
+          this.indexBuiltVersion = buildVersion;
+        }
         this.queryCache.clear();
         this.featuredTipsCache = null;
         this.leaguesCatalogCache = null;
         this.liveQueryCache.clear();
+        predMap.clear();
+        predByTeamDateMap.clear();
+        mergedMap.clear();
+        recByObj.clear();
       } finally {
-        this.indexPromise = null;
+        if (this.indexPromise === activePromise) {
+          this.indexPromise = null;
+        }
       }
     })();
 
-    return this.indexPromise;
+    this.indexPromise = activePromise;
+    return activePromise;
   }
 
   /**
@@ -974,9 +1090,13 @@ class FixturesWorkerService {
       const liveIdSet = new Set<string>();
       for (const s of this.liveScoresCache.scores) {
         if (s.fixtureId) {
+          const clean = cleanFixtureId(s.fixtureId);
           liveIdSet.add(s.fixtureId);
-          liveIdSet.add(s.fixtureId.replace(/^fs_/, ''));
-          liveIdSet.add(`fs_${s.fixtureId.replace(/^fs_/, '')}`);
+          if (clean) {
+            liveIdSet.add(clean);
+            liveIdSet.add(`fs_${clean}`);
+            liveIdSet.add(`mb_${clean}`);
+          }
         }
       }
       return {
@@ -1000,6 +1120,8 @@ class FixturesWorkerService {
       try {
         const updates = scores.map((s) => ({
           id: s.fixtureId,
+          homeTeam: s.homeTeam,
+          awayTeam: s.awayTeam,
           status: s.status === 'FINISHED' ? 'FINISHED' : 'LIVE',
           kickOffTime: s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live',
           score: { home: s.homeScore, away: s.awayScore },
@@ -1024,9 +1146,13 @@ class FixturesWorkerService {
     const liveIdSet = new Set<string>();
     for (const s of scores) {
       if (s.fixtureId) {
+        const clean = cleanFixtureId(s.fixtureId);
         liveIdSet.add(s.fixtureId);
-        liveIdSet.add(s.fixtureId.replace(/^fs_/, ''));
-        liveIdSet.add(`fs_${s.fixtureId.replace(/^fs_/, '')}`);
+        if (clean) {
+          liveIdSet.add(clean);
+          liveIdSet.add(`fs_${clean}`);
+          liveIdSet.add(`mb_${clean}`);
+        }
       }
     }
 
@@ -1045,7 +1171,7 @@ class FixturesWorkerService {
         success: true,
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
-        provider: 'FLASHSCORE',
+        provider: 'MELBET',
         count: 0,
         totalDatabaseCount: 0,
         resolvedDateFilter: params.dateFilter || 'ALL',
@@ -1062,7 +1188,16 @@ class FixturesWorkerService {
     }
 
     if (params.forceRefresh) {
-      this.invalidate();
+      this.queryCache.clear();
+      const builtVeryRecently =
+        this.indexBuiltAt > 0 &&
+        this.indexBuiltVersion === this.indexVersion &&
+        Date.now() - this.indexBuiltAt < 4000;
+      const buildingLatestAlready =
+        Boolean(this.indexPromise) && this.indexBuildStartedVersion === this.indexVersion;
+      if (!builtVeryRecently && !buildingLatestAlready) {
+        this.invalidate();
+      }
     }
 
     await this.ensureIndexReady(Boolean(params.forceRefresh));
@@ -1119,12 +1254,11 @@ class FixturesWorkerService {
 
     const cached = this.queryCache.get(cacheKey);
     if (cached && !params.forceRefresh) {
-      // Also parse resolvedDateFilter cheaply? Only needed inside server if logged; return directly
       return {
         jsonPayload: cached.jsonPayload,
         etag: cached.etag,
-        resolvedDateFilter: rawDateFilter,
-        count: 0,
+        resolvedDateFilter: cached.resolvedDateFilter || rawDateFilter,
+        count: cached.count ?? 0,
       };
     }
 
@@ -1153,17 +1287,49 @@ class FixturesWorkerService {
       return true;
     });
 
+    const checkLeague = league !== 'ALL';
+    const hasSearch = search.length > 0;
+    const hasDateRange = Boolean(startDate && endDate);
+
+    const candidateMatchesQueryFilters = (f: Fixture, searchBlob: string): boolean => {
+      if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+        return false;
+      }
+      if (isFavoritesFilter) {
+        if (!matchesAnyFavoriteLeague(f.league, f.leagueName, resolvedFavoriteLeagues)) return false;
+      } else if (isTopWinningFilter) {
+        if (!matchesTopWinningLeagueRefs(f.league, f.leagueName, resolvedTopWinningLeagues)) return false;
+      } else if (isExcludeLosingFilter) {
+        if (matchesMostLosingLeagueRefs(f.league, f.leagueName, resolvedMostLosingLeagues)) return false;
+      } else if (checkLeague && !matchesLeague(f.league, f.leagueName, league)) {
+        return false;
+      }
+      if ((!checkLeague || isExcludeLosingFilter) && excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) {
+        return false;
+      }
+      if (hasSearch && !searchBlob.includes(search)) {
+        return false;
+      }
+      return true;
+    };
+
     // Resolve 'AUTO' -> 'TODAY' -> 'TOMORROW' -> 'ALL' cleanly on server with pre-resolved date descriptors
     let resolvedDateFilter = rawDateFilter;
     let resolvedDateObj = resolveDateFilter(rawDateFilter);
     if (rawDateFilter.toUpperCase() === 'AUTO') {
       const todayResolved = resolveDateFilter('TODAY');
-      if (nonLiveRecords.some((r) => matchesResolvedDateFilter(r.slimFixture, todayResolved))) {
+      const tomorrowResolved = resolveDateFilter('TOMORROW');
+      const hasTodayCandidate = nonLiveRecords.some(
+        (r) => candidateMatchesQueryFilters(r.slimFixture, r.searchBlob) && matchesResolvedDateFilter(r.slimFixture, todayResolved)
+      );
+      if (hasTodayCandidate) {
         resolvedDateFilter = 'TODAY';
         resolvedDateObj = todayResolved;
       } else {
-        const tomorrowResolved = resolveDateFilter('TOMORROW');
-        if (nonLiveRecords.some((r) => matchesResolvedDateFilter(r.slimFixture, tomorrowResolved))) {
+        const hasTomorrowCandidate = nonLiveRecords.some(
+          (r) => candidateMatchesQueryFilters(r.slimFixture, r.searchBlob) && matchesResolvedDateFilter(r.slimFixture, tomorrowResolved)
+        );
+        if (hasTomorrowCandidate) {
           resolvedDateFilter = 'TOMORROW';
           resolvedDateObj = tomorrowResolved;
         } else {
@@ -1176,15 +1342,12 @@ class FixturesWorkerService {
     }
 
     const activeSingleDateObj = dateParam ? resolveDateFilter(dateParam) : null;
-    const checkLeague = league !== 'ALL';
-    const hasSearch = search.length > 0;
-    const hasDateRange = Boolean(startDate && endDate);
 
     const filtered: Fixture[] = [];
     for (const r of nonLiveRecords) {
       const f = r.slimFixture;
 
-      if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+      if (!candidateMatchesQueryFilters(f, r.searchBlob)) {
         continue;
       }
 
@@ -1194,22 +1357,6 @@ class FixturesWorkerService {
         if (f.matchDate < startDate! || f.matchDate > endDate!) continue;
       } else if (resolvedDateFilter !== 'ALL') {
         if (!matchesResolvedDateFilter(f, resolvedDateObj)) continue;
-      }
-
-      if (isFavoritesFilter) {
-        if (!matchesAnyFavoriteLeague(f.league, f.leagueName, resolvedFavoriteLeagues)) {
-          continue;
-        }
-      } else if (isTopWinningFilter) {
-        if (!matchesTopWinningLeagueRefs(f.league, f.leagueName, resolvedTopWinningLeagues)) {
-          continue;
-        }
-      } else if (isExcludeLosingFilter) {
-        if (matchesMostLosingLeagueRefs(f.league, f.leagueName, resolvedMostLosingLeagues)) {
-          continue;
-        }
-      } else if (checkLeague && !matchesLeague(f.league, f.leagueName, league)) {
-        continue;
       }
 
       if ((!checkLeague || isExcludeLosingFilter) && excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) {
@@ -1237,7 +1384,7 @@ class FixturesWorkerService {
 
     const payloadObj = {
       success: true,
-      provider: 'FLASHSCORE',
+      provider: 'MELBET',
       count: sorted.length,
       totalDatabaseCount: nonLiveRecords.length,
       resolvedDateFilter,
@@ -1256,6 +1403,8 @@ class FixturesWorkerService {
       jsonPayload,
       etag,
       timestamp: Date.now(),
+      resolvedDateFilter,
+      count: sorted.length,
     });
 
     return {
@@ -1342,12 +1491,22 @@ class FixturesWorkerService {
 
     let rawLive: Fixture[] = [];
 
+    const normPair = (h?: string, a?: string) => {
+      const hk = String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const ak = String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      return hk && ak ? `${hk}__${ak}` : '';
+    };
+
     if (liveData.scores.length > 0) {
       const todayResolved = resolveDateFilter('TODAY');
       const todayTargetDate = todayResolved.kind === 'SINGLE' ? todayResolved.targetDate : '';
       rawLive = liveData.scores.map((s) => {
         const cleanId = cleanFixtureId(s.fixtureId);
-        const existing = this.byCleanId.get(s.fixtureId) || this.byCleanId.get(cleanId);
+        const pairKey = normPair(s.homeTeam, s.awayTeam);
+        const existing =
+          this.byCleanId.get(s.fixtureId) ||
+          this.byCleanId.get(cleanId) ||
+          (pairKey ? this.byTeamPair.get(pairKey) : undefined);
 
         if (existing) {
           return {
@@ -1360,7 +1519,7 @@ class FixturesWorkerService {
         }
 
         const baseLive: Fixture = {
-          id: s.fixtureId.startsWith('fs_') ? s.fixtureId : `fs_${s.fixtureId}`,
+          id: s.fixtureId.startsWith('fs_') || s.fixtureId.startsWith('mb_') ? s.fixtureId : `fs_${s.fixtureId}`,
           providerId: 'FLASHSCORE',
           league: s.league || 'ALL',
           leagueName: s.leagueName || 'Live In-Play',
@@ -1399,7 +1558,11 @@ class FixturesWorkerService {
         if (!blob.includes(search)) continue;
       }
       const cleanId = cleanFixtureId(f.id);
-      const existingRec = this.byCleanId.get(f.id) || this.byCleanId.get(cleanId);
+      const pairKey = normPair(f.homeTeam, f.awayTeam);
+      const existingRec =
+        this.byCleanId.get(f.id) ||
+        this.byCleanId.get(cleanId) ||
+        (pairKey ? this.byTeamPair.get(pairKey) : undefined);
       const activeMarketPick = resolveMarketPickForMarkets(existingRec?.fullMarkets, marketFilter, popularMarkets, existingRec?.marketOdds);
       if (activeMarketPick === null) continue;
       filtered.push(activeMarketPick ? { ...f, activeMarketPick } : f);
@@ -1421,8 +1584,9 @@ class FixturesWorkerService {
     const jsonPayload = JSON.stringify(payloadObj);
     const etag = makeEtag(jsonPayload);
 
-    if (this.liveQueryCache.size > 32) {
-      this.liveQueryCache.clear();
+    if (this.liveQueryCache.size >= this.LIVE_QUERY_CACHE_MAX) {
+      const firstKey = this.liveQueryCache.keys().next().value;
+      if (firstKey !== undefined) this.liveQueryCache.delete(firstKey);
     }
     this.liveQueryCache.set(cacheKey, {
       jsonPayload,
@@ -1488,9 +1652,41 @@ class FixturesWorkerService {
     const minEvBase = settings.minEvBase ?? 0.03;
     const kellyBase = settings.kellyBaseFraction ?? 0.25;
 
-    const persistedLeagueRankings = predictionsDb.getPersistedLeagueRankings();
-    const lookupLeagueAccuracy = (league?: string, leagueName?: string): PersistedLeaguePerformanceRecord | null => {
-      return findPersistedLeagueRanking(persistedLeagueRankings, league, leagueName);
+    const leagueAccMap = predictionsDb.getLeagueModelAccuracies();
+    const persistedLeaguePerf = leaguePerformanceDb.getPersistedRankings(true);
+    const perfByExactKey = new Map<string, (typeof persistedLeaguePerf)[number]>();
+    for (const p of persistedLeaguePerf) {
+      if (p.leagueCode) perfByExactKey.set(cleanStr(p.leagueCode), p);
+      if (p.leagueName) perfByExactKey.set(cleanStr(p.leagueName), p);
+    }
+    const lookupLeaguePerformance = (league?: string, leagueName?: string) => {
+      const k1 = cleanStr(leagueName || '');
+      const k2 = cleanStr(league || '');
+      if (k1 && perfByExactKey.has(k1)) return perfByExactKey.get(k1)!;
+      if (k2 && perfByExactKey.has(k2)) return perfByExactKey.get(k2)!;
+      return (
+        persistedLeaguePerf.find((p) =>
+          isFavoriteLeagueMatch(
+            { code: p.leagueCode || p.leagueName, name: p.leagueName, country: p.country },
+            league,
+            leagueName
+          )
+        ) || null
+      );
+    };
+    const lookupLeagueAccuracy = (league?: string, leagueName?: string): LeagueModelAccuracyRecord | null => {
+      const keys = [
+        cleanStr(leagueName || ''),
+        cleanStr(league || ''),
+        (leagueName || '').trim().toLowerCase(),
+        (league || '').trim().toLowerCase(),
+      ];
+      for (const k of keys) {
+        if (k && leagueAccMap.has(k)) {
+          return leagueAccMap.get(k)!;
+        }
+      }
+      return null;
     };
 
     const resolvePickSteamDelta = (
@@ -1550,6 +1746,12 @@ class FixturesWorkerService {
       leagueAccuracy?: number;
       leagueSettledMatches?: number;
       leagueWonMatches?: number;
+      isTopWinningLeague?: boolean;
+      topWinningRank?: number;
+      isMostLosingLeague?: boolean;
+      mostLosingRank?: number;
+      leagueWinRate?: number;
+      leagueLossRate?: number;
     }
 
     const collectStrictCandidates = (
@@ -1586,9 +1788,31 @@ class FixturesWorkerService {
         const minEvRequired = Number((minEvBase * vL).toFixed(4));
         const kellyScale = Number((kellyBase / vL).toFixed(4));
         const accStat = lookupLeagueAccuracy(f.league, f.leagueName);
-        const leagueAccuracy = accStat && accStat.settled > 0 ? accStat.winRate : undefined;
-        const leagueSettledMatches = accStat && accStat.settled > 0 ? accStat.settled : undefined;
-        const leagueWonMatches = accStat && accStat.settled > 0 ? accStat.won : undefined;
+        const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
+        const leagueAccuracy =
+          accStat && accStat.settled > 0
+            ? accStat.accuracy
+            : perfStat && perfStat.settledCount > 0
+            ? perfStat.winRate
+            : undefined;
+        const leagueSettledMatches =
+          accStat && accStat.settled > 0
+            ? accStat.settled
+            : perfStat && perfStat.settledCount > 0
+            ? perfStat.settledCount
+            : undefined;
+        const leagueWonMatches =
+          accStat && accStat.settled > 0
+            ? accStat.won
+            : perfStat && perfStat.settledCount > 0
+            ? perfStat.totalWon
+            : undefined;
+        const isTopWinningLeague = Boolean(perfStat?.isTopWinning);
+        const topWinningRank = perfStat?.topWinningRank;
+        const isMostLosingLeague = Boolean(perfStat?.isMostLosing);
+        const mostLosingRank = perfStat?.mostLosingRank;
+        const leagueWinRate = perfStat && perfStat.settledCount > 0 ? perfStat.winRate : undefined;
+        const leagueLossRate = perfStat && perfStat.settledCount > 0 ? perfStat.lossRate : undefined;
 
         let bestForFixture: CandidateTipEntry | null = null;
 
@@ -1618,11 +1842,26 @@ class FixturesWorkerService {
             leagueAccuracy !== undefined && (leagueSettledMatches ?? 0) >= 5
               ? (leagueAccuracy - 65) * 0.35
               : 0;
+          const topWinningBonus = isTopWinningLeague
+            ? 8 + Math.max(0, (16 - (topWinningRank ?? 15)) * 0.3)
+            : 0;
+          const mostLosingPenalty = isMostLosingLeague
+            ? -(10 + Math.max(0, (16 - (mostLosingRank ?? 15)) * 0.25))
+            : 0;
           const convictionBonus =
             mlTier === 'ELITE' ? 12 : mlTier === 'HIGH' ? 7 : mlTier === 'MEDIUM' ? 2 : 0;
           const steamBonus = steamDelta !== undefined && steamDelta > 0.01 ? 5 : 0;
           const compositeScore = Number(
-            (50 + probScore + pricingEfficiencyScore + leagueAccBonus + convictionBonus + steamBonus).toFixed(2)
+            (
+              50 +
+              probScore +
+              pricingEfficiencyScore +
+              leagueAccBonus +
+              topWinningBonus +
+              mostLosingPenalty +
+              convictionBonus +
+              steamBonus
+            ).toFixed(2)
           );
 
           const enrichedMarket: MarketOption = {
@@ -1649,6 +1888,12 @@ class FixturesWorkerService {
             leagueAccuracy,
             leagueSettledMatches,
             leagueWonMatches,
+            isTopWinningLeague,
+            topWinningRank,
+            isMostLosingLeague,
+            mostLosingRank,
+            leagueWinRate,
+            leagueLossRate,
           };
 
           if (
@@ -1733,6 +1978,12 @@ class FixturesWorkerService {
         leagueWonMatches: entry.leagueWonMatches,
         isHighestAccuracyLeague:
           entry.leagueAccuracy !== undefined && maxLeagueAccuracy > 0 && entry.leagueAccuracy === maxLeagueAccuracy,
+        isTopWinningLeague: entry.isTopWinningLeague,
+        topWinningRank: entry.topWinningRank,
+        isMostLosingLeague: entry.isMostLosingLeague,
+        mostLosingRank: entry.mostLosingRank,
+        leagueWinRate: entry.leagueWinRate,
+        leagueLossRate: entry.leagueLossRate,
         convictionTier: ml?.convictionTier,
         convictionScore: ml?.convictionScore,
         compositeScore: entry.compositeScore,
@@ -2128,99 +2379,60 @@ class FixturesWorkerService {
     return { jsonPayload, etag };
   }
 
-  public async getValueEdgeEvaluation(params?: {
-    tier?: string;
-    onlyBestValue?: boolean;
-    category?: string;
-    status?: string;
-    search?: string;
-    sortBy?: string;
-    forceRefresh?: boolean;
-  }): Promise<{ jsonPayload: string; etag: string }> {
+  public async getValueEdgeEvaluation(forceRefresh = false): Promise<{ jsonPayload: string; etag: string }> {
     if (!isSqliteEnabled()) {
       const jsonPayload = JSON.stringify({
         success: true,
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
-        summary: {
-          totalRecommendations: 0,
-          settledRecommendations: 0,
-          wonRecommendations: 0,
-          lostRecommendations: 0,
-          voidRecommendations: 0,
-          pendingRecommendations: 0,
-          hitRate: 0,
-          avgModelProb: 0,
-          avgMelbetOdds: 0,
-          avgEvEdge: 0,
-          flatRoiPct: 0,
-          kellyRoiPct: 0,
-          unitsProfit: 0,
-          bestValueOnly: {
-            total: 0,
-            settled: 0,
-            won: 0,
-            lost: 0,
-            voidCount: 0,
-            pending: 0,
-            hitRate: 0,
-            avgEvEdge: 0,
-            avgOdds: 0,
-            flatRoiPct: 0,
-            unitsProfit: 0,
-          },
-          byTier: {
-            HIGH: { tier: 'HIGH', label: 'High Edge', edgeRange: '≥ 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
-            MODERATE: { tier: 'MODERATE', label: 'Moderate Edge', edgeRange: '8.0% – 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
-            BALANCED: { tier: 'BALANCED', label: 'Balanced Edge', edgeRange: '3.0% – 8.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
-          },
-          byCategory: [],
-        },
+        summary: createEmptyValueEdgeSummary(),
         recommendations: [],
       });
       return { jsonPayload, etag: makeEtag(jsonPayload) };
     }
 
-    const cacheKey = JSON.stringify({
-      tier: params?.tier || 'ALL',
-      onlyBestValue: Boolean(params?.onlyBestValue),
-      category: params?.category || 'ALL',
-      status: params?.status || 'ALL',
-      search: params?.search || '',
-      sortBy: params?.sortBy || 'EV_DESC',
-    });
-
-    if (params?.forceRefresh) {
-      this.valueEdgeEvaluationCache.delete(cacheKey);
-      try {
-        await predictionsDb.reconcileStaleMatches();
-        valueEdgeDb.reconcileValueEdgeOutcomes();
-      } catch {}
+    if (forceRefresh) {
+      this.valueEdgeEvaluationCache = null;
     }
 
-    const cached = this.valueEdgeEvaluationCache.get(cacheKey);
-    if (cached && !params?.forceRefresh && Date.now() - cached.timestamp < 15_000) {
-      return { jsonPayload: cached.jsonPayload, etag: cached.etag };
+    if (
+      this.valueEdgeEvaluationCache &&
+      !forceRefresh &&
+      Date.now() - this.valueEdgeEvaluationCache.timestamp < 20_000
+    ) {
+      return {
+        jsonPayload: this.valueEdgeEvaluationCache.jsonPayload,
+        etag: this.valueEdgeEvaluationCache.etag,
+      };
     }
 
-    const report = valueEdgeDb.getValueEdgeEvaluation({
-      tier: params?.tier as any,
-      onlyBestValue: params?.onlyBestValue,
-      category: params?.category,
-      status: params?.status as any,
-      search: params?.search,
-      sortBy: params?.sortBy as any,
-    });
+    await predictionsDb.reconcileStaleMatches();
+    const report = valueEdgeDb.getEvaluationReport();
     const jsonPayload = JSON.stringify(report);
     const etag = makeEtag(jsonPayload);
 
-    this.valueEdgeEvaluationCache.set(cacheKey, {
+    this.valueEdgeEvaluationCache = {
       jsonPayload,
       etag,
       timestamp: Date.now(),
-    });
+    };
 
     return { jsonPayload, etag };
+  }
+
+  public async reconcileValueEdgeEvaluation(): Promise<{
+    updatedCount: number;
+    lockedCount: number;
+    seededCount: number;
+  }> {
+    if (!isSqliteEnabled()) {
+      return { updatedCount: 0, lockedCount: 0, seededCount: 0 };
+    }
+    this.valueEdgeEvaluationCache = null;
+    await predictionsDb.reconcileStaleMatches();
+    const seededCount = valueEdgeDb.seedFromExistingUpcomingFixtures();
+    const { updatedCount, lockedCount } = valueEdgeDb.reconcileValueEdgeOutcomes();
+    return { updatedCount, lockedCount, seededCount };
   }
 
   /**
@@ -2344,6 +2556,7 @@ class FixturesWorkerService {
         cachedOddsMap.get(cleanId) ||
         cachedOddsMap.get(m.id) ||
         cachedOddsMap.get(`fs_${cleanId}`) ||
+        cachedOddsMap.get(`mb_${cleanId}`) ||
         cachedOddsMap.get(`hist_${cleanId}`) ||
         cachedOddsMap.get(`fs_hist_${cleanId}`) ||
         cachedOddsMap.get(`scraped_${cleanId}`) ||
@@ -2827,12 +3040,19 @@ class FixturesWorkerService {
     await this.ensureIndexReady(false);
     const liveData = await this.getCachedLiveScores(false);
 
+    const normTeamKey = (name?: string) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const liveScoreMap = new Map<string, LiveScore>();
+    const liveScoreByPair = new Map<string, LiveScore>();
     for (const ls of liveData.scores || []) {
       if (ls.fixtureId) {
         const clean = cleanFixtureId(ls.fixtureId);
         liveScoreMap.set(ls.fixtureId, ls);
-        liveScoreMap.set(clean, ls);
+        if (clean) liveScoreMap.set(clean, ls);
+      }
+      const h = normTeamKey(ls.homeTeam);
+      const a = normTeamKey(ls.awayTeam);
+      if (h && a && !liveScoreByPair.has(`${h}__${a}`)) {
+        liveScoreByPair.set(`${h}__${a}`, ls);
       }
     }
 
@@ -2885,7 +3105,8 @@ class FixturesWorkerService {
         continue;
       }
 
-      const liveScore = liveScoreMap.get(f.id) || liveScoreMap.get(rec.cleanId);
+      const pairKey = `${normTeamKey(f.homeTeam)}__${normTeamKey(f.awayTeam)}`;
+      const liveScore = liveScoreMap.get(f.id) || liveScoreMap.get(rec.cleanId) || liveScoreByPair.get(pairKey);
       const isLive = Boolean(
         rec.isLiveInDb ||
           liveData.liveIdSet.has(rec.cleanId) ||

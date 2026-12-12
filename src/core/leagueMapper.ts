@@ -435,3 +435,62 @@ export function getCompetitionHomeAdvantageScale(
   return 1.0;
 }
 
+/**
+ * Maps a raw competition/tournament + country name (Flashscore or Melbet) to canonical LeagueCode & display name.
+ */
+export function mapTournamentToLeagueCode(
+  tournament: string,
+  country: string
+): { code: string; name: string } {
+  let cleanedTournament = String(tournament || '').replace(/^[A-Z\s]+:\s*/, '').trim();
+  const trimmedCountry = String(country || '').trim();
+
+  // Melbet often formats L/LE as "<Country>. <League Name>" (e.g. "England. Premier League")
+  if (trimmedCountry) {
+    const escapedCountry = trimmedCountry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cleanedTournament = cleanedTournament
+      .replace(new RegExp(`^${escapedCountry}\\.\\s*`, 'i'), '')
+      .replace(new RegExp(`^${escapedCountry}:\\s*`, 'i'), '')
+      .trim();
+  }
+
+  const cleanedLower = cleanedTournament.toLowerCase();
+  const cleanedCompact = cleanedLower.replace(/\s+/g, '');
+  const countryLower = trimmedCountry.toLowerCase();
+
+  const matchesCountry = (l: (typeof GLOBAL_LEAGUES_DATASET)[number]) =>
+    l.country?.toLowerCase() === countryLower ||
+    countryLower === 'international' ||
+    (countryLower === '' && l.country?.toLowerCase() === 'europe');
+
+  // 1. Exact / space-normalized league name match first (prevents "LaLiga" matching "LaLiga 2")
+  const exactMatch = GLOBAL_LEAGUES_DATASET.find((l) => {
+    const ln = l.name.toLowerCase();
+    return (ln === cleanedLower || ln.replace(/\s+/g, '') === cleanedCompact) && matchesCountry(l);
+  });
+  if (exactMatch) {
+    return { code: exactMatch.code, name: exactMatch.name };
+  }
+
+  // 2. Fallback to substring match in Global Leagues Dataset
+  if (cleanedLower.length > 0) {
+    const subMatch = GLOBAL_LEAGUES_DATASET.find(
+      (l) => l.name.toLowerCase().includes(cleanedLower) && matchesCountry(l)
+    );
+    if (subMatch) {
+      return { code: subMatch.code, name: subMatch.name };
+    }
+  }
+
+  const countryPrefix = trimmedCountry || 'International';
+  const nativeCode = `${countryPrefix}_${cleanedTournament}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  const name = trimmedCountry ? `${trimmedCountry}: ${cleanedTournament}` : cleanedTournament;
+  return { code: nativeCode || 'all', name: name || 'Football' };
+}
+

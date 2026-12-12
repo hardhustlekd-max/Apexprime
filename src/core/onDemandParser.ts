@@ -3,6 +3,7 @@ import {
   parseFeedText,
   parseHeadToHeadFeedText,
   buildFallbackH2HFromHistoricalDb,
+  mergeH2HMeasurements,
   H2H_PARSER_VERSION,
   ScrapedRawMatch,
 } from './feedParser.js';
@@ -112,15 +113,19 @@ export class OnDemandParser {
     if (!isSqliteEnabled() || !fixtureId) return null;
     const cleanId = cleanFixtureId(fixtureId);
 
-    // 1. Check if up-to-date measurement is already saved in local SQLite cache
+    const hasTenEach = (m?: HeadToHeadMeasurement | null): boolean =>
+      Boolean(
+        m &&
+          (m.homeRecentMatches?.length ?? 0) >= 10 &&
+          (m.awayRecentMatches?.length ?? 0) >= 10
+      );
+
+    // 1. Check if complete measurement is already saved in local SQLite cache
     const storedMeasurement = db.getPredictionMeasurement(cleanId) || db.getPredictionMeasurement(fixtureId);
     if (
       storedMeasurement &&
       (storedMeasurement.parserVersion || 0) >= H2H_PARSER_VERSION &&
-      (storedMeasurement.matchesCount > 0 ||
-        storedMeasurement.homeRecentMatches?.length ||
-        storedMeasurement.awayRecentMatches?.length ||
-        storedMeasurement.recentH2H?.length)
+      (hasTenEach(storedMeasurement) || !isScrapingEnabled())
     ) {
       return storedMeasurement;
     }
@@ -141,38 +146,31 @@ export class OnDemandParser {
       rawData = await db.getRawFeedAsync(cleanId);
     }
 
+    let parsedMeasurement: HeadToHeadMeasurement | null = null;
     if (rawData && rawData.rawText && (rawData.rawText.includes('KB÷') || rawData.rawText.includes('KC÷'))) {
-      const measurement = parseHeadToHeadFeedText(rawData.rawText, cleanId, fixtureHomeTeam, fixtureAwayTeam);
-      if (measurement) {
-        db.savePredictionMeasurement(cleanId, measurement);
-        return measurement;
-      }
+      parsedMeasurement = parseHeadToHeadFeedText(rawData.rawText, cleanId, fixtureHomeTeam, fixtureAwayTeam);
     }
 
-    if (
-      storedMeasurement &&
-      (storedMeasurement.matchesCount > 0 ||
-        storedMeasurement.homeRecentMatches?.length ||
-        storedMeasurement.awayRecentMatches?.length ||
-        storedMeasurement.recentH2H?.length)
-    ) {
-      return storedMeasurement;
+    const baseMeasurement = parsedMeasurement || storedMeasurement || null;
+    if (baseMeasurement && hasTenEach(baseMeasurement) && (baseMeasurement.recentH2H?.length ?? 0) > 0) {
+      db.savePredictionMeasurement(cleanId, baseMeasurement);
+      return baseMeasurement;
     }
 
-    // 3. Fallback: Calculate H2H directly from local SQLite historical matches database
+    // 3. Fallback / Top-up: Calculate H2H directly from local SQLite historical + scraped matches database
     let homeTeam = fixtureHomeTeam || '';
     let awayTeam = fixtureAwayTeam || '';
     if (!homeTeam || !awayTeam) {
-      const f = db.getFixtureById(cleanId);
+      const f = db.getFixtureById(cleanId) || db.getFlashscoreScrapedMatchById(cleanId);
       if (f) {
-        homeTeam = homeTeam || f.homeTeam;
-        awayTeam = awayTeam || f.awayTeam;
+        homeTeam = homeTeam || (f as any).homeTeam || (f as any).home?.name || '';
+        awayTeam = awayTeam || (f as any).awayTeam || (f as any).away?.name || '';
       }
     }
 
     if (homeTeam || awayTeam) {
-      const homeHist = homeTeam ? db.getTeamHistoricalMatches(homeTeam, 15) : [];
-      const awayHist = awayTeam ? db.getTeamHistoricalMatches(awayTeam, 15) : [];
+      const homeHist = homeTeam ? db.getTeamHistoricalMatches(homeTeam, 20) : [];
+      const awayHist = awayTeam ? db.getTeamHistoricalMatches(awayTeam, 20) : [];
       const directH2H = homeTeam && awayTeam ? db.getDirectH2HHistoricalMatches(homeTeam, awayTeam, 15) : [];
 
       const fallbackMeasurement = buildFallbackH2HFromHistoricalDb(
@@ -184,11 +182,12 @@ export class OnDemandParser {
         { computeSwingMultipliers: false }
       );
 
-      db.savePredictionMeasurement(cleanId, fallbackMeasurement);
-      return fallbackMeasurement;
+      const merged = mergeH2HMeasurements(baseMeasurement, fallbackMeasurement, homeTeam, awayTeam) || fallbackMeasurement;
+      db.savePredictionMeasurement(cleanId, merged);
+      return merged;
     }
 
-    return null;
+    return baseMeasurement;
   }
 }
 

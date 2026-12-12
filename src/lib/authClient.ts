@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import { createAuthClient } from 'better-auth/client';
 import { adminClient } from 'better-auth/client/plugins';
+import { ACCOUNT_MANAGEMENT_ENABLED } from '../core/accessConfig.js';
 
 export interface ClientAuthUser {
   id: string;
@@ -106,21 +107,35 @@ const sessionAtom = authClient.$store.atoms.session as unknown as {
   listen: (listener: (value: SessionAtomSnapshot) => void) => () => void;
 };
 
+const disabledSessionSnapshot: SessionAtomSnapshot = {
+  data: null,
+  error: null,
+  isPending: false,
+  isRefetching: false,
+  refetch: async () => {},
+};
+const noopSubscribe = () => () => {};
+const getDisabledSnapshot = () => disabledSessionSnapshot;
+
 export function useAuthSession(): {
   data: ClientAuthSessionData | null;
   isPending: boolean;
   refetch: () => Promise<void>;
 } {
   const subscribe = useCallback(
-    (onStoreChange: () => void) => sessionAtom.listen(() => onStoreChange()),
+    (onStoreChange: () => void) =>
+      ACCOUNT_MANAGEMENT_ENABLED ? sessionAtom.listen(() => onStoreChange()) : noopSubscribe(),
     []
   );
-  const getSnapshot = useCallback(() => sessionAtom.get(), []);
+  const getSnapshot = useCallback(
+    () => (ACCOUNT_MANAGEMENT_ENABLED ? sessionAtom.get() : getDisabledSnapshot()),
+    []
+  );
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   return {
     data: snapshot?.data ?? null,
-    isPending: Boolean(snapshot?.isPending),
+    isPending: ACCOUNT_MANAGEMENT_ENABLED ? Boolean(snapshot?.isPending) : false,
     refetch: snapshot?.refetch ?? (async () => {}),
   };
 }

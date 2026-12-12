@@ -8,17 +8,13 @@ import {
   Mail,
   Moon,
   Sun,
-  UserPlus,
   User as UserIcon,
   ShieldCheck,
   TrendingUp,
+  ArrowRight,
   AlertCircle,
-  KeyRound,
-  LogIn,
-  Menu,
-  X,
 } from 'lucide-react';
-import { AppLogo, Button, Card, Input, Modal, SegmentedTabs, StatTile } from './ui/index.js';
+import { AppLogo, Button, Card, Input, SegmentedTabs, StatTile } from './ui/index.js';
 import { PublicPerformanceSummary } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import { authClient, setInMemoryAuthToken } from '../lib/authClient.js';
@@ -30,7 +26,7 @@ interface PublicLandingPageProps {
   onShowToast?: (message: string, type?: 'success' | 'info' | 'danger') => void;
 }
 
-type AuthMode = 'SIGN_IN' | 'SIGN_UP' | 'FORGOT_PASSWORD';
+type AuthMode = 'SIGN_IN' | 'SIGN_UP';
 
 function formatPct(value: number | undefined | null): string {
   if (value === undefined || value === null || !Number.isFinite(value)) return '0.0%';
@@ -54,21 +50,19 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
   const [isLoadingSummary, setIsLoadingSummary] = useState<boolean>(true);
   const [needsAdminBootstrap, setNeedsAdminBootstrap] = useState<boolean>(false);
 
-  const [isNavMenuOpen, setIsNavMenuOpen] = useState<boolean>(false);
-  const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
   const [authMode, setAuthMode] = useState<AuthMode>('SIGN_IN');
   const [name, setName] = useState<string>('');
   const [email, setEmail] = useState<string>('');
-  const [verificationCode, setVerificationCode] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
+  const [verificationCode, setVerificationCode] = useState<string>('');
+  const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
+  const [isSendingCode, setIsSendingCode] = useState<boolean>(false);
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [isRequestingCode, setIsRequestingCode] = useState<boolean>(false);
 
-  const navMenuRef = useRef<HTMLDivElement | null>(null);
+  const authPanelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -96,168 +90,75 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    if (!isNavMenuOpen) return;
-
-    const handlePointerDown = (e: MouseEvent) => {
-      if (navMenuRef.current && !navMenuRef.current.contains(e.target as Node)) {
-        setIsNavMenuOpen(false);
-      }
-    };
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsNavMenuOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isNavMenuOpen]);
-
-  const handleOpenAuthModal = (mode: AuthMode = 'SIGN_IN') => {
-    setIsNavMenuOpen(false);
+  const handleFocusAuth = (mode: AuthMode = 'SIGN_IN') => {
     setAuthMode(mode);
     setAuthError(null);
-    setAuthNotice(null);
-    setIsAuthModalOpen(true);
+    authPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     setTimeout(() => {
-      const targetId = mode === 'SIGN_UP' ? 'auth-name-input' : 'auth-email-input';
-      document.getElementById(targetId)?.focus();
-    }, 100);
-  };
-
-  const handleCloseAuthModal = () => {
-    if (isSubmitting) return;
-    setIsAuthModalOpen(false);
-    setAuthError(null);
-    setAuthNotice(null);
+      document.getElementById('auth-email-input')?.focus();
+    }, 150);
   };
 
   const handleSwitchMode = (nextMode: AuthMode) => {
     setAuthMode(nextMode);
     setAuthError(null);
-    setAuthNotice(null);
-    setVerificationCode('');
+    setVerificationNotice(null);
     setPassword('');
     setConfirmPassword('');
+    setVerificationCode('');
   };
 
   const handleRequestVerificationCode = async () => {
     setAuthError(null);
-    setAuthNotice(null);
-
+    setVerificationNotice(null);
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setAuthError('Enter a valid email address first.');
       return;
     }
-
-    const endpoint =
-      authMode === 'SIGN_UP' ? '/api/account/request-verification' : '/api/account/request-reset';
-
-    setIsRequestingCode(true);
+    setIsSendingCode(true);
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data?.success === false) {
-        setAuthError(data?.error || 'Unable to request verification code.');
-        return;
+      const res = await EngineService.requestEmailVerificationCode(cleanEmail);
+      if (res.success) {
+        setVerificationNotice(res.message || 'Verification code issued. Enter your 6-digit code below.');
+        onShowToast?.('Verification code sent.', 'success');
+      } else {
+        setAuthError(res.error || 'Could not send verification code.');
       }
-      setAuthNotice(
-        data?.message || 'Verification code issued. Enter the code sent to your email below.'
-      );
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unable to request verification code.';
-      setAuthError(msg);
+    } catch {
+      setAuthError('Could not request verification code.');
     } finally {
-      setIsRequestingCode(false);
+      setIsSendingCode(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    setAuthNotice(null);
 
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setAuthError('Enter a valid email address.');
       return;
     }
-
-    if (authMode === 'FORGOT_PASSWORD') {
-      const cleanCode = verificationCode.trim();
-      if (!cleanCode) {
-        setAuthError('Enter your email verification code.');
-        return;
-      }
-      if (password.length < 8) {
-        setAuthError('New password must be at least 8 characters.');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setAuthError('Passwords do not match.');
-        return;
-      }
-
-      setIsSubmitting(true);
-      try {
-        const res = await fetch('/api/account/reset-password', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: cleanEmail,
-            code: cleanCode,
-            newPassword: password,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data?.success === false) {
-          setAuthError(data?.error || 'Unable to reset password.');
-          return;
-        }
-        onShowToast?.('Password reset successfully. Sign in with your new password.', 'success');
-        setAuthMode('SIGN_IN');
-        setVerificationCode('');
-        setPassword('');
-        setConfirmPassword('');
-        setAuthNotice('Password reset complete. Sign in with your new password.');
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Password reset request failed.';
-        setAuthError(msg);
-      } finally {
-        setIsSubmitting(false);
-      }
-      return;
-    }
-
     if (password.length < 8) {
       setAuthError('Password must be at least 8 characters.');
       return;
     }
 
+    const cleanCode = verificationCode.trim();
     if (authMode === 'SIGN_UP') {
       const cleanName = name.trim();
-      const cleanCode = verificationCode.trim();
       if (cleanName.length < 2) {
         setAuthError('Enter your name (at least 2 characters).');
         return;
       }
-      if (!cleanCode) {
-        setAuthError('Enter your email verification code.');
-        return;
-      }
       if (password !== confirmPassword) {
         setAuthError('Passwords do not match.');
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanCode)) {
+        setAuthError('Enter the 6-digit email verification code.');
         return;
       }
     }
@@ -278,30 +179,25 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
           setInMemoryAuthToken(token);
         }
         onShowToast?.('Signed in successfully.', 'success');
-        setIsAuthModalOpen(false);
         await onAuthenticated();
       } else {
-        const res = await fetch('/api/account/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: name.trim(),
-            email: cleanEmail,
-            password,
-            code: verificationCode.trim(),
-          }),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          success?: boolean;
-          error?: string;
-          token?: string | null;
-        };
-        if (!res.ok || data?.success === false) {
-          setAuthError(data?.error || 'Unable to create account.');
+        const verifyRes = await EngineService.verifyEmailCode(cleanEmail, cleanCode);
+        if (!verifyRes.success || !verifyRes.verified) {
+          setAuthError(verifyRes.error || 'Invalid email verification code.');
           return;
         }
-        if (data?.token) {
-          setInMemoryAuthToken(data.token);
+        const res = await authClient.signUp.email({
+          name: name.trim(),
+          email: cleanEmail,
+          password,
+        });
+        if (res.error) {
+          setAuthError(res.error.message || 'Unable to create account.');
+          return;
+        }
+        const token = (res.data as { token?: string } | null)?.token;
+        if (token) {
+          setInMemoryAuthToken(token);
         }
         onShowToast?.(
           needsAdminBootstrap
@@ -309,10 +205,6 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
             : 'Account created and signed in.',
           'success'
         );
-        setVerificationCode('');
-        setPassword('');
-        setConfirmPassword('');
-        setIsAuthModalOpen(false);
         await onAuthenticated();
       }
     } catch (err: unknown) {
@@ -343,86 +235,37 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
             </span>
           </div>
 
-          <div className="relative shrink-0" ref={navMenuRef}>
-            <Button
+          <div className="flex items-center gap-2 shrink-0">
+            <button
               type="button"
-              variant="secondary"
-              size="icon"
-              onClick={() => setIsNavMenuOpen((prev) => !prev)}
-              aria-haspopup="menu"
-              aria-expanded={isNavMenuOpen}
-              aria-label={isNavMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
-              title={isNavMenuOpen ? 'Close menu' : 'Menu'}
+              onClick={onToggleTheme}
+              className="w-[1.875rem] h-[1.875rem] rounded-xl hover:bg-theme-subtle flex items-center justify-center text-theme-sub hover:text-theme-main transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             >
-              {isNavMenuOpen ? (
-                <X className="w-4 h-4 shrink-0" />
-              ) : (
-                <Menu className="w-4 h-4 shrink-0" />
-              )}
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => handleFocusAuth('SIGN_IN')}
+            >
+              <span>Sign In</span>
+              <ArrowRight className="w-3.5 h-3.5" />
             </Button>
-
-            {isNavMenuOpen && (
-              <div
-                role="menu"
-                aria-label="Account and appearance menu"
-                className="absolute right-0 mt-1.5 w-52 z-50 rounded-2xl bg-theme-card-elevated border border-theme-subdued shadow-theme-md p-1.5 space-y-0.5 popup-card-enter"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => handleOpenAuthModal('SIGN_IN')}
-                  className="w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-semibold text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-                >
-                  <LogIn className="w-3.5 h-3.5 text-theme-primary shrink-0" />
-                  <span>Sign In</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => handleOpenAuthModal('SIGN_UP')}
-                  className="w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-                >
-                  <UserPlus className="w-3.5 h-3.5 text-theme-sub shrink-0" />
-                  <span>Create Account</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => handleOpenAuthModal('FORGOT_PASSWORD')}
-                  className="w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-                >
-                  <KeyRound className="w-3.5 h-3.5 text-theme-sub shrink-0" />
-                  <span>Reset Password</span>
-                </button>
-
-                <div className="my-1 border-t border-theme-subdued" role="separator" />
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setIsNavMenuOpen(false);
-                    onToggleTheme();
-                  }}
-                  className="w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-theme-sub hover:text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-                >
-                  {theme === 'dark' ? (
-                    <Sun className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <Moon className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span>{theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
-                </button>
-              </div>
-            )}
           </div>
         </div>
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-5 py-5 sm:py-7 space-y-5">
-        {/* Hero: Settled Accuracy Record */}
-        <section>
-          <Card surface="elevated" padding="lg" radius="2xl" className="flex flex-col justify-between gap-4">
+        {/* Split Hero: Settled Accuracy Record (Left) + Inline Auth Form (Right) */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          <div className="lg:col-span-7 min-w-0 flex flex-col gap-3.5">
+            <h1 className="text-2xl sm:text-[1.75rem] font-bold tracking-[-0.025em] leading-[1.15] text-theme-main">
+              Settled match prediction record
+            </h1>
+
+            <Card surface="elevated" padding="lg" radius="2xl" className="flex-1 flex flex-col justify-between gap-4">
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
@@ -521,6 +364,206 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
                 />
               </div>
             </Card>
+          </div>
+
+          {/* Inline Account Sign-In / Sign-Up Panel */}
+          <div ref={authPanelRef} className="lg:col-span-5 min-w-0">
+            <Card surface="elevated" padding="lg" radius="2xl" className="h-full flex flex-col justify-between gap-4">
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-theme-primary shrink-0" />
+                  <h2 className="text-lg font-bold text-theme-main tracking-[-0.015em]">
+                    {authMode === 'SIGN_IN' ? 'Sign in' : 'Create account'}
+                  </h2>
+                </div>
+
+                <SegmentedTabs<AuthMode>
+                  items={[
+                    { id: 'SIGN_IN', label: 'Sign In' },
+                    { id: 'SIGN_UP', label: 'Create Account' },
+                  ]}
+                  value={authMode}
+                  onChange={handleSwitchMode}
+                  variant="subtle"
+                  size="sm"
+                  fullWidth
+                  ariaLabel="Authentication mode"
+                />
+
+                {authMode === 'SIGN_UP' && needsAdminBootstrap && (
+                  <div className="px-3 py-2 rounded-xl bg-theme-primary-subtle border border-theme-accent/30 flex items-center gap-2 text-xs text-theme-main">
+                    <ShieldCheck className="w-4 h-4 text-theme-primary shrink-0" />
+                    <span>First account receives Administrator role.</span>
+                  </div>
+                )}
+
+                {authError && (
+                  <div
+                    role="alert"
+                    className="px-3 py-2 rounded-xl bg-rose-500/12 border border-rose-500/30 flex items-start gap-2 text-xs text-theme-danger font-medium"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{authError}</span>
+                  </div>
+                )}
+              </div>
+
+              <form onSubmit={handleSubmit} className="space-y-3" noValidate>
+                {authMode === 'SIGN_UP' && (
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="auth-name-input"
+                      className="block text-xs font-medium text-theme-sub"
+                    >
+                      Full Name
+                    </label>
+                    <Input
+                      id="auth-name-input"
+                      type="text"
+                      autoComplete="name"
+                      placeholder="Alex Morgan"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      leftIcon={<UserIcon className="w-3.5 h-3.5" />}
+                      disabled={isSubmitting}
+                      required
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="auth-email-input"
+                    className="block text-xs font-medium text-theme-sub"
+                  >
+                    Email Address
+                  </label>
+                  <Input
+                    id="auth-email-input"
+                    type="email"
+                    autoComplete="email"
+                    placeholder="you@example.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    leftIcon={<Mail className="w-3.5 h-3.5" />}
+                    disabled={isSubmitting}
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="auth-password-input"
+                    className="block text-xs font-medium text-theme-sub"
+                  >
+                    Password
+                  </label>
+                  <div className="relative">
+                    <Input
+                      id="auth-password-input"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete={authMode === 'SIGN_IN' ? 'current-password' : 'new-password'}
+                      placeholder={authMode === 'SIGN_UP' ? 'At least 8 characters' : 'Enter password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      leftIcon={<Lock className="w-3.5 h-3.5" />}
+                      className="pr-9"
+                      disabled={isSubmitting}
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-lg text-theme-sub hover:text-theme-main flex items-center justify-center cursor-pointer"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+
+                {authMode === 'SIGN_UP' && (
+                  <>
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="auth-confirm-password-input"
+                        className="block text-xs font-medium text-theme-sub"
+                      >
+                        Confirm Password
+                      </label>
+                      <Input
+                        id="auth-confirm-password-input"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        placeholder="Re-enter password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        leftIcon={<Lock className="w-3.5 h-3.5" />}
+                        disabled={isSubmitting}
+                        required
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="auth-verification-code-input"
+                          className="block text-xs font-medium text-theme-sub"
+                        >
+                          Email Verification Code
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => void handleRequestVerificationCode()}
+                          disabled={isSendingCode || isSubmitting}
+                          className="text-2xs font-semibold text-theme-primary hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          {isSendingCode ? 'Sending...' : 'Send Code'}
+                        </button>
+                      </div>
+                      <Input
+                        id="auth-verification-code-input"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        autoComplete="one-time-code"
+                        placeholder="6-digit verification code"
+                        value={verificationCode}
+                        onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        leftIcon={<ShieldCheck className="w-3.5 h-3.5" />}
+                        disabled={isSubmitting}
+                        required
+                      />
+                      {verificationNotice && (
+                        <p className="text-2xs text-theme-success font-medium">
+                          {verificationNotice}
+                        </p>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                <Button
+                  id="auth-submit-btn"
+                  type="submit"
+                  variant="primary"
+                  size="lg"
+                  fullWidth
+                  disabled={isSubmitting}
+                >
+                  <span>
+                    {isSubmitting
+                      ? authMode === 'SIGN_IN'
+                        ? 'Signing in...'
+                        : 'Creating account...'
+                      : authMode === 'SIGN_IN'
+                      ? 'Sign In'
+                      : 'Create Account'}
+                  </span>
+                </Button>
+              </form>
+            </Card>
+          </div>
         </section>
 
         {/* Proof Grid: Market Breakdown + Recent Settled Verdicts */}
@@ -652,232 +695,6 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
           <span className="tabular-nums">Settled match ledger</span>
         </div>
       </footer>
-
-      <Modal
-        isOpen={isAuthModalOpen}
-        onClose={handleCloseAuthModal}
-        title={
-          authMode === 'SIGN_IN'
-            ? 'Sign in'
-            : authMode === 'SIGN_UP'
-            ? 'Create account'
-            : 'Reset password'
-        }
-        icon={<Lock className="w-4 h-4" />}
-        maxWidth="max-w-md"
-        mobileSheet
-        bodyClassName="p-4 sm:p-5 overflow-y-auto overscroll-contain flex-1 space-y-4"
-        closeLabel="Close authentication dialog"
-      >
-        <div className="space-y-3">
-          <SegmentedTabs<AuthMode>
-            items={[
-              { id: 'SIGN_IN', label: 'Sign In' },
-              { id: 'SIGN_UP', label: 'Create Account' },
-              { id: 'FORGOT_PASSWORD', label: 'Reset' },
-            ]}
-            value={authMode}
-            onChange={handleSwitchMode}
-            variant="subtle"
-            size="sm"
-            fullWidth
-            ariaLabel="Authentication mode"
-          />
-
-          {authMode === 'SIGN_UP' && needsAdminBootstrap && (
-            <div className="px-3 py-2 rounded-xl bg-theme-primary-subtle border border-theme-accent/30 flex items-center gap-2 text-xs text-theme-main">
-              <ShieldCheck className="w-4 h-4 text-theme-primary shrink-0" />
-              <span>First account receives Administrator role.</span>
-            </div>
-          )}
-
-          {authNotice && (
-            <div
-              role="status"
-              className="px-3 py-2 rounded-xl bg-theme-primary-subtle border border-theme-accent/30 flex items-start gap-2 text-xs text-theme-main font-medium"
-            >
-              <CheckCircle2 className="w-4 h-4 text-theme-primary shrink-0 mt-0.5" />
-              <span>{authNotice}</span>
-            </div>
-          )}
-
-          {authError && (
-            <div
-              role="alert"
-              className="px-3 py-2 rounded-xl bg-rose-500/12 border border-rose-500/30 flex items-start gap-2 text-xs text-theme-danger font-medium"
-            >
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{authError}</span>
-            </div>
-          )}
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-3" noValidate>
-          {authMode === 'SIGN_UP' && (
-            <div className="space-y-1">
-              <label
-                htmlFor="auth-name-input"
-                className="block text-xs font-medium text-theme-sub"
-              >
-                Full Name
-              </label>
-              <Input
-                id="auth-name-input"
-                type="text"
-                autoComplete="name"
-                placeholder="Alex Morgan"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                leftIcon={<UserIcon className="w-3.5 h-3.5" />}
-                disabled={isSubmitting}
-                required
-              />
-            </div>
-          )}
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="auth-email-input"
-                className="block text-xs font-medium text-theme-sub"
-              >
-                Email Address
-              </label>
-              {(authMode === 'SIGN_UP' || authMode === 'FORGOT_PASSWORD') && (
-                <button
-                  type="button"
-                  onClick={handleRequestVerificationCode}
-                  disabled={isSubmitting || isRequestingCode}
-                  className="text-xs font-medium text-theme-primary hover:underline disabled:opacity-50 cursor-pointer"
-                >
-                  {isRequestingCode ? 'Sending...' : 'Send code'}
-                </button>
-              )}
-            </div>
-            <Input
-              id="auth-email-input"
-              type="email"
-              autoComplete="email"
-              placeholder="you@example.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              leftIcon={<Mail className="w-3.5 h-3.5" />}
-              disabled={isSubmitting}
-              required
-            />
-          </div>
-
-          {(authMode === 'SIGN_UP' || authMode === 'FORGOT_PASSWORD') && (
-            <div className="space-y-1">
-              <label
-                htmlFor="auth-verification-code-input"
-                className="block text-xs font-medium text-theme-sub"
-              >
-                Email Verification Code
-              </label>
-              <Input
-                id="auth-verification-code-input"
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                placeholder="Enter verification code"
-                value={verificationCode}
-                onChange={(e) => setVerificationCode(e.target.value)}
-                leftIcon={<KeyRound className="w-3.5 h-3.5" />}
-                disabled={isSubmitting}
-                required
-              />
-            </div>
-          )}
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="auth-password-input"
-                className="block text-xs font-medium text-theme-sub"
-              >
-                {authMode === 'FORGOT_PASSWORD' ? 'New Password' : 'Password'}
-              </label>
-              {authMode === 'SIGN_IN' && (
-                <button
-                  type="button"
-                  onClick={() => handleSwitchMode('FORGOT_PASSWORD')}
-                  className="text-xs font-medium text-theme-primary hover:underline cursor-pointer"
-                >
-                  Forgot password?
-                </button>
-              )}
-            </div>
-            <div className="relative">
-              <Input
-                id="auth-password-input"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete={authMode === 'SIGN_IN' ? 'current-password' : 'new-password'}
-                placeholder={authMode === 'SIGN_IN' ? 'Enter password' : 'At least 8 characters'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                leftIcon={<Lock className="w-3.5 h-3.5" />}
-                className="pr-9"
-                disabled={isSubmitting}
-                required
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-lg text-theme-sub hover:text-theme-main flex items-center justify-center cursor-pointer"
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-              >
-                {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-          </div>
-
-          {(authMode === 'SIGN_UP' || authMode === 'FORGOT_PASSWORD') && (
-            <div className="space-y-1">
-              <label
-                htmlFor="auth-confirm-password-input"
-                className="block text-xs font-medium text-theme-sub"
-              >
-                {authMode === 'FORGOT_PASSWORD' ? 'Confirm New Password' : 'Confirm Password'}
-              </label>
-              <Input
-                id="auth-confirm-password-input"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete="new-password"
-                placeholder="Re-enter password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                leftIcon={<Lock className="w-3.5 h-3.5" />}
-                disabled={isSubmitting}
-                required
-              />
-            </div>
-          )}
-
-          <Button
-            id="auth-submit-btn"
-            type="submit"
-            variant="primary"
-            size="lg"
-            fullWidth
-            disabled={isSubmitting}
-          >
-            <span>
-              {isSubmitting
-                ? authMode === 'SIGN_IN'
-                  ? 'Signing in...'
-                  : authMode === 'SIGN_UP'
-                  ? 'Creating account...'
-                  : 'Resetting password...'
-                : authMode === 'SIGN_IN'
-                ? 'Sign In'
-                : authMode === 'SIGN_UP'
-                ? 'Create Account'
-                : 'Reset Password'}
-            </span>
-          </Button>
-        </form>
-      </Modal>
     </div>
   );
 };

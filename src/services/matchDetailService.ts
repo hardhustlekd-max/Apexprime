@@ -7,12 +7,40 @@ import { getRelativeDateStr, normalizeDateStr } from '../core/dateUtils.js';
 import { convertHistoricalMatchToFixture, flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
+import { mergeH2HMeasurements } from '../core/feedParser.js';
 import { ApexEngine } from '../core/poisson.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { resolveTierRuleFallback, toLeagueRuleContext } from '../core/leagueRules.js';
 import { loggerService } from './loggerService.js';
+
+function withTimeoutFallback<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, timeoutMs);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
 
 function buildFallbackTeamStats(teamName: string, recentMatches: TeamFormMatch[]): TeamStatsSummary {
   const goalsScored = recentMatches.reduce((acc, m) => acc + (m.goalsFor || 0), 0);
@@ -151,97 +179,136 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
     }
   }
 
-  // Ensure H2H & Team Form measurement is attached whenever recent form arrays are missing
-  const existingH2H = stored.measurements?.h2h;
-  const hasExistingTeamForm = Boolean(
+  // Prepare parallel enrichment tasks (H2H + Team Form, Melbet Odds, Tactical Summary)
+  const existingH2H = stored.measurements?.h2h || stored.prediction?.measurements?.h2h;
+  const hasFullTeamForm = Boolean(
     existingH2H &&
-      ((existingH2H.homeRecentMatches && existingH2H.homeRecentMatches.length > 0) ||
-        (existingH2H.awayRecentMatches && existingH2H.awayRecentMatches.length > 0))
+      (existingH2H.homeRecentMatches?.length ?? 0) >= 10 &&
+      (existingH2H.awayRecentMatches?.length ?? 0) >= 10 &&
+      (existingH2H.recentH2H?.length ?? 0) > 0
   );
-  if (!hasExistingTeamForm) {
-    const h2hData = await flashscoreScraperService.getMatchHeadToHead(
-      cleanId,
-      stored.homeTeam,
-      stored.awayTeam
-    );
-    if (
-      h2hData &&
-      (h2hData.matchesCount > 0 ||
-        h2hData.homeRecentMatches?.length ||
-        h2hData.awayRecentMatches?.length ||
-        h2hData.recentH2H?.length)
-    ) {
-      stored.measurements = {
-        ...(stored.measurements || {}),
-        h2h: h2hData,
-      };
-      if (stored.prediction) {
-        stored.prediction = {
-          ...stored.prediction,
-          measurements: {
-            ...(stored.prediction.measurements || {}),
-            h2h: h2hData,
-          },
-        };
-      }
-      stored.h2hMatches = h2hData.recentH2H || stored.h2hMatches || [];
-    }
-  }
 
   if (stored.marketOdds && stored.marketOdds.provider !== 'MELBET') {
     stored.marketOdds = undefined;
   }
-
   if (!stored.marketOdds) {
     const cachedOdds = db.getMatchOddsCache(cleanId);
     if (cachedOdds && cachedOdds.provider === 'MELBET') {
       stored.marketOdds = cachedOdds;
-    } else if (stored.status !== 'FINISHED' && isScrapingEnabled()) {
-      const fetchedOdds = await melbetOddsService
-        .fetchMatchOdds(cleanId, {
-          homeTeam: stored.homeTeam,
-          awayTeam: stored.awayTeam,
-          matchDate: stored.matchDate,
-          kickOffTime: stored.kickOffTime,
-          timestamp: stored.timestamp,
-          leagueName: stored.leagueName || stored.league,
-          status: stored.status,
-          forceRefresh: true,
-        })
-        .catch(() => null);
-      if (fetchedOdds) {
-        stored.marketOdds = fetchedOdds;
-      }
     }
+  }
+
+  const needsH2HTask = !hasFullTeamForm;
+  const needsOddsTask = !stored.marketOdds && stored.status !== 'FINISHED' && isScrapingEnabled();
+  const hasMissingOrVenue = (stored.information || []).some((i) =>
+    /missing|injury|referee|venue/i.test(i.category || '')
+  );
+  const needsTacticalTask = !hasMissingOrVenue && stored.status !== 'FINISHED' && isScrapingEnabled();
+
+  const h2hPromise = needsH2HTask
+    ? withTimeoutFallback(
+        (async () => {
+          let h2hData = await flashscoreScraperService.getMatchHeadToHead(
+            cleanId,
+            stored!.homeTeam,
+            stored!.awayTeam
+          );
+          if (
+            !h2hData ||
+            (!h2hData.matchesCount &&
+              !h2hData.homeRecentMatches?.length &&
+              !h2hData.awayRecentMatches?.length &&
+              !h2hData.recentH2H?.length)
+          ) {
+            const onDemand = await OnDemandParser.getParsedH2H(cleanId, stored!.homeTeam, stored!.awayTeam);
+            if (onDemand) h2hData = onDemand;
+          }
+          return mergeH2HMeasurements(h2hData, existingH2H, stored!.homeTeam, stored!.awayTeam);
+        })(),
+        9000,
+        existingH2H || null
+      )
+    : Promise.resolve(existingH2H || null);
+
+  const oddsPromise = needsOddsTask
+    ? withTimeoutFallback(
+        melbetOddsService
+          .fetchMatchOdds(cleanId, {
+            homeTeam: stored.homeTeam,
+            awayTeam: stored.awayTeam,
+            matchDate: stored.matchDate,
+            kickOffTime: stored.kickOffTime,
+            timestamp: stored.timestamp,
+            leagueName: stored.leagueName || stored.league,
+            status: stored.status,
+            forceRefresh: true,
+          })
+          .catch(() => null),
+        6500,
+        null
+      )
+    : Promise.resolve(null);
+
+  const tacticalPromise = needsTacticalTask
+    ? withTimeoutFallback(
+        flashscoreScraperService
+          .getMatchTacticalSummary(cleanId, stored.homeTeam, stored.awayTeam)
+          .catch(() => null),
+        5500,
+        null
+      )
+    : Promise.resolve(null);
+
+  const [resolvedH2H, fetchedOdds, summary] = await Promise.all([
+    h2hPromise,
+    oddsPromise,
+    tacticalPromise,
+  ]);
+
+  if (
+    resolvedH2H &&
+    (resolvedH2H.matchesCount > 0 ||
+      resolvedH2H.homeRecentMatches?.length ||
+      resolvedH2H.awayRecentMatches?.length ||
+      resolvedH2H.recentH2H?.length)
+  ) {
+    stored.measurements = {
+      ...(stored.measurements || {}),
+      h2h: resolvedH2H,
+    };
+    if (stored.prediction) {
+      stored.prediction = {
+        ...stored.prediction,
+        measurements: {
+          ...(stored.prediction.measurements || {}),
+          h2h: resolvedH2H,
+        },
+      };
+    }
+    stored.h2hMatches = resolvedH2H.recentH2H || stored.h2hMatches || [];
+  }
+
+  if (fetchedOdds) {
+    stored.marketOdds = fetchedOdds;
   }
 
   let scrapedHomeMissing = 0;
   let scrapedAwayMissing = 0;
   let tacticalSummaryAdded = false;
 
-  if (stored.status !== 'FINISHED' && isScrapingEnabled()) {
-    const hasMissingOrVenue = (stored.information || []).some((i) =>
-      /missing|injury|referee|venue/i.test(i.category || '')
-    );
-    if (!hasMissingOrVenue) {
-      const summary = await flashscoreScraperService
-        .getMatchTacticalSummary(cleanId, stored.homeTeam, stored.awayTeam)
-        .catch(() => null);
-      if (summary) {
-        scrapedHomeMissing = summary.homeMissingCount || 0;
-        scrapedAwayMissing = summary.awayMissingCount || 0;
-        if (summary.information.length > 0) {
-          const existingKeys = new Set(
-            (stored.information || []).map((x) => `${x.category}::${x.value}`)
-          );
-          const freshItems = summary.information.filter(
-            (x) => !existingKeys.has(`${x.category}::${x.value}`)
-          );
-          if (freshItems.length > 0) {
-            stored.information = [...(stored.information || []), ...freshItems];
-            tacticalSummaryAdded = true;
-          }
-        }
+  if (summary) {
+    scrapedHomeMissing = summary.homeMissingCount || 0;
+    scrapedAwayMissing = summary.awayMissingCount || 0;
+    if (summary.information.length > 0) {
+      const existingKeys = new Set(
+        (stored.information || []).map((x) => `${x.category}::${x.value}`)
+      );
+      const freshItems = summary.information.filter(
+        (x) => !existingKeys.has(`${x.category}::${x.value}`)
+      );
+      if (freshItems.length > 0) {
+        stored.information = [...(stored.information || []), ...freshItems];
+        tacticalSummaryAdded = true;
       }
     }
   }
@@ -265,18 +332,38 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
     ];
   }
 
-  if (!stored.homeStats && stored.measurements?.h2h?.homeRecentMatches?.length) {
-    stored.homeStats = buildFallbackTeamStats(
-      stored.homeTeam,
-      stored.measurements.h2h.homeRecentMatches
-    );
+  if (stored.measurements?.h2h?.homeRecentMatches?.length) {
+    if (!stored.homeStats) {
+      stored.homeStats = buildFallbackTeamStats(
+        stored.homeTeam,
+        stored.measurements.h2h.homeRecentMatches
+      );
+    } else if (
+      !stored.homeStats.recentMatches?.length ||
+      stored.measurements.h2h.homeRecentMatches.length > stored.homeStats.recentMatches.length
+    ) {
+      stored.homeStats = {
+        ...stored.homeStats,
+        recentMatches: stored.measurements.h2h.homeRecentMatches,
+      };
+    }
   }
 
-  if (!stored.awayStats && stored.measurements?.h2h?.awayRecentMatches?.length) {
-    stored.awayStats = buildFallbackTeamStats(
-      stored.awayTeam,
-      stored.measurements.h2h.awayRecentMatches
-    );
+  if (stored.measurements?.h2h?.awayRecentMatches?.length) {
+    if (!stored.awayStats) {
+      stored.awayStats = buildFallbackTeamStats(
+        stored.awayTeam,
+        stored.measurements.h2h.awayRecentMatches
+      );
+    } else if (
+      !stored.awayStats.recentMatches?.length ||
+      stored.measurements.h2h.awayRecentMatches.length > stored.awayStats.recentMatches.length
+    ) {
+      stored.awayStats = {
+        ...stored.awayStats,
+        recentMatches: stored.measurements.h2h.awayRecentMatches,
+      };
+    }
   }
 
   // Re-run the unified Poisson engine when:

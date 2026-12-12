@@ -484,8 +484,18 @@ const MatchDetailDrawerContent: React.FC<{
   const hasTeamFormData = (h?: HeadToHeadMeasurement | null): boolean =>
     !!(
       h &&
-      ((h.homeRecentMatches && h.homeRecentMatches.length > 0) ||
-        (h.awayRecentMatches && h.awayRecentMatches.length > 0))
+      h.homeRecentMatches &&
+      h.homeRecentMatches.length > 0 &&
+      h.awayRecentMatches &&
+      h.awayRecentMatches.length > 0
+    );
+
+  const hasCompleteTeamFormData = (h?: HeadToHeadMeasurement | null): boolean =>
+    !!(
+      h &&
+      (h.homeRecentMatches?.length ?? 0) >= 10 &&
+      (h.awayRecentMatches?.length ?? 0) >= 10 &&
+      (h.recentH2H?.length ?? 0) > 0
     );
 
   const hasAnyH2HData = (h?: HeadToHeadMeasurement | null): boolean =>
@@ -497,15 +507,45 @@ const MatchDetailDrawerContent: React.FC<{
         (h.recentH2H && h.recentH2H.length > 0))
     );
 
+  const pickRicherH2H = (
+    primary?: HeadToHeadMeasurement | null,
+    secondary?: HeadToHeadMeasurement | null
+  ): HeadToHeadMeasurement | null => {
+    if (!hasAnyH2HData(primary)) return hasAnyH2HData(secondary) ? secondary! : null;
+    if (!hasAnyH2HData(secondary)) return primary!;
+    const p = primary!;
+    const s = secondary!;
+    const homeRecentMatches =
+      (p.homeRecentMatches?.length ?? 0) >= (s.homeRecentMatches?.length ?? 0)
+        ? p.homeRecentMatches
+        : s.homeRecentMatches;
+    const awayRecentMatches =
+      (p.awayRecentMatches?.length ?? 0) >= (s.awayRecentMatches?.length ?? 0)
+        ? p.awayRecentMatches
+        : s.awayRecentMatches;
+    const recentH2H =
+      (p.recentH2H?.length ?? 0) >= (s.recentH2H?.length ?? 0) ? p.recentH2H : s.recentH2H;
+    const useSecondaryStats = (p.matchesCount || 0) < (s.matchesCount || 0);
+    return {
+      ...(useSecondaryStats ? s : p),
+      homeClub: p.homeClub || s.homeClub,
+      awayClub: p.awayClub || s.awayClub,
+      recentH2H,
+      homeRecentMatches,
+      awayRecentMatches,
+    };
+  };
+
   const initialH2H =
     fixture.measurements?.h2h ||
     fixture.prediction?.measurements?.h2h ||
     null;
 
-  const hasInitialValidH2H = hasTeamFormData(initialH2H);
+  const hasInitialAnyH2H = hasAnyH2HData(initialH2H);
+  const hasInitialTeamForm = hasTeamFormData(initialH2H);
 
-  const [scrapedH2H, setScrapedH2H] = useState<HeadToHeadMeasurement | null>(hasInitialValidH2H ? initialH2H : null);
-  const [isLoadingH2H, setIsLoadingH2H] = useState<boolean>(!hasInitialValidH2H);
+  const [scrapedH2H, setScrapedH2H] = useState<HeadToHeadMeasurement | null>(hasInitialAnyH2H ? initialH2H : null);
+  const [isLoadingH2H, setIsLoadingH2H] = useState<boolean>(isLoadDataEnabled && !hasInitialTeamForm);
   const [standingsTable, setStandingsTable] = useState<LeagueStandingTable | null>(null);
   const [isLoadingStandings, setIsLoadingStandings] = useState<boolean>(true);
   const [copiedKey, setCopiedKey] = useState<'HOME' | 'AWAY' | 'MATCHUP' | null>(null);
@@ -571,91 +611,116 @@ const MatchDetailDrawerContent: React.FC<{
       fixture.prediction?.measurements?.h2h ||
       null;
 
-    const hasValidH2H = hasTeamFormData(currentH2H);
+    const hasAnyInitial = hasAnyH2HData(currentH2H);
+    const hasTeamForm = hasTeamFormData(currentH2H);
+    const hasCompleteForm = hasCompleteTeamFormData(currentH2H);
 
     setEnrichedFixture(fixture);
-    setScrapedH2H(hasValidH2H ? currentH2H : null);
-    setIsLoadingH2H(isLoadDataEnabled && !hasValidH2H);
+    setScrapedH2H(hasAnyInitial ? currentH2H : null);
+    setIsLoadingH2H(isLoadDataEnabled && !hasTeamForm);
 
-    if (!isLoadDataEnabled) {
+    if (!isLoadDataEnabled || !fixture.id) {
       setIsParsing(false);
+      setIsLoadingH2H(false);
       return;
     }
 
+    const needsDetailFetch =
+      !fixture.statistics?.length ||
+      !fixture.information?.length ||
+      !fixture.prediction ||
+      !fixture.markets?.length ||
+      !fixture.prediction?.topCorrectScores?.length ||
+      !fixture.marketOdds ||
+      fixture.marketOdds.provider !== 'MELBET';
+
+    const needsH2HFetch = !hasCompleteForm;
+
     async function loadDetailsAndH2H() {
-      if (!fixture.id) return;
+      const detailTask = needsDetailFetch
+        ? (async () => {
+            setIsParsing(true);
+            try {
+              const detail = await EngineService.getMatchDetail(fixture.id);
+              if (detail && !isCancelled) {
+                const detailH2H = detail.measurements?.h2h || detail.prediction?.measurements?.h2h;
+                setEnrichedFixture((prev) => {
+                  const prevH2H = prev.measurements?.h2h || prev.prediction?.measurements?.h2h;
+                  const mergedH2H = pickRicherH2H(detailH2H, prevH2H);
+                  return {
+                    ...prev,
+                    ...detail,
+                    statistics: detail.statistics?.length ? detail.statistics : prev.statistics,
+                    information: detail.information?.length ? detail.information : prev.information,
+                    score: detail.score || prev.score,
+                    marketOdds: detail.marketOdds || prev.marketOdds,
+                    homeStats: detail.homeStats || prev.homeStats,
+                    awayStats: detail.awayStats || prev.awayStats,
+                    h2hMatches:
+                      (mergedH2H?.recentH2H?.length ? mergedH2H.recentH2H : undefined) ||
+                      (detail.h2hMatches?.length ? detail.h2hMatches : undefined) ||
+                      prev.h2hMatches,
+                    measurements: {
+                      ...prev.measurements,
+                      ...(detail.measurements || {}),
+                      ...(mergedH2H ? { h2h: mergedH2H } : {}),
+                    },
+                  };
+                });
+                if (hasAnyH2HData(detailH2H)) {
+                  setScrapedH2H((prev) => pickRicherH2H(prev, detailH2H));
+                  if (hasTeamFormData(detailH2H)) {
+                    setIsLoadingH2H(false);
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn('[MatchDetail] Detail fetch failed:', err);
+            } finally {
+              if (!isCancelled) setIsParsing(false);
+            }
+          })()
+        : Promise.resolve();
 
-      let resolvedTeamForm = hasValidH2H;
-
-      if (
-        !fixture.statistics?.length ||
-        !fixture.information?.length ||
-        !fixture.prediction ||
-        !fixture.markets?.length ||
-        !fixture.prediction?.topCorrectScores?.length ||
-        !fixture.marketOdds ||
-        fixture.marketOdds.provider !== 'MELBET'
-      ) {
-        setIsParsing(true);
-        try {
-          const detail = await EngineService.getMatchDetail(fixture.id);
-          if (detail && !isCancelled) {
-            setEnrichedFixture((prev) => ({
-              ...prev,
-              ...detail,
-              statistics: detail.statistics?.length ? detail.statistics : prev.statistics,
-              information: detail.information?.length ? detail.information : prev.information,
-              score: detail.score || prev.score,
-              marketOdds: detail.marketOdds || prev.marketOdds,
-              measurements: {
-                ...prev.measurements,
-                ...(detail.measurements || {}),
-              },
-            }));
-            const detailH2H = detail.measurements?.h2h || detail.prediction?.measurements?.h2h;
-            if (hasAnyH2HData(detailH2H)) {
-              setScrapedH2H(detailH2H!);
-              if (hasTeamFormData(detailH2H)) {
-                resolvedTeamForm = true;
+      const h2hTask = needsH2HFetch
+        ? (async () => {
+            try {
+              const data = await EngineService.getMatchHeadToHead(
+                fixture.id,
+                fixture.homeTeam,
+                fixture.awayTeam
+              );
+              if (!isCancelled && hasAnyH2HData(data)) {
+                setScrapedH2H((prev) => pickRicherH2H(data, prev));
+                setEnrichedFixture((prev) => {
+                  const merged = pickRicherH2H(data, prev.measurements?.h2h);
+                  return {
+                    ...prev,
+                    measurements: {
+                      ...prev.measurements,
+                      ...(merged ? { h2h: merged } : {}),
+                    },
+                    h2hMatches: merged?.recentH2H || prev.h2hMatches,
+                  };
+                });
+              }
+            } catch (err) {
+              console.warn('Unable to load live H2H:', err);
+            } finally {
+              if (!isCancelled) {
                 setIsLoadingH2H(false);
               }
             }
-          }
-        } catch (err) {
-          console.warn('[MatchDetail] Detail fetch failed:', err);
-        } finally {
-          if (!isCancelled) setIsParsing(false);
-        }
-      }
+          })()
+        : Promise.resolve();
 
-      if (!resolvedTeamForm) {
-        try {
-          setIsLoadingH2H(true);
-          const data = await EngineService.getMatchHeadToHead(fixture.id, fixture.homeTeam, fixture.awayTeam);
-          if (!isCancelled && hasAnyH2HData(data)) {
-            setScrapedH2H(data!);
-            setEnrichedFixture((prev) => ({
-              ...prev,
-              measurements: {
-                ...prev.measurements,
-                h2h: data!,
-              },
-              h2hMatches: data!.recentH2H || prev.h2hMatches,
-            }));
-          }
-        } catch (err) {
-          console.warn('Unable to load live H2H:', err);
-        } finally {
-          if (!isCancelled) {
-            setIsLoadingH2H(false);
-          }
-        }
-      } else {
+      await Promise.allSettled([detailTask, h2hTask]);
+      if (!isCancelled) {
         setIsLoadingH2H(false);
       }
     }
 
-    loadDetailsAndH2H();
+    void loadDetailsAndH2H();
 
     return () => {
       isCancelled = true;
@@ -969,8 +1034,17 @@ const MatchDetailDrawerContent: React.FC<{
     };
   }, [rawH2H, isSwappedH2H, fixture.homeTeam, fixture.awayTeam]);
 
-  const homeRecentMatchesList = useMemo(() => h2h.homeRecentMatches || [], [h2h.homeRecentMatches]);
-  const awayRecentMatchesList = useMemo(() => h2h.awayRecentMatches || [], [h2h.awayRecentMatches]);
+  const homeRecentMatchesList = useMemo(() => {
+    const fromH2H = h2h.homeRecentMatches || [];
+    const fromStats = homeStats?.recentMatches || [];
+    return fromH2H.length >= fromStats.length ? fromH2H : fromStats;
+  }, [h2h.homeRecentMatches, homeStats?.recentMatches]);
+
+  const awayRecentMatchesList = useMemo(() => {
+    const fromH2H = h2h.awayRecentMatches || [];
+    const fromStats = awayStats?.recentMatches || [];
+    return fromH2H.length >= fromStats.length ? fromH2H : fromStats;
+  }, [h2h.awayRecentMatches, awayStats?.recentMatches]);
 
   const resolvedHomeElo = pred?.eloRatings?.homeElo ?? homeStats?.eloRating ?? 1500;
   const resolvedAwayElo = pred?.eloRatings?.awayElo ?? awayStats?.eloRating ?? 1500;
@@ -1010,12 +1084,18 @@ const MatchDetailDrawerContent: React.FC<{
   ]);
 
   const homeRecentFormList = useMemo(() => {
-    return homeRecentMatchesList.map((m) => m.result);
-  }, [homeRecentMatchesList]);
+    if (homeRecentMatchesList.length > 0) {
+      return homeRecentMatchesList.map((m) => m.result);
+    }
+    return homeStats?.recentForm || [];
+  }, [homeRecentMatchesList, homeStats?.recentForm]);
 
   const awayRecentFormList = useMemo(() => {
-    return awayRecentMatchesList.map((m) => m.result);
-  }, [awayRecentMatchesList]);
+    if (awayRecentMatchesList.length > 0) {
+      return awayRecentMatchesList.map((m) => m.result);
+    }
+    return awayStats?.recentForm || [];
+  }, [awayRecentMatchesList, awayStats?.recentForm]);
 
   const homeGoalsScored = useMemo(() => {
     return homeRecentMatchesList.reduce((acc, m) => acc + m.goalsFor, 0);
@@ -2107,13 +2187,19 @@ const MatchDetailDrawerContent: React.FC<{
                   </div>
                 )}
 
-                {side.recentMatches.length > 0 && (
+                {isLoadingH2H && side.recentMatches.length === 0 ? (
+                  <div className="p-3 space-y-1.5">
+                    {[1, 2, 3, 4, 5].map((i) => (
+                      <div key={i} className="h-7 w-full rounded-lg bg-theme-card animate-pulse" />
+                    ))}
+                  </div>
+                ) : side.recentMatches.length > 0 ? (
                   <div className="pt-1 pb-1">
-                    <div className="min-h-[1.875rem] px-3 py-1 flex items-center">
+                    <div className="min-h-[1.875rem] px-3 py-1 flex items-center justify-between">
                       <SectionHeader title="Recent Matches" size="sm" className="w-full" />
                     </div>
                     <div className="divide-y divide-[var(--border-subdued)] tabular-nums text-sm">
-                      {side.recentMatches.slice(0, 8).map((m, idx) => (
+                      {side.recentMatches.slice(0, 10).map((m, idx) => (
                         <div key={idx} className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0 flex-1">
                             <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
@@ -2147,6 +2233,8 @@ const MatchDetailDrawerContent: React.FC<{
                       ))}
                     </div>
                   </div>
+                ) : (
+                  <div className="py-5 text-center text-sm text-theme-sub">No recent matches found</div>
                 )}
               </Card>
             ))}

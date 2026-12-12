@@ -1,161 +1,31 @@
 import { Router } from 'express';
-import {
-  AuthenticatedRequest,
-  ensureAuthSchemaReady,
-  registerAccountWithUniversalCode,
-  requireAuth,
-  resetAccountPasswordWithUniversalCode,
-  UNIVERSAL_EMAIL_VERIFICATION_CODE,
-} from '../core/auth.js';
+import { ACCOUNT_MANAGEMENT_ENABLED } from '../core/accessConfig.js';
+import { AuthenticatedRequest, ensureAuthSchemaReady, requireAuth } from '../core/auth.js';
 import {
   countUsers,
-  findUserByEmailCaseInsensitive,
+  createOrReplaceEmailVerificationCode,
   getUserPreferences,
   hasAnyAdminUser,
   saveUserPreferences,
-  upsertVerificationCodeForIdentifier,
+  userEmailExists,
+  verifyEmailVerificationCode,
 } from '../core/authDb.js';
 import { FavoriteLeagueEntry } from '../core/types.js';
 
 export const accountRouter = Router();
 
-accountRouter.post('/request-verification', async (req, res) => {
-  try {
-    await ensureAuthSchemaReady();
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (!email || !email.includes('@')) {
-      res.status(400).json({ success: false, error: 'Enter a valid email address.' });
-      return;
-    }
-
-    const existing = findUserByEmailCaseInsensitive(email);
-    if (existing) {
-      res.status(409).json({ success: false, error: 'An account with this email already exists.' });
-      return;
-    }
-
-    upsertVerificationCodeForIdentifier(
-      `verify-email:${email}`,
-      UNIVERSAL_EMAIL_VERIFICATION_CODE
-    );
-
-    res.json({
-      success: true,
-      message: 'Verification code issued. Enter the code sent to your email below.',
-    });
-  } catch (err: any) {
-    res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to issue verification code.',
-    });
-  }
-});
-
-accountRouter.post('/register', async (req, res) => {
-  try {
-    const name = typeof req.body?.name === 'string' ? req.body.name : '';
-    const email = typeof req.body?.email === 'string' ? req.body.email : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const code = typeof req.body?.code === 'string' ? req.body.code : '';
-
-    const result = await registerAccountWithUniversalCode({
-      name,
-      email,
-      password,
-      code,
-      headers: req.headers,
-    });
-
-    if (result.ok === false) {
-      res.status(result.status).json({
-        success: false,
-        error: result.error,
-      });
-      return;
-    }
-
-    if (result.setCookies.length > 0) {
-      res.setHeader('Set-Cookie', result.setCookies);
-    }
-
-    res.json({
-      success: true,
-      user: result.user,
-      token: result.token,
-    });
-  } catch (err: any) {
-    res.status(500).json({
-      success: false,
-      error: err?.message || 'Unable to create account.',
-    });
-  }
-});
-
-accountRouter.post('/request-reset', async (req, res) => {
-  try {
-    await ensureAuthSchemaReady();
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (!email || !email.includes('@')) {
-      res.status(400).json({ success: false, error: 'Enter a valid email address.' });
-      return;
-    }
-
-    const user = findUserByEmailCaseInsensitive(email);
-    if (user) {
-      upsertVerificationCodeForIdentifier(
-        `reset-code:${user.email.toLowerCase()}`,
-        UNIVERSAL_EMAIL_VERIFICATION_CODE
-      );
-    }
-
-    res.json({
-      success: true,
-      message: 'If an account matches that email, a verification code has been issued.',
-    });
-  } catch (err: any) {
-    res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to issue verification code.',
-    });
-  }
-});
-
-accountRouter.post('/reset-password', async (req, res) => {
-  try {
-    const email = typeof req.body?.email === 'string' ? req.body.email : '';
-    const code = typeof req.body?.code === 'string' ? req.body.code : '';
-    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-
-    const result = await resetAccountPasswordWithUniversalCode({
-      email,
-      code,
-      newPassword,
-    });
-
-    if (result.ok === false) {
-      res.status(result.status).json({
-        success: false,
-        error: result.error,
-      });
-      return;
-    }
-
-    res.json({
-      success: true,
-      message: 'Password has been reset. You can now sign in with your new password.',
-    });
-  } catch (err: any) {
-    res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to reset password.',
-    });
-  }
-});
-
 accountRouter.get('/bootstrap-status', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  if (!ACCOUNT_MANAGEMENT_ENABLED) {
+    return res.json({
+      success: true,
+      accountManagementDisabled: true,
+      needsAdminBootstrap: false,
+      totalUsers: 0,
+    });
+  }
   try {
     await ensureAuthSchemaReady();
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const hasAdmin = hasAnyAdminUser();
     const totalUsers = countUsers();
     res.json({
@@ -167,6 +37,83 @@ accountRouter.get('/bootstrap-status', async (_req, res) => {
     res.status(500).json({
       success: false,
       error: err?.message || 'Failed to inspect account bootstrap status',
+    });
+  }
+});
+
+accountRouter.post('/verification/request', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  if (!ACCOUNT_MANAGEMENT_ENABLED) {
+    return res.status(403).json({
+      success: false,
+      accountManagementDisabled: true,
+      error: 'Account management is currently disabled.',
+    });
+  }
+  try {
+    await ensureAuthSchemaReady();
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!rawEmail || !rawEmail.includes('@')) {
+      return res.status(400).json({
+        success: false,
+        error: 'Enter a valid email address.',
+      });
+    }
+    if (userEmailExists(rawEmail)) {
+      return res.status(409).json({
+        success: false,
+        error: 'An account with this email already exists.',
+      });
+    }
+
+    const issued = createOrReplaceEmailVerificationCode(rawEmail);
+    console.log(`[AuthVerification] Issued email verification code for ${issued.email}: ${issued.code}`);
+    return res.json({
+      success: true,
+      email: issued.email,
+      expiresAt: issued.expiresAt,
+      expiresInMinutes: 15,
+      message: 'Verification code issued. Enter your 6-digit code to verify your email.',
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to issue verification code',
+    });
+  }
+});
+
+accountRouter.post('/verification/verify', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  if (!ACCOUNT_MANAGEMENT_ENABLED) {
+    return res.status(403).json({
+      success: false,
+      accountManagementDisabled: true,
+      verified: false,
+      error: 'Account management is currently disabled.',
+    });
+  }
+  try {
+    await ensureAuthSchemaReady();
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const result = verifyEmailVerificationCode(email, code);
+    if (!result.valid) {
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        error: result.reason || 'Invalid verification code.',
+      });
+    }
+    return res.json({
+      success: true,
+      verified: true,
+      email: result.email,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to verify email code',
     });
   }
 });

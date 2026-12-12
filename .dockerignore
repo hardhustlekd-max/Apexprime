@@ -15,7 +15,11 @@ README.md
 *.log
 npm-debug.log*
 .DS_Store
+data/*.db
 data/*.db-wal
 data/*.db-shm
+data/*.db-journal
 data/*.corrupt.*
 data/.better-auth-secret
+data/.load_data_gate.json
+sqlite_debug.log

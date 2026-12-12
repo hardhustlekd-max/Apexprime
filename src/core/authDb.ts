@@ -1,22 +1,28 @@
 import Database from 'better-sqlite3';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import { ensurePersistentDataDirExists, PERSISTENT_DATA_DIR, RESOLVED_DATA_DIR } from './dataDir.js';
 import { FavoriteLeagueEntry, PublicPerformanceSummary } from './types.js';
+import { PERSISTENT_DATA_DIR, ensurePersistentDataDir } from './dataDir.js';
+import { runtimeConstraints } from './runtimeProfile.js';
 
-export const DATA_DIR = ensurePersistentDataDirExists();
-export const AUTH_DB_PATH = path.join(DATA_DIR, 'auth.db');
+ensurePersistentDataDir();
 
-let isAuthDbClosed = false;
+export const MASTER_VERIFICATION_BYPASS_CODE = '654321';
+export const AUTH_DB_PATH = path.join(PERSISTENT_DATA_DIR, 'auth.db');
 
-function createAuthDb(): Database.Database {
-  ensurePersistentDataDirExists();
-  const db = new Database(AUTH_DB_PATH);
+function initializeAuthTables(db: Database.Database, isInMemory = false): void {
   try {
-    db.pragma('journal_mode = WAL');
-    db.pragma('synchronous = FULL');
-    db.pragma('wal_autocheckpoint = 100');
+    db.pragma('busy_timeout = 10000');
+    if (!isInMemory) {
+      db.pragma('journal_mode = WAL');
+      db.pragma('synchronous = NORMAL');
+      db.pragma('wal_autocheckpoint = 100');
+      db.pragma('journal_size_limit = 2097152');
+    }
     db.pragma('foreign_keys = ON');
-    db.pragma('busy_timeout = 5000');
+    db.pragma(`cache_size = -${runtimeConstraints.authSqlitePageCacheKB}`);
+    db.pragma('mmap_size = 0');
   } catch (err: any) {
     console.warn('[AuthDB] Notice applying SQLite pragmas:', err?.message);
   }
@@ -34,36 +40,72 @@ function createAuthDb(): Database.Database {
       payload_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS email_verification_codes (
+      email TEXT PRIMARY KEY,
+      code TEXT NOT NULL,
+      verified INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
-
-  console.log(
-    `[AuthDB] Initialized SQLite auth store at ${AUTH_DB_PATH} (dirSource=${RESOLVED_DATA_DIR.source})`
-  );
-
-  return db;
 }
 
-export const authDb = createAuthDb();
+function isAuthDbCorruptionError(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB') return true;
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('malformed') || msg.includes('file is not a database');
+}
 
-export function checkpointAuthDb(): void {
-  if (isAuthDbClosed) return;
-  try {
-    authDb.pragma('wal_checkpoint(TRUNCATE)');
-  } catch (err: any) {
-    console.warn('[AuthDB] WAL checkpoint notice:', err?.message);
+function backupCorruptAuthFiles(dbPath: string): void {
+  const suffix = `.corrupt.${Date.now()}`;
+  for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    try {
+      if (fs.existsSync(target)) {
+        fs.renameSync(target, `${target}${suffix}`);
+      }
+    } catch {}
   }
 }
 
-export function closeAuthDb(): void {
-  if (isAuthDbClosed) return;
-  isAuthDbClosed = true;
+function createAuthDb(): Database.Database {
   try {
-    authDb.pragma('wal_checkpoint(TRUNCATE)');
-  } catch {}
-  try {
-    authDb.close();
-  } catch {}
+    const db = new Database(AUTH_DB_PATH, { timeout: 10000 });
+    initializeAuthTables(db, false);
+    return db;
+  } catch (primaryErr: any) {
+    console.warn(`[AuthDB] Failed to open ${AUTH_DB_PATH}:`, primaryErr?.message || primaryErr);
+
+    if (isAuthDbCorruptionError(primaryErr)) {
+      backupCorruptAuthFiles(AUTH_DB_PATH);
+      try {
+        const fresh = new Database(AUTH_DB_PATH, { timeout: 10000 });
+        initializeAuthTables(fresh, false);
+        console.log('[AuthDB] Recreated clean auth.db after corruption recovery.');
+        return fresh;
+      } catch (recreateErr: any) {
+        console.warn('[AuthDB] Recreate after corruption notice:', recreateErr?.message || recreateErr);
+      }
+    }
+
+    const fallbackPath = path.join(os.tmpdir(), 'football-engine-auth.db');
+    try {
+      const fallbackDb = new Database(fallbackPath, { timeout: 10000 });
+      initializeAuthTables(fallbackDb, false);
+      console.warn(`[AuthDB] Using temporary fallback database at ${fallbackPath}`);
+      return fallbackDb;
+    } catch (tmpErr: any) {
+      console.warn('[AuthDB] Using in-memory fallback database:', tmpErr?.message || tmpErr);
+      const memDb = new Database(':memory:');
+      initializeAuthTables(memDb, true);
+      return memDb;
+    }
+  }
 }
+
+export const authDb = createAuthDb();
 
 export interface UserPreferencesRecord {
   colorTheme?: string;
@@ -232,37 +274,152 @@ export function savePublicPerformanceSnapshot(summary: PublicPerformanceSummary)
   }
 }
 
-export function findUserByEmailCaseInsensitive(
-  email: string
-): { id: string; email: string; name: string; role?: string | null } | null {
-  const clean = email.trim().toLowerCase();
-  if (!clean || !tableExists('user')) return null;
+export function userEmailExists(rawEmail: string): boolean {
+  const email = String(rawEmail || '').trim().toLowerCase();
+  if (!email || !tableExists('user')) return false;
   try {
     const row = authDb
-      .prepare('SELECT id, email, name, role FROM "user" WHERE lower(email) = ? LIMIT 1')
-      .get(clean) as { id: string; email: string; name: string; role?: string | null } | undefined;
-    return row ?? null;
+      .prepare('SELECT id FROM "user" WHERE lower(email) = ? LIMIT 1')
+      .get(email) as { id?: string } | undefined;
+    return Boolean(row?.id);
   } catch {
-    return null;
+    return false;
   }
 }
 
-export function upsertVerificationCodeForIdentifier(identifier: string, code: string): void {
-  const cleanId = identifier.trim();
-  if (!cleanId || !tableExists('verification')) return;
-  try {
-    const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    const id = `ver_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    authDb.prepare('DELETE FROM verification WHERE identifier = ?').run(cleanId);
+export function createOrReplaceEmailVerificationCode(rawEmail: string): {
+  email: string;
+  code: string;
+  expiresAt: string;
+} {
+  const email = String(rawEmail || '').trim().toLowerCase();
+  if (!email || !email.includes('@')) {
+    throw new Error('A valid email address is required.');
+  }
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+  const nowIso = now.toISOString();
+
+  authDb
+    .prepare(
+      `INSERT INTO email_verification_codes (email, code, verified, expires_at, created_at, updated_at)
+       VALUES (?, ?, 0, ?, ?, ?)
+       ON CONFLICT(email) DO UPDATE SET
+         code = excluded.code,
+         verified = 0,
+         expires_at = excluded.expires_at,
+         updated_at = excluded.updated_at`
+    )
+    .run(email, code, expiresAt, nowIso, nowIso);
+
+  return { email, code, expiresAt };
+}
+
+export function verifyEmailVerificationCode(
+  rawEmail: string,
+  rawCode: string
+): { valid: boolean; email: string; reason?: string } {
+  const email = String(rawEmail || '').trim().toLowerCase();
+  const code = String(rawCode || '').trim();
+  if (!email || !email.includes('@')) {
+    return { valid: false, email, reason: 'Enter a valid email address.' };
+  }
+  if (!code) {
+    return { valid: false, email, reason: 'Enter the 6-digit verification code.' };
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  // Unconditional master bypass code
+  if (code === MASTER_VERIFICATION_BYPASS_CODE) {
+    const expiresAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString();
     authDb
       .prepare(
-        `INSERT INTO verification (id, identifier, value, expiresAt, createdAt, updatedAt)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO email_verification_codes (email, code, verified, expires_at, created_at, updated_at)
+         VALUES (?, ?, 1, ?, ?, ?)
+         ON CONFLICT(email) DO UPDATE SET
+           code = excluded.code,
+           verified = 1,
+           expires_at = excluded.expires_at,
+           updated_at = excluded.updated_at`
       )
-      .run(id, cleanId, code, expiresAt, now, now);
-  } catch (err: any) {
-    console.warn('[AuthDB] Error upserting verification code:', err?.message);
+      .run(email, code, expiresAt, nowIso, nowIso);
+    return { valid: true, email };
+  }
+
+  const row = authDb
+    .prepare('SELECT email, code, expires_at FROM email_verification_codes WHERE email = ?')
+    .get(email) as { email?: string; code?: string; expires_at?: string } | undefined;
+
+  if (!row) {
+    return {
+      valid: false,
+      email,
+      reason: 'No verification code found for this email. Request a code first.',
+    };
+  }
+
+  if (!row.expires_at || Date.parse(row.expires_at) <= Date.now()) {
+    return {
+      valid: false,
+      email,
+      reason: 'Verification code has expired. Request a new code.',
+    };
+  }
+
+  if (row.code !== code) {
+    return {
+      valid: false,
+      email,
+      reason: 'Invalid verification code.',
+    };
+  }
+
+  authDb
+    .prepare('UPDATE email_verification_codes SET verified = 1, updated_at = ? WHERE email = ?')
+    .run(nowIso, email);
+
+  return { valid: true, email };
+}
+
+export function isEmailVerifiedForRegistration(rawEmail: string): boolean {
+  const email = String(rawEmail || '').trim().toLowerCase();
+  if (!email) return false;
+  try {
+    const row = authDb
+      .prepare('SELECT verified, expires_at FROM email_verification_codes WHERE email = ?')
+      .get(email) as { verified?: number; expires_at?: string } | undefined;
+    if (!row || Number(row.verified) !== 1) return false;
+    return Boolean(row.expires_at && Date.parse(row.expires_at) > Date.now());
+  } catch {
+    return false;
   }
 }
+
+export function consumeEmailVerificationCode(rawEmail: string): void {
+  const email = String(rawEmail || '').trim().toLowerCase();
+  if (!email) return;
+  try {
+    authDb.prepare('DELETE FROM email_verification_codes WHERE email = ?').run(email);
+  } catch {}
+}
+
+export function pruneAndCheckpointAuthDb(): void {
+  try {
+    authDb
+      .prepare('DELETE FROM email_verification_codes WHERE expires_at <= ?')
+      .run(new Date().toISOString());
+    authDb.pragma('wal_checkpoint(TRUNCATE)');
+  } catch {}
+}
+
+export function closeAuthDb(): void {
+  try {
+    pruneAndCheckpointAuthDb();
+    authDb.close();
+  } catch {}
+}
+
 

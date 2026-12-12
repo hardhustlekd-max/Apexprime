@@ -201,8 +201,8 @@ export class PredictionsDB {
     }
 
     const trimStats = (stats: any) =>
-      stats && Array.isArray(stats.recentMatches) && stats.recentMatches.length > 8
-        ? { ...stats, recentMatches: stats.recentMatches.slice(0, 8) }
+      stats && Array.isArray(stats.recentMatches) && stats.recentMatches.length > 15
+        ? { ...stats, recentMatches: stats.recentMatches.slice(0, 15) }
         : stats;
 
     const lean: any = {

@@ -60,28 +60,35 @@ function createEmptySnapshot(): PersistedWorkspaceSnapshot {
 function compactFixtureForStorage(fixture: Fixture | null): Fixture | null {
   if (!fixture) return null;
   try {
-    // Strip heavy multi-dimensional arrays that can bloat storage while preserving
-    // prediction summary, probs, marketOdds, score, markets, and core fixture metadata.
-    const {
-      h2hMatches: _h2h,
-      statistics: _stats,
-      measurements: _meas,
-      prediction,
-      ...rest
-    } = fixture;
-
-    const compactPrediction = prediction
+    // Store lightweight fixture summary only so visibility/pagehide serialization stays sub-millisecond
+    const compactPrediction = fixture.prediction
       ? {
-          ...prediction,
+          ...fixture.prediction,
           probabilityMatrix: [],
           measurements: undefined,
         }
       : undefined;
 
     return {
-      ...rest,
+      id: fixture.id,
+      providerId: fixture.providerId,
+      league: fixture.league,
+      leagueName: fixture.leagueName,
+      leagueUrl: fixture.leagueUrl,
+      matchDate: fixture.matchDate,
+      kickOffTime: fixture.kickOffTime,
+      timestamp: fixture.timestamp,
+      homeTeam: fixture.homeTeam,
+      awayTeam: fixture.awayTeam,
+      homeBadge: fixture.homeBadge,
+      awayBadge: fixture.awayBadge,
+      status: fixture.status,
+      minute: fixture.minute,
+      score: fixture.score,
+      mostLikelyOutcome: fixture.mostLikelyOutcome,
+      marketOdds: fixture.marketOdds,
       ...(compactPrediction ? { prediction: compactPrediction } : {}),
-    } as Fixture;
+    };
   } catch {
     return null;
   }
@@ -136,10 +143,29 @@ function readSnapshotFromStorage(): PersistedWorkspaceSnapshot {
 let liveSnapshot: PersistedWorkspaceSnapshot = readSnapshotFromStorage();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let listenersAttached = false;
+let isSnapshotDirty = false;
 
 const scrollCaptureCallbacks = new Map<string, () => number>();
 const hideListeners = new Set<() => void>();
 const showListeners = new Set<() => void>();
+
+export function releaseIframeFocus(): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+    ) {
+      active.blur();
+    }
+    const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (selection && selection.isCollapsed && selection.rangeCount > 0) {
+      selection.removeAllRanges();
+    }
+  } catch {}
+}
 
 export function wasPageDiscarded(): boolean {
   if (typeof document === 'undefined') return false;
@@ -154,19 +180,32 @@ export function hasSavedWorkspace(): boolean {
   );
 }
 
-function captureAllScrollPositions(): void {
-  if (typeof window === 'undefined') return;
+function captureAllScrollPositions(): boolean {
+  if (typeof window === 'undefined') return false;
+  let changed = false;
   try {
-    liveSnapshot.scroll.windowY = Math.max(0, Math.round(window.scrollY || 0));
+    const nextWindowY = Math.max(0, Math.round(window.scrollY || 0));
+    if (nextWindowY !== liveSnapshot.scroll.windowY) {
+      liveSnapshot.scroll.windowY = nextWindowY;
+      changed = true;
+    }
   } catch {}
   for (const [key, getter] of scrollCaptureCallbacks.entries()) {
     try {
       const val = getter();
       if (Number.isFinite(val) && val >= 0) {
-        liveSnapshot.scroll.containers[key] = Math.round(val);
+        const rounded = Math.round(val);
+        if (liveSnapshot.scroll.containers[key] !== rounded) {
+          liveSnapshot.scroll.containers[key] = rounded;
+          changed = true;
+        }
       }
     } catch {}
   }
+  if (changed) {
+    isSnapshotDirty = true;
+  }
+  return changed;
 }
 
 export function flushWorkspaceSnapshot(captureScroll = true): void {
@@ -178,6 +217,10 @@ export function flushWorkspaceSnapshot(captureScroll = true): void {
   if (captureScroll) {
     captureAllScrollPositions();
   }
+  if (!isSnapshotDirty) {
+    return;
+  }
+  isSnapshotDirty = false;
   liveSnapshot.updatedAt = Date.now();
 
   const payload = JSON.stringify(liveSnapshot);
@@ -209,7 +252,7 @@ function scheduleFlush(): void {
   persistTimer = setTimeout(() => {
     persistTimer = null;
     flushWorkspaceSnapshot(false);
-  }, 180);
+  }, 240);
 }
 
 export function initWorkspaceLifecycleListeners(): void {
@@ -218,7 +261,13 @@ export function initWorkspaceLifecycleListeners(): void {
   }
   listenersAttached = true;
 
+  const handleWindowBlur = () => {
+    // Release any focused input/control inside the iframe so parent chat retains clean focus/touch routing
+    releaseIframeFocus();
+  };
+
   const handleHideOrFreeze = () => {
+    releaseIframeFocus();
     flushWorkspaceSnapshot(true);
     for (const cb of hideListeners) {
       try {
@@ -240,6 +289,7 @@ export function initWorkspaceLifecycleListeners(): void {
   };
 
   // Recommended mobile-safe background persistence events (no beforeunload)
+  window.addEventListener('blur', handleWindowBlur);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('pagehide', handleHideOrFreeze, { capture: true });
   document.addEventListener('freeze', handleHideOrFreeze as EventListener);
@@ -252,10 +302,14 @@ export function initWorkspaceLifecycleListeners(): void {
       scrollDebounce = setTimeout(() => {
         scrollDebounce = null;
         try {
-          liveSnapshot.scroll.windowY = Math.max(0, Math.round(window.scrollY || 0));
-          scheduleFlush();
+          const nextY = Math.max(0, Math.round(window.scrollY || 0));
+          if (nextY !== liveSnapshot.scroll.windowY) {
+            liveSnapshot.scroll.windowY = nextY;
+            isSnapshotDirty = true;
+            scheduleFlush();
+          }
         } catch {}
-      }, 220);
+      }, 260);
     },
     { passive: true }
   );
@@ -293,6 +347,7 @@ export function saveRootWorkspaceState(partial: Partial<WorkspaceRootState>): vo
     ...liveSnapshot.root,
     ...nextPartial,
   };
+  isSnapshotDirty = true;
   scheduleFlush();
 }
 
@@ -303,6 +358,7 @@ export function getComponentWorkspaceState<T>(key: string, fallback: T): T {
 
 export function setComponentWorkspaceState<T>(key: string, value: T): void {
   liveSnapshot.components[key] = value;
+  isSnapshotDirty = true;
   scheduleFlush();
 }
 
@@ -316,6 +372,7 @@ export function getSavedContainerScroll(key: string): number {
 
 export function clearWorkspacePersistence(): void {
   liveSnapshot = createEmptySnapshot();
+  isSnapshotDirty = false;
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -378,10 +435,14 @@ export function useRestoredContainerScroll(
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         if (ref.current) {
-          liveSnapshot.scroll.containers[containerKey] = Math.round(ref.current.scrollTop);
-          scheduleFlush();
+          const rounded = Math.round(ref.current.scrollTop);
+          if (liveSnapshot.scroll.containers[containerKey] !== rounded) {
+            liveSnapshot.scroll.containers[containerKey] = rounded;
+            isSnapshotDirty = true;
+            scheduleFlush();
+          }
         }
-      }, 200);
+      }, 240);
     };
 
     if (el) {
@@ -409,7 +470,7 @@ export function useRestoredContainerScroll(
 
 /**
  * Clears intervals completely when tab is hidden/frozen to minimize mobile CPU/RAM wakeups,
- * and re-arms + optionally catches up cleanly when the tab becomes visible again.
+ * and re-arms + optionally catches up after a short yield when returning to foreground.
  */
 export function useVisibilityPausedInterval(
   callback: () => void,
@@ -426,8 +487,17 @@ export function useVisibilityPausedInterval(
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
     let intervalId: ReturnType<typeof setInterval> | null = null;
+    let resumeTimerId: ReturnType<typeof setTimeout> | null = null;
+
+    const clearResumeTimer = () => {
+      if (resumeTimerId !== null) {
+        clearTimeout(resumeTimerId);
+        resumeTimerId = null;
+      }
+    };
 
     const stopTimer = () => {
+      clearResumeTimer();
       if (intervalId !== null) {
         clearInterval(intervalId);
         intervalId = null;
@@ -435,7 +505,10 @@ export function useVisibilityPausedInterval(
     };
 
     const startTimer = () => {
-      stopTimer();
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
       if (document.hidden) return;
       intervalId = setInterval(() => {
         if (!document.hidden) {
@@ -448,8 +521,14 @@ export function useVisibilityPausedInterval(
       if (document.hidden) {
         stopTimer();
       } else {
+        clearResumeTimer();
         if (runOnVisible) {
-          savedCallback.current();
+          resumeTimerId = setTimeout(() => {
+            resumeTimerId = null;
+            if (!document.hidden) {
+              savedCallback.current();
+            }
+          }, 220);
         }
         startTimer();
       }

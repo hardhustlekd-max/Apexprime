@@ -1,5 +1,5 @@
 import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, LeagueRuleTier, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection } from './types.js';
-import { getFixtureKickoffMs, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
+import { getCurrentSeason, getFixtureKickoffMs, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
 import { loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import { extractTournamentMetadataFromFeed, FlashscoreTournamentMeta, resolveFixtureAlignment, teamMatchScore } from './feedParser.js';
@@ -1067,39 +1067,142 @@ export class FootballDB {
         ORDER BY match_date DESC LIMIT ?
       `).all(lowerName, lowerName, limit) as any[];
 
-      // If fewer than 5 matches found, use club-affix-stripped token lookup gated strictly by teamMatchScore
-      if (rows.length < 5) {
-        const coreToken = cleanName
-          .replace(/\b(FC|CF|SC|AC|FK|SK|SV|VfB)\b/gi, '')
-          .replace(/\s+/g, ' ')
-          .trim();
+      const coreToken = cleanName
+        .replace(/\b(FC|CF|SC|AC|FK|SK|SV|VfB)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const coreLower = coreToken.toLowerCase();
+      const likePattern = coreLower.length >= 3 ? `%${coreLower}%` : `%${lowerName}%`;
 
-        if (coreToken.length >= 3) {
-          const coreLower = coreToken.toLowerCase();
-          const likePattern = `%${coreLower}%`;
-          const candidateLimit = Math.max(limit * 5, 100);
-          const fuzzyRows = sqliteDb.prepare(`
-            SELECT * FROM historical_matches 
-            WHERE (LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ?)
-            ORDER BY match_date DESC LIMIT ?
-          `).all(likePattern, likePattern, candidateLimit) as any[];
+      // If fewer than limit matches found, use club-affix-stripped token lookup gated strictly by teamMatchScore
+      if (rows.length < limit && coreLower.length >= 3) {
+        const candidateLimit = Math.max(limit * 5, 100);
+        const fuzzyRows = sqliteDb.prepare(`
+          SELECT * FROM historical_matches 
+          WHERE (LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ?)
+          ORDER BY match_date DESC LIMIT ?
+        `).all(likePattern, likePattern, candidateLimit) as any[];
 
-          const existingIds = new Set(rows.map((r) => String(r.id)));
-          for (const fr of fuzzyRows) {
-            if (existingIds.has(String(fr.id))) continue;
-            const homeScore = teamMatchScore(cleanName, fr.home_team);
-            const awayScore = teamMatchScore(cleanName, fr.away_team);
-            if (homeScore <= 0 && awayScore <= 0) continue;
-            rows.push(fr);
-            existingIds.add(String(fr.id));
-            if (rows.length >= limit) break;
-          }
+        const existingIds = new Set(rows.map((r) => String(r.id)));
+        for (const fr of fuzzyRows) {
+          if (existingIds.has(String(fr.id))) continue;
+          const homeScore = teamMatchScore(cleanName, fr.home_team);
+          const awayScore = teamMatchScore(cleanName, fr.away_team);
+          if (homeScore <= 0 && awayScore <= 0) continue;
+          rows.push(fr);
+          existingIds.add(String(fr.id));
+          if (rows.length >= limit) break;
         }
       }
 
-      return rows
+      const combined: HistoricalMatch[] = rows
         .map(mapHistoricalMatchRow)
         .filter((m) => !isSimulationLeague(m.div, m.leagueName, undefined, undefined, undefined, m.homeTeam, m.awayTeam));
+
+      const seenMatchKeys = new Set<string>(
+        combined.map((m) => `${normalizeDateStr(m.matchDate)}::${m.homeTeam.trim().toLowerCase()}::${m.awayTeam.trim().toLowerCase()}`)
+      );
+
+      // Supplement from finished flashscore_scraped_matches when historical_matches has fewer than limit
+      if (combined.length < limit) {
+        try {
+          const scrapedRows = sqliteDb.prepare(`
+            SELECT match_id, stage, league_name, country, match_date, home_name, away_name, home_score, away_score
+            FROM flashscore_scraped_matches
+            WHERE UPPER(COALESCE(status, '')) = 'FINISHED'
+              AND home_score IS NOT NULL
+              AND away_score IS NOT NULL
+              AND (LOWER(home_name) = ? OR LOWER(away_name) = ? OR LOWER(home_name) LIKE ? OR LOWER(away_name) LIKE ?)
+            ORDER BY match_date DESC
+            LIMIT ?
+          `).all(lowerName, lowerName, likePattern, likePattern, Math.max(limit * 4, 80)) as any[];
+
+          for (const sr of scrapedRows) {
+            const hName = String(sr.home_name || '').trim();
+            const aName = String(sr.away_name || '').trim();
+            if (!hName || !aName) continue;
+            if (teamMatchScore(cleanName, hName) <= 0 && teamMatchScore(cleanName, aName) <= 0) continue;
+            const leagueLabel = String(sr.league_name || sr.stage || 'FLASHSCORE').trim();
+            if (isSimulationLeague(undefined, leagueLabel, sr.country, undefined, sr.stage, hName, aName)) continue;
+
+            const mDate = normalizeDateStr(String(sr.match_date || '').slice(0, 10));
+            const key = `${mDate}::${hName.toLowerCase()}::${aName.toLowerCase()}`;
+            if (seenMatchKeys.has(key)) continue;
+            seenMatchKeys.add(key);
+
+            const fthg = Number(sr.home_score);
+            const ftag = Number(sr.away_score);
+            if (!Number.isFinite(fthg) || !Number.isFinite(ftag)) continue;
+            combined.push({
+              id: `fs_hist_${String(sr.match_id || key)}`,
+              div: leagueLabel,
+              leagueName: leagueLabel,
+              season: getCurrentSeason(),
+              matchDate: mDate,
+              homeTeam: hName,
+              awayTeam: aName,
+              fthg,
+              ftag,
+              ftr: fthg > ftag ? 'H' : fthg < ftag ? 'A' : 'D',
+            });
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+
+      // Supplement from completed predictions when still below limit
+      if (combined.length < limit) {
+        try {
+          const predRows = sqliteDb.prepare(`
+            SELECT fixture_id, league, league_name, match_date, home_team, away_team, home_score, away_score
+            FROM predictions
+            WHERE UPPER(COALESCE(status, '')) = 'FINISHED'
+              AND home_score IS NOT NULL
+              AND away_score IS NOT NULL
+              AND (LOWER(home_team) = ? OR LOWER(away_team) = ? OR LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ?)
+            ORDER BY match_date DESC
+            LIMIT ?
+          `).all(lowerName, lowerName, likePattern, likePattern, Math.max(limit * 3, 60)) as any[];
+
+          for (const pr of predRows) {
+            const hName = String(pr.home_team || '').trim();
+            const aName = String(pr.away_team || '').trim();
+            if (!hName || !aName) continue;
+            if (teamMatchScore(cleanName, hName) <= 0 && teamMatchScore(cleanName, aName) <= 0) continue;
+            const leagueCode = String(pr.league || pr.league_name || 'FLASHSCORE').trim();
+            const leagueName = String(pr.league_name || pr.league || 'FLASHSCORE').trim();
+            if (isSimulationLeague(leagueCode, leagueName, undefined, undefined, undefined, hName, aName)) continue;
+
+            const mDate = normalizeDateStr(String(pr.match_date || '').slice(0, 10));
+            const key = `${mDate}::${hName.toLowerCase()}::${aName.toLowerCase()}`;
+            if (seenMatchKeys.has(key)) continue;
+            seenMatchKeys.add(key);
+
+            const fthg = Number(pr.home_score);
+            const ftag = Number(pr.away_score);
+            if (!Number.isFinite(fthg) || !Number.isFinite(ftag)) continue;
+            combined.push({
+              id: `pred_hist_${String(pr.fixture_id || key)}`,
+              div: leagueName || leagueCode,
+              leagueName: leagueName || leagueCode,
+              season: getCurrentSeason(),
+              matchDate: mDate,
+              homeTeam: hName,
+              awayTeam: aName,
+              fthg,
+              ftag,
+              ftr: fthg > ftag ? 'H' : fthg < ftag ? 'A' : 'D',
+            });
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+
+      return combined
+        .sort((a, b) => normalizeDateStr(b.matchDate).localeCompare(normalizeDateStr(a.matchDate)))
+        .slice(0, limit);
     } catch (err: any) {
       console.error('[FootballDB] Error getting team historical matches:', err?.message);
       return [];

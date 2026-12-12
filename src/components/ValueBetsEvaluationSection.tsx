@@ -1,20 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  Award,
   CheckCircle2,
   Clock,
-  ExternalLink,
-  Filter,
-  Layers,
   MinusCircle,
   Percent,
   RefreshCw,
   Search,
-  Sparkles,
+  ShieldCheck,
+  Target,
   TrendingUp,
   XCircle,
-  Zap,
 } from 'lucide-react';
 import {
   Fixture,
@@ -23,9 +18,8 @@ import {
   ValueEdgeRecommendationStatus,
   ValueEdgeTier,
 } from '../core/types.js';
-import { EngineService } from '../services/engineService.js';
-import { ClientCache } from '../core/clientCache.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
+import { EngineService } from '../services/engineService.js';
 import {
   Badge,
   Button,
@@ -35,7 +29,6 @@ import {
   LoadingState,
   PaginationBar,
   SectionHeader,
-  SegmentedTabs,
   Select,
   StatTile,
 } from './ui/index.js';
@@ -43,18 +36,14 @@ import {
 interface ValueBetsEvaluationSectionProps {
   onSelectDetail?: (fixture: Fixture) => void;
   refreshKey?: number;
+  reopenEpoch?: number;
   isLoadDataEnabled?: boolean;
 }
 
-const PAGE_SIZE = 20;
-
-const TIER_CONFIG: Record<
-  ValueEdgeTier,
-  { label: string; range: string; tone: 'danger' | 'warning' | 'info' | 'accent' }
-> = {
-  HIGH: { label: 'High EV', range: '≥15% EV', tone: 'accent' },
-  MODERATE: { label: 'Moderate EV', range: '8%–15% EV', tone: 'info' },
-  BALANCED: { label: 'Balanced EV', range: '3%–8% EV', tone: 'warning' },
+const TIER_META: Record<ValueEdgeTier, { title: string; band: string }> = {
+  STRONG: { title: 'Strong Edge', band: '+12.0% EV+' },
+  MODERATE: { title: 'Moderate Edge', band: '+6.0% – 11.9%' },
+  SLIGHT: { title: 'Slight Edge', band: '+3.0% – 5.9%' },
 };
 
 function statusBadgeProps(status: ValueEdgeRecommendationStatus): {
@@ -67,631 +56,540 @@ function statusBadgeProps(status: ValueEdgeRecommendationStatus): {
       return {
         label: 'Hit',
         variant: 'success',
-        icon: <CheckCircle2 className="w-3.5 h-3.5" />,
+        icon: <CheckCircle2 className="w-3 h-3" />,
       };
     case 'LOST':
       return {
         label: 'Missed',
         variant: 'danger',
-        icon: <XCircle className="w-3.5 h-3.5" />,
+        icon: <XCircle className="w-3 h-3" />,
       };
     case 'VOID':
       return {
         label: 'Void',
         variant: 'default',
-        icon: <MinusCircle className="w-3.5 h-3.5" />,
+        icon: <MinusCircle className="w-3 h-3" />,
       };
     default:
       return {
         label: 'Pending',
         variant: 'warning',
-        icon: <Clock className="w-3.5 h-3.5" />,
+        icon: <Clock className="w-3 h-3" />,
       };
   }
 }
 
-function toMinimalFixture(rec: ValueEdgeRecommendationRecord): Fixture {
+function tierBadgeVariant(tier: ValueEdgeTier): 'accent' | 'info' | 'default' {
+  if (tier === 'STRONG') return 'accent';
+  if (tier === 'MODERATE') return 'info';
+  return 'default';
+}
+
+function toMinimalFixture(item: ValueEdgeRecommendationRecord): Fixture {
+  const hasScore =
+    item.homeScore !== null &&
+    item.homeScore !== undefined &&
+    item.awayScore !== null &&
+    item.awayScore !== undefined;
   return {
-    id: rec.fixtureId,
-    providerId: rec.fixtureId,
-    league: rec.league,
-    leagueName: rec.leagueName,
-    homeTeam: rec.homeTeam,
-    awayTeam: rec.awayTeam,
-    matchDate: rec.matchDate,
-    kickOffTime: rec.kickOffTime,
-    timestamp: rec.timestamp,
-    status: 'SCHEDULED',
-    score:
-      rec.homeScore !== null && rec.homeScore !== undefined && rec.awayScore !== null && rec.awayScore !== undefined
-        ? { home: rec.homeScore, away: rec.awayScore }
-        : undefined,
+    id: item.fixtureId,
+    providerId: 'FLASHSCORE',
+    league: item.league,
+    leagueName: item.leagueName,
+    homeTeam: item.homeTeam,
+    awayTeam: item.awayTeam,
+    matchDate: item.matchDate,
+    kickOffTime: item.kickOffTime,
+    timestamp: item.timestamp,
+    status: item.status === 'VOID' ? 'CANCELLED' : hasScore ? 'FINISHED' : 'SCHEDULED',
+    score: hasScore
+      ? { home: Number(item.homeScore), away: Number(item.awayScore) }
+      : undefined,
   };
 }
 
 export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProps> = ({
   onSelectDetail,
   refreshKey = 0,
+  reopenEpoch = 0,
   isLoadDataEnabled = true,
 }) => {
-  const [data, setData] = useState<ValueEdgeEvaluationResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // Filters
-  const [selectedTier, setSelectedTier] = useState<string>('ALL');
-  const [onlyBestValue, setOnlyBestValue] = useState<boolean>(false);
-  const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
-  const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
+  const [report, setReport] = useState<ValueEdgeEvaluationResponse | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(isLoadDataEnabled);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [tierFilter, setTierFilter] = useState<'ALL' | ValueEdgeTier>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | ValueEdgeRecommendationStatus>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [sortBy, setSortBy] = useState<'DATE_DESC' | 'EV_DESC' | 'ODDS_DESC' | 'PROB_DESC'>('DATE_DESC');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [sortBy, setSortBy] = useState<string>('EV_DESC');
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [pageSize, setPageSize] = useState<number>(PAGE_SIZE);
+  const [pageSize, setPageSize] = useState<number>(25);
 
-  const loadData = useCallback(
-    async (force = false) => {
+  const lastSyncedKeyRef = useRef<string>('');
+
+  const loadReport = useCallback(
+    async (mode: 'mount_or_reopen' | 'reconcile') => {
       if (!isLoadDataEnabled) {
-        setLoading(false);
+        setReport(null);
+        setIsLoading(false);
+        setIsRefreshing(false);
         return;
       }
-      try {
-        if (force) {
-          setRefreshing(true);
+
+      if (mode === 'reconcile') {
+        setIsRefreshing(true);
+      } else {
+        const cached = await EngineService.getCachedValueEdgeEvaluationSnapshot();
+        if (cached && cached.summary) {
+          setReport(cached);
+          setIsLoading(false);
         } else {
-          setLoading(true);
+          setIsLoading(true);
         }
-        setError(null);
+      }
 
-        // 1. Fast cache hydration on initial load
-        if (!force) {
-          const cached = await ClientCache.getCachedValueEdgeEvaluation();
-          if (cached?.data?.summary) {
-            setData(cached.data);
-            setLoading(false);
-          }
-        }
-
-        // 2. Fetch fresh evaluation with filters
-        const res = await EngineService.getValueEdgeEvaluation(
-          {
-            tier: selectedTier,
-            onlyBestValue,
-            category: selectedCategory,
-            status: selectedStatus,
-            search: searchQuery.trim(),
-            sortBy,
-          },
-          force
-        );
-
+      try {
+        const res =
+          mode === 'reconcile'
+            ? await EngineService.reconcileValueEdgeOutcomes()
+            : await EngineService.getValueEdgeEvaluation(false);
         if (res && res.summary) {
-          setData(res);
-        } else if (!force) {
-          const fallback = await ClientCache.getCachedValueEdgeEvaluation();
-          if (fallback?.data) {
-            setData(fallback.data);
-          }
+          setReport(res);
         }
-      } catch (err: any) {
-        console.warn('[ValueBetsEvaluation] Non-fatal load notice:', err?.message);
-        setError(err?.message || 'Failed to load value edge evaluation');
+      } catch (err) {
+        console.error('Failed to load Melbet value edge evaluation:', err);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        setIsLoading(false);
+        setIsRefreshing(false);
       }
     },
-    [isLoadDataEnabled, selectedTier, onlyBestValue, selectedCategory, selectedStatus, searchQuery, sortBy]
+    [isLoadDataEnabled]
   );
 
-  // Revalidate once when page mounts or filters/refreshKey change
   useEffect(() => {
-    let isMounted = true;
-    void loadData(false).then(() => {
-      if (!isMounted) return;
-    });
-    return () => {
-      isMounted = false;
-    };
-  }, [loadData, refreshKey]);
+    if (!isLoadDataEnabled) {
+      lastSyncedKeyRef.current = '';
+      setReport(null);
+      setIsLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
 
-  // Reset page to 1 when filters change
+    const syncKey = `${reopenEpoch}:${refreshKey}`;
+    if (lastSyncedKeyRef.current === syncKey) {
+      return;
+    }
+    lastSyncedKeyRef.current = syncKey;
+    void loadReport('mount_or_reopen');
+  }, [isLoadDataEnabled, refreshKey, reopenEpoch, loadReport]);
+
   useEffect(() => {
     setCurrentPage(1);
-  }, [selectedTier, onlyBestValue, selectedCategory, selectedStatus, searchQuery, sortBy]);
+  }, [tierFilter, statusFilter, categoryFilter, sortBy, searchQuery]);
 
-  const handleManualReconcile = async () => {
-    setRefreshing(true);
-    try {
-      await EngineService.reconcileValueEdgeOutcomes();
-      await loadData(true);
-    } finally {
-      setRefreshing(false);
+  const summary = report?.summary;
+  const recommendations = report?.recommendations || [];
+
+  const categoryOptions = useMemo(() => {
+    const cats = new Set<string>();
+    for (const r of recommendations) {
+      if (r.category) cats.add(r.category);
     }
-  };
+    return Array.from(cats).sort();
+  }, [recommendations]);
 
-  const summary = data?.summary;
-  const recommendations = useMemo(() => data?.recommendations || [], [data?.recommendations]);
+  const filteredPicks = useMemo<ValueEdgeRecommendationRecord[]>(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = recommendations.filter((rec) => {
+      if (tierFilter !== 'ALL' && rec.tier !== tierFilter) return false;
+      if (statusFilter !== 'ALL' && rec.status !== statusFilter) return false;
+      if (categoryFilter !== 'ALL' && rec.category !== categoryFilter) return false;
+      if (q) {
+        const hay = `${rec.matchDate} ${rec.homeTeam} ${rec.awayTeam} ${rec.leagueName} ${rec.marketName} ${rec.category}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
 
-  // Client-side pagination
-  const totalItems = recommendations.length;
+    return list.slice().sort((a, b) => {
+      if (sortBy === 'EV_DESC') {
+        return b.evEdge - a.evEdge || b.modelProb - a.modelProb;
+      }
+      if (sortBy === 'ODDS_DESC') {
+        return b.melbetOdds - a.melbetOdds || b.evEdge - a.evEdge;
+      }
+      if (sortBy === 'PROB_DESC') {
+        return b.modelProb - a.modelProb || b.evEdge - a.evEdge;
+      }
+      const dateCmp = String(b.matchDate || '').localeCompare(String(a.matchDate || ''));
+      if (dateCmp !== 0) return dateCmp;
+      return (b.timestamp ?? 0) - (a.timestamp ?? 0) || b.evEdge - a.evEdge;
+    });
+  }, [recommendations, tierFilter, statusFilter, categoryFilter, sortBy, searchQuery]);
+
+  const totalItems = filteredPicks.length;
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   const safePage = Math.min(currentPage, totalPages);
-  const startIndex = (safePage - 1) * pageSize;
-  const endIndex = Math.min(startIndex + pageSize, totalItems);
+  const startIdx = (safePage - 1) * pageSize;
+  const paginatedPicks = filteredPicks.slice(startIdx, startIdx + pageSize);
 
-  const paginatedRecommendations = useMemo(() => {
-    return recommendations.slice(startIndex, endIndex);
-  }, [recommendations, startIndex, endIndex]);
-
-  // Market categories available from summary byCategory array
-  const availableCategories = useMemo(() => {
-    if (!summary?.byCategory) return [];
-    return summary.byCategory.map((c) => c.category).sort();
-  }, [summary?.byCategory]);
+  if (isLoading) {
+    return (
+      <LoadingState
+        variant="spinner"
+        minHeight="min-h-[12rem]"
+        label="Loading Melbet value edge evaluation..."
+      />
+    );
+  }
 
   return (
-    <div className="space-y-6">
-      {/* Header and Action Controls */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-lg font-bold text-theme-main tracking-tight flex items-center gap-2">
-              <Zap className="w-5 h-5 text-theme-primary" />
-              Melbet Value Edge Recommendations
-            </h2>
-            <Badge variant="accent" size="sm">
-              Positive EV
-            </Badge>
-          </div>
-          <p className="text-xs text-theme-muted mt-0.5">
-            Real Poisson distribution model win probability vs pre-match Melbet decimal market odds.
-            Persisted in SQLite database and reconciled automatically upon match completion.
-          </p>
+    <div className="space-y-3">
+      {/* Header Toolbar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <SectionHeader
+            title="Melbet +EV Value Edge Evaluation"
+            icon={<Percent className="w-4 h-4" />}
+            size="md"
+          />
+          <span className="text-xs text-theme-sub">
+            Pre-kickoff positive-EV snapshots · Automatic FT outcome & ROI grading
+          </span>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handleManualReconcile}
-            disabled={refreshing || loading}
-          >
-            <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${refreshing ? 'animate-spin' : ''}`} />
-            {refreshing ? 'Reconciling...' : 'Reconcile & Refresh'}
-          </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => void loadReport('reconcile')}
+          disabled={isRefreshing || !isLoadDataEnabled}
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+          <span>{isRefreshing ? 'Reconciling...' : 'Refresh & Reconcile'}</span>
+        </Button>
+      </div>
+
+      {/* 4-Column KPI Strip */}
+      {summary && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <StatTile
+            label="Value Edge Hit Rate"
+            value={`${summary.hitRate.toFixed(1)}%`}
+            subValue={
+              summary.settledPicks > 0
+                ? `${summary.wonPicks}/${summary.settledPicks} won · Avg Prob ${summary.avgModelProb.toFixed(1)}%`
+                : `${summary.totalPicks} tracked`
+            }
+            icon={<Target className="w-3.5 h-3.5" />}
+            tone={
+              summary.settledPicks === 0
+                ? 'default'
+                : summary.hitRate >= 55
+                ? 'accent'
+                : summary.hitRate >= 45
+                ? 'info'
+                : 'warning'
+            }
+            surface="card"
+            progress={summary.settledPicks > 0 ? summary.hitRate : undefined}
+          />
+
+          <StatTile
+            label="Flat 1u ROI & Yield"
+            value={`${summary.flatRoiPct >= 0 ? '+' : ''}${summary.flatRoiPct.toFixed(1)}%`}
+            subValue={`${summary.totalProfitUnits >= 0 ? '+' : ''}${summary.totalProfitUnits.toFixed(2)}u net · Avg @${summary.avgMelbetOdds.toFixed(2)}`}
+            icon={<TrendingUp className="w-3.5 h-3.5" />}
+            tone={
+              summary.settledPicks === 0
+                ? 'default'
+                : summary.flatRoiPct >= 0
+                ? 'accent'
+                : 'danger'
+            }
+            surface="card"
+          />
+
+          <StatTile
+            label="Average Expected Edge"
+            value={`+${summary.avgEvEdge.toFixed(1)}%`}
+            subValue={`${summary.totalPicks} +EV picks · ${summary.settledPicks} settled`}
+            icon={<Percent className="w-3.5 h-3.5" />}
+            tone="accent"
+            surface="card"
+          />
+
+          <StatTile
+            label="Pending / Void Picks"
+            value={`${summary.pendingPicks}`}
+            subValue={`${summary.voidPicks} void · ${summary.byCategory.length} market groups`}
+            icon={<Clock className="w-3.5 h-3.5" />}
+            tone="info"
+            surface="card"
+          />
         </div>
-      </div>
+      )}
 
-      {/* Summary KPI Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        <StatTile
-          label="EV Hit Rate"
-          value={summary ? `${summary.hitRate.toFixed(1)}%` : '0.0%'}
-          subValue={summary ? `${summary.wonRecommendations} won / ${summary.settledRecommendations} settled` : '0 settled'}
-          icon={<CheckCircle2 className="w-4 h-4" />}
-          tone="accent"
-          surface="subtle"
-          progress={summary?.hitRate}
-        />
-
-        <StatTile
-          label="Flat Stake ROI"
-          value={
-            summary
-              ? `${summary.flatRoiPct >= 0 ? '+' : ''}${summary.flatRoiPct.toFixed(1)}%`
-              : '0.0%'
-          }
-          subValue={
-            summary
-              ? `${summary.unitsProfit >= 0 ? '+' : ''}${summary.unitsProfit.toFixed(2)} units`
-              : '0.00 units'
-          }
-          icon={<TrendingUp className="w-4 h-4" />}
-          tone={summary && summary.flatRoiPct >= 0 ? 'accent' : 'danger'}
-          surface="subtle"
-        />
-
-        <StatTile
-          label="Mean EV Edge"
-          value={summary ? `+${summary.avgEvEdge.toFixed(1)}%` : '+0.0%'}
-          subValue="Expected edge vs bookmaker"
-          icon={<Percent className="w-4 h-4" />}
-          tone="info"
-          surface="subtle"
-        />
-
-        <StatTile
-          label="Pending / Tracked"
-          value={summary ? `${summary.pendingRecommendations}` : '0'}
-          subValue={summary ? `of ${summary.totalRecommendations} total recommendations` : '0 tracked'}
-          icon={<Clock className="w-4 h-4" />}
-          tone="warning"
-          surface="subtle"
-        />
-
-        <StatTile
-          label="Top Value Bets"
-          value={summary ? `${summary.bestValueOnly.total}` : '0'}
-          subValue="Ranked #1 EV in match"
-          icon={<Award className="w-4 h-4" />}
-          tone="default"
-          surface="subtle"
-        />
-      </div>
-
-      {/* Tier Breakdown Cards */}
-      {summary?.byTier && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {(['HIGH', 'MODERATE', 'BALANCED'] as ValueEdgeTier[]).map((tKey) => {
-            const tStats = summary.byTier[tKey];
-            const cfg = TIER_CONFIG[tKey];
-            if (!tStats) return null;
-            const isSelected = selectedTier === tKey;
+      {/* Per-Tier Edge Breakdown */}
+      {summary && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          {(['STRONG', 'MODERATE', 'SLIGHT'] as ValueEdgeTier[]).map((tier) => {
+            const stats = summary.byTier[tier];
+            const meta = TIER_META[tier];
             return (
-              <button
-                key={tKey}
-                type="button"
-                onClick={() => setSelectedTier(isSelected ? 'ALL' : tKey)}
-                className={`p-3.5 rounded-xl border text-left transition-all relative overflow-hidden flex flex-col justify-between ${
-                  isSelected
-                    ? 'border-theme-primary bg-theme-primary/10 shadow-sm ring-1 ring-theme-primary/25'
-                    : 'border-theme-subdued bg-theme-card hover:bg-theme-subtle'
-                }`}
+              <Card
+                key={tier}
+                surface="default"
+                padding="sm"
+                radius="xl"
+                className="flex items-center justify-between gap-3"
               >
-                <div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-theme-main uppercase tracking-wider">
-                      {cfg.label}
-                    </span>
-                    <Badge variant={cfg.tone} size="sm">
-                      {cfg.range}
-                    </Badge>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-theme-primary shrink-0" />
+                    <span className="text-xs font-semibold text-theme-main">{meta.title}</span>
+                    <span className="text-2xs text-theme-dim tabular-nums">{meta.band}</span>
                   </div>
-                  <div className="mt-2 flex items-baseline gap-2">
-                    <span className="text-xl font-bold text-theme-main">
-                      {tStats.winRate.toFixed(1)}%
+                  <div className="mt-1 flex items-center gap-2 text-xs text-theme-sub tabular-nums flex-wrap">
+                    <span>
+                      <strong className="text-theme-main">{stats.won}</strong>W–
+                      <strong className="text-theme-main">{stats.lost}</strong>L
                     </span>
-                    <span className="text-xs text-theme-muted">hit rate</span>
-                    <span
-                      className={`text-xs font-semibold ml-auto ${
-                        tStats.flatRoiPct >= 0 ? 'text-theme-primary' : 'text-theme-danger'
-                      }`}
-                    >
-                      {tStats.flatRoiPct >= 0 ? '+' : ''}
-                      {tStats.flatRoiPct.toFixed(1)}% ROI
-                    </span>
+                    {stats.pending > 0 && (
+                      <>
+                        <span aria-hidden="true" className="text-theme-dim">·</span>
+                        <span>{stats.pending} open</span>
+                      </>
+                    )}
+                    <span aria-hidden="true" className="text-theme-dim">·</span>
+                    <span>Avg @{stats.avgOdds.toFixed(2)}</span>
                   </div>
                 </div>
 
-                <div className="mt-3 pt-2.5 border-t border-theme-subdued flex items-center justify-between text-[11px] text-theme-muted">
-                  <span>
-                    {tStats.won}W - {tStats.lost}L {tStats.voidCount > 0 ? `(${tStats.voidCount}V)` : ''}
-                  </span>
-                  <span>Avg Edge: +{tStats.avgEvEdge.toFixed(1)}%</span>
-                  <span>{tStats.total} total</span>
+                <div className="text-right shrink-0 tabular-nums">
+                  <div className="text-sm font-bold text-theme-main leading-none">
+                    {stats.settled > 0 ? `${stats.winRate.toFixed(1)}%` : `+${stats.avgEvEdge.toFixed(1)}%`}
+                  </div>
+                  <div
+                    className={`text-2xs font-semibold mt-1 ${
+                      stats.settled === 0
+                        ? 'text-theme-dim'
+                        : stats.flatRoiPct >= 0
+                        ? 'text-theme-success'
+                        : 'text-theme-danger'
+                    }`}
+                  >
+                    {stats.settled > 0
+                      ? `${stats.flatRoiPct >= 0 ? '+' : ''}${stats.flatRoiPct.toFixed(1)}% ROI`
+                      : `${stats.total} tracked`}
+                  </div>
                 </div>
-              </button>
+              </Card>
             );
           })}
         </div>
       )}
 
-      {/* Filter and Search Bar */}
-      <Card surface="subtle" padding="sm" className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Tier Tabs */}
-          <div className="flex items-center gap-1 bg-theme-subtle p-0.5 rounded-lg border border-theme-subdued text-xs">
-            {[
-              { id: 'ALL', label: 'All Tiers' },
-              { id: 'HIGH', label: 'High EV (≥15%)' },
-              { id: 'MODERATE', label: 'Moderate (8%–15%)' },
-              { id: 'BALANCED', label: 'Balanced (3%–8%)' },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSelectedTier(tab.id)}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                  selectedTier === tab.id
-                    ? 'bg-theme-primary text-theme-on-primary shadow-xs'
-                    : 'text-theme-muted hover:text-theme-main'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+      {/* Filter Controls */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          inputSize="sm"
+          surface="card"
+          containerClassName="w-full sm:w-56 flex-1 min-w-[11rem]"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          onClear={() => setSearchQuery('')}
+          placeholder="Search team, league, market..."
+          leftIcon={<Search className="w-3.5 h-3.5" />}
+        />
 
-          {/* Best Value Toggle */}
-          <button
-            type="button"
-            onClick={() => setOnlyBestValue(!onlyBestValue)}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors ${
-              onlyBestValue
-                ? 'bg-theme-primary/15 border-theme-primary text-theme-primary font-bold'
-                : 'border-theme-subdued text-theme-muted hover:text-theme-main bg-theme-subtle'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            Top Match Value Only
-          </button>
+        <Select
+          selectSize="sm"
+          surface="card"
+          value={tierFilter}
+          onChange={(e) => setTierFilter(e.target.value as 'ALL' | ValueEdgeTier)}
+          aria-label="Filter by value edge tier"
+          options={[
+            { value: 'ALL', label: 'All Edge Tiers' },
+            { value: 'STRONG', label: 'Strong (+12% EV+)' },
+            { value: 'MODERATE', label: 'Moderate (+6–12%)' },
+            { value: 'SLIGHT', label: 'Slight (+3–6%)' },
+          ]}
+        />
 
-          {/* Status filter */}
-          <div className="flex items-center gap-1 bg-theme-subtle p-0.5 rounded-lg border border-theme-subdued text-xs ml-auto">
-            {['ALL', 'WON', 'LOST', 'VOID', 'PENDING'].map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setSelectedStatus(st)}
-                className={`px-2 py-1 rounded-md font-medium transition-colors ${
-                  selectedStatus === st
-                    ? 'bg-theme-surface text-theme-main shadow-xs border border-theme-subdued font-bold'
-                    : 'text-theme-muted hover:text-theme-main'
-                }`}
-              >
-                {st === 'ALL' ? 'All Status' : st}
-              </button>
-            ))}
-          </div>
-        </div>
+        <Select
+          selectSize="sm"
+          surface="card"
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
+          aria-label="Filter by market category"
+          options={[
+            { value: 'ALL', label: 'All Market Types' },
+            ...categoryOptions.map((cat) => ({
+              value: cat,
+              label: cat.replace(/_/g, ' '),
+            })),
+          ]}
+        />
 
-        <div className="flex flex-col sm:flex-row gap-2 pt-1 border-t border-theme-subdued">
-          {/* Search Box */}
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-theme-muted absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              placeholder="Search team, league, selection..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg bg-theme-subtle border border-theme-subdued text-theme-main placeholder:text-theme-muted focus:outline-hidden focus:border-theme-primary"
-            />
-          </div>
+        <Select
+          selectSize="sm"
+          surface="card"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value as 'ALL' | ValueEdgeRecommendationStatus)}
+          aria-label="Filter by outcome status"
+          options={[
+            { value: 'ALL', label: 'All Outcomes' },
+            { value: 'WON', label: 'Hit' },
+            { value: 'LOST', label: 'Missed' },
+            { value: 'VOID', label: 'Void' },
+            { value: 'PENDING', label: 'Pending' },
+          ]}
+        />
 
-          {/* Category Filter */}
-          {availableCategories.length > 0 && (
-            <select
-              value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
-              className="text-xs py-1.5 px-3 rounded-lg bg-theme-subtle border border-theme-subdued text-theme-main focus:outline-hidden focus:border-theme-primary"
-            >
-              <option value="ALL">All Markets ({summary?.totalRecommendations || 0})</option>
-              {availableCategories.map((cat) => {
-                const catItem = summary?.byCategory.find((c) => c.category === cat);
-                return (
-                  <option key={cat} value={cat}>
-                    {catItem?.label || cat} ({catItem?.total || 0})
-                  </option>
-                );
-              })}
-            </select>
-          )}
+        <Select
+          selectSize="sm"
+          surface="card"
+          value={sortBy}
+          onChange={(e) =>
+            setSortBy(e.target.value as 'DATE_DESC' | 'EV_DESC' | 'ODDS_DESC' | 'PROB_DESC')
+          }
+          aria-label="Sort value picks"
+          options={[
+            { value: 'DATE_DESC', label: 'Sort: Match Date' },
+            { value: 'EV_DESC', label: 'Sort: Highest EV+' },
+            { value: 'ODDS_DESC', label: 'Sort: Highest Odds' },
+            { value: 'PROB_DESC', label: 'Sort: Model Prob' },
+          ]}
+        />
+      </div>
 
-          {/* Sort selector */}
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            className="text-xs py-1.5 px-3 rounded-lg bg-theme-subtle border border-theme-subdued text-theme-main focus:outline-hidden focus:border-theme-primary"
-          >
-            <option value="EV_DESC">Sort: Highest EV Edge %</option>
-            <option value="DATE_DESC">Sort: Match Date (Newest)</option>
-            <option value="ODDS_DESC">Sort: Highest Melbet Odds</option>
-            <option value="PROB_DESC">Sort: Highest Probability</option>
-          </select>
-        </div>
-      </Card>
-
-      {/* Main List / Table */}
-      {loading && !data ? (
-        <LoadingState label="Loading Melbet Value Edge Recommendations..." />
-      ) : recommendations.length === 0 ? (
+      {/* Recommendations Ledger */}
+      {recommendations.length === 0 ? (
         <EmptyState
-          icon={<Zap className="w-8 h-8 text-theme-muted" />}
-          title="No Value Edge Recommendations Found"
-          description={
-            searchQuery || selectedTier !== 'ALL' || selectedCategory !== 'ALL' || selectedStatus !== 'ALL'
-              ? 'No recommendations match your selected filters. Try clearing some filters or searching for another team.'
-              : 'Positive EV recommendations will appear here as upcoming fixtures are analyzed and Melbet pre-match odds are fetched.'
-          }
-          actions={
-            (searchQuery || selectedTier !== 'ALL' || selectedCategory !== 'ALL' || selectedStatus !== 'ALL') ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setSelectedTier('ALL');
-                  setOnlyBestValue(false);
-                  setSelectedCategory('ALL');
-                  setSelectedStatus('ALL');
-                  setSearchQuery('');
-                  setSortBy('EV_DESC');
-                }}
-              >
-                Reset All Filters
-              </Button>
-            ) : undefined
-          }
+          icon={<Percent className="w-5 h-5" />}
+          title="No persisted Melbet +EV picks yet"
+          description="Upcoming predictions priced with Melbet odds that clear the positive EV threshold are automatically saved here and graded after full time."
+          minHeight="min-h-[11rem]"
+        />
+      ) : totalItems === 0 ? (
+        <EmptyState
+          icon={<Search className="w-5 h-5" />}
+          title="No value edge picks match your active filters"
+          minHeight="min-h-[9rem]"
         />
       ) : (
-        <div className="space-y-3">
-          <div className="text-xs text-theme-muted flex items-center justify-between px-1">
-            <span>
-              Showing {paginatedRecommendations.length} of {totalItems} recommendation{totalItems === 1 ? '' : 's'}
-            </span>
-            <span>Page {safePage} of {totalPages}</span>
-          </div>
-
-          <div className="grid grid-cols-1 gap-2.5">
-            {paginatedRecommendations.map((rec) => {
-              const statusProps = statusBadgeProps(rec.status);
-              const tier = determineValueEdgeTier(rec.evEdge);
-              const tierCfg = TIER_CONFIG[tier] || TIER_CONFIG.BALANCED;
-              const profitLoss =
+        <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
+          <div className="divide-y divide-[var(--border-subdued)]">
+            {paginatedPicks.map((rec) => {
+              const badge = statusBadgeProps(rec.status);
+              const { dateStr, timeStr } = formatMatchDateTime(
+                rec.matchDate,
+                rec.kickOffTime,
+                rec.timestamp
+              );
+              const hasScore =
+                rec.homeScore !== null &&
+                rec.homeScore !== undefined &&
+                rec.awayScore !== null &&
+                rec.awayScore !== undefined;
+              const unitNet =
                 rec.status === 'WON'
-                  ? rec.melbetOdds - 1
+                  ? `+${(rec.melbetOdds - 1).toFixed(2)}u`
                   : rec.status === 'LOST'
-                  ? -1
-                  : 0;
-              const dateTimeFmt = formatMatchDateTime(rec.matchDate, rec.kickOffTime);
+                  ? '-1.00u'
+                  : rec.status === 'VOID'
+                  ? '0.00u'
+                  : 'Open';
 
               return (
                 <div
                   key={rec.id}
-                  className="p-3.5 rounded-xl border border-theme-subdued bg-theme-card hover:border-theme-primary/30 transition-all flex flex-col md:flex-row md:items-center justify-between gap-3 group"
+                  role={onSelectDetail ? 'button' : undefined}
+                  tabIndex={onSelectDetail ? 0 : undefined}
+                  onClick={() => onSelectDetail && onSelectDetail(toMinimalFixture(rec))}
+                  onKeyDown={(e) => {
+                    if ((e.key === 'Enter' || e.key === ' ') && onSelectDetail) {
+                      e.preventDefault();
+                      onSelectDetail(toMinimalFixture(rec));
+                    }
+                  }}
+                  className={`px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 transition-colors ${
+                    onSelectDetail ? 'hover:bg-theme-card-elevated cursor-pointer' : ''
+                  }`}
                 >
-                  {/* Left: Match Details & Header */}
-                  <div className="space-y-1.5 flex-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[11px] font-semibold text-theme-muted uppercase tracking-wider truncate max-w-[200px]">
-                        {rec.leagueName || rec.league}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-xs text-theme-sub tabular-nums flex-wrap">
+                      <span className="truncate font-medium">{rec.leagueName}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {dateStr} {timeStr}
                       </span>
-                      <span className="text-theme-muted text-xs">•</span>
-                      <span className="text-xs text-theme-muted">
-                        {dateTimeFmt.dateStr} {dateTimeFmt.timeStr}
-                      </span>
-
-                      {rec.isBestValue && (
-                        <Badge variant="accent" size="sm" className="gap-1">
-                          <Sparkles className="w-3 h-3" />
-                          Top Value Pick
-                        </Badge>
-                      )}
-
-                      <Badge variant={tierCfg.tone} size="sm">
-                        {tier} EV
-                      </Badge>
-
-                      <Badge variant={statusProps.variant} size="sm" className="gap-1 ml-auto md:ml-0">
-                        {statusProps.icon}
-                        {statusProps.label}
+                      <Badge variant={tierBadgeVariant(rec.tier)} size="xs">
+                        {rec.tier} +{(rec.evEdge * 100).toFixed(1)}%
                       </Badge>
                     </div>
 
-                    {/* Match Score & Teams */}
-                    <div className="flex items-center gap-2.5">
-                      <span className="text-sm font-bold text-theme-main group-hover:text-theme-primary transition-colors">
-                        {rec.homeTeam}
-                      </span>
-                      {rec.homeScore !== null &&
-                      rec.homeScore !== undefined &&
-                      rec.awayScore !== null &&
-                      rec.awayScore !== undefined ? (
-                        <span className="px-2 py-0.5 rounded bg-theme-subtle text-xs font-mono font-bold text-theme-main border border-theme-subdued">
-                          {rec.homeScore} - {rec.awayScore}
-                        </span>
-                      ) : (
-                        <span className="text-xs text-theme-muted font-medium">vs</span>
-                      )}
-                      <span className="text-sm font-bold text-theme-main group-hover:text-theme-primary transition-colors">
+                    <div className="text-sm font-semibold text-theme-main mt-0.5 flex items-center gap-2 flex-wrap">
+                      <span>
+                        {rec.homeTeam} <span className="text-theme-sub font-normal">vs</span>{' '}
                         {rec.awayTeam}
                       </span>
-                    </div>
-
-                    {/* Market selection */}
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-semibold text-theme-main bg-theme-subtle px-2 py-0.5 rounded border border-theme-subdued">
-                        {rec.marketName}
-                      </span>
-                      <span className="text-theme-muted">
-                        Category: <strong className="text-theme-main">{rec.marketCategory}</strong>
-                      </span>
-                      {rec.kellyFraction > 0 && (
-                        <span className="text-theme-muted">
-                          Kelly: <strong className="text-theme-main">{(rec.kellyFraction * 100).toFixed(1)}%</strong>
+                      {hasScore && (
+                        <span className="text-xs font-bold text-theme-primary tabular-nums">
+                          ({rec.homeScore}–{rec.awayScore})
                         </span>
                       )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 mt-0.5 text-xs tabular-nums flex-wrap">
+                      <span className="font-semibold text-theme-model-pick">{rec.marketName}</span>
+                      <span className="text-theme-sub">
+                        ({(rec.modelProb * 100).toFixed(1)}% · Melbet @{rec.melbetOdds.toFixed(2)} · Fair @
+                        {rec.fairOdds.toFixed(2)})
+                      </span>
                     </div>
                   </div>
 
-                  {/* Right: Metrics & Odds */}
-                  <div className="flex items-center gap-3 sm:gap-4 shrink-0 border-t md:border-t-0 md:border-l border-theme-subdued pt-2 md:pt-0 md:pl-4 justify-between md:justify-end">
-                    <div className="text-left md:text-right">
-                      <div className="text-[10px] text-theme-muted uppercase font-bold tracking-wider">
-                        Model Prob
-                      </div>
-                      <div className="text-sm font-bold text-theme-main">
-                        {(rec.modelProb * 100).toFixed(1)}%
-                      </div>
-                      <div className="text-[10px] text-theme-muted">
-                        Fair: {rec.fairOdds.toFixed(2)}x
-                      </div>
-                    </div>
-
-                    <div className="text-left md:text-right">
-                      <div className="text-[10px] text-theme-muted uppercase font-bold tracking-wider">
-                        Melbet Odds
-                      </div>
-                      <div className="text-sm font-black text-theme-primary">
-                        {rec.melbetOdds.toFixed(2)}x
-                      </div>
-                      <div className="text-[10px] font-bold text-theme-primary">
-                        +{(rec.evEdge * 100).toFixed(1)}% EV
-                      </div>
-                    </div>
-
-                    {rec.status !== 'PENDING' && (
-                      <div className="text-left md:text-right min-w-[55px]">
-                        <div className="text-[10px] text-theme-muted uppercase font-bold tracking-wider">
-                          P/L
-                        </div>
-                        <div
-                          className={`text-sm font-bold ${
-                            profitLoss > 0
-                              ? 'text-theme-primary'
-                              : profitLoss < 0
-                              ? 'text-theme-danger'
-                              : 'text-theme-muted'
-                          }`}
-                        >
-                          {profitLoss > 0 ? `+${profitLoss.toFixed(2)}u` : `${profitLoss.toFixed(2)}u`}
-                        </div>
-                      </div>
-                    )}
-
-                    {onSelectDetail && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => onSelectDetail(toMinimalFixture(rec))}
-                        className="shrink-0"
-                        title="View Full Match Analysis"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </Button>
-                    )}
+                  <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 tabular-nums">
+                    <span
+                      className={`text-xs font-bold ${
+                        rec.status === 'WON'
+                          ? 'text-theme-success'
+                          : rec.status === 'LOST'
+                          ? 'text-theme-danger'
+                          : 'text-theme-sub'
+                      }`}
+                    >
+                      {unitNet}
+                    </span>
+                    <Badge variant={badge.variant} size="sm">
+                      {badge.icon}
+                      <span>{badge.label}</span>
+                    </Badge>
                   </div>
                 </div>
               );
             })}
           </div>
 
-          {/* Pagination bar */}
-          {totalPages > 1 && (
-            <div className="pt-2">
-              <PaginationBar
-                currentPage={safePage}
-                totalPages={totalPages}
-                totalItems={totalItems}
-                startIndex={startIndex + 1}
-                endIndex={endIndex}
-                pageSize={pageSize}
-                onPageChange={(p) => setCurrentPage(p)}
-                onPageSizeChange={(size) => {
-                  setPageSize(size);
-                  setCurrentPage(1);
-                }}
-              />
-            </div>
-          )}
-        </div>
+          <PaginationBar
+            embedded
+            currentPage={safePage}
+            totalPages={totalPages}
+            totalItems={totalItems}
+            startIndex={startIdx + 1}
+            endIndex={Math.min(startIdx + pageSize, totalItems)}
+            pageSize={pageSize}
+            pageSizeOptions={[10, 25, 50, 100]}
+            onPageChange={setCurrentPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setCurrentPage(1);
+            }}
+            itemLabel="value picks"
+          />
+        </Card>
       )}
     </div>
   );
 };
-
-function determineValueEdgeTier(evEdge: number): ValueEdgeTier {
-  if (evEdge >= 0.15) return 'HIGH';
-  if (evEdge >= 0.08) return 'MODERATE';
-  return 'BALANCED';
-}

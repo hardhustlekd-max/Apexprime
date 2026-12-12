@@ -13,7 +13,7 @@ export interface TerminalLogEntry {
 
 class LoggerService {
   private logs: TerminalLogEntry[] = [];
-  private maxLogs = 500;
+  private maxLogs = 250;
 
   constructor() {
     this.addLog({
@@ -22,6 +22,14 @@ class LoggerService {
       source: 'System',
       message: 'Apex Prediction Engine and Terminal Logger initialized',
     });
+  }
+
+  public setMaxLogs(limit: number): void {
+    const normalized = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 250;
+    this.maxLogs = normalized;
+    if (this.logs.length > this.maxLogs) {
+      this.logs = this.logs.slice(0, this.maxLogs);
+    }
   }
 
   public addLog(entry: {

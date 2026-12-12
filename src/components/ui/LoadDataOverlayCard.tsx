@@ -8,7 +8,13 @@ export interface LoadDataOverlayCardProps {
   disabled?: boolean;
   canEnable?: boolean;
   title?: string;
+  subtitle?: string;
+  actionLabel?: string;
   onEnableLoadData: () => void;
+  secondaryAction?: {
+    label: string;
+    onClick: () => void;
+  };
 }
 
 export const LoadDataOverlayCard: React.FC<LoadDataOverlayCardProps> = React.memo(({
@@ -17,53 +23,78 @@ export const LoadDataOverlayCard: React.FC<LoadDataOverlayCardProps> = React.mem
   disabled = false,
   canEnable = true,
   title = 'Load Data Switched Off',
+  subtitle,
+  actionLabel = 'Load Data ON',
   onEnableLoadData,
+  secondaryAction,
 }) => {
   if (!isOpen) return null;
 
+  if (isLoading) {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        aria-label="Loading data"
+        className="fixed inset-0 top-[2.625rem] z-30 bg-transparent pointer-events-none flex items-center justify-center p-4 pb-20 lg:pb-4"
+      >
+        <div className="inline-flex items-center gap-2.5 text-sm font-medium text-theme-main">
+          <Loader2 className="w-5 h-5 animate-spin text-theme-primary stroke-[2.5]" />
+          <span>Loading data...</span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
-      role={isLoading ? 'status' : 'dialog'}
+      role="dialog"
       aria-live="polite"
-      aria-label={isLoading ? 'Loading data' : title}
-      className="fixed inset-0 top-[2.625rem] z-30 pointer-events-none flex items-center justify-center p-4 pb-20 lg:pb-4"
+      aria-label={title}
+      className="fixed inset-0 top-[2.625rem] z-30 bg-theme-overlay flex items-center justify-center p-4 pb-20 lg:pb-4 popup-backdrop-enter"
     >
-      <div className="pointer-events-auto bg-theme-glass border border-theme-accent shadow-theme-md rounded-3xl px-7 py-6 flex flex-col items-center gap-3 text-center max-w-xs w-full font-sans popup-card-enter">
-        <div
-          className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-colors duration-150 ${
-            isLoading
-              ? 'bg-theme-primary text-theme-primary-text'
-              : 'bg-theme-primary-subtle text-theme-primary border border-theme-accent'
-          }`}
-        >
-          {isLoading ? (
-            <Loader2 className="w-5 h-5 animate-spin stroke-[2.5]" />
-          ) : (
-            <Database className="w-5 h-5 stroke-[2.25]" />
+      <div className="bg-theme-glass border border-theme-accent shadow-theme-md rounded-3xl px-7 py-6 flex flex-col items-center gap-3 text-center max-w-xs w-full font-sans popup-card-enter">
+        <div className="w-11 h-11 rounded-2xl flex items-center justify-center transition-colors duration-150 bg-theme-primary-subtle text-theme-primary border border-theme-accent">
+          <Database className="w-5 h-5 stroke-[2.25]" />
+        </div>
+
+        <div className="space-y-1">
+          <span className="text-base font-bold text-theme-main tracking-[-0.015em] leading-snug block">
+            {title}
+          </span>
+          {subtitle && (
+            <p className="text-xs text-theme-sub leading-relaxed">{subtitle}</p>
           )}
         </div>
 
-        <span className="text-base font-bold text-theme-main tracking-[-0.015em] leading-snug">
-          {isLoading ? 'Loading Data...' : title}
-        </span>
-
-        {!isLoading && (
-          canEnable ? (
+        {canEnable ? (
+          <div className="flex flex-col gap-2 w-full mt-0.5">
             <Button
               id="banner-load-data-toggle-btn"
               variant="primary"
               size="sm"
               onClick={onEnableLoadData}
               disabled={disabled}
-              className="mt-0.5"
+              fullWidth
             >
-              <span>Load Data ON</span>
+              <span>{actionLabel}</span>
             </Button>
-          ) : (
-            <span className="text-xs text-theme-sub">
-              An administrator can enable data loading in Settings.
-            </span>
-          )
+            {secondaryAction && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={secondaryAction.onClick}
+                disabled={disabled}
+                fullWidth
+              >
+                <span>{secondaryAction.label}</span>
+              </Button>
+            )}
+          </div>
+        ) : (
+          <span className="text-xs text-theme-sub">
+            An administrator can enable data loading in Settings.
+          </span>
         )}
       </div>
     </div>

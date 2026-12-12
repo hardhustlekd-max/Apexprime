@@ -518,6 +518,7 @@ fixturesRouter.get('/standings/:league', async (req, res) => {
 
 fixturesRouter.get('/:id/h2h', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     if (!isSqliteEnabled()) {
       return res.json({
         success: true,
@@ -533,7 +534,7 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
     let awayTeam = req.query.away as string | undefined;
     const cleanId = cleanFixtureId(fixtureId);
 
-    // If home or away team not provided in query params, resolve from DB when SQLite is enabled
+    // If home or away team not provided in query params, resolve across all DB tables
     if ((!homeTeam || !awayTeam) && isSqliteEnabled()) {
       await db.init();
       await predictionsDb.init();
@@ -545,6 +546,18 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
       if (stored) {
         homeTeam = homeTeam || stored.homeTeam;
         awayTeam = awayTeam || stored.awayTeam;
+      } else {
+        const scraped = db.getFlashscoreScrapedMatchById(fixtureId);
+        if (scraped) {
+          homeTeam = homeTeam || scraped.home?.name;
+          awayTeam = awayTeam || scraped.away?.name;
+        } else {
+          const hist = db.getHistoricalMatchById(fixtureId);
+          if (hist) {
+            homeTeam = homeTeam || hist.homeTeam;
+            awayTeam = awayTeam || hist.awayTeam;
+          }
+        }
       }
     }
 
@@ -554,9 +567,19 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
       (!h2h.matchesCount &&
         !h2h.homeRecentMatches?.length &&
         !h2h.awayRecentMatches?.length &&
-        !h2h.recentH2H?.length)
+        !h2h.recentH2H?.length) ||
+      (h2h.homeRecentMatches?.length ?? 0) < 10 ||
+      (h2h.awayRecentMatches?.length ?? 0) < 10
     ) {
-      h2h = await OnDemandParser.getParsedH2H(fixtureId, homeTeam, awayTeam);
+      const onDemand = await OnDemandParser.getParsedH2H(fixtureId, homeTeam, awayTeam);
+      if (
+        onDemand &&
+        ((onDemand.homeRecentMatches?.length ?? 0) > (h2h?.homeRecentMatches?.length ?? 0) ||
+          (onDemand.awayRecentMatches?.length ?? 0) > (h2h?.awayRecentMatches?.length ?? 0) ||
+          (onDemand.recentH2H?.length ?? 0) > (h2h?.recentH2H?.length ?? 0))
+      ) {
+        h2h = onDemand;
+      }
     }
     res.json({
       success: true,
@@ -598,6 +621,7 @@ fixturesRouter.get('/teams/suggest', async (req, res) => {
 
 fixturesRouter.get('/:id', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     if (!isSqliteEnabled()) {
       return res.json({
         success: true,

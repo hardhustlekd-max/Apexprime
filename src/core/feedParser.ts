@@ -964,6 +964,119 @@ export function buildFallbackH2HFromHistoricalDb(
   };
 }
 
+function mergeTeamRecentMatches(
+  primary: TeamFormMatch[] | undefined,
+  secondary: TeamFormMatch[] | undefined,
+  maxItems = 20
+): TeamFormMatch[] {
+  const merged: TeamFormMatch[] = [];
+  const seen = new Set<string>();
+  const addItem = (item?: TeamFormMatch) => {
+    if (!item || !item.opponent) return;
+    const normDate = normalizeDateStr(item.date || '');
+    const oppKey = normCompactTeam(item.opponent);
+    const key = `${normDate}::${item.isHome ? 'H' : 'A'}::${oppKey}::${item.goalsFor}-${item.goalsAgainst}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push({ ...item, date: normDate || item.date });
+  };
+
+  for (const item of primary || []) addItem(item);
+  for (const item of secondary || []) addItem(item);
+
+  return merged
+    .sort((a, b) => normalizeDateStr(b.date || '').localeCompare(normalizeDateStr(a.date || '')))
+    .slice(0, maxItems);
+}
+
+/**
+ * Merges a primary H2H measurement (e.g., from Flashscore df_hh_1_) with a SQLite historical
+ * fallback measurement so both teams retain up to 10-20 recent matches and full direct H2H records.
+ */
+export function mergeH2HMeasurements(
+  primary?: HeadToHeadMeasurement | null,
+  secondary?: HeadToHeadMeasurement | null,
+  homeTeam?: string,
+  awayTeam?: string
+): HeadToHeadMeasurement | null {
+  if (!primary && !secondary) return null;
+  if (!primary) return secondary || null;
+  if (!secondary) return primary;
+
+  const homeRecentMatches = mergeTeamRecentMatches(primary.homeRecentMatches, secondary.homeRecentMatches, 20);
+  const awayRecentMatches = mergeTeamRecentMatches(primary.awayRecentMatches, secondary.awayRecentMatches, 20);
+
+  const primaryH2H = primary.recentH2H || [];
+  const secondaryH2H = secondary.recentH2H || [];
+  const h2hMerged: HeadToHeadMatchRecord[] = [];
+  const seenH2H = new Set<string>();
+  for (const rec of [...primaryH2H, ...secondaryH2H]) {
+    if (!rec) continue;
+    const normDate = normalizeDateStr(rec.date || '');
+    const key = `${normDate}::${normCompactTeam(rec.homeTeam)}::${normCompactTeam(rec.awayTeam)}::${rec.score}`;
+    if (seenH2H.has(key)) continue;
+    seenH2H.add(key);
+    h2hMerged.push({ ...rec, date: normDate || rec.date });
+  }
+  const recentH2H = h2hMerged
+    .sort((a, b) => normalizeDateStr(b.date || '').localeCompare(normalizeDateStr(a.date || '')))
+    .slice(0, 15);
+
+  const useSecondaryCounts = (primary.matchesCount || 0) === 0 && recentH2H.length > 0 && (secondary.matchesCount || 0) > 0;
+  let homeWins = useSecondaryCounts ? secondary.homeWins : primary.homeWins;
+  let draws = useSecondaryCounts ? secondary.draws : primary.draws;
+  let awayWins = useSecondaryCounts ? secondary.awayWins : primary.awayWins;
+  let homeGoalsAvg = useSecondaryCounts ? secondary.homeGoalsAvg : primary.homeGoalsAvg;
+  let awayGoalsAvg = useSecondaryCounts ? secondary.awayGoalsAvg : primary.awayGoalsAvg;
+  let matchesCount = useSecondaryCounts ? secondary.matchesCount : primary.matchesCount;
+
+  if (recentH2H.length > (matchesCount || 0) && homeTeam && awayTeam) {
+    let hw = 0;
+    let d = 0;
+    let aw = 0;
+    let hg = 0;
+    let ag = 0;
+    for (const r of recentH2H) {
+      const parts = String(r.score || '').split('-').map((x) => parseInt(x.trim(), 10));
+      if (parts.length !== 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) continue;
+      const align = resolveFixtureAlignment(homeTeam, awayTeam, r.homeTeam, r.awayTeam);
+      if (!align.matched) continue;
+      const gfHome = align.isHomeFixture ? parts[0] : parts[1];
+      const gfAway = align.isHomeFixture ? parts[1] : parts[0];
+      hg += gfHome;
+      ag += gfAway;
+      if (gfHome > gfAway) hw++;
+      else if (gfAway > gfHome) aw++;
+      else d++;
+    }
+    if (hw + d + aw > (matchesCount || 0)) {
+      matchesCount = hw + d + aw;
+      homeWins = hw;
+      draws = d;
+      awayWins = aw;
+      homeGoalsAvg = Number((hg / matchesCount).toFixed(2));
+      awayGoalsAvg = Number((ag / matchesCount).toFixed(2));
+    }
+  }
+
+  return {
+    parserVersion: Math.max(primary.parserVersion || 0, secondary.parserVersion || 0, H2H_PARSER_VERSION),
+    matchesCount,
+    homeWins,
+    draws,
+    awayWins,
+    homeGoalsAvg,
+    awayGoalsAvg,
+    h2hMultiplierHome: primary.matchesCount > 0 ? primary.h2hMultiplierHome : secondary.h2hMultiplierHome,
+    h2hMultiplierAway: primary.matchesCount > 0 ? primary.h2hMultiplierAway : secondary.h2hMultiplierAway,
+    recentH2H,
+    homeClub: primary.homeClub || secondary.homeClub || homeTeam,
+    awayClub: primary.awayClub || secondary.awayClub || awayTeam,
+    homeRecentMatches,
+    awayRecentMatches,
+  };
+}
+
 /**
  * Extracts unique Flashscore tournament metadata (ZA, ZY, ZL, ZE, ZC, ZEE) from a raw f_1_* feed string.
  */

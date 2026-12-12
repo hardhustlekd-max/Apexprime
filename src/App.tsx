@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import PullToRefresh from 'react-simple-pull-to-refresh';
 import { Header } from './components/Header.js';
 import { DesktopSidebar } from './components/DesktopSidebar.js';
 import { FixturesList } from './components/FixturesList.js';
@@ -17,7 +16,8 @@ import { BetSlipDrawer } from './components/BetSlipDrawer.js';
 import { PublicLandingPage } from './components/PublicLandingPage.js';
 import { AccountManagementModal } from './components/AccountManagementModal.js';
 import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
-import { LoadDataOverlayCard, SavedOverlayToast, Toast } from './components/ui/index.js';
+import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
+import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, Toast } from './components/ui/index.js';
 import {
   Fixture,
   LeagueGroupDTO,
@@ -28,9 +28,11 @@ import {
   SqliteGateState,
   ScrapingGateState,
   TeamSuggestionDTO,
+  PoissonPrediction,
   cleanFixtureId,
 } from './core/types.js';
-import { matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
+import { getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
+import { matchesLeague } from './core/leagueMapper.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
 import { TerminalLogEntry } from './services/loggerService.js';
@@ -57,13 +59,20 @@ import {
   syncFavoriteLeaguesFromSettings,
   useFavoriteLeagues,
 } from './core/favoriteLeagues.js';
+import {
+  matchesMostLosingLeagueRefs,
+  matchesTopWinningLeagueRefs,
+} from './core/topWinningLeagues.js';
 
 export default function App() {
-  const { data: sessionData, isPending: isAuthPending, refetch: refetchSession } = useAuthSession();
-  const authUser = sessionData?.user || null;
-  const currentSessionId = sessionData?.session?.id || null;
-  const isAuthenticated = Boolean(authUser);
-  const isAdmin = String((authUser as { role?: string | null } | null)?.role || 'user').toLowerCase() === 'admin';
+  const { data: sessionData, isPending: rawIsAuthPending, refetch: refetchSession } = useAuthSession();
+  const isAuthPending = ACCOUNT_MANAGEMENT_ENABLED ? rawIsAuthPending : false;
+  const authUser = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.user || null : null;
+  const currentSessionId = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.session?.id || null : null;
+  const isAuthenticated = PUBLIC_ACCESS_MODE || Boolean(authUser);
+  const isAdmin =
+    PUBLIC_ACCESS_MODE ||
+    String((authUser as { role?: string | null } | null)?.role || 'user').toLowerCase() === 'admin';
 
   const isDesktopViewport = useMediaQuery('(min-width: 1024px)');
   const [isAccountModalOpen, setIsAccountModalOpen] = useState<boolean>(false);
@@ -74,6 +83,15 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>(() =>
     getRootWorkspaceState('activeTab', 'FIXTURES')
   );
+  const [historyOpenEpoch, setHistoryOpenEpoch] = useState<number>(1);
+  const prevActiveTabForHistoryRef = useRef(activeTab);
+  useEffect(() => {
+    if (activeTab === 'HISTORY' && prevActiveTabForHistoryRef.current !== 'HISTORY') {
+      setHistoryOpenEpoch((n) => n + 1);
+    }
+    prevActiveTabForHistoryRef.current = activeTab;
+  }, [activeTab]);
+
   const [betSelections, setBetSelections] = useState<BetSelection[]>(() =>
     getRootWorkspaceState('betSelections', [])
   );
@@ -118,9 +136,14 @@ export default function App() {
   const [selectedLeague, setSelectedLeague] = useState<string>(() =>
     getRootWorkspaceState('selectedLeague', 'ALL')
   );
-  const [dateFilter, setDateFilter] = useState<string>(() =>
-    getRootWorkspaceState('dateFilter', 'TODAY')
-  );
+  const [dateFilter, setDateFilter] = useState<string>(() => {
+    const saved = getRootWorkspaceState('dateFilter', 'TODAY');
+    const today = getUtcDateStr(0);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(saved) && saved < today) {
+      return 'TODAY';
+    }
+    return saved || 'TODAY';
+  });
   const [marketChoiceFilter, setMarketChoiceFilter] = useState<string>(() =>
     getRootWorkspaceState('marketChoiceFilter', 'MOST_LIKELY')
   );
@@ -188,11 +211,16 @@ export default function App() {
   const [hasResolvedLoadDataGate, setHasResolvedLoadDataGate] = useState<boolean>(false);
   const [isTogglingLoadData, setIsTogglingLoadData] = useState<boolean>(false);
   const [uiReloadEpoch, setUiReloadEpoch] = useState<number>(0);
+  const [hasBrowserStoredDb, setHasBrowserStoredDb] = useState<boolean>(false);
   const hasCheckedResumeJobRef = useRef<boolean>(false);
   const skipNextAutoFixturesFetchRef = useRef<boolean>(false);
+  const forceNextFixturesRefreshRef = useRef<boolean>(false);
+  const isRunningStartupSyncRef = useRef<boolean>(false);
   const loadDataGateEpochRef = useRef<number>(0);
 
   const isLoadDataEnabled = Boolean(hasResolvedLoadDataGate && sqliteGate?.enabled && scrapingGate?.enabled);
+  const isLoadDataEnabledRef = useRef<boolean>(isLoadDataEnabled);
+  isLoadDataEnabledRef.current = isLoadDataEnabled;
   const isLoadDataBlocked = Boolean(
     hasResolvedLoadDataGate && ((sqliteGate && !sqliteGate.enabled) || (scrapingGate && !scrapingGate.enabled))
   );
@@ -209,9 +237,16 @@ export default function App() {
 
 
 
-  const hasInitializedDateFilterRef = useRef<boolean>(
-    Boolean(getRootWorkspaceState('dateFilter', ''))
+  const initialPersistedDateFilter = getRootWorkspaceState('dateFilter', '');
+  const utcTodayStr = getUtcDateStr(0);
+  const isValidFuturePersistedDate = Boolean(
+    initialPersistedDateFilter &&
+    initialPersistedDateFilter !== 'TODAY' &&
+    initialPersistedDateFilter !== 'AUTO' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(initialPersistedDateFilter) &&
+    initialPersistedDateFilter >= utcTodayStr
   );
+  const hasInitializedDateFilterRef = useRef<boolean>(isValidFuturePersistedDate);
   const skipNextDateFilterFetchRef = useRef<boolean>(false);
   const fixturesCountRef = useRef<number>(0);
   fixturesCountRef.current = fixtures.length;
@@ -392,10 +427,10 @@ export default function App() {
         return highValue || fixtures.find((f) => Boolean(f.prediction)) || fixtures[0];
       }
       if (!prev) return prev;
-      const cleanPrevId = (prev.id || '').replace(/^fs_/, '');
+      const cleanPrevId = cleanFixtureId(prev.id);
       const updated =
-        fixtures.find((f) => f.id === prev.id || (f.id || '').replace(/^fs_/, '') === cleanPrevId) ||
-        liveFixtures.find((f) => f.id === prev.id || (f.id || '').replace(/^fs_/, '') === cleanPrevId);
+        fixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId)) ||
+        liveFixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId));
       return updated || prev;
     });
   }, [fixtures, liveFixtures]);
@@ -482,7 +517,10 @@ export default function App() {
     syncAbortControllerRef.current = controller;
 
     try {
-      clearAllUiData();
+      if (shouldReset) {
+        clearAllUiData();
+        await EngineService.clearClientStorage().catch(() => {});
+      }
       setIsSyncingData(true);
       setActiveSyncJob({
         id: '',
@@ -491,7 +529,7 @@ export default function App() {
         progress: 5,
         currentStep: shouldReset
           ? 'Cleaning UI, cookies & cache and initializing Full Data Sync...'
-          : 'Cleaning UI, cookies & cache and initializing Full Data Sync...',
+          : 'Connecting Flashscore live scraper and initializing Full Data Sync...',
         stepIndex: 1,
         totalSteps: 8,
         matchesCount: 0,
@@ -502,7 +540,6 @@ export default function App() {
         startTime: Date.now(),
         lastUpdatedAt: Date.now(),
       });
-      await EngineService.clearClientStorage().catch(() => {});
       if (controller.signal.aborted) return;
 
       showNotification(
@@ -569,7 +606,10 @@ export default function App() {
     syncAbortControllerRef.current = controller;
 
     try {
-      clearAllUiData();
+      if (shouldReset) {
+        clearAllUiData();
+        await EngineService.clearClientStorage().catch(() => {});
+      }
       setIsCalculatingPredictions(true);
       setActiveSyncJob({
         id: '',
@@ -578,7 +618,7 @@ export default function App() {
         progress: 10,
         currentStep: shouldReset
           ? 'Cleaning UI, cookies & cache and clearing existing predictions...'
-          : 'Cleaning UI, cookies & cache and querying upcoming fixtures...',
+          : 'Querying upcoming fixtures and calculating predictions...',
         stepIndex: 1,
         totalSteps: 3,
         matchesCount: 0,
@@ -590,7 +630,6 @@ export default function App() {
         startTime: Date.now(),
         lastUpdatedAt: Date.now(),
       });
-      await EngineService.clearClientStorage().catch(() => {});
       if (controller.signal.aborted) return;
 
       showNotification(
@@ -677,13 +716,15 @@ export default function App() {
   const fetchFixtures = useCallback(async (options?: { forceRefresh?: boolean }) => {
     upcomingAbortRef.current?.abort();
 
-    if (!isAuthenticated || !isLoadDataEnabled) {
+    if (!isAuthenticated) {
       setFixtures([]);
       setFixtureGroups([]);
       setTotalDatabaseCount(0);
-      if (hasResolvedLoadDataGate || !isAuthenticated) {
-        setIsLoadingFixtures(false);
-      }
+      setIsLoadingFixtures(false);
+      return;
+    }
+
+    if (!isLoadDataEnabled) {
       return;
     }
 
@@ -919,17 +960,253 @@ export default function App() {
   useEffect(() => {
     if (!prevLoadDataEnabledRef.current && isLoadDataEnabled) {
       hasInitializedDateFilterRef.current = false;
-      void fetchSettingsAndProviders();
-      void fetchFixtures({ forceRefresh: true });
-      void fetchLiveScores();
-      void fetchLivePredictions();
-      setDataRefreshVersion((v) => v + 1);
+      forceNextFixturesRefreshRef.current = true;
     }
     prevLoadDataEnabledRef.current = isLoadDataEnabled;
-  }, [isLoadDataEnabled, fetchSettingsAndProviders, fetchFixtures, fetchLiveScores, fetchLivePredictions]);
+  }, [isLoadDataEnabled]);
+
+  const hydrateFromBrowserIndexedDb = useCallback(async (): Promise<boolean> => {
+    if (!isAuthenticated) return false;
+    try {
+      const params = latestQueryParamsRef.current;
+      const queryDateFilter = !hasInitializedDateFilterRef.current ? 'AUTO' : params.dateFilter;
+      const activePopularMarkets =
+        params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
+      const cacheKey = EngineService.buildQueryFixturesCacheKey({
+        league: params.selectedLeague,
+        dateFilter: queryDateFilter,
+        search: params.debouncedSearchQuery,
+        sortBy: params.sortBy,
+        marketFilter: params.marketChoiceFilter,
+        popularMarkets: activePopularMarkets,
+      });
+
+      const [cachedLeagues, cachedRankings, cachedQuery, fullSnapshot] = await Promise.all([
+        ClientCache.getCachedLeagues(),
+        ClientCache.getCachedLeaguePerformanceRankings(),
+        ClientCache.getCachedQueryResponse(cacheKey),
+        ClientCache.getCachedFullUpcomingSnapshot(),
+      ]);
+
+      let hydrated = false;
+
+      if (Array.isArray(cachedLeagues?.data) && cachedLeagues.data.length > 0) {
+        setLeaguesCatalog(cachedLeagues.data);
+        hydrated = true;
+      }
+
+      // Check for available matches in full snapshot
+      const fullSnapshotFixtures = (fullSnapshot?.data?.fixtures || []).filter((f) => !isMatchStarted(f));
+      const hasFullSnapshot = Boolean(
+        fullSnapshot?.data &&
+          !fullSnapshot.data.sqliteBlocked &&
+          fullSnapshotFixtures.length > 0
+      );
+
+      // Collect all available predictions from fullSnapshot
+      const snapshotPredictions = new Map<string, PoissonPrediction>();
+      for (const f of fullSnapshot?.data?.fixtures || []) {
+        if (
+          f.id &&
+          f.prediction &&
+          ((f.prediction.homeWinProb && f.prediction.homeWinProb > 0) ||
+            (f.prediction.drawProb && f.prediction.drawProb > 0) ||
+            (f.prediction.awayWinProb && f.prediction.awayWinProb > 0))
+        ) {
+          snapshotPredictions.set(f.id, f.prediction);
+        }
+      }
+
+      const exactCachedFixtures = (cachedQuery?.data?.fixtures || []).filter((f) => !isMatchStarted(f));
+      const hasExactCachedQuery = Boolean(
+        cachedQuery?.data &&
+          !cachedQuery.data.sqliteBlocked &&
+          exactCachedFixtures.length > 0
+      );
+
+      // Count predictions in exact cached query
+      const cachedQueryPredCount = exactCachedFixtures.filter((f) =>
+        Boolean(
+          f.prediction &&
+            ((f.prediction.homeWinProb && f.prediction.homeWinProb > 0) ||
+              (f.prediction.drawProb && f.prediction.drawProb > 0) ||
+              (f.prediction.awayWinProb && f.prediction.awayWinProb > 0))
+        )
+      ).length;
+
+      // If cachedQuery has matches, enrich any missing predictions from snapshotPredictions
+      const enrichedCachedFixtures = exactCachedFixtures.map((f) => {
+        const hasPred = Boolean(
+          f.prediction &&
+            ((f.prediction.homeWinProb && f.prediction.homeWinProb > 0) ||
+              (f.prediction.drawProb && f.prediction.drawProb > 0) ||
+              (f.prediction.awayWinProb && f.prediction.awayWinProb > 0))
+        );
+        if (!hasPred && snapshotPredictions.has(f.id)) {
+          return { ...f, prediction: snapshotPredictions.get(f.id), hasPrediction: true };
+        }
+        return f;
+      });
+
+      // Use exact cached query if it has matches AND (either has predictions or fullSnapshot doesn't have more)
+      const shouldUseExactCache =
+        hasExactCachedQuery &&
+        enrichedCachedFixtures.length > 0 &&
+        (!hasFullSnapshot ||
+          cachedQueryPredCount > 0 ||
+          snapshotPredictions.size === 0 ||
+          (cachedQuery?.timestamp || 0) >= (fullSnapshot?.timestamp || 0) - 2000);
+
+      if (shouldUseExactCache) {
+        const upcomingIds = new Set(enrichedCachedFixtures.map((f) => f.id));
+        const filteredGroups = (cachedQuery!.data!.groups || [])
+          .map((g) => ({
+            ...g,
+            fixtureIds: g.fixtureIds.filter((id) => upcomingIds.has(id)),
+          }))
+          .filter((g) => g.fixtureIds.length > 0);
+        setFixtures(enrichedCachedFixtures);
+        setFixtureGroups(filteredGroups);
+        setTotalDatabaseCount(
+          cachedQuery!.data!.totalDatabaseCount ?? fullSnapshot?.data?.fixtures?.length ?? enrichedCachedFixtures.length
+        );
+        setIsLoadingFixtures(false);
+        return true;
+      }
+
+      if (hasFullSnapshot && fullSnapshot?.data) {
+        const q = (params.debouncedSearchQuery || '').trim().toLowerCase();
+        const cachedRankingRows = cachedRankings?.data?.rankings || [];
+        const cachedTopWinningRefs = (
+          (cachedLeagues?.data || [])
+            .filter((l) => l.isTopWinning && l.topWinningRank !== undefined)
+            .map((l) => ({
+              code: l.code,
+              name: l.name,
+              country: l.country,
+              won: l.historyWon ?? 0,
+              lost: l.historyLost ?? 0,
+              settled: l.historySettled ?? 0,
+              winRate: l.historyWinRate ?? 0,
+              topWinningRank: l.topWinningRank!,
+            }))
+        );
+        const topWinningRefs =
+          cachedTopWinningRefs.length > 0
+            ? cachedTopWinningRefs
+            : cachedRankingRows
+                .filter((r) => r.isTopWinning && r.topWinningRank !== undefined)
+                .map((r) => ({
+                  code: r.leagueCode,
+                  name: r.leagueName,
+                  country: r.country,
+                  won: r.totalWon,
+                  lost: r.totalLost,
+                  settled: r.settledCount,
+                  winRate: r.winRate,
+                  topWinningRank: r.topWinningRank!,
+                }));
+
+        const cachedMostLosingRefs = (
+          (cachedLeagues?.data || [])
+            .filter((l) => l.isMostLosing && l.mostLosingRank !== undefined)
+            .map((l) => ({
+              code: l.code,
+              name: l.name,
+              country: l.country,
+              won: l.historyWon ?? 0,
+              lost: l.historyLost ?? 0,
+              settled: l.historySettled ?? 0,
+              lossRate: l.historyLossRate ?? 0,
+              mostLosingRank: l.mostLosingRank!,
+            }))
+        );
+        const mostLosingRefs =
+          cachedMostLosingRefs.length > 0
+            ? cachedMostLosingRefs
+            : cachedRankingRows
+                .filter((r) => r.isMostLosing && r.mostLosingRank !== undefined)
+                .map((r) => ({
+                  code: r.leagueCode,
+                  name: r.leagueName,
+                  country: r.country,
+                  won: r.totalWon,
+                  lost: r.totalLost,
+                  settled: r.settledCount,
+                  lossRate: r.lossRate,
+                  mostLosingRank: r.mostLosingRank!,
+                }));
+
+        const upperSelectedLeague = (params.selectedLeague || '').toUpperCase();
+        const baseMatches = fullSnapshot.data.fixtures.filter((f) => {
+          if (isMatchStarted(f)) return false;
+          if (upperSelectedLeague === 'FAVORITES') {
+            if (!isLeagueFavorited(f.league, f.leagueName)) return false;
+          } else if (upperSelectedLeague === 'TOP_WINNING') {
+            if (
+              topWinningRefs.length > 0 &&
+              !matchesTopWinningLeagueRefs(f.league, f.leagueName, topWinningRefs)
+            ) {
+              return false;
+            }
+          } else if (upperSelectedLeague === 'EXCLUDE_LOSING') {
+            if (
+              mostLosingRefs.length > 0 &&
+              matchesMostLosingLeagueRefs(f.league, f.leagueName, mostLosingRefs)
+            ) {
+              return false;
+            }
+          } else if (params.selectedLeague && upperSelectedLeague !== 'ALL') {
+            if (!matchesLeague(f.league, f.leagueName, params.selectedLeague)) return false;
+          }
+          if (q) {
+            const hay = `${f.homeTeam} ${f.awayTeam} ${f.leagueName || ''} ${f.league || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        let finalMatches: Fixture[] = [];
+        if (!hasInitializedDateFilterRef.current) {
+          const todayResolved = resolveDateFilter('TODAY');
+          const todayMatches = baseMatches.filter((f) => matchesResolvedDateFilter(f, todayResolved));
+          if (todayMatches.length > 0) {
+            finalMatches = todayMatches;
+          } else {
+            const tomorrowResolved = resolveDateFilter('TOMORROW');
+            const tomorrowMatches = baseMatches.filter((f) => matchesResolvedDateFilter(f, tomorrowResolved));
+            finalMatches = tomorrowMatches.length > 0 ? tomorrowMatches : baseMatches;
+          }
+        } else {
+          const resolved = resolveDateFilter(params.dateFilter);
+          const filterMatches = baseMatches.filter((f) => matchesResolvedDateFilter(f, resolved));
+          finalMatches = filterMatches.length > 0 ? filterMatches : baseMatches;
+        }
+
+        if (finalMatches.length > 0) {
+          const matchedIds = new Set(finalMatches.map((f) => f.id));
+          const hydratedGroups: LeagueGroupDTO[] = (fullSnapshot.data.groups || [])
+            .map((g) => ({
+              ...g,
+              fixtureIds: g.fixtureIds.filter((id) => matchedIds.has(id)),
+            }))
+            .filter((g) => g.fixtureIds.length > 0);
+
+          setFixtures(finalMatches);
+          setFixtureGroups(hydratedGroups);
+          setTotalDatabaseCount(fullSnapshot.data.totalDatabaseCount ?? fullSnapshot.data.fixtures.length);
+          setIsLoadingFixtures(false);
+          hydrated = true;
+        }
+      }
+
+      return hydrated;
+    } catch {
+      return false;
+    }
+  }, [isAuthenticated]);
 
   const reloadAllUiDataAfterProcess = useCallback(async (signal?: AbortSignal) => {
-    await EngineService.clearClientStorage().catch(() => {});
     if (signal?.aborted) return;
 
     hasInitializedDateFilterRef.current = false;
@@ -939,7 +1216,7 @@ export default function App() {
     const activePopularMarkets =
       params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
 
-    const [, catalog, fixturesRes, scores, liveRes] = await Promise.all([
+    const [, catalog, fixturesRes, fullUpcomingRes, scores, liveRes] = await Promise.all([
       fetchSettingsAndProviders(),
       EngineService.getLeaguesCatalog(true),
       EngineService.queryFixtures(
@@ -950,6 +1227,16 @@ export default function App() {
           sortBy: params.sortBy,
           marketFilter: params.marketChoiceFilter,
           popularMarkets: activePopularMarkets,
+        },
+        { forceRefresh: true, signal }
+      ),
+      EngineService.queryFixtures(
+        {
+          league: 'ALL',
+          dateFilter: 'ALL',
+          search: '',
+          sortBy: 'DEFAULT',
+          marketFilter: 'MOST_LIKELY',
         },
         { forceRefresh: true, signal }
       ),
@@ -964,24 +1251,81 @@ export default function App() {
             limit: 200,
           })
         : Promise.resolve(null),
+      EngineService.getFeaturedTips(true).catch(() => null),
+      EngineService.getLeaguePerformanceRankings(true).catch(() => null),
     ]);
 
     if (signal?.aborted) return;
+
+    await ClientCache.clearDynamicData().catch(() => {});
+    const freshStats = await EngineService.getStats().catch(() => null);
+    if (freshStats) {
+      setStats(freshStats);
+      if (freshStats.sqliteGate) {
+        setSqliteGate(freshStats.sqliteGate);
+      }
+    }
 
     if (Array.isArray(catalog)) {
       setLeaguesCatalog(catalog);
     }
 
-    if (fixturesRes && Array.isArray(fixturesRes.fixtures)) {
-      setFixtures(fixturesRes.fixtures);
-      setFixtureGroups(fixturesRes.groups || []);
-      setTotalDatabaseCount(fixturesRes.totalDatabaseCount ?? fixturesRes.fixtures.length);
-      hasInitializedDateFilterRef.current = true;
-      if (fixturesRes.resolvedDateFilter && fixturesRes.resolvedDateFilter !== params.dateFilter) {
-        skipNextDateFilterFetchRef.current = true;
-        setDateFilter(fixturesRes.resolvedDateFilter);
+    let nextFixtures: Fixture[] = [];
+    let nextGroups: LeagueGroupDTO[] = [];
+    let resolvedDate: string | undefined = undefined;
+
+    if (fixturesRes?.success && Array.isArray(fixturesRes.fixtures) && fixturesRes.fixtures.length > 0) {
+      nextFixtures = fixturesRes.fixtures;
+      nextGroups = fixturesRes.groups || [];
+      resolvedDate = fixturesRes.resolvedDateFilter;
+    } else if (fullUpcomingRes?.success && Array.isArray(fullUpcomingRes.fixtures) && fullUpcomingRes.fixtures.length > 0) {
+      const upcoming = fullUpcomingRes.fixtures.filter((f) => !isMatchStarted(f));
+      if (upcoming.length > 0) {
+        const todayResolved = resolveDateFilter('TODAY');
+        const todayMatches = upcoming.filter((f) => matchesResolvedDateFilter(f, todayResolved));
+        if (todayMatches.length > 0) {
+          nextFixtures = todayMatches;
+          resolvedDate = 'TODAY';
+        } else {
+          const tomorrowResolved = resolveDateFilter('TOMORROW');
+          const tomorrowMatches = upcoming.filter((f) => matchesResolvedDateFilter(f, tomorrowResolved));
+          if (tomorrowMatches.length > 0) {
+            nextFixtures = tomorrowMatches;
+            resolvedDate = 'TOMORROW';
+          } else {
+            nextFixtures = upcoming;
+            resolvedDate = 'ALL';
+          }
+        }
+        const matchedIds = new Set(nextFixtures.map((f) => f.id));
+        nextGroups = (fullUpcomingRes.groups || [])
+          .map((g) => ({
+            ...g,
+            fixtureIds: g.fixtureIds.filter((id) => matchedIds.has(id)),
+          }))
+          .filter((g) => g.fixtureIds.length > 0);
       }
     }
+
+    if (nextFixtures.length > 0) {
+      setFixtures(nextFixtures);
+      setFixtureGroups(nextGroups);
+      hasInitializedDateFilterRef.current = true;
+      if (resolvedDate && resolvedDate !== params.dateFilter) {
+        skipNextDateFilterFetchRef.current = true;
+        setDateFilter(resolvedDate);
+      }
+    } else {
+      hasInitializedDateFilterRef.current = false;
+      forceNextFixturesRefreshRef.current = true;
+    }
+
+    setTotalDatabaseCount(
+      fullUpcomingRes?.totalDatabaseCount ??
+        fixturesRes?.totalDatabaseCount ??
+        fullUpcomingRes?.fixtures?.length ??
+        nextFixtures.length
+    );
 
     if (Array.isArray(scores)) {
       const nextSig = scores
@@ -998,9 +1342,13 @@ export default function App() {
 
     setIsLoadingFixtures(false);
     setIsLoadingLivePredictions(false);
-    skipNextAutoFixturesFetchRef.current = true;
     setDataRefreshVersion((v) => v + 1);
     setUiReloadEpoch((v) => v + 1);
+
+    const saveDbRes = await EngineService.saveDatabaseToBrowser({ quiet: true });
+    if (saveDbRes.success && !signal?.aborted) {
+      setHasBrowserStoredDb(true);
+    }
   }, [activeScope, fetchSettingsAndProviders]);
 
   const popularMarketsKey = marketChoiceFilter === 'POPULAR' ? popularMarkets.join(',') : '';
@@ -1047,14 +1395,16 @@ export default function App() {
 
   // Execute server-side fixtures query on mount (once authenticated & Load Data gate resolves ON)
   useEffect(() => {
-    if (!isAuthenticated || !isLoadDataEnabled) {
+    if (!isAuthenticated) {
       upcomingAbortRef.current?.abort();
       setFixtures([]);
       setFixtureGroups([]);
       setTotalDatabaseCount(0);
-      if (hasResolvedLoadDataGate || !isAuthenticated) {
-        setIsLoadingFixtures(false);
-      }
+      setIsLoadingFixtures(false);
+      return;
+    }
+    if (!isLoadDataEnabled) {
+      upcomingAbortRef.current?.abort();
       return;
     }
     if (isProcessingActive) {
@@ -1069,7 +1419,9 @@ export default function App() {
       skipNextDateFilterFetchRef.current = false;
       return;
     }
-    void fetchFixtures();
+    const shouldForceRefresh = forceNextFixturesRefreshRef.current;
+    forceNextFixturesRefreshRef.current = false;
+    void fetchFixtures(shouldForceRefresh ? { forceRefresh: true } : undefined);
   }, [
     isAuthenticated,
     isLoadDataEnabled,
@@ -1144,14 +1496,15 @@ export default function App() {
     };
     window.addEventListener('wheel', cancelOnUserScroll, { passive: true, once: true });
     window.addEventListener('touchstart', cancelOnUserScroll, { passive: true, once: true });
+    window.addEventListener('blur', cancelOnUserScroll, { once: true });
 
     const attemptRestore = () => {
-      if (cancelled || hasRestoredWindowScrollRef.current) return;
+      if (cancelled || hasRestoredWindowScrollRef.current || document.hidden) return;
       const docHeight = document.documentElement?.scrollHeight ?? 0;
       const winHeight = window.innerHeight || 0;
       if (docHeight >= targetY + Math.min(200, winHeight * 0.25)) {
         requestAnimationFrame(() => {
-          if (!cancelled && !hasRestoredWindowScrollRef.current) {
+          if (!cancelled && !hasRestoredWindowScrollRef.current && !document.hidden) {
             window.scrollTo({ top: targetY, behavior: 'auto' });
             hasRestoredWindowScrollRef.current = true;
           }
@@ -1169,6 +1522,7 @@ export default function App() {
       clearTimeout(fallbackTimeout);
       window.removeEventListener('wheel', cancelOnUserScroll);
       window.removeEventListener('touchstart', cancelOnUserScroll);
+      window.removeEventListener('blur', cancelOnUserScroll);
     };
   }, [activeTab, activeScope, fixtures.length, liveFixtures.length, isLoadingFixtures]);
 
@@ -1217,7 +1571,7 @@ export default function App() {
     () => {
       void fetchLiveScores();
     },
-    15000,
+    activeScope === 'LIVE' ? 15000 : 30000,
     isAuthenticated && isDataInteractive
   );
 
@@ -1230,7 +1584,10 @@ export default function App() {
       return;
     }
     let cancelled = false;
-    void EngineService.getLeaguesCatalog(dataRefreshVersion > 0).then((catalog) => {
+    void Promise.all([
+      EngineService.getLeaguesCatalog(dataRefreshVersion > 0),
+      EngineService.getLeaguePerformanceRankings(dataRefreshVersion > 0).catch(() => null),
+    ]).then(([catalog]) => {
       if (!cancelled && Array.isArray(catalog)) {
         setLeaguesCatalog(catalog);
       }
@@ -1239,6 +1596,36 @@ export default function App() {
       cancelled = true;
     };
   }, [isAuthenticated, isDataInteractive, isLoadDataEnabled, dataRefreshVersion]);
+
+  const handleLeaguePerformanceUpdated = useCallback(() => {
+    if (!isAuthenticated || !isDataInteractive) return;
+    forceNextFixturesRefreshRef.current = true;
+    void EngineService.getLeaguesCatalog(true)
+      .then((catalog) => {
+        if (Array.isArray(catalog)) {
+          setLeaguesCatalog(catalog);
+        }
+      })
+      .catch(() => {});
+    setDataRefreshVersion((v) => v + 1);
+  }, [isAuthenticated, isDataInteractive]);
+
+  useEffect(() => {
+    const onPerfUpdated = () => {
+      if (!isAuthenticated || !isDataInteractive) return;
+      void EngineService.getLeaguesCatalog(true)
+        .then((catalog) => {
+          if (Array.isArray(catalog)) {
+            setLeaguesCatalog(catalog);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('league-performance-updated', onPerfUpdated);
+    return () => {
+      window.removeEventListener('league-performance-updated', onPerfUpdated);
+    };
+  }, [isAuthenticated, isDataInteractive]);
 
   // Clear workspace state immediately whenever user is signed out
   useEffect(() => {
@@ -1259,13 +1646,94 @@ export default function App() {
 
   // Mount & auth-gated initialization
   useEffect(() => {
-    applyColorTheme(getActiveColorThemeId());
-    if (isAuthenticated) {
-      void fetchSettingsAndProviders();
-      if (isAdmin) {
+    let isCancelled = false;
+
+    const runStartup = async () => {
+      applyColorTheme(getActiveColorThemeId());
+      const meta = await EngineService.getBrowserDatabaseMetadata().catch(() => null);
+      if (isCancelled) return;
+      setHasBrowserStoredDb(
+        Boolean(meta && (meta.predictionsCount > 0 || meta.upcomingCount > 0 || meta.historicalCount > 0))
+      );
+
+      if (!isAuthenticated) return;
+
+      // Immediately hydrate stored upcoming matches & predictions from Browser IndexedDB on startup
+      await hydrateFromBrowserIndexedDb();
+      if (isCancelled) return;
+
+      isRunningStartupSyncRef.current = true;
+      try {
+        const syncResult = await EngineService.autoSyncDatabase({
+          onRestored: (msg) => {
+            if (!isCancelled) {
+              hasInitializedDateFilterRef.current = false;
+              forceNextFixturesRefreshRef.current = true;
+              setHasBrowserStoredDb(true);
+              showNotification(msg, 'success');
+            }
+          },
+          onSaved: () => {
+            if (!isCancelled) {
+              setHasBrowserStoredDb(true);
+            }
+          },
+        });
+        if (!isCancelled && syncResult.action === 'RESTORED') {
+          await ClientCache.clearDynamicData().catch(() => {});
+          hasInitializedDateFilterRef.current = false;
+          forceNextFixturesRefreshRef.current = true;
+          setDataRefreshVersion((v) => v + 1);
+          void fetchFixtures({ forceRefresh: true });
+        }
+      } catch {
+        // Non-fatal startup browser DB sync notice
+      } finally {
+        isRunningStartupSyncRef.current = false;
+      }
+
+      if (isCancelled) return;
+      await fetchSettingsAndProviders();
+      if (!isCancelled && !EngineService.isClientLoadDataBlocked()) {
+        // Ensure full upcoming match list + predictions snapshot exists in Browser IndexedDB
+        const cachedFull = await ClientCache.getCachedFullUpcomingSnapshot().catch(() => null);
+        if (!cachedFull?.data?.fixtures?.length) {
+          void EngineService.queryFixtures({
+            league: 'ALL',
+            dateFilter: 'ALL',
+            search: '',
+            sortBy: 'DEFAULT',
+            marketFilter: 'MOST_LIKELY',
+          }).catch(() => null);
+        }
+      }
+      if (!isCancelled && isAdmin) {
         void checkForNewErrorLogs(true);
       }
-    }
+    };
+
+    void runStartup();
+
+    const onDbRestored = () => {
+      setHasBrowserStoredDb(true);
+      hasInitializedDateFilterRef.current = false;
+      forceNextFixturesRefreshRef.current = true;
+      if (isRunningStartupSyncRef.current) return;
+      const wasEnabled = isLoadDataEnabledRef.current;
+      void (async () => {
+        await ClientCache.clearDynamicData().catch(() => {});
+        await fetchSettingsAndProviders();
+        if (wasEnabled) {
+          setDataRefreshVersion((v) => v + 1);
+        }
+      })();
+    };
+    const onDbSynced = () => {
+      setHasBrowserStoredDb(true);
+    };
+
+    window.addEventListener('browser-db-restored', onDbRestored);
+    window.addEventListener('browser-db-synced', onDbSynced);
 
     const handleWindowError = (event: ErrorEvent) => {
       const details = {
@@ -1312,11 +1780,14 @@ export default function App() {
     window.addEventListener('unhandledrejection', handleUnhandledRejection);
 
     return () => {
+      isCancelled = true;
       upcomingAbortRef.current?.abort();
+      window.removeEventListener('browser-db-restored', onDbRestored);
+      window.removeEventListener('browser-db-synced', onDbSynced);
       window.removeEventListener('error', handleWindowError);
       window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
-  }, [isAuthenticated, isAdmin, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError]);
+  }, [isAuthenticated, isAdmin, hydrateFromBrowserIndexedDb, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError, showNotification]);
 
   useVisibilityPausedInterval(
     () => {
@@ -1421,19 +1892,76 @@ export default function App() {
   };
 
   const handleRefresh = async () => {
-    if (!isLoadDataEnabled) {
-      await fetchSettingsAndProviders();
+    // 1. Immediately retrieve and load upcoming matches & predictions from Browser IndexedDB
+    await hydrateFromBrowserIndexedDb();
+
+    // 2. Restore server DB/predictions from Browser IndexedDB if server restarted or lost predictions
+    isRunningStartupSyncRef.current = true;
+    try {
+      const syncRes = await EngineService.autoSyncDatabase({
+        onRestored: (msg) => {
+          hasInitializedDateFilterRef.current = false;
+          forceNextFixturesRefreshRef.current = true;
+          setHasBrowserStoredDb(true);
+          showNotification(msg, 'success');
+        },
+        onSaved: () => {
+          setHasBrowserStoredDb(true);
+        },
+      });
+      if (syncRes.action === 'RESTORED') {
+        await ClientCache.clearDynamicData().catch(() => {});
+      }
+    } catch {
+      // Non-fatal pull-to-refresh browser DB sync check
+    } finally {
+      isRunningStartupSyncRef.current = false;
+    }
+
+    await fetchSettingsAndProviders();
+    if (EngineService.isClientLoadDataBlocked()) {
       return;
     }
+
+    const params = latestQueryParamsRef.current;
+    const isAlreadyFullUpcomingQuery =
+      params.selectedLeague === 'ALL' &&
+      params.dateFilter === 'ALL' &&
+      !params.debouncedSearchQuery.trim() &&
+      params.sortBy === 'DEFAULT' &&
+      params.marketChoiceFilter === 'MOST_LIKELY';
+
     await Promise.all([
-      fetchSettingsAndProviders(),
       fetchFixtures({ forceRefresh: true }),
+      !isAlreadyFullUpcomingQuery
+        ? EngineService.queryFixtures(
+            {
+              league: 'ALL',
+              dateFilter: 'ALL',
+              search: '',
+              sortBy: 'DEFAULT',
+              marketFilter: 'MOST_LIKELY',
+            },
+            { forceRefresh: true }
+          ).catch(() => null)
+        : Promise.resolve(null),
       EngineService.getLeaguesCatalog(true).then((catalog) => {
         if (Array.isArray(catalog)) setLeaguesCatalog(catalog);
       }),
+      EngineService.getLeaguePerformanceRankings(true).catch(() => null),
       fetchLiveScores(),
       activeScope === 'LIVE' ? fetchLivePredictions() : Promise.resolve(),
     ]);
+
+    skipNextAutoFixturesFetchRef.current = true;
+    setDataRefreshVersion((v) => v + 1);
+
+    // Keep Browser IndexedDB synchronized if server has newer predictions/upcoming fixtures
+    void EngineService.autoSyncDatabase({
+      onSaved: () => {
+        setHasBrowserStoredDb(true);
+      },
+    });
   };
 
   const handleToggleLoadData = async (enabled: boolean) => {
@@ -1469,13 +1997,8 @@ export default function App() {
       if (enabled) {
         EngineService.setClientLoadDataEnabled(true, true);
         hasInitializedDateFilterRef.current = false;
-        await Promise.all([
-          fetchSettingsAndProviders(),
-          fetchFixtures({ forceRefresh: true }),
-          fetchLiveScores(),
-          activeScope === 'LIVE' ? fetchLivePredictions() : Promise.resolve(),
-        ]);
-        setDataRefreshVersion((v) => v + 1);
+        forceNextFixturesRefreshRef.current = true;
+        await fetchSettingsAndProviders();
         showNotification(res.message || 'Load Data switched ON.', 'success');
       } else {
         EngineService.setClientLoadDataEnabled(false, true);
@@ -1513,15 +2036,6 @@ export default function App() {
     () => leaguesCatalog.filter((l) => l.isMostLosing),
     [leaguesCatalog]
   );
-
-  const handleLeagueRankingsUpdated = useCallback(() => {
-    if (!isLoadDataEnabled) return;
-    void EngineService.getLeaguesCatalog(true).then((catalog) => {
-      if (Array.isArray(catalog)) {
-        setLeaguesCatalog(catalog);
-      }
-    });
-  }, [isLoadDataEnabled]);
 
   const handleSelectTeamSuggestion = useCallback(
     (team: TeamSuggestionDTO) => {
@@ -1619,7 +2133,7 @@ export default function App() {
     await refetchSession();
   }, [clearAllUiData, refetchSession]);
 
-  if (isAuthPending) {
+  if (ACCOUNT_MANAGEMENT_ENABLED && isAuthPending) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex items-center justify-center font-sans">
         <div className="flex items-center gap-2.5 text-sm text-theme-sub">
@@ -1630,7 +2144,7 @@ export default function App() {
     );
   }
 
-  if (!isAuthenticated || !authUser) {
+  if (ACCOUNT_MANAGEMENT_ENABLED && (!isAuthenticated || !authUser)) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
         <Toast
@@ -1685,8 +2199,8 @@ export default function App() {
       <Header
         activeTab={activeTab}
         onOpenSettings={handleOpenSettings}
-        authUser={authUser}
-        onOpenAccount={handleOpenAccount}
+        authUser={ACCOUNT_MANAGEMENT_ENABLED ? authUser : null}
+        onOpenAccount={ACCOUNT_MANAGEMENT_ENABLED ? handleOpenAccount : undefined}
         searchQuery={searchQuery}
         setSearchQuery={setSearchQuery}
         fixtures={fixtures}
@@ -1783,10 +2297,39 @@ export default function App() {
                 canEnable={isAdmin}
                 title={
                   sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW'
-                    ? 'Load Data Off — No Local DB'
+                    ? hasBrowserStoredDb
+                      ? 'Server Restarted — DB in Browser'
+                      : 'Load Data Off — No Local DB'
                     : 'Load Data Switched Off'
                 }
-                onEnableLoadData={() => void handleToggleLoadData(true)}
+                subtitle={
+                  sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW' && hasBrowserStoredDb
+                    ? 'A full database snapshot is safely preserved in your browser. Click below to restore instantly.'
+                    : undefined
+                }
+                actionLabel={
+                  sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW' && hasBrowserStoredDb
+                    ? 'Restore DB from Browser'
+                    : 'Load Data ON'
+                }
+                onEnableLoadData={() => {
+                  if (sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW' && hasBrowserStoredDb) {
+                    setIsTogglingLoadData(true);
+                    void EngineService.restoreDatabaseFromBrowser()
+                      .then((res) => {
+                        if (res.success) {
+                          showNotification('Database successfully restored from browser storage!', 'success');
+                          return handleToggleLoadData(true);
+                        } else {
+                          showNotification(res.error || 'Failed to restore database from browser.', 'danger');
+                          return handleToggleLoadData(true);
+                        }
+                      })
+                      .finally(() => setIsTogglingLoadData(false));
+                  } else {
+                    void handleToggleLoadData(true);
+                  }
+                }}
               />
 
               {activeTab === 'FIXTURES' && (
@@ -1877,9 +2420,10 @@ export default function App() {
                     onTriggerFullSync={handleResetAndSyncData}
                     onSelectDetail={handleSelectFixture}
                     refreshKey={dataRefreshVersion}
+                    reopenEpoch={historyOpenEpoch}
                     onShowToast={showNotification}
                     isLoadDataEnabled={isDataInteractive}
-                    onLeagueRankingsUpdated={handleLeagueRankingsUpdated}
+                    onLeaguePerformanceUpdated={handleLeaguePerformanceUpdated}
                   />
                 </div>
               )}
@@ -1914,9 +2458,9 @@ export default function App() {
           onRemoveSelection={handleRemoveSelection}
           onClearSelections={handleClearSelections}
           onBetPlaced={() => {
-            triggerSavedOverlay('Settings Saved');
+            triggerSavedOverlay('Bet Placed');
             if (isLoadDataEnabled) {
-              void fetchFixtures({ forceRefresh: true });
+              forceNextFixturesRefreshRef.current = true;
             }
             setDataRefreshVersion((v) => v + 1);
           }}
@@ -1985,16 +2529,20 @@ export default function App() {
           onToggleLoadData={handleToggleLoadData}
           onTriggerSavedOverlay={triggerSavedOverlay}
           onShowToast={showNotification}
-          authUser={authUser}
-          onOpenAccount={() => {
-            setIsSettingsOpen(false);
-            setIsAccountModalOpen(true);
-          }}
+          authUser={ACCOUNT_MANAGEMENT_ENABLED ? authUser : null}
+          onOpenAccount={
+            ACCOUNT_MANAGEMENT_ENABLED
+              ? () => {
+                  setIsSettingsOpen(false);
+                  setIsAccountModalOpen(true);
+                }
+              : undefined
+          }
         />
       )}
 
       {/* Account Management & Admin User Panel Modal */}
-      {isAccountModalOpen && (
+      {ACCOUNT_MANAGEMENT_ENABLED && isAccountModalOpen && authUser && (
         <AccountManagementModal
           isOpen={isAccountModalOpen}
           onClose={handleCloseAccount}

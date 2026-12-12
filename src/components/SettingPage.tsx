@@ -10,6 +10,9 @@ import {
   Sparkles,
   TrendingUp,
   Download,
+  Upload,
+  HardDrive,
+  Save,
   Cloud,
   AlertTriangle,
   Search,
@@ -25,8 +28,10 @@ import {
 } from '../core/types.js';
 import { KNOWN_VOLATILE_LEAGUES } from '../core/volatileLeagues.js';
 import { EngineService } from '../services/engineService.js';
+import type { BrowserSqliteMetadata } from '../core/browserSqliteStore.js';
 import { COLOR_THEMES, applyColorTheme, getActiveColorThemeId } from '../core/themeEngine.js';
 import { usePersistedState, useRestoredContainerScroll } from '../core/workspacePersistence.js';
+import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from '../core/accessConfig.js';
 import { PWAInstallButton } from './PWAInstallButton.js';
 import {
   AppLogo,
@@ -107,7 +112,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   authUser,
   onOpenAccount,
 }) => {
-  const isAdmin = String(authUser?.role || '').toLowerCase() === 'admin';
+  const isAdmin = PUBLIC_ACCESS_MODE || String(authUser?.role || '').toLowerCase() === 'admin';
   const [activeTab, setActiveTab] = usePersistedState<SettingsTab>('settings.activeTab', 'DATA');
   const [activeThemeId, setActiveThemeId] = useState<string>(
     settings?.colorTheme || getActiveColorThemeId()
@@ -186,6 +191,106 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     if (stats) setLocalStats(stats);
   }, [stats]);
 
+  const [browserDbMeta, setBrowserDbMeta] = useState<BrowserSqliteMetadata | null>(null);
+  const [isSavingToBrowser, setIsSavingToBrowser] = useState<boolean>(false);
+  const [isRestoringFromBrowser, setIsRestoringFromBrowser] = useState<boolean>(false);
+  const [isUploadingDb, setIsUploadingDb] = useState<boolean>(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const fetchBrowserDbMeta = async () => {
+    try {
+      const meta = await EngineService.getBrowserDatabaseMetadata();
+      setBrowserDbMeta(meta);
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'DATA') return;
+    void fetchBrowserDbMeta();
+    void fetchStorageStatus();
+    void fetchFreshStats();
+  }, [isOpen, activeTab]);
+
+  useEffect(() => {
+    void fetchBrowserDbMeta();
+    const onSynced = (e: any) => {
+      if (e.detail) setBrowserDbMeta(e.detail);
+    };
+    const onCleared = () => {
+      setBrowserDbMeta(null);
+    };
+    window.addEventListener('browser-db-synced', onSynced);
+    window.addEventListener('browser-db-restored', onSynced);
+    window.addEventListener('browser-db-cleared', onCleared);
+    return () => {
+      window.removeEventListener('browser-db-synced', onSynced);
+      window.removeEventListener('browser-db-restored', onSynced);
+      window.removeEventListener('browser-db-cleared', onCleared);
+    };
+  }, []);
+
+  const handleSaveToBrowser = async () => {
+    setIsSavingToBrowser(true);
+    try {
+      const res = await EngineService.saveDatabaseToBrowser();
+      if (res.success && res.metadata) {
+        setBrowserDbMeta(res.metadata);
+        onShowToast?.(`Saved SQLite database to browser storage (${res.metadata.sizeMB} MB, ${res.metadata.predictionsCount} predictions).`, 'success');
+      } else {
+        onShowToast?.(res.error || 'Failed to save database to browser.', 'danger');
+      }
+    } finally {
+      setIsSavingToBrowser(false);
+    }
+  };
+
+  const handleRestoreFromBrowser = async () => {
+    setIsRestoringFromBrowser(true);
+    try {
+      const res = await EngineService.restoreDatabaseFromBrowser();
+      if (res.success) {
+        onShowToast?.('Database successfully restored from browser storage to server!', 'success');
+        await fetchStorageStatus();
+        await fetchFreshStats();
+        await onRefreshMetrics?.();
+      } else {
+        onShowToast?.(res.error || 'Failed to restore database from browser.', 'danger');
+      }
+    } finally {
+      setIsRestoringFromBrowser(false);
+    }
+  };
+
+  const handleDownloadDbFile = async () => {
+    try {
+      await EngineService.downloadDatabaseFile();
+      onShowToast?.('Database download started.', 'info');
+    } catch (err: any) {
+      onShowToast?.(err?.message || 'Failed to download database file.', 'danger');
+    }
+  };
+
+  const handleUploadDbFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsUploadingDb(true);
+    try {
+      const res = await EngineService.importDatabaseFile(file);
+      if (res.success) {
+        onShowToast?.(res.message || 'SQLite database imported and restored successfully.', 'success');
+        await fetchStorageStatus();
+        await fetchFreshStats();
+        await fetchBrowserDbMeta();
+        await onRefreshMetrics?.();
+      } else {
+        onShowToast?.(res.error || 'Failed to import SQLite database file.', 'danger');
+      }
+    } finally {
+      setIsUploadingDb(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
   const fetchStorageStatus = async () => {
     setIsCheckingStorage(true);
     try {
@@ -193,6 +298,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       if (data) {
         setStorageStatus(data);
       }
+      void fetchBrowserDbMeta();
     } catch (err) {
       console.error('Error checking database storage status:', err);
     } finally {
@@ -443,7 +549,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
         <div className="max-w-4xl mx-auto w-full p-3 sm:p-5 space-y-3">
         {activeTab === 'DATA' && (
           <div className="space-y-2.5">
-            {authUser && (
+            {ACCOUNT_MANAGEMENT_ENABLED && authUser && (
               <Card surface="elevated" padding="sm" radius="2xl" className="sm:p-3.5">
                 <div className="flex items-center justify-between gap-2.5 flex-wrap">
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -597,48 +703,129 @@ export const SettingPage: React.FC<SettingPageProps> = ({
               )}
             </Card>
 
-            {/* Storage Status Section (flattened - single card) */}
+            {/* Browser-Stored Database & SQLite Engine Section */}
             <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
-              <div className="min-h-[2.125rem] px-3.5 pt-2.5 pb-1.5 flex items-center">
+              <div className="min-h-[2.125rem] px-3.5 pt-2.5 pb-1.5 flex items-center justify-between gap-2 flex-wrap">
                 <SectionHeader
-                  title="Storage Status"
-                  icon={<Server className="w-3.5 h-3.5" />}
+                  title="Database Storage (Browser IndexedDB)"
+                  icon={<HardDrive className="w-3.5 h-3.5 text-theme-primary" />}
                   size="sm"
-                  className="w-full"
-                  action={
-                    <div className="flex items-center gap-1.5">
-                      <Badge variant={isSqliteActive ? 'accent' : 'warning'} size="xs">
-                        {isSqliteActive ? 'ONLINE' : 'OFF'}
-                      </Badge>
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        onClick={fetchStorageStatus}
-                        disabled={isCheckingStorage}
-                      >
-                        <span>{isCheckingStorage ? 'Testing...' : 'Test'}</span>
-                      </Button>
-                    </div>
-                  }
                 />
+                <div className="flex items-center gap-1.5">
+                  <Badge variant={browserDbMeta ? 'accent' : 'warning'} size="xs">
+                    {browserDbMeta ? 'STORED IN BROWSER' : 'NOT STORED IN BROWSER'}
+                  </Badge>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={fetchStorageStatus}
+                    disabled={isCheckingStorage}
+                  >
+                    <span>{isCheckingStorage ? 'Testing...' : 'Test'}</span>
+                  </Button>
+                </div>
               </div>
 
-              <div className="px-3.5 pb-3 pt-1 space-y-2 text-sm tabular-nums">
-                <div className="truncate text-theme-sub text-xs font-normal">
-                  Path:{' '}
+              <div className="px-3.5 pb-3.5 pt-1 space-y-2.5 text-xs text-theme-sub tabular-nums">
+                <div className="p-2.5 rounded-xl bg-theme-subtle border border-theme-subdued space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-theme-sub font-normal">Primary Storage:</span>
+                    <strong className="text-theme-primary font-semibold">Browser IndexedDB (Local)</strong>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-theme-sub font-normal">Browser Database Size:</span>
+                    <span className="text-theme-main font-semibold">
+                      {browserDbMeta ? `${browserDbMeta.sizeMB} MB` : 'Not saved yet'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-theme-sub font-normal">Stored Matches / Predictions:</span>
+                    <span className="text-theme-main font-medium">
+                      {browserDbMeta
+                        ? `${browserDbMeta.historicalCount + browserDbMeta.upcomingCount} fixtures · ${browserDbMeta.predictionsCount} predictions`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-theme-sub font-normal">Dev Server Restart Immunity:</span>
+                    <span className="text-theme-success font-medium">
+                      Active (Auto-Restores on Server Restart)
+                    </span>
+                  </div>
+                </div>
+
+                <div className="truncate text-theme-sub text-2xs font-normal">
+                  Server Path:{' '}
                   <span className="text-theme-main font-medium">
                     {storageStatus?.storageEngine?.dbPath || 'data/football_engine.db'}
                   </span>
+                  {' · '}
+                  Server Disk:{' '}
+                  <strong className="text-theme-main font-semibold">
+                    {storageStatus?.storageEngine?.sizeMB ?? 0} MB
+                  </strong>
+                  {' ('}
+                  {storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'WAL Mode' : 'OFF')}
+                  {')'}
                 </div>
-                <div className="flex items-center justify-between text-xs font-normal">
-                  <span className="text-theme-sub">
-                    Disk Size:{' '}
-                    <strong className="text-theme-primary font-semibold">{storageStatus?.storageEngine?.sizeMB ?? 0} MB</strong>
-                  </span>
-                  <span className="text-theme-primary font-medium">
-                    {storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'WAL Mode' : 'OFF')}
-                  </span>
+
+                {/* Storage Actions: Save to Browser, Restore to Server, Download, Upload */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    onClick={handleSaveToBrowser}
+                    disabled={isSavingToBrowser || isRestoringFromBrowser || !isSqliteActive}
+                    title="Snapshot current server SQLite database into this browser's IndexedDB"
+                  >
+                    <Save className="w-3 h-3 shrink-0" />
+                    <span>{isSavingToBrowser ? 'Saving...' : 'Save to Browser'}</span>
+                  </Button>
+
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={handleRestoreFromBrowser}
+                    disabled={isSavingToBrowser || isRestoringFromBrowser || !browserDbMeta}
+                    title="Send browser-stored database to dev server"
+                  >
+                    <RefreshCw className={`w-3 h-3 shrink-0 ${isRestoringFromBrowser ? 'animate-spin' : ''}`} />
+                    <span>{isRestoringFromBrowser ? 'Restoring...' : 'Restore to Server'}</span>
+                  </Button>
+
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={handleDownloadDbFile}
+                    title="Download the full football_engine.db SQLite file to your computer"
+                  >
+                    <Download className="w-3 h-3 shrink-0" />
+                    <span>Download .db</span>
+                  </Button>
+
+                  <label className="inline-flex">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".db,.sqlite,.sqlite3"
+                      className="hidden"
+                      onChange={handleUploadDbFile}
+                      disabled={isUploadingDb}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      fullWidth
+                      disabled={isUploadingDb}
+                      title="Upload an existing SQLite .db file from your computer"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <Upload className="w-3 h-3 shrink-0" />
+                      <span>{isUploadingDb ? 'Uploading...' : 'Upload .db'}</span>
+                    </Button>
+                  </label>
                 </div>
+
                 {(storageStatus?.footballDb?.error || storageStatus?.predictionsDb?.error) && (
                   <p className="text-xs text-theme-danger truncate font-medium">
                     Err: {storageStatus?.footballDb?.error || storageStatus?.predictionsDb?.error}

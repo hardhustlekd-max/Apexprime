@@ -128,7 +128,6 @@ export default defineConfig(() => {
         'react/jsx-runtime',
         'react/jsx-dev-runtime',
         'lucide-react',
-        'react-simple-pull-to-refresh',
         'html-to-image',
         'better-auth/client',
         'better-auth/client/plugins',
