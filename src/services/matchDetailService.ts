@@ -2,7 +2,7 @@ import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
-import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, Fixture, TeamFormMatch, TeamStatsSummary } from '../core/types.js';
+import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, Fixture, HeadToHeadMeasurement, TeamFormMatch, TeamStatsSummary } from '../core/types.js';
 import { getRelativeDateStr, normalizeDateStr } from '../core/dateUtils.js';
 import { convertHistoricalMatchToFixture, flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
@@ -208,20 +208,34 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
   const h2hPromise = needsH2HTask
     ? withTimeoutFallback(
         (async () => {
-          let h2hData = await flashscoreScraperService.getMatchHeadToHead(
-            cleanId,
-            stored!.homeTeam,
-            stored!.awayTeam
-          );
+          let h2hData: HeadToHeadMeasurement | null = null;
+          try {
+            h2hData = await flashscoreScraperService.getMatchHeadToHead(
+              cleanId,
+              stored!.homeTeam,
+              stored!.awayTeam
+            );
+          } catch {
+            h2hData = null;
+          }
           if (
             !h2hData ||
             (!h2hData.matchesCount &&
               !h2hData.homeRecentMatches?.length &&
               !h2hData.awayRecentMatches?.length &&
-              !h2hData.recentH2H?.length)
+              !h2hData.recentH2H?.length) ||
+            (h2hData.homeRecentMatches?.length ?? 0) < 10 ||
+            (h2hData.awayRecentMatches?.length ?? 0) < 10
           ) {
             const onDemand = await OnDemandParser.getParsedH2H(cleanId, stored!.homeTeam, stored!.awayTeam);
-            if (onDemand) h2hData = onDemand;
+            if (
+              onDemand &&
+              ((onDemand.homeRecentMatches?.length ?? 0) > (h2hData?.homeRecentMatches?.length ?? 0) ||
+                (onDemand.awayRecentMatches?.length ?? 0) > (h2hData?.awayRecentMatches?.length ?? 0) ||
+                !h2hData)
+            ) {
+              h2hData = onDemand;
+            }
           }
           return mergeH2HMeasurements(h2hData, existingH2H, stored!.homeTeam, stored!.awayTeam);
         })(),

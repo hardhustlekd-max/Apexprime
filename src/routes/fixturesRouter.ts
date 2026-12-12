@@ -5,7 +5,7 @@ import { predictionsDb } from '../core/predictionsDb.js';
 import { valueEdgeDb } from '../core/valueEdgeDb.js';
 import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
-import { cleanFixtureId } from '../core/types.js';
+import { cleanFixtureId, HeadToHeadMeasurement } from '../core/types.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { loggerService } from '../services/loggerService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
@@ -553,7 +553,12 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
       }
     }
 
-    let h2h = await flashscoreScraperService.getMatchHeadToHead(cleanId, homeTeam, awayTeam);
+    let h2h: HeadToHeadMeasurement | null = null;
+    try {
+      h2h = await flashscoreScraperService.getMatchHeadToHead(cleanId, homeTeam, awayTeam);
+    } catch {
+      h2h = null;
+    }
     if (
       !h2h ||
       (!h2h.matchesCount &&
@@ -568,7 +573,8 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
         onDemand &&
         ((onDemand.homeRecentMatches?.length ?? 0) > (h2h?.homeRecentMatches?.length ?? 0) ||
           (onDemand.awayRecentMatches?.length ?? 0) > (h2h?.awayRecentMatches?.length ?? 0) ||
-          (onDemand.recentH2H?.length ?? 0) > (h2h?.recentH2H?.length ?? 0))
+          (onDemand.recentH2H?.length ?? 0) > (h2h?.recentH2H?.length ?? 0) ||
+          !h2h)
       ) {
         h2h = onDemand;
       }

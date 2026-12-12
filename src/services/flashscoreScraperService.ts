@@ -1406,6 +1406,45 @@ export class FlashscoreScraperService {
     };
   }
 
+  private resolveFlashscoreMatchId(matchId: string, homeTeam?: string, awayTeam?: string): string | null {
+    const raw = String(matchId || '').trim();
+    const cleanNum = raw.replace(/^(fs_|mb_|hist_)/i, '');
+    if (/^\d{5,12}$/.test(cleanNum)) {
+      return cleanNum;
+    }
+
+    if (isSqliteEnabled() && (homeTeam || awayTeam)) {
+      try {
+        const scrapedList = db.getFlashscoreScrapedMatches(500, { includeJsonBlobs: false });
+        const normH = String(homeTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const normA = String(awayTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        for (const s of scrapedList) {
+          const sH = String(s.homeTeam || s.home?.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const sA = String(s.awayTeam || s.away?.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          if ((sH === normH && sA === normA) || (sH.includes(normH) && sA.includes(normA)) || (normH.includes(sH) && normA.includes(sA))) {
+            const sClean = String(s.id || s.fixtureId || '').replace(/^(fs_|mb_|hist_)/i, '');
+            if (/^\d{5,12}$/.test(sClean)) {
+              return sClean;
+            }
+          }
+        }
+        const upcoming = db.getUpcomingFixtures({ limit: 1000 });
+        for (const u of upcoming) {
+          const uH = String(u.homeTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const uA = String(u.awayTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          if ((uH === normH && uA === normA) || (uH.includes(normH) && uA.includes(normA)) || (normH.includes(uH) && normA.includes(uA))) {
+            const uClean = String(u.id || '').replace(/^(fs_|mb_|hist_)/i, '');
+            if (/^\d{5,12}$/.test(uClean)) {
+              return uClean;
+            }
+          }
+        }
+      } catch {}
+    }
+
+    return null;
+  }
+
   /**
    * Scrapes real Head-to-Head (H2H) match history and recent matches directly from Flashscore detailed feed (df_hh_1_{id})
    */
@@ -1509,20 +1548,20 @@ export class FlashscoreScraperService {
         });
       }
 
-      const isMelbetFixtureId = /^mb_/i.test(cleanId);
-      if (!isMelbetFixtureId && !feedText && isScrapingEnabled()) {
+      const fsMatchId = this.resolveFlashscoreMatchId(cleanId, fixtureHomeTeam, fixtureAwayTeam);
+      if (fsMatchId && !feedText && isScrapingEnabled()) {
         try {
-          const fetched = await this.fetchFlashscoreFeed(`df_hh_1_${cleanId}`);
+          const fetched = await this.fetchFlashscoreFeed(`df_hh_1_${fsMatchId}`);
           if (fetched && (fetched.includes('KB÷') || fetched.includes('KC÷'))) {
             feedText = fetched;
             if (isSqliteEnabled()) {
-              db.saveRawFeedData(cleanId, `df_hh_1_${cleanId}`, feedText);
+              db.saveRawFeedData(cleanId, `df_hh_1_${fsMatchId}`, feedText);
             }
             loggerService.addLog({
               level: 'INFO',
               category: 'SCRAPER',
               source: 'FlashscoreScraper',
-              message: `Fetched fresh H2H feed from Flashscore network for match ${cleanId}`,
+              message: `Fetched fresh H2H feed from Flashscore network for resolved match ID ${fsMatchId} (original: ${cleanId})`,
             });
           }
         } catch {
@@ -1880,12 +1919,15 @@ export class FlashscoreScraperService {
   }> {
     const cleanId = String(matchId || '').replace(/^fs_/, '').replace(/^hist_/, '').trim();
     const empty = { information: [], homeMissingCount: 0, awayMissingCount: 0 };
-    if (!cleanId || /^mb_/i.test(cleanId) || !isScrapingEnabled()) return empty;
+    if (!cleanId || !isScrapingEnabled()) return empty;
+
+    const fsMatchId = this.resolveFlashscoreMatchId(cleanId, homeTeam, awayTeam);
+    if (!fsMatchId) return empty;
 
     try {
       const [lineupFeed, summaryFeed] = await Promise.all([
-        this.fetchFlashscoreFeed(`df_li_1_${cleanId}`).catch(() => null),
-        this.fetchFlashscoreFeed(`df_su_1_${cleanId}`).catch(() => null),
+        this.fetchFlashscoreFeed(`df_li_1_${fsMatchId}`).catch(() => null),
+        this.fetchFlashscoreFeed(`df_su_1_${fsMatchId}`).catch(() => null),
       ]);
 
       const info: Array<{ category: string; value: string }> = [];
