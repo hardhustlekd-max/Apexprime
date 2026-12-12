@@ -1,18 +1,12 @@
-import fs from 'fs';
-import path from 'path';
-import zlib from 'zlib';
 import { Router } from 'express';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../core/auth.js';
 import { pruneAndCheckpointAuthDb, saveUserPreferences } from '../core/authDb.js';
 import { db } from '../core/db.js';
-import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { DEFAULT_ENGINE_SETTINGS, EngineSettings } from '../core/types.js';
 import { scraperCircuitBreaker } from '../services/flashscoreScraperService.js';
 import {
-  DATA_DIR,
   DB_PATH,
-  createConsistentSqliteSnapshot,
   disableLoadDataManually,
   enableLoadDataManually,
   getLoadDataGateState,
@@ -20,7 +14,6 @@ import {
   getSqliteGateState,
   isLoadDataEnabled,
   isSqliteEnabled,
-  replaceSqliteDbFromFile,
   runSqliteStorageMaintenance,
 } from '../core/sqliteClient.js';
 import { getPersistentStorageInfo, getPersistentVolumeUsage } from '../core/dataDir.js';
@@ -105,13 +98,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
       latencyMs: gate.enabled ? 1 : 0,
       sizeMB: stats.sizeMB,
     },
-    browserStorage: {
-      supported: true,
-      mode: 'BROWSER_INDEXEDDB',
-      dbPath: stats.path,
-      sizeMB: stats.sizeMB,
-      isDevPreview: gate.isDevPreview,
-    },
     predictionsDb: {
       configured: gate.dbExists,
       status: gate.enabled ? 'CONNECTED' : 'BLOCKED',
@@ -124,186 +110,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
 };
 
 settingsRouter.get('/storage-status', getStorageStatusHandler);
-
-settingsRouter.get('/browser-db-status', (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  try {
-    const gate = getSqliteGateState();
-    const stats = getSqliteDbStats();
-    const dbExists = fs.existsSync(DB_PATH);
-    let mtime: string | null = null;
-    try {
-      if (dbExists) {
-        mtime = fs.statSync(DB_PATH).mtime.toISOString();
-      }
-    } catch {}
-    const predictionsCount = stats.tableCounts['predictions'] || 0;
-    const upcomingCount = stats.tableCounts['upcoming_fixtures'] || 0;
-    const historicalCount = stats.tableCounts['historical_matches'] || 0;
-    const isEmptyOrMissing = !dbExists || (predictionsCount === 0 && upcomingCount === 0 && historicalCount === 0);
-
-    res.json({
-      success: true,
-      dbExists,
-      enabled: gate.enabled,
-      sizeMB: stats.sizeMB,
-      sizeBytes: stats.sizeBytes,
-      mtime,
-      tableCounts: stats.tableCounts,
-      predictionsCount,
-      upcomingCount,
-      historicalCount,
-      needsBrowserRestore: isEmptyOrMissing,
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to check database status' });
-  }
-});
-
-settingsRouter.get('/browser-db-export', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  try {
-    if (!fs.existsSync(DB_PATH)) {
-      return res.status(404).json({ success: false, error: 'No SQLite database exists on the server to export.' });
-    }
-    const tempSnapshot = path.join(
-      DATA_DIR,
-      `.browser_export_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.db`
-    );
-    await createConsistentSqliteSnapshot(tempSnapshot);
-
-    let stats: any = { sizeBytes: 0, tableCounts: {} };
-    try {
-      stats = getSqliteDbStats();
-    } catch {}
-
-    const fileSizeBytes = fs.existsSync(tempSnapshot) ? fs.statSync(tempSnapshot).size : (stats.sizeBytes || 0);
-    if (fileSizeBytes === 0) {
-      try { if (fs.existsSync(tempSnapshot)) fs.unlinkSync(tempSnapshot); } catch {}
-      return res.status(500).json({ success: false, error: 'Generated database export snapshot is empty.' });
-    }
-
-    const isDownload = req.query.download === '1' || req.query.download === 'true';
-
-    res.setHeader('x-db-size', String(fileSizeBytes));
-    res.setHeader('x-table-counts', JSON.stringify(stats.tableCounts || {}));
-    res.setHeader('x-updated-at', new Date().toISOString());
-    res.setHeader('Access-Control-Expose-Headers', 'x-db-size, x-table-counts, x-updated-at');
-
-    if (isDownload) {
-      res.setHeader('Content-Disposition', 'attachment; filename="football_engine.db"');
-    }
-    res.setHeader('Content-Type', 'application/x-sqlite3');
-    res.setHeader('Content-Length', String(fileSizeBytes));
-
-    const stream = fs.createReadStream(tempSnapshot);
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      try {
-        stream.destroy();
-      } catch {}
-      try {
-        if (fs.existsSync(tempSnapshot)) fs.unlinkSync(tempSnapshot);
-      } catch {}
-    };
-
-    stream.on('error', (streamErr) => {
-      cleanup();
-      console.error('[BrowserDbExport] Stream error:', streamErr);
-      if (!res.headersSent) {
-        res.status(500).json({ success: false, error: 'Failed to stream database snapshot' });
-      }
-    });
-
-    res.on('finish', cleanup);
-    res.on('close', cleanup);
-
-    stream.pipe(res);
-  } catch (err: any) {
-    console.error('[BrowserDbExport] Export error:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to export database snapshot' });
-  }
-});
-
-settingsRouter.post('/browser-db-restore', requireAdmin, async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  let tempRestorePath = '';
-  try {
-    let fileBuffer: Buffer | null = null;
-    if (Buffer.isBuffer(req.body)) {
-      fileBuffer = req.body;
-    } else if (req.body?.data && typeof req.body.data === 'string') {
-      fileBuffer = Buffer.from(req.body.data, 'base64');
-    }
-
-    if (!fileBuffer || fileBuffer.length < 100) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid or empty database payload received from browser.',
-      });
-    }
-
-    // Check if payload is gzipped
-    if (fileBuffer[0] === 0x1f && fileBuffer[1] === 0x8b) {
-      fileBuffer = zlib.gunzipSync(fileBuffer);
-    }
-
-    // Validate SQLite magic header
-    const magic = fileBuffer.subarray(0, 15).toString('utf-8');
-    if (!magic.startsWith('SQLite format 3')) {
-      return res.status(400).json({
-        success: false,
-        error: 'Uploaded file is not a valid SQLite database (header mismatch).',
-      });
-    }
-
-    tempRestorePath = path.join(DATA_DIR, `.browser_restore_${Date.now()}.db`);
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(tempRestorePath, fileBuffer);
-
-    const restoreResult = await replaceSqliteDbFromFile(tempRestorePath);
-    await db.init();
-    await predictionsDb.init().catch(() => {});
-    leaguePerformanceDb.recomputeAndPersistRankings();
-    fixturesWorkerService.invalidate();
-    await fixturesWorkerService.ensureIndexReady(true).catch(() => {});
-    flashscoreScraperService.clearCaches();
-    invalidatePublicPerformanceCache();
-
-    loggerService.addLog({
-      level: 'SUCCESS',
-      category: 'DATABASE',
-      source: 'BrowserDbSync',
-      message: `Restored SQLite database from browser storage (${(restoreResult.sizeBytes / (1024 * 1024)).toFixed(2)} MB, ${restoreResult.tableCounts['predictions'] || 0} predictions)`,
-    });
-
-    return res.json({
-      success: true,
-      message: 'Database successfully restored from browser storage.',
-      stats: getSqliteDbStats(),
-      gate: getLoadDataGateState(),
-    });
-  } catch (err: any) {
-    console.error('[BrowserDbRestore] Error:', err);
-    return res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to restore database from browser storage',
-    });
-  } finally {
-    if (tempRestorePath && fs.existsSync(tempRestorePath)) {
-      try {
-        fs.unlinkSync(tempRestorePath);
-      } catch {}
-    }
-  }
-});
 
 settingsRouter.post('/storage-compact', requireAdmin, (_req, res) => {
   try {

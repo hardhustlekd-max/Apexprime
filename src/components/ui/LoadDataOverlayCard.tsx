@@ -8,13 +8,7 @@ export interface LoadDataOverlayCardProps {
   disabled?: boolean;
   canEnable?: boolean;
   title?: string;
-  subtitle?: string;
-  actionLabel?: string;
   onEnableLoadData: () => void;
-  secondaryAction?: {
-    label: string;
-    onClick: () => void;
-  };
 }
 
 export const LoadDataOverlayCard: React.FC<LoadDataOverlayCardProps> = React.memo(({
@@ -23,10 +17,7 @@ export const LoadDataOverlayCard: React.FC<LoadDataOverlayCardProps> = React.mem
   disabled = false,
   canEnable = true,
   title = 'Load Data Switched Off',
-  subtitle,
-  actionLabel = 'Load Data ON',
   onEnableLoadData,
-  secondaryAction,
 }) => {
   if (!isOpen) return null;
 
@@ -58,39 +49,21 @@ export const LoadDataOverlayCard: React.FC<LoadDataOverlayCardProps> = React.mem
           <Database className="w-5 h-5 stroke-[2.25]" />
         </div>
 
-        <div className="space-y-1">
-          <span className="text-base font-bold text-theme-main tracking-[-0.015em] leading-snug block">
-            {title}
-          </span>
-          {subtitle && (
-            <p className="text-xs text-theme-sub leading-relaxed">{subtitle}</p>
-          )}
-        </div>
+        <span className="text-base font-bold text-theme-main tracking-[-0.015em] leading-snug">
+          {title}
+        </span>
 
         {canEnable ? (
-          <div className="flex flex-col gap-2 w-full mt-0.5">
-            <Button
-              id="banner-load-data-toggle-btn"
-              variant="primary"
-              size="sm"
-              onClick={onEnableLoadData}
-              disabled={disabled}
-              fullWidth
-            >
-              <span>{actionLabel}</span>
-            </Button>
-            {secondaryAction && (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={secondaryAction.onClick}
-                disabled={disabled}
-                fullWidth
-              >
-                <span>{secondaryAction.label}</span>
-              </Button>
-            )}
-          </div>
+          <Button
+            id="banner-load-data-toggle-btn"
+            variant="primary"
+            size="sm"
+            onClick={onEnableLoadData}
+            disabled={disabled}
+            className="mt-0.5"
+          >
+            <span>Load Data ON</span>
+          </Button>
         ) : (
           <span className="text-xs text-theme-sub">
             An administrator can enable data loading in Settings.

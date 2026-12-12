@@ -1,10 +1,9 @@
 import React, { useMemo, useEffect, useRef } from 'react';
 import { ChevronDown } from 'lucide-react';
-import { BetSelection, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
+import { BetSelection, Fixture, LeagueGroupDTO } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
-  isFavoriteLeagueMatch,
   isLeagueFavorited,
   toggleFavoriteLeague,
   useFavoriteLeagues,
@@ -18,7 +17,6 @@ import { Badge, FavoriteStarButton, PaginationBar, TeamAvatar } from './ui/index
 interface SimplifiedPredictionsWireframeProps {
   fixtures: Fixture[];
   groups?: LeagueGroupDTO[];
-  leaguesCatalog?: LeagueOptionDTO[];
   onSelectDetail: (fixture: Fixture) => void;
   marketFilter?: string;
   sortBy?: 'DEFAULT' | 'PROB_DESC' | 'PROB_ASC' | 'HOME_DESC' | 'DRAW_DESC' | 'AWAY_DESC';
@@ -606,7 +604,6 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
 export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWireframeProps> = React.memo(({
   fixtures,
   groups,
-  leaguesCatalog,
   onSelectDetail,
   marketFilter = 'MOST_LIKELY',
   sortBy = 'DEFAULT',
@@ -632,38 +629,6 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
     {}
   );
   const favorites = useFavoriteLeagues();
-
-  const rankedLeaguesPool = useMemo(
-    () => (leaguesCatalog || []).filter((l) => l.isTopWinning || l.isMostLosing),
-    [leaguesCatalog]
-  );
-
-  const rankedLeagueByCode = useMemo(() => {
-    const map = new Map<string, LeagueOptionDTO>();
-    for (const l of rankedLeaguesPool) {
-      if (l.code) map.set(l.code.trim().toLowerCase(), l);
-      if (l.name) map.set(l.name.trim().toLowerCase(), l);
-    }
-    return map;
-  }, [rankedLeaguesPool]);
-
-  const resolveGroupRanking = (leagueKey: string, leagueName: string, subDivision?: string): LeagueOptionDTO | null => {
-    if (rankedLeaguesPool.length === 0) return null;
-    const direct =
-      rankedLeagueByCode.get(leagueKey.trim().toLowerCase()) ||
-      rankedLeagueByCode.get(leagueName.trim().toLowerCase()) ||
-      (subDivision ? rankedLeagueByCode.get(subDivision.trim().toLowerCase()) : undefined);
-    if (direct) return direct;
-    return (
-      rankedLeaguesPool.find((l) =>
-        isFavoriteLeagueMatch(
-          { code: l.code || l.name, name: l.name, country: l.country },
-          leagueKey,
-          leagueName
-        )
-      ) || null
-    );
-  };
 
   // Server already deduplicates and sorts fixtures by active sortBy/marketFilter
   const orderedFixtures = fixtures;
@@ -974,7 +939,6 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
               : group.fixtures;
 
             const isFavLeague = isLeagueFavorited(group.leagueKey, group.leagueName, favorites);
-            const groupRanking = resolveGroupRanking(group.leagueKey, group.leagueName, group.subDivision);
             const groupRule =
               group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
               resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
@@ -1022,29 +986,6 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined ? (
-                        <Badge
-                          variant="success"
-                          size="xs"
-                          title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                        >
-                          <span className="sm:hidden">Top #{groupRanking.topWinningRank}</span>
-                          <span className="hidden sm:inline">
-                            Top #{groupRanking.topWinningRank} · {groupRanking.historyWinRate ?? 0}%
-                          </span>
-                        </Badge>
-                      ) : groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined ? (
-                        <Badge
-                          variant="danger"
-                          size="xs"
-                          title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                        >
-                          <span className="sm:hidden">Risk #{groupRanking.mostLosingRank}</span>
-                          <span className="hidden sm:inline">
-                            Losing #{groupRanking.mostLosingRank} · {groupRanking.historyLossRate ?? 0}%
-                          </span>
-                        </Badge>
-                      ) : null}
                       <Badge variant={ruleBadgeVariant} size="xs" title={ruleBadge.title}>
                         <span className="sm:hidden">{ruleBadge.shortTag}</span>
                         <span className="hidden sm:inline">{ruleBadge.label}</span>

@@ -43,26 +43,85 @@ async function startServer() {
     `[Storage] Persistent directory resolved: ${storageInfo.dataDir} (source=${storageInfo.source}, railwayVolume=${storageInfo.isRailwayVolume})`
   );
 
-  // Automatically enable SQLite and Load Data by default so server db data storage is primary
-  let restored = { enabled: false, sqliteGate: { enabled: false }, scrapingGate: { enabled: false } } as ReturnType<
-    typeof restoreLoadDataGateIfPersisted
-  >;
+  // Synchronously restore persisted Load Data gate flags before listening so early
+  // /api/settings/storage-status requests immediately reflect the persisted ON/OFF state.
+  let restored = { enabled: false, sqliteGate: { enabled: false }, scrapingGate: { enabled: false } } as ReturnType<typeof restoreLoadDataGateIfPersisted>;
   try {
-    const { enableLoadDataManually } = await import('./src/core/sqliteClient.js');
-    restored = enableLoadDataManually();
+    restored = restoreLoadDataGateIfPersisted();
   } catch (err: any) {
-    console.warn('[Server] Auto-enable gate notice:', err?.message || err);
-    try {
-      restored = restoreLoadDataGateIfPersisted({ deferSchemaInit: false });
-    } catch {}
+    console.warn('[Server] Gate restore notice:', err?.message || err);
+  }
+
+  // Bind and listen on PORT immediately so reverse proxies (Cloud Run, Railway, Envoy)
+  // receive immediate TCP connections rather than ECONNREFUSED 502 Bad Gateway while subsystems initialize
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Football Prediction Engine server running on http://0.0.0.0:${PORT}`);
+  });
+
+  // Prevent 502 Bad Gateway races behind Railway / Envoy load balancers (60s proxy keep-alive)
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 60000;
+
+  // Ensure Better Auth tables & migrations are ready when account management is enabled
+  if (ACCOUNT_MANAGEMENT_ENABLED) {
+    await ensureAuthSchemaReady().catch((err) => {
+      console.warn('[AuthDB] Startup migration notice:', err?.message || err);
+    });
+  }
+
+  const bootstrapDelayMs = runtimeConstraints.isLowMemoryMode ? 12000 : 4000;
+
+  // Asynchronously finish initializing DB tables and background calibration without delaying port listening
+  if (restored.enabled) {
+    await db.init().catch(() => {});
+    await predictionsDb.init().catch(() => {});
+    pruneAndCheckpointAuthDb();
+    runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: runtimeConstraints.isLowMemoryMode });
+    // Defer bootstrap calibration so waking requests & healthchecks stay instant on 1 vCPU
+    setTimeout(() => {
+      ServerEngine.scheduleCalibrationBootstrapIfNeeded();
+    }, bootstrapDelayMs);
+    console.log(
+      `[SQLite] Restored persisted Load Data state (sqlite=${restored.sqliteGate.enabled}, scraping=${restored.scrapingGate.enabled}).`
+    );
+  } else {
+    pruneAndCheckpointAuthDb();
+    const gate = getSqliteGateState();
+    console.log(
+      `[SQLite] Startup initialization blocked (enabled=${gate.enabled}, dbExists=${gate.dbExists}). Waiting for manual switch.`
+    );
+  }
+
+  // Zero-outbound idle memory & storage housekeeper: frees transient RAM caches after 3m of inactivity
+  let lastIdleTrimmedAt = 0;
+  const idleHousekeeper = setInterval(() => {
+    const idleMs = getIdleMs();
+    if (idleMs >= runtimeConstraints.idleCacheTrimMs && Date.now() - lastIdleTrimmedAt >= runtimeConstraints.idleCacheTrimMs) {
+      lastIdleTrimmedAt = Date.now();
+      fixturesWorkerService.trimIdleMemory();
+      melbetOddsService.trimIdleCaches();
+      pruneAndCheckpointAuthDb();
+      if (isSqliteEnabled()) {
+        runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
+      }
+      const mem = getRuntimeMemoryStats();
+      if (mem.rssMB > mem.ramBudgetMB * 0.72 && typeof global.gc === 'function') {
+        try {
+          global.gc();
+        } catch {}
+      }
+    }
+  }, 90_000);
+  if (typeof idleHousekeeper.unref === 'function') {
+    idleHousekeeper.unref();
   }
 
   const distPath = path.join(process.cwd(), 'dist');
   const distIndexPath = path.join(distPath, 'index.html');
   const isProdEnv = process.env.NODE_ENV === 'production';
 
-  // Register Vite dev middleware or production static asset serving BEFORE listening
-  // so neither '/' nor '/api/health' ever 404s while DB subsystems initialize.
+  // Vite integration: development middleware when Vite is available in non-production, otherwise static production serving
   let useViteDevMiddleware = !isProdEnv;
   if (useViteDevMiddleware) {
     try {
@@ -112,80 +171,6 @@ async function startServer() {
       res.sendFile(distIndexPath);
     });
   }
-
-  // Bind and listen on PORT immediately so reverse proxies (Cloud Run, Railway, Envoy)
-  // receive immediate TCP connections and instant 200 OK /api/health responses.
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Football Prediction Engine server running on http://0.0.0.0:${PORT}`);
-  });
-
-  // Prevent 502 Bad Gateway races behind Railway / Envoy load balancers (60s proxy keep-alive)
-  server.keepAliveTimeout = 65000;
-  server.headersTimeout = 66000;
-  server.requestTimeout = 60000;
-
-  // Zero-outbound idle memory & storage housekeeper: frees transient RAM caches after 3m of inactivity
-  let lastIdleTrimmedAt = 0;
-  const idleHousekeeper = setInterval(() => {
-    const idleMs = getIdleMs();
-    if (idleMs >= runtimeConstraints.idleCacheTrimMs && Date.now() - lastIdleTrimmedAt >= runtimeConstraints.idleCacheTrimMs) {
-      lastIdleTrimmedAt = Date.now();
-      fixturesWorkerService.trimIdleMemory();
-      melbetOddsService.trimIdleCaches();
-      pruneAndCheckpointAuthDb();
-      if (isSqliteEnabled()) {
-        runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
-      }
-      const mem = getRuntimeMemoryStats();
-      if (mem.rssMB > mem.ramBudgetMB * 0.72 && typeof global.gc === 'function') {
-        try {
-          global.gc();
-        } catch {}
-      }
-    }
-  }, 90_000);
-  if (typeof idleHousekeeper.unref === 'function') {
-    idleHousekeeper.unref();
-  }
-
-  // Defer SQLite schema checks, DB init, and auth migrations until after server is listening
-  const bootstrapDelayMs = runtimeConstraints.isLowMemoryMode ? 12000 : 4000;
-  setImmediate(() => {
-    void (async () => {
-      try {
-        if (ACCOUNT_MANAGEMENT_ENABLED) {
-          await ensureAuthSchemaReady().catch((err) => {
-            console.warn('[AuthDB] Startup migration notice:', err?.message || err);
-          });
-        }
-
-        if (restored.enabled) {
-          await db.init().catch((err) => {
-            console.warn('[SQLite] Deferred db.init notice:', err?.message || err);
-          });
-          await predictionsDb.init().catch((err) => {
-            console.warn('[SQLite] Deferred predictionsDb.init notice:', err?.message || err);
-          });
-          pruneAndCheckpointAuthDb();
-          runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
-          setTimeout(() => {
-            ServerEngine.scheduleCalibrationBootstrapIfNeeded();
-          }, bootstrapDelayMs);
-          console.log(
-            `[SQLite] Restored persisted Load Data state (sqlite=${restored.sqliteGate.enabled}, scraping=${restored.scrapingGate.enabled}).`
-          );
-        } else {
-          pruneAndCheckpointAuthDb();
-          const gate = getSqliteGateState();
-          console.log(
-            `[SQLite] Startup initialization blocked (enabled=${gate.enabled}, dbExists=${gate.dbExists}). Waiting for manual switch.`
-          );
-        }
-      } catch (err: any) {
-        console.warn('[Server] Deferred startup notice:', err?.message || err);
-      }
-    })();
-  });
 
   let shuttingDown = false;
   const gracefulShutdown = (signal: string) => {

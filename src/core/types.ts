@@ -727,12 +727,6 @@ export interface FeaturedTipDTO {
   leagueSettledMatches?: number;
   leagueWonMatches?: number;
   isHighestAccuracyLeague?: boolean;
-  isTopWinningLeague?: boolean;
-  topWinningRank?: number;
-  isMostLosingLeague?: boolean;
-  mostLosingRank?: number;
-  leagueWinRate?: number;
-  leagueLossRate?: number;
   convictionTier?: ConvictionTier;
   convictionScore?: number;
   steamDelta?: number;
@@ -965,7 +959,6 @@ export function cleanFixtureId(id?: string): string {
   return String(id || '')
     .replace(/^fs_hist_/, '')
     .replace(/^fs_/, '')
-    .replace(/^mb_/, '')
     .replace(/^hist_/, '')
     .replace(/^scraped_/, '')
     .trim();
@@ -1158,7 +1151,6 @@ export interface LeaguePerformanceRankingsResponse {
   totalLeagues: number;
   topWinningCount: number;
   mostLosingCount: number;
-  importedLeaguesCount?: number;
   rankings: PersistedLeaguePerformanceRecord[];
 }
 

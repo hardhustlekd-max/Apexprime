@@ -97,18 +97,11 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   const localSuggestions = useMemo<TeamSuggestionDTO[]>(() => {
     if (deferredNormalizedQuery.length < 1) return [];
 
-    const normTeam = (name?: string) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const liveMap = new Map<string, LiveScore>();
-    const liveByPair = new Map<string, LiveScore>();
     for (const ls of liveScores) {
       if (ls.fixtureId) {
         liveMap.set(ls.fixtureId, ls);
         liveMap.set(cleanFixtureId(ls.fixtureId), ls);
-      }
-      const h = normTeam(ls.homeTeam);
-      const a = normTeam(ls.awayTeam);
-      if (h && a && !liveByPair.has(`${h}__${a}`)) {
-        liveByPair.set(`${h}__${a}`, ls);
       }
     }
 
@@ -127,8 +120,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       if (cid && seenFixtureIds.has(cid)) continue;
       if (cid) seenFixtureIds.add(cid);
 
-      const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
-      const ls = liveMap.get(f.id) || liveMap.get(cid) || liveByPair.get(pairKey);
+      const ls = liveMap.get(f.id) || liveMap.get(cid);
       const isLive = Boolean(
         f.status === 'LIVE' || (ls && ls.status !== 'FINISHED')
       );
@@ -295,33 +287,16 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     }
   }, [highlightedIndex]);
 
-  // Dismiss dropdown on outside click/tap or when preview window blurs/hides
+  // Dismiss dropdown on outside click/tap
   useEffect(() => {
+    if (!isOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
-      if (isOpen && containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
     };
-    const handleWindowBlur = () => {
-      setIsOpen(false);
-      inputRef.current?.blur();
-    };
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        setIsOpen(false);
-        inputRef.current?.blur();
-      }
-    };
-    if (isOpen) {
-      document.addEventListener('pointerdown', handlePointerDown);
-    }
-    window.addEventListener('blur', handleWindowBlur);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown);
-      window.removeEventListener('blur', handleWindowBlur);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
   }, [isOpen]);
 
   const handleSelectTeam = useCallback(

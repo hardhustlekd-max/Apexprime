@@ -1,6 +1,4 @@
 import Database from 'better-sqlite3';
-import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { FavoriteLeagueEntry, PublicPerformanceSummary } from './types.js';
 import { PERSISTENT_DATA_DIR, ensurePersistentDataDir } from './dataDir.js';
@@ -11,18 +9,17 @@ ensurePersistentDataDir();
 export const MASTER_VERIFICATION_BYPASS_CODE = '654321';
 export const AUTH_DB_PATH = path.join(PERSISTENT_DATA_DIR, 'auth.db');
 
-function initializeAuthTables(db: Database.Database, isInMemory = false): void {
+function createAuthDb(): Database.Database {
+  const db = new Database(AUTH_DB_PATH);
   try {
-    db.pragma('busy_timeout = 10000');
-    if (!isInMemory) {
-      db.pragma('journal_mode = WAL');
-      db.pragma('synchronous = NORMAL');
-      db.pragma('wal_autocheckpoint = 100');
-      db.pragma('journal_size_limit = 2097152');
-    }
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = NORMAL');
     db.pragma('foreign_keys = ON');
+    db.pragma('busy_timeout = 5000');
     db.pragma(`cache_size = -${runtimeConstraints.authSqlitePageCacheKB}`);
     db.pragma('mmap_size = 0');
+    db.pragma('wal_autocheckpoint = 100');
+    db.pragma('journal_size_limit = 2097152');
   } catch (err: any) {
     console.warn('[AuthDB] Notice applying SQLite pragmas:', err?.message);
   }
@@ -50,59 +47,8 @@ function initializeAuthTables(db: Database.Database, isInMemory = false): void {
       updated_at TEXT NOT NULL
     );
   `);
-}
 
-function isAuthDbCorruptionError(err: any): boolean {
-  const code = String(err?.code || '').toUpperCase();
-  if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB') return true;
-  const msg = String(err?.message || '').toLowerCase();
-  return msg.includes('malformed') || msg.includes('file is not a database');
-}
-
-function backupCorruptAuthFiles(dbPath: string): void {
-  const suffix = `.corrupt.${Date.now()}`;
-  for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-    try {
-      if (fs.existsSync(target)) {
-        fs.renameSync(target, `${target}${suffix}`);
-      }
-    } catch {}
-  }
-}
-
-function createAuthDb(): Database.Database {
-  try {
-    const db = new Database(AUTH_DB_PATH, { timeout: 10000 });
-    initializeAuthTables(db, false);
-    return db;
-  } catch (primaryErr: any) {
-    console.warn(`[AuthDB] Failed to open ${AUTH_DB_PATH}:`, primaryErr?.message || primaryErr);
-
-    if (isAuthDbCorruptionError(primaryErr)) {
-      backupCorruptAuthFiles(AUTH_DB_PATH);
-      try {
-        const fresh = new Database(AUTH_DB_PATH, { timeout: 10000 });
-        initializeAuthTables(fresh, false);
-        console.log('[AuthDB] Recreated clean auth.db after corruption recovery.');
-        return fresh;
-      } catch (recreateErr: any) {
-        console.warn('[AuthDB] Recreate after corruption notice:', recreateErr?.message || recreateErr);
-      }
-    }
-
-    const fallbackPath = path.join(os.tmpdir(), 'football-engine-auth.db');
-    try {
-      const fallbackDb = new Database(fallbackPath, { timeout: 10000 });
-      initializeAuthTables(fallbackDb, false);
-      console.warn(`[AuthDB] Using temporary fallback database at ${fallbackPath}`);
-      return fallbackDb;
-    } catch (tmpErr: any) {
-      console.warn('[AuthDB] Using in-memory fallback database:', tmpErr?.message || tmpErr);
-      const memDb = new Database(':memory:');
-      initializeAuthTables(memDb, true);
-      return memDb;
-    }
-  }
+  return db;
 }
 
 export const authDb = createAuthDb();

@@ -1,5 +1,4 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 
 export type PersistentDataDirSource =
@@ -7,24 +6,11 @@ export type PersistentDataDirSource =
   | 'DATA_DIR'
   | 'RAILWAY_VOLUME_MOUNT_PATH'
   | 'RAILWAY_DEFAULT_VOLUME'
-  | 'LOCAL_DATA_DIR'
-  | 'TMP_FALLBACK_DIR';
+  | 'LOCAL_DATA_DIR';
 
 function isWritableDir(dirPath: string): boolean {
   try {
     if (!fs.existsSync(dirPath)) return false;
-    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function tryEnsureWritableDir(dirPath: string): boolean {
-  try {
-    if (!fs.existsSync(dirPath)) {
-      fs.mkdirSync(dirPath, { recursive: true });
-    }
     fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK);
     return true;
   } catch {
@@ -37,40 +23,36 @@ function resolvePersistentDataDir(): {
   source: PersistentDataDirSource;
   isRailwayVolume: boolean;
 } {
-  const hasRailwayEnv = Boolean(
-    process.env.RAILWAY_ENVIRONMENT ||
-      process.env.RAILWAY_SERVICE_ID ||
-      process.env.RAILWAY_PROJECT_ID
-  );
-
   const dbDir = process.env.DB_DIR?.trim();
-  if (dbDir && tryEnsureWritableDir(dbDir)) {
+  if (dbDir) {
     return {
       dir: dbDir,
       source: 'DB_DIR',
       isRailwayVolume: Boolean(
         process.env.RAILWAY_VOLUME_MOUNT_PATH ||
-          hasRailwayEnv ||
+          process.env.RAILWAY_ENVIRONMENT ||
+          process.env.RAILWAY_SERVICE_ID ||
           dbDir.startsWith('/data')
       ),
     };
   }
 
   const dataDir = process.env.DATA_DIR?.trim();
-  if (dataDir && tryEnsureWritableDir(dataDir)) {
+  if (dataDir) {
     return {
       dir: dataDir,
       source: 'DATA_DIR',
       isRailwayVolume: Boolean(
         process.env.RAILWAY_VOLUME_MOUNT_PATH ||
-          hasRailwayEnv ||
+          process.env.RAILWAY_ENVIRONMENT ||
+          process.env.RAILWAY_SERVICE_ID ||
           dataDir.startsWith('/data')
       ),
     };
   }
 
   const railwayMount = process.env.RAILWAY_VOLUME_MOUNT_PATH?.trim();
-  if (railwayMount && tryEnsureWritableDir(railwayMount)) {
+  if (railwayMount) {
     return {
       dir: railwayMount,
       source: 'RAILWAY_VOLUME_MOUNT_PATH',
@@ -78,6 +60,11 @@ function resolvePersistentDataDir(): {
     };
   }
 
+  const hasRailwayEnv = Boolean(
+    process.env.RAILWAY_ENVIRONMENT ||
+      process.env.RAILWAY_SERVICE_ID ||
+      process.env.RAILWAY_PROJECT_ID
+  );
   if (hasRailwayEnv && isWritableDir('/data')) {
     return {
       dir: '/data',
@@ -86,21 +73,9 @@ function resolvePersistentDataDir(): {
     };
   }
 
-  const localDir = path.join(process.cwd(), 'data');
-  if (tryEnsureWritableDir(localDir)) {
-    return {
-      dir: localDir,
-      source: 'LOCAL_DATA_DIR',
-      isRailwayVolume: false,
-    };
-  }
-
-  const tmpFallback = path.join(os.tmpdir(), 'football-engine-data');
-  tryEnsureWritableDir(tmpFallback);
-  console.warn(`[DataDir] Falling back to writable temporary directory: ${tmpFallback}`);
   return {
-    dir: tmpFallback,
-    source: 'TMP_FALLBACK_DIR',
+    dir: path.join(process.cwd(), 'data'),
+    source: 'LOCAL_DATA_DIR',
     isRailwayVolume: false,
   };
 }
@@ -132,7 +107,6 @@ export function getPersistentStorageInfo(): {
   railwayVolumeMountPath: string | null;
   footballDbPath: string;
   authDbPath: string;
-  browserStorageSupported: boolean;
 } {
   return {
     dataDir: PERSISTENT_DATA_DIR,
@@ -141,7 +115,6 @@ export function getPersistentStorageInfo(): {
     railwayVolumeMountPath: process.env.RAILWAY_VOLUME_MOUNT_PATH?.trim() || null,
     footballDbPath: path.join(PERSISTENT_DATA_DIR, 'football_engine.db'),
     authDbPath: path.join(PERSISTENT_DATA_DIR, 'auth.db'),
-    browserStorageSupported: true,
   };
 }
 

@@ -89,7 +89,6 @@ let rawDbInstance: Database.Database | null = null;
 let isRecoveringDb = false;
 let sqliteManualEnabled = false;
 let isSchemaInitialized = false;
-let isInitializingSchema = false;
 
 export function isSqliteDbFilePresent(): boolean {
   return fs.existsSync(DB_PATH);
@@ -176,17 +175,13 @@ export function disableLoadDataManually(): LoadDataGateState {
   return getLoadDataGateState();
 }
 
-export function restoreLoadDataGateIfPersisted(options?: {
-  deferSchemaInit?: boolean;
-}): LoadDataGateState {
+export function restoreLoadDataGateIfPersisted(): LoadDataGateState {
   const persisted = readPersistedLoadDataGateFile();
   if (persisted?.enabled) {
     sqliteManualEnabled = true;
     setScrapingGateEnabled(persisted.scrapingEnabled !== false);
-    if (!options?.deferSchemaInit) {
-      initSqliteSchema();
-      notifyDbMutation();
-    }
+    initSqliteSchema();
+    notifyDbMutation();
   } else {
     sqliteManualEnabled = false;
     setScrapingGateEnabled(false);
@@ -237,7 +232,7 @@ function createRawDbInstance(): Database.Database {
   const db = new Database(DB_PATH, { timeout: 10000 });
   db.pragma('busy_timeout = 10000');
   db.pragma('journal_mode = DELETE');
-  db.pragma(runtimeConstraints.isRailwayRuntime ? 'synchronous = NORMAL' : 'synchronous = FULL');
+  db.pragma('synchronous = FULL');
   db.pragma(runtimeConstraints.isLowMemoryMode ? 'temp_store = FILE' : 'temp_store = MEMORY');
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
   db.pragma('mmap_size = 0');
@@ -687,9 +682,6 @@ function wrapStatementWithCorruptionRecovery(sql: string, initialStmt: Database.
  */
 export const sqliteDb: Database.Database = new Proxy({} as any, {
   get(_target, prop, receiver) {
-    if (!isSchemaInitialized && !isInitializingSchema && !isRecoveringDb && sqliteManualEnabled) {
-      initSqliteSchema();
-    }
     const db = getSqliteDb();
     const value = Reflect.get(db, prop, receiver);
 
@@ -1140,8 +1132,7 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
  */
 export function initSqliteSchema(): void {
   assertSqliteAllowed();
-  if ((isSchemaInitialized && rawDbInstance) || isInitializingSchema) return;
-  isInitializingSchema = true;
+  if (isSchemaInitialized && rawDbInstance) return;
 
   try {
     let db = getSqliteDb();
@@ -1291,8 +1282,6 @@ export function initSqliteSchema(): void {
       return;
     }
     console.warn('[SQLite] Error during schema init:', err?.message);
-  } finally {
-    isInitializingSchema = false;
   }
 }
 
@@ -1428,62 +1417,11 @@ export function closeSqliteDb(): void {
  * Creates a consistent, self-contained SQLite backup snapshot at destPath using SQLite's online backup API.
  */
 export async function createConsistentSqliteSnapshot(destPath: string): Promise<void> {
+  const db = getSqliteDb();
   if (fs.existsSync(destPath)) {
-    try {
-      fs.unlinkSync(destPath);
-    } catch {}
+    fs.unlinkSync(destPath);
   }
-  if (!fs.existsSync(DB_PATH)) {
-    throw new Error('No SQLite database file exists on server to snapshot.');
-  }
-
-  // Strategy 1: VACUUM INTO (atomically creates pristine consistent copy)
-  try {
-    if (sqliteManualEnabled && rawDbInstance) {
-      try {
-        rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
-      } catch {}
-      rawDbInstance.prepare('VACUUM INTO ?').run(destPath);
-      if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
-        return;
-      }
-    }
-  } catch (vacuumErr) {
-    console.warn('[SQLite] VACUUM INTO snapshot notice, falling back to backup/copy:', vacuumErr);
-  }
-
-  // Strategy 2: Online backup API
-  try {
-    if (sqliteManualEnabled && rawDbInstance) {
-      await rawDbInstance.backup(destPath);
-      if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
-        return;
-      }
-    }
-  } catch (backupErr) {
-    console.warn('[SQLite] Online backup API fallback notice:', backupErr);
-  }
-
-  // Strategy 3: Direct file copy
-  try {
-    if (fs.existsSync(`${DB_PATH}-wal`)) {
-      try {
-        if (rawDbInstance) {
-          rawDbInstance.pragma('wal_checkpoint(FULL)');
-        }
-      } catch {}
-    }
-    fs.copyFileSync(DB_PATH, destPath);
-    if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
-      return;
-    }
-  } catch (copyErr: any) {
-    throw new Error(`Failed to create database snapshot: ${copyErr?.message || 'Unknown error'}`);
-  }
-
-  if (!fs.existsSync(destPath) || fs.statSync(destPath).size === 0) {
-    throw new Error('Failed to generate database export snapshot: output file is missing or empty.');
-  }
+  await db.backup(destPath);
 }
 
 /**
@@ -1494,24 +1432,24 @@ export async function replaceSqliteDbFromFile(
   sourcePath: string
 ): Promise<{ sizeBytes: number; tableCounts: Record<string, number> }> {
   if (!fs.existsSync(sourcePath)) {
-    throw new Error('SQLite backup file does not exist.');
+    throw new Error('Downloaded SQLite backup file does not exist.');
   }
 
-  // 1. Validate incoming SQLite file before touching active DB
+  // 1. Validate downloaded SQLite file before touching active DB
   let probeDb: Database.Database | null = null;
   try {
     probeDb = new Database(sourcePath, { readonly: true, timeout: 10000 });
     const check = probeDb.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
     const isOk = check.length === 1 && String(check[0]?.integrity_check || '') === 'ok';
     if (!isOk) {
-      throw new Error('Restored SQLite file failed PRAGMA integrity_check.');
+      throw new Error('Downloaded Google Drive SQLite file failed PRAGMA integrity_check.');
     }
     const tables = probeDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table'")
       .all() as Array<{ name: string }>;
     const tableSet = new Set(tables.map((t) => t.name));
     if (!tableSet.has('predictions') && !tableSet.has('upcoming_fixtures') && !tableSet.has('historical_matches')) {
-      throw new Error('Restored file does not contain expected Football Prediction Engine tables.');
+      throw new Error('Downloaded file does not contain expected Football Prediction Engine tables.');
     }
   } finally {
     if (probeDb) {
@@ -1532,14 +1470,9 @@ export async function replaceSqliteDbFromFile(
   try {
     if (fs.existsSync(`${DB_PATH}-wal`)) fs.unlinkSync(`${DB_PATH}-wal`);
     if (fs.existsSync(`${DB_PATH}-shm`)) fs.unlinkSync(`${DB_PATH}-shm`);
-    if (fs.existsSync(`${DB_PATH}-journal`)) fs.unlinkSync(`${DB_PATH}-journal`);
     if (fs.existsSync(DB_PATH)) {
       fs.renameSync(DB_PATH, backupPrevPath);
       movedOldDb = true;
-    }
-
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
     }
 
     fs.copyFileSync(sourcePath, DB_PATH);

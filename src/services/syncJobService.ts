@@ -1,18 +1,17 @@
 import { db } from '../core/db.js';
 import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { predictionsDb } from '../core/predictionsDb.js';
-import { checkpointSqliteWal, isSqliteEnabled, runSqliteStorageMaintenance } from '../core/sqliteClient.js';
+import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
 import { ServerEngine } from '../core/serverEngine.js';
-import { fixturesWorkerService } from './fixturesWorkerService.js';
 import { loggerService } from './loggerService.js';
 import { cleanFixtureId, Fixture } from '../core/types.js';
 import { getRelativeDateStr, isMatchStarted } from '../core/dateUtils.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { LiveScore } from '../providers/types.js';
-import { getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
+import { runtimeConstraints } from '../core/runtimeProfile.js';
 
 export async function collectEngineStatsSummary() {
   const baseStats = db.getStatsSummary();
@@ -43,48 +42,29 @@ function attachPredictionsToLiveScores(liveScores: LiveScore[]): Fixture[] {
   const todayStr = getRelativeDateStr(0);
   const predMap = predictionsDb.getPredictionsByIds(filteredScores.map((s) => s.fixtureId));
 
-  const normTeam = (name?: string) =>
-    String(name || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '');
-  const predByTeamPair = new Map<string, Fixture>();
-  try {
-    const upcomingPreds = predictionsDb.getPredictions({ state: 'upcoming', skipSort: true });
-    for (const p of upcomingPreds) {
-      const h = normTeam(p.homeTeam);
-      const a = normTeam(p.awayTeam);
-      if (h && a && !predByTeamPair.has(`${h}__${a}`)) {
-        predByTeamPair.set(`${h}__${a}`, p);
-      }
-    }
-  } catch {}
-
   return filteredScores.map((s) => {
-    const cleanId = cleanFixtureId(s.fixtureId);
-    const pairKey = `${normTeam(s.homeTeam)}__${normTeam(s.awayTeam)}`;
-    const stored = predMap.get(s.fixtureId) || predMap.get(cleanId) || predByTeamPair.get(pairKey);
-
     const lf: Fixture = {
-      id: stored?.id || s.fixtureId,
-      providerId: stored?.providerId || 'FLASHSCORE',
-      league: stored?.league || s.league || 'ALL',
-      leagueName: stored?.leagueName || s.leagueName || 'Live In-Play',
-      matchDate: stored?.matchDate || todayStr,
+      id: s.fixtureId,
+      providerId: 'FLASHSCORE',
+      league: s.league || 'ALL',
+      leagueName: s.leagueName || 'Live In-Play',
+      matchDate: todayStr,
       kickOffTime: s.status === 'FINISHED' ? 'FT' : `${s.minute}'`,
-      homeTeam: stored?.homeTeam || s.homeTeam,
-      awayTeam: stored?.awayTeam || s.awayTeam,
+      homeTeam: s.homeTeam,
+      awayTeam: s.awayTeam,
       status: 'LIVE' as const,
       minute: s.minute,
       score: { home: s.homeScore, away: s.awayScore },
     };
 
+    const cleanId = cleanFixtureId(lf.id);
+    const stored = predMap.get(lf.id) || predMap.get(cleanId);
     if (stored && stored.prediction) {
       return {
         ...lf,
         prediction: stored.prediction,
         markets: stored.markets,
         mostLikelyOutcome: stored.mostLikelyOutcome,
-        marketOdds: stored.marketOdds,
       };
     }
     return lf;
@@ -129,7 +109,7 @@ export interface SyncJobState {
   jobType?: 'FULL' | 'PREDICTIONS';
 }
 
-const FULL_SYNC_MAX_DURATION_MS = 20 * 60 * 1000; // 20 minutes hard cap to accommodate full multi-league global syncs
+const FULL_SYNC_MAX_DURATION_MS = 8 * 60 * 1000; // 8 minutes hard cap
 const PREDICTION_JOB_MAX_DURATION_MS = 15 * 60 * 1000; // 15 minutes hard cap for huge fixture lists
 const JOB_INACTIVITY_TIMEOUT_MS = 120 * 1000; // 120s without heartbeat/progress = stalled
 const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
@@ -506,12 +486,7 @@ export class SyncJobService {
           jobId,
           'Historical archive sync',
           150_000,
-          () =>
-            flashscoreScraperService.syncHistoricalData(7, false, {
-              skipUpcomingRefresh: true,
-              skipStandings: true,
-              shouldStop: () => this.isTerminated(jobId),
-            })
+          () => flashscoreScraperService.syncHistoricalData(7, false, { skipUpcomingRefresh: true, skipStandings: true })
         );
       } catch (histErr: any) {
         if (this.isTerminated(jobId)) return;
@@ -531,25 +506,19 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 4: Scrape all upcoming fixtures exclusively from Melbet (7-day championship discovery)
+      // Step 4: Scrape upcoming fixtures
       this.updateProgress(jobId, {
         progress: 40,
         stepIndex: 4,
         totalSteps: 8,
         matchesCount: syncRes.matchesCount,
-        currentStep: 'Scraping upcoming fixtures across all Melbet football championships (7-day window)...',
+        currentStep: 'Scraping upcoming fixtures raw feeds and saving to database...',
       });
       const upcoming = await this.runStepWithTimeout(
         jobId,
-        'Melbet upcoming fixtures scrape',
-        75_000,
-        () =>
-          melbetOddsService.scrapeUpcomingFixtures({
-            forceRefresh: true,
-            horizonDays: 7,
-            shouldStop: () => this.isTerminated(jobId),
-            signal: this.abortControllers.get(jobId)?.signal,
-          })
+        'Upcoming fixtures scrape',
+        60_000,
+        () => flashscoreScraperService.getUpcomingFixtures(undefined, true)
       );
 
       if (this.isTerminated(jobId)) return;
@@ -567,19 +536,16 @@ export class SyncJobService {
         'All-catalog standings sync',
         180_000,
         () =>
-          flashscoreScraperService.syncAllCatalogStandings(
-            (processed, total, saved) => {
-              if (this.isTerminated(jobId)) return;
-              const pct = total > 0 ? Math.min(68, Math.round(52 + (processed / total) * 16)) : 60;
-              this.updateProgress(jobId, {
-                progress: pct,
-                stepIndex: 5,
-                totalSteps: 8,
-                currentStep: `Scraping league standings (${processed}/${total} checked, ${saved} tables saved)...`,
-              });
-            },
-            { shouldStop: () => this.isTerminated(jobId) }
-          )
+          flashscoreScraperService.syncAllCatalogStandings((processed, total, saved) => {
+            if (this.isTerminated(jobId)) return;
+            const pct = total > 0 ? Math.min(68, Math.round(52 + (processed / total) * 16)) : 60;
+            this.updateProgress(jobId, {
+              progress: pct,
+              stepIndex: 5,
+              totalSteps: 8,
+              currentStep: `Scraping league standings (${processed}/${total} checked, ${saved} tables saved)...`,
+            });
+          })
       ).catch((standErr: any) => {
         if (this.isTerminated(jobId)) return { totalAttempted: 0, savedCount: 0 };
         loggerService.addLog({
@@ -593,25 +559,19 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 6: Hydrate H2H & recent form (SQLite historical for Melbet fixtures, Flashscore feeds where applicable)
+      // Step 6: Scrape and store prioritized Head-to-Head (H2H) raw feeds & tactical absences for upcoming games
       this.updateProgress(jobId, {
         progress: 70,
         stepIndex: 6,
         totalSteps: 8,
         upcomingCount: upcoming.length,
-        currentStep: 'Building Head-to-Head (H2H) & recent form profiles for upcoming matches...',
+        currentStep: 'Scraping prioritized Head-to-Head (H2H) feeds & tactical injury/lineup metadata...',
       });
       await this.runStepWithTimeout(
         jobId,
         'H2H prefetch',
         75_000,
-        () =>
-          flashscoreScraperService.prefetchH2HForUpcomingFixtures(
-            upcoming,
-            140,
-            6,
-            () => this.isTerminated(jobId)
-          )
+        () => flashscoreScraperService.prefetchH2HForUpcomingFixtures(upcoming, 140, 6)
       ).catch((h2hErr: any) => {
         if (this.isTerminated(jobId)) return 0;
         loggerService.addLog({
@@ -629,13 +589,7 @@ export class SyncJobService {
         jobId,
         'Tactical summary prefetch',
         45_000,
-        () =>
-          flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
-            upcoming,
-            80,
-            6,
-            () => this.isTerminated(jobId)
-          )
+        () => flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(upcoming, 80, 6)
       ).catch((tacErr: any) => {
         if (this.isTerminated(jobId)) return 0;
         loggerService.addLog({
@@ -657,80 +611,40 @@ export class SyncJobService {
         currentStep: `Scraping Melbet market odds for all ${upcoming.length} upcoming matches across active leagues...`,
       });
 
-      // Bound Step 7 within remaining job runtime budget (reserving >=105s for shot telemetry, live scores & finalization)
-      const maxJobEndAt = job.startTime + FULL_SYNC_MAX_DURATION_MS;
-      const reserveAfterMelbetMs = 105_000;
-      const remainingMelbetBudgetMs = Math.max(60_000, maxJobEndAt - Date.now() - reserveAfterMelbetMs);
-      const melbetPrefetchTimeout = Math.min(
-        Math.max(150_000, upcoming.length * 600),
-        remainingMelbetBudgetMs
-      );
-      const melbetSoftDeadlineMs = Date.now() + Math.max(45_000, melbetPrefetchTimeout - 6_000);
+      // Calculate dynamic timeout based on match count (at least 2 minutes, ~850ms per match)
+      const melbetPrefetchTimeout = Math.max(120_000, upcoming.length * 850);
 
-      const jobController = this.abortControllers.get(jobId);
-      const melbetStepController = new AbortController();
-      const onJobAbortForMelbet = () => {
-        if (!melbetStepController.signal.aborted) {
-          melbetStepController.abort(new Error('Parent sync job aborted'));
-        }
-      };
-      if (jobController) {
-        if (jobController.signal.aborted) {
-          onJobAbortForMelbet();
-        } else {
-          jobController.signal.addEventListener('abort', onJobAbortForMelbet, { once: true });
-        }
-      }
-      const melbetDeadlineTimer = setTimeout(() => {
-        if (!melbetStepController.signal.aborted) {
-          melbetStepController.abort(new Error('Step 7 budget reached, flushing captured Melbet odds'));
-        }
-      }, Math.max(45_000, melbetPrefetchTimeout - 6_000));
-      if (typeof (melbetDeadlineTimer as any)?.unref === 'function') {
-        (melbetDeadlineTimer as any).unref();
-      }
-
-      try {
-        await this.runStepWithTimeout(
-          jobId,
-          'Melbet market odds prefetch',
-          melbetPrefetchTimeout,
-          () =>
-            melbetOddsService.prefetchOddsForUpcomingFixtures(
-              upcoming,
-              0, // 0 = all upcoming matches across all active leagues without limit
-              runtimeConstraints.scraperMaxConcurrency,
-              (processed, total, fetchedCount) => {
-                if (this.isTerminated(jobId)) return;
-                const pct = total > 0 ? Math.min(88, Math.round(80 + (processed / total) * 8)) : 84;
-                this.updateProgress(jobId, {
-                  progress: pct,
-                  stepIndex: 7,
-                  totalSteps: 8,
-                  currentStep: `Scraping Melbet market odds (${processed}/${total} matches, ${fetchedCount} odds captured)...`,
-                });
-              },
-              {
-                forceRefreshAll: Boolean(options.resetDatabase || options.resetRawFeeds),
-                shouldStop: () => this.isTerminated(jobId) || Date.now() >= melbetSoftDeadlineMs,
-                signal: melbetStepController.signal,
-              }
-            )
-        );
-      } catch (oddsErr: any) {
-        if (this.isTerminated(jobId)) return;
+      await this.runStepWithTimeout(
+        jobId,
+        'Melbet market odds prefetch',
+        melbetPrefetchTimeout,
+        () =>
+          melbetOddsService.prefetchOddsForUpcomingFixtures(
+            upcoming,
+            0, // 0 = all upcoming matches across all active leagues without limit
+            runtimeConstraints.scraperMaxConcurrency,
+            (processed, total, fetchedCount) => {
+              if (this.isTerminated(jobId)) return;
+              const pct = total > 0 ? Math.min(88, Math.round(80 + (processed / total) * 8)) : 84;
+              this.updateProgress(jobId, {
+                progress: pct,
+                stepIndex: 7,
+                totalSteps: 8,
+                currentStep: `Scraping Melbet market odds (${processed}/${total} matches, ${fetchedCount} odds captured)...`,
+              });
+            },
+            { forceRefreshAll: true }
+          )
+      ).catch((oddsErr: any) => {
+        if (this.isTerminated(jobId)) return 0;
         loggerService.addLog({
           level: 'WARN',
           category: 'SCRAPER',
           source: 'SyncJobService',
           message: `Full data sync Melbet odds prefetch note: ${oddsErr?.message || oddsErr}`,
         });
-      } finally {
-        clearTimeout(melbetDeadlineTimer);
-        if (jobController) {
-          jobController.signal.removeEventListener('abort', onJobAbortForMelbet);
-        }
-      }
+        return 0;
+      });
 
       if (this.isTerminated(jobId)) return;
 
@@ -749,8 +663,7 @@ export class SyncJobService {
           flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(
             upcoming,
             70,
-            runtimeConstraints.scraperMaxConcurrency,
-            () => this.isTerminated(jobId)
+            runtimeConstraints.scraperMaxConcurrency
           )
       ).catch((shotErr: any) => {
         if (this.isTerminated(jobId)) return 0;
@@ -764,20 +677,6 @@ export class SyncJobService {
       });
 
       if (this.isTerminated(jobId)) return;
-
-      const upcomingTotal = upcoming.length;
-
-      // Release large transient scraper/Melbet objects before Step 8 & worker index rebuild on Railway 512MB containers
-      melbetOddsService.trimIdleCaches();
-      upcoming.length = 0;
-      if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
-        const mem = getRuntimeMemoryStats();
-        if (mem.rssMB > mem.ramBudgetMB * 0.65) {
-          try {
-            global.gc();
-          } catch {}
-        }
-      }
 
       if (isSqliteEnabled()) {
         try {
@@ -817,23 +716,12 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      if (isSqliteEnabled()) {
-        try {
-          if (runtimeConstraints.isRailwayRuntime) {
-            runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
-          }
-          checkpointSqliteWal('PASSIVE');
-          fixturesWorkerService.invalidate();
-          await fixturesWorkerService.ensureIndexReady(true);
-        } catch {}
-      }
-
       const updatedStats = await collectEngineStatsSummary();
       const totalStoredPredictions = updatedStats.predictionsCount;
 
       const finalMessage = options.resetDatabase || options.resetRawFeeds
-        ? `Full Data Sync complete (${syncRes.matchesCount} historical, ${upcomingTotal} upcoming, ${liveEnrichedCount} live)`
-        : `Full Data Sync complete (${upcomingTotal} upcoming refreshed, ${liveEnrichedCount} live)`;
+        ? `Full Data Sync complete (${syncRes.matchesCount} historical, ${upcoming.length} upcoming, ${liveEnrichedCount} live)`
+        : `Full Data Sync complete (${upcoming.length} upcoming refreshed, ${liveEnrichedCount} live)`;
 
       const now = Date.now();
       this.updateProgress(jobId, {
@@ -841,7 +729,7 @@ export class SyncJobService {
         progress: 100,
         currentStep: 'Completed',
         matchesCount: syncRes.matchesCount,
-        upcomingCount: upcomingTotal,
+        upcomingCount: upcoming.length,
         predictionsCount: totalStoredPredictions,
         historicalPredictionsCount: histPredCount,
         livePredictionsCount: liveEnrichedCount,
@@ -854,7 +742,7 @@ export class SyncJobService {
         level: 'SUCCESS',
         category: 'DATABASE',
         source: 'SyncJobService',
-        message: `Full Data Sync job ${jobId} finished in ${((now - job.startTime) / 1000).toFixed(1)}s (${upcomingTotal} upcoming, ${liveEnrichedCount} live)`,
+        message: `Full Data Sync job ${jobId} finished in ${((now - job.startTime) / 1000).toFixed(1)}s (${upcoming.length} upcoming, ${liveEnrichedCount} live)`,
         details: { stats: updatedStats },
       });
     } catch (err: any) {
@@ -937,13 +825,6 @@ export class SyncJobService {
         } else {
           backfilledCompleted = predictionsDb.backfillAllMarketPredictionsSync().updatedCount;
         }
-        if (isSqliteEnabled()) {
-          try {
-            checkpointSqliteWal('PASSIVE');
-            fixturesWorkerService.invalidate();
-            await fixturesWorkerService.ensureIndexReady(true);
-          } catch {}
-        }
         this.updateProgress(jobId, {
           status: 'COMPLETED',
           progress: 100,
@@ -1008,11 +889,7 @@ export class SyncJobService {
           jobId,
           'Melbet odds hydration',
           35_000,
-          () =>
-            melbetOddsService.prefetchOddsForUpcomingFixtures(upcoming, 120, 6, undefined, {
-              shouldStop: () => this.isTerminated(jobId),
-              signal: this.abortControllers.get(jobId)?.signal,
-            })
+          () => melbetOddsService.prefetchOddsForUpcomingFixtures(upcoming, 120, 6)
         ).catch((oddsErr: any) => {
           if (this.isTerminated(jobId)) return 0;
           loggerService.addLog({
@@ -1029,13 +906,7 @@ export class SyncJobService {
           jobId,
           'Bounded H2H hydration',
           25_000,
-          () =>
-            flashscoreScraperService.prefetchH2HForUpcomingFixtures(
-              upcoming,
-              60,
-              6,
-              () => this.isTerminated(jobId)
-            )
+          () => flashscoreScraperService.prefetchH2HForUpcomingFixtures(upcoming, 60, 6)
         ).catch(() => 0);
         if (this.isTerminated(jobId)) return;
 
@@ -1043,13 +914,7 @@ export class SyncJobService {
           jobId,
           'Bounded tactical summary hydration',
           20_000,
-          () =>
-            flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
-              upcoming,
-              45,
-              6,
-              () => this.isTerminated(jobId)
-            )
+          () => flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(upcoming, 45, 6)
         ).catch(() => 0);
         if (this.isTerminated(jobId)) return;
       }
@@ -1092,24 +957,7 @@ export class SyncJobService {
         try {
           leaguePerformanceDb.recomputeAndPersistRankings();
         } catch {}
-        this.updateProgress(jobId, {
-          progress: 97,
-          stepIndex: 3,
-          totalSteps: 3,
-          matchesCount: predictedCount,
-          skippedCount,
-          upcomingCount: totalCount,
-          predictionsCount: existingCompletedCount + predictedCount,
-          currentStep: 'Preparing prediction feed for display...',
-        });
-        try {
-          checkpointSqliteWal('PASSIVE');
-          fixturesWorkerService.invalidate();
-          await fixturesWorkerService.ensureIndexReady(true);
-        } catch {}
       }
-
-      if (this.isTerminated(jobId)) return;
 
       const finalStats = await collectEngineStatsSummary();
       const totalPredictionsCount = finalStats.predictionsCount;

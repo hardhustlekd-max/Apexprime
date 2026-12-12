@@ -1,12 +1,5 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Fixture,
-  LeaguePerformanceRankingsResponse,
-  LeagueRuleProfile,
-  LeagueRuleTier,
-  MarketOption,
-  ScrapedMarketOdds,
-} from '../core/types.js';
+import { Fixture, LeagueRuleProfile, LeagueRuleTier, MarketOption, ScrapedMarketOdds } from '../core/types.js';
 import { ClientCache } from '../core/clientCache.js';
 import { EngineService } from '../services/engineService.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
@@ -33,7 +26,6 @@ import {
   FileJson,
   Database,
   Ban,
-  Trash2,
 } from 'lucide-react';
 import {
   normalizeDateStr,
@@ -57,7 +49,6 @@ import {
   resolveMelbetMarketOdds,
 } from '../core/marketEvaluator.js';
 import {
-  isFavoriteLeagueMatch,
   isLeagueFavorited,
   toggleFavoriteLeague,
   useFavoriteLeagues,
@@ -93,7 +84,6 @@ interface PredictionHistoryViewProps {
   reopenEpoch?: number;
   onShowToast?: (message: string, type?: 'success' | 'info' | 'danger') => void;
   isLoadDataEnabled?: boolean;
-  onLeaguePerformanceUpdated?: () => void;
 }
 
 interface EvaluatedImportItem {
@@ -718,7 +708,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   reopenEpoch = 0,
   onShowToast,
   isLoadDataEnabled = true,
-  onLeaguePerformanceUpdated,
 }) => {
   const [history, setHistory] = useState<Fixture[]>([]);
   const [summary, setSummary] = useState<{
@@ -819,24 +808,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     'SAMPLES_DESC' | 'HIT_DESC' | 'PENALTY_DESC' | 'GOAL_SCALE_ASC' | 'LEAGUE_ASC'
   >('history.leagueRuleSortBy', 'SAMPLES_DESC');
   const [isRecomputingRules, setIsRecomputingRules] = useState<boolean>(false);
-  const [persistedRankings, setPersistedRankings] =
-    useState<LeaguePerformanceRankingsResponse | null>(null);
-  const [showWinLossPanel, setShowWinLossPanel] = usePersistedState<boolean>(
-    'history.showWinLossPanel',
-    false
-  );
-  const [winLossPanelTab, setWinLossPanelTab] = usePersistedState<
-    'TOP_WINNING' | 'MOST_LOSING' | 'ALL'
-  >('history.winLossPanelTab', 'TOP_WINNING');
-  const [winLossPanelSearch, setWinLossPanelSearch] = usePersistedState<string>(
-    'history.winLossPanelSearch',
-    ''
-  );
-  const [isRecomputingWinLoss, setIsRecomputingWinLoss] = useState<boolean>(false);
-  const [isClearingImportedWinLoss, setIsClearingImportedWinLoss] = useState<boolean>(false);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const deferredLeagueRuleSearch = useDeferredValue(leagueRuleSearch);
-  const deferredWinLossSearch = useDeferredValue(winLossPanelSearch);
 
   const lastHistorySyncKeyRef = useRef<string>('');
 
@@ -900,17 +873,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       );
 
       setHistory(evaluatedOnly);
-      if (showRefreshing) {
-        void EngineService.getLeaguePerformanceRankings(true)
-          .then((perfRes) => {
-            if (perfRes?.success) {
-              setPersistedRankings(perfRes);
-            }
-          })
-          .catch(() => {});
-        void EngineService.getLeaguesCatalog(true).catch(() => {});
-        onLeaguePerformanceUpdated?.();
-      }
     } catch (err) {
       console.error('Error fetching historical predictions:', err);
     } finally {
@@ -985,24 +947,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     };
   }, [isLoadDataEnabled, refreshKey, importedEvaluation]);
 
-  useEffect(() => {
-    if (!isLoadDataEnabled) {
-      setPersistedRankings(null);
-      return;
-    }
-    let cancelled = false;
-    EngineService.getLeaguePerformanceRankings(false)
-      .then((res) => {
-        if (!cancelled && res.success) {
-          setPersistedRankings(res);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [isLoadDataEnabled, refreshKey, reopenEpoch]);
-
   const filteredLeagueRules = useMemo(() => {
     const q = deferredLeagueRuleSearch.trim().toLowerCase();
     const list = leagueRules.filter((r) => {
@@ -1054,92 +998,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       setIsRecomputingRules(false);
     }
   };
-
-  const handleRecomputeWinLossRankings = async () => {
-    if (!isLoadDataEnabled) {
-      onShowToast?.('Turn on Load Data to recompute Top Winning / Most Losing rankings', 'info');
-      return;
-    }
-    if (isRecomputingWinLoss) return;
-    setIsRecomputingWinLoss(true);
-    try {
-      const res = await EngineService.recomputeLeaguePerformanceRankings();
-      if (res.success && !res.sqliteBlocked) {
-        setPersistedRankings(res);
-        void EngineService.getLeaguesCatalog(true).catch(() => {});
-        onLeaguePerformanceUpdated?.();
-        onShowToast?.(
-          `Updated league rankings: ${res.topWinningCount} Top Winning, ${res.mostLosingCount} Most Losing`,
-          'success'
-        );
-      } else if (res.sqliteBlocked) {
-        onShowToast?.('Turn on Load Data to recompute rankings from SQLite', 'info');
-      } else {
-        onShowToast?.('Could not recompute Win/Loss league rankings', 'danger');
-      }
-    } finally {
-      setIsRecomputingWinLoss(false);
-    }
-  };
-
-  const handleClearImportedWinLossOutcomes = async () => {
-    if (!isLoadDataEnabled) {
-      onShowToast?.('Turn on Load Data to clear imported league outcomes', 'info');
-      return;
-    }
-    if (isClearingImportedWinLoss) return;
-    setIsClearingImportedWinLoss(true);
-    try {
-      const res = await EngineService.clearImportedLeagueOutcomes();
-      if (res.success && !res.sqliteBlocked) {
-        setPersistedRankings(res);
-        void EngineService.getLeaguesCatalog(true).catch(() => {});
-        onLeaguePerformanceUpdated?.();
-        onShowToast?.(
-          `Cleared imported outcomes; ${res.topWinningCount} Top Winning, ${res.mostLosingCount} Most Losing from DB`,
-          'success'
-        );
-      } else if (res.sqliteBlocked) {
-        onShowToast?.('Turn on Load Data to modify persisted league rankings', 'info');
-      } else {
-        onShowToast?.('Could not clear imported league outcomes', 'danger');
-      }
-    } finally {
-      setIsClearingImportedWinLoss(false);
-    }
-  };
-
-  const filteredPersistedRankings = useMemo(() => {
-    const base = persistedRankings?.rankings ?? [];
-    const q = deferredWinLossSearch.trim().toLowerCase();
-    const scoped = base.filter((row) => {
-      if (winLossPanelTab === 'TOP_WINNING' && !row.isTopWinning) return false;
-      if (winLossPanelTab === 'MOST_LOSING' && !row.isMostLosing) return false;
-      if (q) {
-        const hay = `${row.leagueName} ${row.leagueCode} ${row.country ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-    return scoped.slice().sort((a, b) => {
-      if (winLossPanelTab === 'TOP_WINNING') {
-        return (a.topWinningRank ?? 999) - (b.topWinningRank ?? 999);
-      }
-      if (winLossPanelTab === 'MOST_LOSING') {
-        return (a.mostLosingRank ?? 999) - (b.mostLosingRank ?? 999);
-      }
-      if (a.isTopWinning !== b.isTopWinning) return a.isTopWinning ? -1 : 1;
-      if (a.isTopWinning && b.isTopWinning) {
-        return (a.topWinningRank ?? 999) - (b.topWinningRank ?? 999);
-      }
-      if (a.isMostLosing !== b.isMostLosing) return a.isMostLosing ? -1 : 1;
-      if (a.isMostLosing && b.isMostLosing) {
-        return (a.mostLosingRank ?? 999) - (b.mostLosingRank ?? 999);
-      }
-      if (b.settledCount !== a.settledCount) return b.settledCount - a.settledCount;
-      return b.winRate - a.winRate;
-    });
-  }, [persistedRankings, winLossPanelTab, deferredWinLossSearch]);
 
   // Reset pagination to page 1 only when user actively changes filters/sort/mode (preserve restored page on mount)
   const hasMountedHistoryFilterRef = useRef<boolean>(false);
@@ -1194,14 +1052,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     setImportError(null);
 
     try {
-      const fileNameLower = file.name.toLowerCase();
-      if (fileNameLower.endsWith('.csv')) {
-        throw new Error('CSV files cannot be imported into Prediction History. Please export and import JSON prediction evaluation files.');
-      }
-      if (fileNameLower.endsWith('.db') || fileNameLower.endsWith('.sqlite')) {
-        throw new Error('SQLite database files should be restored via Settings -> Database Storage, not Prediction History import.');
-      }
-
       const text = await file.text();
       let parsed: any;
       try {
@@ -1221,15 +1071,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         };
         setImportedEvaluation(importPayload);
         await ClientCache.setCachedImportedEvaluation(importPayload);
-        void EngineService.getLeaguePerformanceRankings(true)
-          .then((perfRes) => {
-            if (perfRes?.success) {
-              setPersistedRankings(perfRes);
-            }
-          })
-          .catch(() => {});
         void EngineService.getLeaguesCatalog(true).catch(() => {});
-        onLeaguePerformanceUpdated?.();
         setOutcomeFilter('ALL');
         setCurrentPage(1);
         onShowToast?.(`Evaluated ${res.summary.totalImported} predictions from ${file.name}`, 'success');
@@ -2743,23 +2585,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
               )}
               <button
                 type="button"
-                onClick={() => setShowWinLossPanel((v) => !v)}
-                aria-expanded={showWinLossPanel}
-                className="h-[1.5rem] px-2 rounded-lg bg-theme-subtle hover:bg-theme-card-elevated border border-theme-subdued text-theme-main text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                <Trophy className="w-3 h-3 text-theme-success shrink-0" />
-                <span>
-                  Win/Loss Rankings ({persistedRankings?.topWinningCount ?? topWinningLeagues.length}/
-                  {persistedRankings?.mostLosingCount ?? mostLosingLeagues.length})
-                </span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 text-theme-sub transition-transform duration-150 ${
-                    showWinLossPanel ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-              <button
-                type="button"
                 onClick={() => setShowLeagueRulesPanel((v) => !v)}
                 aria-expanded={showLeagueRulesPanel}
                 className="h-[1.5rem] px-2 rounded-lg bg-theme-subtle hover:bg-theme-card-elevated border border-theme-subdued text-theme-main text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
@@ -2962,240 +2787,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                     </div>
                   )}
                 </Card>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Persisted Wilson Lower-Bound Top Winning & Most Losing Leagues Inspector */}
-      {isLoadDataEnabled && ((persistedRankings?.totalLeagues ?? 0) > 0 || topWinningLeagues.length > 0 || mostLosingLeagues.length > 0) && (
-        <div className="space-y-2">
-          {(importedEvaluation || !(calibrationTelemetry && (calibrationTelemetry.settledCount > 0 || calibrationTelemetry.wfEce !== undefined)) && leagueRules.length === 0) && (
-            <div className="px-3 py-2 rounded-xl bg-theme-card border border-theme-subdued flex items-center justify-between gap-2 flex-wrap text-xs tabular-nums text-theme-sub">
-              <div className="flex items-center gap-1.5 font-medium text-theme-main">
-                <Trophy className="w-3.5 h-3.5 text-theme-success shrink-0" />
-                <span>Top Winning &amp; Most Losing Leagues (Wilson Rank)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowWinLossPanel((v) => !v)}
-                aria-expanded={showWinLossPanel}
-                className="h-[1.5rem] px-2 rounded-lg bg-theme-subtle hover:bg-theme-card-elevated border border-theme-subdued text-theme-main text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                <span>
-                  Win/Loss Rankings ({persistedRankings?.topWinningCount ?? topWinningLeagues.length}/
-                  {persistedRankings?.mostLosingCount ?? mostLosingLeagues.length})
-                </span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 text-theme-sub transition-transform duration-150 ${
-                    showWinLossPanel ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-            </div>
-          )}
-
-          <div
-            data-open={showWinLossPanel ? 'true' : 'false'}
-            aria-hidden={!showWinLossPanel}
-            className="accordion-grid"
-          >
-            <div className="accordion-inner">
-              <Card radius="2xl" className="overflow-hidden">
-                <div className="px-3 py-2.5 bg-theme-card-elevated border-b border-theme-subdued flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                      <span className="text-xs font-semibold text-theme-main">
-                        Win / Loss League Rankings Inspector
-                      </span>
-                      <span className="text-2xs text-theme-sub tabular-nums">
-                        {persistedRankings?.topWinningCount ?? 0} Top Winning ·{' '}
-                        {persistedRankings?.mostLosingCount ?? 0} Most Losing ·{' '}
-                        {persistedRankings?.totalLeagues ?? 0} Tracked
-                        {(persistedRankings?.importedLeaguesCount ?? 0) > 0 &&
-                          ` · ${persistedRankings?.importedLeaguesCount} Imported`}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                      {(persistedRankings?.importedLeaguesCount ?? 0) > 0 && (
-                        <Button
-                          size="xs"
-                          variant="subtle"
-                          onClick={() => void handleClearImportedWinLossOutcomes()}
-                          disabled={isClearingImportedWinLoss || isRecomputingWinLoss}
-                          title="Remove imported file outcomes and keep database-settled league rankings only"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>{isClearingImportedWinLoss ? 'Clearing...' : 'Clear Imported'}</span>
-                        </Button>
-                      )}
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        onClick={() => void handleRecomputeWinLossRankings()}
-                        disabled={isRecomputingWinLoss || isClearingImportedWinLoss}
-                        title="Reconcile settled database matches and recompute Wilson lower-bound rankings"
-                      >
-                        <RefreshCw className={`w-3 h-3 ${isRecomputingWinLoss ? 'animate-spin' : ''}`} />
-                        <span>{isRecomputingWinLoss ? 'Ranking...' : 'Recompute Rankings'}</span>
-                      </Button>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <SegmentedTabs<'TOP_WINNING' | 'MOST_LOSING' | 'ALL'>
-                      items={[
-                        {
-                          id: 'TOP_WINNING',
-                          label: 'Top Winning',
-                          count: persistedRankings?.topWinningCount ?? 0,
-                        },
-                        {
-                          id: 'MOST_LOSING',
-                          label: 'Most Losing',
-                          count: persistedRankings?.mostLosingCount ?? 0,
-                        },
-                        {
-                          id: 'ALL',
-                          label: 'All Tracked',
-                          count: persistedRankings?.totalLeagues ?? 0,
-                        },
-                      ]}
-                      value={winLossPanelTab}
-                      onChange={setWinLossPanelTab}
-                      variant="subtle"
-                      size="xs"
-                      ariaLabel="Switch league performance ranking tier"
-                    />
-                    <Input
-                      inputSize="sm"
-                      surface="card"
-                      containerClassName="flex-1 min-w-[11rem]"
-                      value={winLossPanelSearch}
-                      onChange={(e) => setWinLossPanelSearch(e.target.value)}
-                      onClear={() => setWinLossPanelSearch('')}
-                      placeholder="Search ranked league or country..."
-                      leftIcon={<Search className="w-3.5 h-3.5" />}
-                    />
-                  </div>
-                </div>
-
-                {filteredPersistedRankings.length === 0 ? (
-                  <div className="px-4 py-6 text-center text-xs text-theme-sub">
-                    {(persistedRankings?.totalLeagues ?? 0) === 0
-                      ? 'No settled league rankings persisted yet. Run Recompute Rankings or import an evaluation file.'
-                      : 'No ranked leagues match your active tab or search query.'}
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto max-h-[22rem]">
-                    <table className="w-full text-left border-collapse text-xs tabular-nums">
-                      <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-2xs font-semibold text-theme-sub uppercase tracking-wide">
-                        <tr>
-                          <th className="py-2 px-3">Rank</th>
-                          <th className="py-2 px-2">League</th>
-                          <th className="py-2 px-2">DB W-L</th>
-                          <th className="py-2 px-2">Imported W-L</th>
-                          <th className="py-2 px-2">Combined</th>
-                          <th className="py-2 px-2 text-right">Win / Loss %</th>
-                          <th className="py-2 px-3 text-right">Wilson LB</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-subdued)]">
-                        {filteredPersistedRankings.slice(0, 80).map((row) => {
-                          const matchingOption = leagueOptions.find(
-                            (opt) =>
-                              opt.value === row.leagueName.toLowerCase() ||
-                              isFavoriteLeagueMatch(
-                                { code: row.leagueCode, name: row.leagueName, country: row.country },
-                                opt.code,
-                                opt.name
-                              )
-                          );
-                          const displayRate = row.isMostLosing ? row.lossRate : row.winRate;
-                          const displayWilson = row.isMostLosing ? row.lossWilsonScore : row.wilsonScore;
-                          return (
-                            <tr
-                              key={row.leagueKey}
-                              onClick={() => {
-                                if (matchingOption) {
-                                  setSelectedLeague(matchingOption.value);
-                                  setCurrentPage(1);
-                                }
-                              }}
-                              className={`transition-colors ${
-                                matchingOption
-                                  ? 'hover:bg-theme-subtle cursor-pointer'
-                                  : 'hover:bg-theme-subtle'
-                              }`}
-                              title={
-                                matchingOption
-                                  ? `Click to filter history to ${row.leagueName}`
-                                  : row.leagueName
-                              }
-                            >
-                              <td className="py-2 px-3 whitespace-nowrap">
-                                {row.isTopWinning ? (
-                                  <Badge variant="success" size="xs">
-                                    Top #{row.topWinningRank}
-                                  </Badge>
-                                ) : row.isMostLosing ? (
-                                  <Badge variant="danger" size="xs">
-                                    Losing #{row.mostLosingRank}
-                                  </Badge>
-                                ) : (
-                                  <span className="text-theme-dim">—</span>
-                                )}
-                              </td>
-                              <td className="py-2 px-2 min-w-[10rem]">
-                                <div className="font-medium text-theme-main truncate max-w-[15rem]">
-                                  {row.leagueName}
-                                </div>
-                                <div className="text-2xs text-theme-dim">
-                                  {row.leagueCode}
-                                  {row.country ? ` · ${row.country}` : ''}
-                                </div>
-                              </td>
-                              <td className="py-2 px-2 whitespace-nowrap text-theme-sub">
-                                {row.dbWon}W-{row.dbLost}L
-                              </td>
-                              <td className="py-2 px-2 whitespace-nowrap text-theme-sub">
-                                {row.importedWon + row.importedLost > 0
-                                  ? `${row.importedWon}W-${row.importedLost}L`
-                                  : '—'}
-                              </td>
-                              <td className="py-2 px-2 whitespace-nowrap font-medium text-theme-main">
-                                {row.totalWon}W-{row.totalLost}L{' '}
-                                <span className="text-theme-dim font-normal">({row.settledCount})</span>
-                              </td>
-                              <td className="py-2 px-2 text-right whitespace-nowrap font-semibold">
-                                <span
-                                  className={
-                                    row.isTopWinning
-                                      ? 'text-theme-success'
-                                      : row.isMostLosing
-                                      ? 'text-theme-danger'
-                                      : 'text-theme-main'
-                                  }
-                                >
-                                  {displayRate.toFixed(1)}% {row.isMostLosing ? 'loss' : 'win'}
-                                </span>
-                              </td>
-                              <td className="py-2 px-3 text-right whitespace-nowrap text-theme-sub">
-                                {(displayWilson * 100).toFixed(1)}%
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                    {filteredPersistedRankings.length > 80 && (
-                      <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated">
-                        Showing top 80 of {filteredPersistedRankings.length} leagues. Use search or tier tabs to narrow.
-                      </div>
-                    )}
-                  </div>
-                )}
-              </Card>
             </div>
           </div>
         </div>

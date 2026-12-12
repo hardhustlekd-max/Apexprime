@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ThemeMode,
   getActiveColorThemeId,
@@ -95,27 +95,71 @@ export const AppLogo: React.FC<AppLogoProps> = ({
   className = '',
   title = 'Apex predictions',
 }) => {
-  let primaryColor: string;
-  let accentColor: string;
+  const [liveVariant, setLiveVariant] = useState<AppLogoVariant>(() =>
+    normalizeVariant(getActiveColorThemeId())
+  );
+  const [liveMode, setLiveMode] = useState<ThemeMode>(() => getSavedThemeMode());
 
-  if (variant && mode) {
-    const pal = LOGO_PALETTES[variant]?.[mode] ?? LOGO_PALETTES['opta-emerald'].dark;
-    primaryColor = pal.primary;
-    accentColor = pal.accent;
-  } else if (variant) {
-    const effectiveMode = mode ?? getSavedThemeMode();
-    const pal = LOGO_PALETTES[variant]?.[effectiveMode] ?? LOGO_PALETTES['opta-emerald'][effectiveMode];
-    primaryColor = pal.primary;
-    accentColor = pal.accent;
-  } else if (mode) {
-    const effectiveVariant = normalizeVariant(getActiveColorThemeId());
-    const pal = LOGO_PALETTES[effectiveVariant]?.[mode] ?? LOGO_PALETTES['opta-emerald'][mode];
-    primaryColor = pal.primary;
-    accentColor = pal.accent;
-  } else {
-    primaryColor = 'var(--text-primary, #f7faf8)';
-    accentColor = 'var(--accent-default, #00dc82)';
-  }
+  useEffect(() => {
+    if (variant && mode) return;
+    if (typeof window === 'undefined') return;
+
+    const syncFromDom = () => {
+      const root = document.documentElement;
+      if (!mode) {
+        const domTheme = root.getAttribute('data-theme');
+        const nextMode = domTheme === 'light' || domTheme === 'dark' ? domTheme : getSavedThemeMode();
+        setLiveMode((prev) => (prev === nextMode ? prev : nextMode));
+      }
+      if (!variant) {
+        const domColor = root.getAttribute('data-color-theme');
+        const nextVariant = normalizeVariant(domColor || getActiveColorThemeId());
+        setLiveVariant((prev) => (prev === nextVariant ? prev : nextVariant));
+      }
+    };
+
+    syncFromDom();
+
+    const onModeChange = (e: Event) => {
+      if (mode) return;
+      const detail = (e as CustomEvent<{ mode?: ThemeMode }>).detail;
+      if (detail?.mode) {
+        const nextMode = detail.mode;
+        setLiveMode((prev) => (prev === nextMode ? prev : nextMode));
+      } else {
+        syncFromDom();
+      }
+    };
+    const onColorChange = (e: Event) => {
+      if (variant) return;
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail) {
+        const nextVariant = normalizeVariant(detail);
+        setLiveVariant((prev) => (prev === nextVariant ? prev : nextVariant));
+      } else {
+        syncFromDom();
+      }
+    };
+
+    window.addEventListener('app-theme-mode-changed', onModeChange);
+    window.addEventListener('app-color-theme-changed', onColorChange);
+
+    const observer = new MutationObserver(syncFromDom);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-color-theme', 'class'],
+    });
+
+    return () => {
+      window.removeEventListener('app-theme-mode-changed', onModeChange);
+      window.removeEventListener('app-color-theme-changed', onColorChange);
+      observer.disconnect();
+    };
+  }, [variant, mode]);
+
+  const activeVariant = variant ?? liveVariant;
+  const activeMode = mode ?? liveMode;
+  const pal = LOGO_PALETTES[activeVariant][activeMode];
 
   return (
     <svg
@@ -131,9 +175,9 @@ export const AppLogo: React.FC<AppLogoProps> = ({
         background: 'transparent',
       }}
     >
-      <path d={EAGLE_BODY_PATH} fill={primaryColor} fillRule="evenodd" />
-      <path d={EAGLE_FEATHERS_PATH} fill={accentColor} />
-      <path d={EAGLE_EYE_PATH} fill={accentColor} />
+      <path d={EAGLE_BODY_PATH} fill={pal.primary} fillRule="evenodd" />
+      <path d={EAGLE_FEATHERS_PATH} fill={pal.accent} />
+      <path d={EAGLE_EYE_PATH} fill={pal.accent} />
     </svg>
   );
 };

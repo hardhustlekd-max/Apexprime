@@ -3,54 +3,19 @@ FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
 ENV NODE_ENV=development
-ENV npm_config_engine_strict=false
 
 # Native build toolchain for better-sqlite3 fallback compilation
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
-RUN npm ci --include=dev --no-audit --no-fund
-
-# Ensure architecture-matched native binaries exist even when package-lock.json was generated on linux-x64
-# and Railway builds on linux-arm64 (or vice versa), and verify better-sqlite3 native binding compiles cleanly.
-RUN node -e '\
-  const fs = require("fs"); \
-  const path = require("path"); \
-  const { execSync } = require("child_process"); \
-  const readVer = (pkg) => JSON.parse(fs.readFileSync(path.join("node_modules", pkg, "package.json"), "utf8")).version; \
-  const ensurePkg = (pkg, ver) => { \
-    const target = path.join("node_modules", ...pkg.split("/")); \
-    if (!fs.existsSync(target)) { \
-      console.log("[Docker] Installing platform native binary:", pkg + "@" + ver); \
-      execSync("npm install --no-save --no-audit --no-fund --ignore-scripts " + pkg + "@" + ver, { stdio: "inherit" }); \
-    } \
-  }; \
-  if (process.platform === "linux" && process.arch === "arm64") { \
-    ensurePkg("@esbuild/linux-arm64", readVer("esbuild")); \
-    ensurePkg("@rollup/rollup-linux-arm64-gnu", readVer("rollup")); \
-    ensurePkg("@tailwindcss/oxide-linux-arm64-gnu", readVer("@tailwindcss/oxide")); \
-    ensurePkg("lightningcss-linux-arm64-gnu", readVer("lightningcss")); \
-  } else if (process.platform === "linux" && process.arch === "x64") { \
-    ensurePkg("@esbuild/linux-x64", readVer("esbuild")); \
-    ensurePkg("@rollup/rollup-linux-x64-gnu", readVer("rollup")); \
-    ensurePkg("@tailwindcss/oxide-linux-x64-gnu", readVer("@tailwindcss/oxide")); \
-    ensurePkg("lightningcss-linux-x64-gnu", readVer("lightningcss")); \
-  } \
-  try { \
-    const Database = require("better-sqlite3"); \
-    const db = new Database(":memory:"); \
-    db.close(); \
-  } catch (err) { \
-    console.log("[Docker] Rebuilding better-sqlite3 native binding for", process.arch); \
-    execSync("npm rebuild better-sqlite3 --no-audit --no-fund", { stdio: "inherit" }); \
-  }'
+RUN npm_config_engine_strict=false npm ci --include=dev
 
 COPY . .
 RUN mkdir -p data \
-  && NODE_OPTIONS="--max-old-space-size=1024" npm run lint \
+  && npm run lint \
   && NODE_OPTIONS="--max-old-space-size=1024" npm run build \
-  && npm prune --omit=dev --no-audit --no-fund
+  && npm prune --omit=dev
 
 FROM node:22-bookworm-slim AS runner
 
@@ -58,15 +23,12 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
-ENV NODE_OPTIONS="--max-old-space-size=352 --expose-gc"
+ENV NODE_OPTIONS="--max-old-space-size=352"
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-RUN mkdir -p /app/data \
-  && test -f /app/dist/index.html \
-  && test -f /app/dist/server.cjs \
-  && node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close(); console.log('[Docker] Production runner verified on', process.platform, process.arch);"
+COPY --from=builder /app/data ./data
 
 EXPOSE 3000
 

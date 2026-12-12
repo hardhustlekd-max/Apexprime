@@ -1,13 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   Award,
-  Ban,
   Check,
   ChevronRight,
   Layers,
   ShieldCheck,
   Star,
-  Trophy,
 } from 'lucide-react';
 import {
   AccumulatorTier,
@@ -132,8 +130,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     'ALL'
   );
   const [favoritesOnly, setFavoritesOnly] = usePersistedState<boolean>('featured.favoritesOnly', false);
-  const [topWinningOnly, setTopWinningOnly] = usePersistedState<boolean>('featured.topWinningOnly', false);
-  const [excludeMostLosing, setExcludeMostLosing] = usePersistedState<boolean>('featured.excludeMostLosing', false);
   const favorites = useFavoriteLeagues();
   const hasLoadedRef = useRef<boolean>(false);
 
@@ -299,28 +295,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     }
   }, [favoritesOnly, favorites.length]);
 
-  const topWinningTipsCount = useMemo(
-    () => tips.filter((tip) => tip.isTopWinningLeague).length,
-    [tips]
-  );
-
-  const mostLosingTipsCount = useMemo(
-    () => tips.filter((tip) => tip.isMostLosingLeague).length,
-    [tips]
-  );
-
-  useEffect(() => {
-    if (topWinningOnly && tips.length > 0 && topWinningTipsCount === 0) {
-      setTopWinningOnly(false);
-    }
-  }, [topWinningOnly, tips.length, topWinningTipsCount]);
-
-  useEffect(() => {
-    if (excludeMostLosing && tips.length > 0 && mostLosingTipsCount === 0) {
-      setExcludeMostLosing(false);
-    }
-  }, [excludeMostLosing, tips.length, mostLosingTipsCount]);
-
   const favoriteTipsCount = useMemo(() => {
     if (favorites.length === 0) return 0;
     return tips.filter((tip) =>
@@ -336,14 +310,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
 
     if (activeTierFixtureIds) {
       base = base.filter((tip) => activeTierFixtureIds.has(tip.fixture.id));
-    }
-
-    if (topWinningOnly && topWinningTipsCount > 0) {
-      base = base.filter((tip) => tip.isTopWinningLeague);
-    }
-
-    if (excludeMostLosing && mostLosingTipsCount > 0) {
-      base = base.filter((tip) => !tip.isMostLosingLeague);
     }
 
     if (favoritesOnly && favorites.length > 0) {
@@ -363,17 +329,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       }
     }
     return [...favList, ...restList];
-  }, [
-    tips,
-    marketFilter,
-    activeTierFixtureIds,
-    topWinningOnly,
-    topWinningTipsCount,
-    excludeMostLosing,
-    mostLosingTipsCount,
-    favoritesOnly,
-    favorites,
-  ]);
+  }, [tips, marketFilter, activeTierFixtureIds, favoritesOnly, favorites]);
 
   const uniqueMatchComboTips = useMemo(() => {
     const seen = new Set<string>();
@@ -630,87 +586,32 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           ariaLabel="Filter featured tips by market"
           className="max-w-full flex-1 min-w-0"
         />
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-          {(topWinningTipsCount > 0 || topWinningOnly) && (
-            <button
-              type="button"
-              onClick={() => {
-                setTopWinningOnly((prev) => !prev);
-                if (!topWinningOnly) setExcludeMostLosing(false);
-              }}
-              aria-pressed={topWinningOnly}
-              title={
-                topWinningOnly
-                  ? 'Show featured tips from all qualifying leagues'
-                  : 'Show featured tips only from Top Winning leagues'
-              }
-              className={`h-[2.125rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                topWinningOnly
-                  ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-card-elevated font-medium'
+        {favorites.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setFavoritesOnly((prev) => !prev)}
+            aria-pressed={favoritesOnly}
+            title={
+              favoritesOnly
+                ? 'Show featured tips from all leagues'
+                : 'Show featured tips only from favorite leagues'
+            }
+            className={`h-[2.125rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+              favoritesOnly
+                ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
+                : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-card-elevated font-medium'
+            }`}
+          >
+            <Star
+              strokeWidth={1.9}
+              className={`w-3 h-3 shrink-0 ${
+                favoritesOnly ? 'fill-current' : 'fill-current text-theme-primary'
               }`}
-            >
-              <Trophy
-                className={`w-3 h-3 shrink-0 ${
-                  topWinningOnly ? '' : 'text-theme-success'
-                }`}
-              />
-              <span>Top Winning</span>
-              <span className="tabular-nums opacity-80">({topWinningTipsCount})</span>
-            </button>
-          )}
-          {(mostLosingTipsCount > 0 || excludeMostLosing) && (
-            <button
-              type="button"
-              onClick={() => setExcludeMostLosing((prev) => !prev)}
-              aria-pressed={excludeMostLosing}
-              title={
-                excludeMostLosing
-                  ? 'Include Most Losing leagues'
-                  : 'Exclude Most Losing leagues from featured picks'
-              }
-              className={`h-[2.125rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                excludeMostLosing
-                  ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-card-elevated font-medium'
-              }`}
-            >
-              <Ban
-                className={`w-3 h-3 shrink-0 ${
-                  excludeMostLosing ? '' : 'text-theme-danger'
-                }`}
-              />
-              <span>Excl. Losing</span>
-              <span className="tabular-nums opacity-80">({mostLosingTipsCount})</span>
-            </button>
-          )}
-          {favorites.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setFavoritesOnly((prev) => !prev)}
-              aria-pressed={favoritesOnly}
-              title={
-                favoritesOnly
-                  ? 'Show featured tips from all leagues'
-                  : 'Show featured tips only from favorite leagues'
-              }
-              className={`h-[2.125rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                favoritesOnly
-                  ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-card-elevated font-medium'
-              }`}
-            >
-              <Star
-                strokeWidth={1.9}
-                className={`w-3 h-3 shrink-0 ${
-                  favoritesOnly ? 'fill-current' : 'fill-current text-theme-primary'
-                }`}
-              />
-              <span>Favorites</span>
-              <span className="tabular-nums opacity-80">({favoriteTipsCount})</span>
-            </button>
-          )}
-        </div>
+            />
+            <span>Favorites</span>
+            <span className="tabular-nums opacity-80">({favoriteTipsCount})</span>
+          </button>
+        )}
       </div>
 
       <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
@@ -783,13 +684,11 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               <p className="text-sm text-theme-sub">
                 No strict 60%+ legs match the active filter combination.
               </p>
-              {(favoritesOnly || topWinningOnly || excludeMostLosing || activeTierFilter !== 'ALL' || marketFilter !== 'ALL') && (
+              {(favoritesOnly || activeTierFilter !== 'ALL' || marketFilter !== 'ALL') && (
                 <button
                   type="button"
                   onClick={() => {
                     setFavoritesOnly(false);
-                    setTopWinningOnly(false);
-                    setExcludeMostLosing(false);
                     setActiveTierFilter('ALL');
                     setMarketFilter('ALL');
                   }}
@@ -862,30 +761,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                       >
                         <div className="flex items-center gap-1.5 text-xs text-theme-sub flex-wrap">
                           <span className="truncate font-medium">{fixture.leagueName}</span>
-                          {tipItem.isTopWinningLeague && tipItem.topWinningRank !== undefined && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className="inline-flex items-center gap-0.5 font-semibold text-theme-success tabular-nums shrink-0"
-                                title={`Top Winning League #${tipItem.topWinningRank} (${tipItem.leagueWinRate ?? tipItem.leagueAccuracy ?? 0}% historical win rate)`}
-                              >
-                                <Trophy className="w-3 h-3 shrink-0" />
-                                <span>Top #{tipItem.topWinningRank}</span>
-                              </span>
-                            </>
-                          )}
-                          {!tipItem.isTopWinningLeague && tipItem.isMostLosingLeague && tipItem.mostLosingRank !== undefined && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className="inline-flex items-center gap-0.5 font-semibold text-theme-danger tabular-nums shrink-0"
-                                title={`Most Losing League #${tipItem.mostLosingRank} (${tipItem.leagueLossRate ?? 0}% historical loss rate)`}
-                              >
-                                <Ban className="w-3 h-3 shrink-0" />
-                                <span>Losing #{tipItem.mostLosingRank}</span>
-                              </span>
-                            </>
-                          )}
                           <span aria-hidden="true">·</span>
                           <span className="tabular-nums shrink-0 font-normal">{timeStr}</span>
                           {tipItem.leagueAccuracy !== undefined && (

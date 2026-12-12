@@ -500,19 +500,16 @@ class LeaguePerformanceDatabase {
         totalLeagues: 0,
         topWinningCount: 0,
         mostLosingCount: 0,
-        importedLeaguesCount: 0,
         rankings: [],
       };
     }
     const rankings = this.getPersistedRankings(true);
-    const importedLeaguesCount = this.readImportedOutcomesMap().size;
     return {
       success: true,
       sqliteBlocked: false,
       totalLeagues: rankings.length,
       topWinningCount: rankings.filter((r) => r.isTopWinning).length,
       mostLosingCount: rankings.filter((r) => r.isMostLosing).length,
-      importedLeaguesCount,
       rankings,
     };
   }

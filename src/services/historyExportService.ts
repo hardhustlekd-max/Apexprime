@@ -628,7 +628,6 @@ function loadLocalExportCaches(fixtureIds: string[]): LocalExportCaches {
     if (clean) {
       scrapedMap.set(clean, s);
       scrapedMap.set(`fs_${clean}`, s);
-      scrapedMap.set(`mb_${clean}`, s);
     }
   }
 
@@ -677,7 +676,6 @@ function loadLocalExportCaches(fixtureIds: string[]): LocalExportCaches {
         if (cId) {
           candidateIds.add(cId);
           candidateIds.add(`fs_${cId}`);
-          candidateIds.add(`mb_${cId}`);
         }
       }
       const idList = Array.from(candidateIds);
@@ -712,7 +710,6 @@ function loadLocalExportCaches(fixtureIds: string[]): LocalExportCaches {
           if (clean) {
             upcomingExtrasMap.set(clean, entry);
             upcomingExtrasMap.set(`fs_${clean}`, entry);
-            upcomingExtrasMap.set(`mb_${clean}`, entry);
           }
         }
       }
@@ -757,16 +754,16 @@ function enrichFixtureIntoExportMatch(
 ): FullHistoryExportMatch {
   const cleanId = cleanFixtureId(f.id);
   const upExtra = caches
-    ? caches.upcomingExtrasMap.get(f.id) || caches.upcomingExtrasMap.get(cleanId) || caches.upcomingExtrasMap.get(`fs_${cleanId}`) || caches.upcomingExtrasMap.get(`mb_${cleanId}`)
+    ? caches.upcomingExtrasMap.get(f.id) || caches.upcomingExtrasMap.get(cleanId) || caches.upcomingExtrasMap.get(`fs_${cleanId}`)
     : undefined;
   const scraped = caches
-    ? caches.scrapedMap.get(f.id) || caches.scrapedMap.get(cleanId) || caches.scrapedMap.get(`fs_${cleanId}`) || caches.scrapedMap.get(`mb_${cleanId}`)
+    ? caches.scrapedMap.get(f.id) || caches.scrapedMap.get(cleanId) || caches.scrapedMap.get(`fs_${cleanId}`)
     : undefined;
   const cachedMeas = caches
-    ? caches.measurementsMap.get(f.id) || caches.measurementsMap.get(cleanId) || caches.measurementsMap.get(`fs_${cleanId}`) || caches.measurementsMap.get(`mb_${cleanId}`)
+    ? caches.measurementsMap.get(f.id) || caches.measurementsMap.get(cleanId) || caches.measurementsMap.get(`fs_${cleanId}`)
     : undefined;
   const cachedOdds = caches
-    ? caches.oddsMap.get(cleanId) || caches.oddsMap.get(f.id) || caches.oddsMap.get(`mb_${cleanId}`)
+    ? caches.oddsMap.get(cleanId) || caches.oddsMap.get(f.id)
     : undefined;
 
   const h2hMeas =

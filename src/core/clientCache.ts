@@ -5,7 +5,6 @@ import {
   FeaturedTipsEvaluationResponse,
   LiveFixturesResponse,
   LeagueOptionDTO,
-  LeaguePerformanceRankingsResponse,
   ValueEdgeEvaluationResponse,
 } from './types.js';
 import { LiveScore } from '../providers/types.js';
@@ -223,14 +222,6 @@ export class ClientCache {
     await this.setEntry<FixturesQueryResponse>(key, data, etag);
   }
 
-  public static async getCachedFullUpcomingSnapshot(): Promise<CacheEntry<FixturesQueryResponse> | null> {
-    return this.getEntry<FixturesQueryResponse>('full_upcoming_snapshot_v1');
-  }
-
-  public static async setCachedFullUpcomingSnapshot(data: FixturesQueryResponse, etag?: string): Promise<void> {
-    await this.setEntry<FixturesQueryResponse>('full_upcoming_snapshot_v1', data, etag);
-  }
-
   public static async getCachedFeaturedTips(): Promise<CacheEntry<FeaturedTipsResponse> | null> {
     return this.getEntry<FeaturedTipsResponse>('featured_tips_v4');
   }
@@ -261,17 +252,6 @@ export class ClientCache {
 
   public static async setCachedLeagues(data: LeagueOptionDTO[], etag?: string): Promise<void> {
     await this.setEntry<LeagueOptionDTO[]>('leagues_catalog', data, etag);
-  }
-
-  public static async getCachedLeaguePerformanceRankings(): Promise<CacheEntry<LeaguePerformanceRankingsResponse> | null> {
-    return this.getEntry<LeaguePerformanceRankingsResponse>('league_performance_rankings_v1');
-  }
-
-  public static async setCachedLeaguePerformanceRankings(
-    data: LeaguePerformanceRankingsResponse,
-    etag?: string
-  ): Promise<void> {
-    await this.setEntry<LeaguePerformanceRankingsResponse>('league_performance_rankings_v1', data, etag);
   }
 
   public static async getCachedFeaturedTipsEvaluation(): Promise<CacheEntry<FeaturedTipsEvaluationResponse> | null> {
@@ -324,13 +304,7 @@ export class ClientCache {
   }
 
   public static async clearDynamicData(): Promise<void> {
-    const keepKeys = new Set([
-      'engine_settings',
-      'leagues_catalog',
-      'league_performance_rankings_v1',
-      'full_upcoming_snapshot_v1',
-      'eval_imported_v1',
-    ]);
+    const keepKeys = new Set(['engine_settings', 'leagues_catalog', 'eval_imported_v1']);
     for (const key of Array.from(memoryCache.keys())) {
       if (!keepKeys.has(key)) {
         memoryCache.delete(key);

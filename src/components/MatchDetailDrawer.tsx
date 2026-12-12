@@ -362,7 +362,7 @@ export const MatchDetailDrawer: React.FC<{
         role="dialog"
         aria-modal="true"
         aria-label={`${displayFixture.homeTeam} vs ${displayFixture.awayTeam} details`}
-        className="relative z-10 w-full h-full sm:h-auto sm:max-h-[88vh] sm:max-w-2xl rounded-none sm:rounded-3xl sm:border sm:border-theme-subdued sm:shadow-theme-md bg-theme-glass flex flex-col overflow-hidden pointer-events-auto sheet-slide-enter"
+        className="relative z-10 w-full h-[100dvh] sm:h-auto sm:max-h-[88dvh] sm:max-w-2xl rounded-none sm:rounded-3xl sm:border sm:border-theme-subdued sm:shadow-theme-md bg-theme-glass flex flex-col overflow-hidden pointer-events-auto sheet-slide-enter"
       >
         <MatchDetailView
           fixture={displayFixture}
@@ -598,8 +598,7 @@ const MatchDetailDrawerContent: React.FC<{
         !fixture.markets?.length ||
         !fixture.prediction?.topCorrectScores?.length ||
         !fixture.marketOdds ||
-        fixture.marketOdds.provider !== 'MELBET' ||
-        !resolvedTeamForm
+        fixture.marketOdds.provider !== 'MELBET'
       ) {
         setIsParsing(true);
         try {
@@ -1142,7 +1141,7 @@ const MatchDetailDrawerContent: React.FC<{
               <Badge
                 variant="default"
                 size="xs"
-                title={`${pred.standingsContext.groupName ? `${pred.standingsContext.groupName} · ` : ''}${fixture.homeTeam}: ${pred.standingsContext.home ? `#${pred.standingsContext.home.rank}/${pred.standingsContext.home.totalTeams} (${typeof pred.standingsContext.home.ppg === 'number' ? pred.standingsContext.home.ppg.toFixed(2) : '0.00'} ppg)` : '-'} vs ${fixture.awayTeam}: ${pred.standingsContext.away ? `#${pred.standingsContext.away.rank}/${pred.standingsContext.away.totalTeams} (${typeof pred.standingsContext.away.ppg === 'number' ? pred.standingsContext.away.ppg.toFixed(2) : '0.00'} ppg)` : '-'}`}
+                title={`${pred.standingsContext.groupName ? `${pred.standingsContext.groupName} · ` : ''}${fixture.homeTeam}: ${pred.standingsContext.home ? `#${pred.standingsContext.home.rank}/${pred.standingsContext.home.totalTeams} (${pred.standingsContext.home.ppg.toFixed(2)} ppg)` : '-'} vs ${fixture.awayTeam}: ${pred.standingsContext.away ? `#${pred.standingsContext.away.rank}/${pred.standingsContext.away.totalTeams} (${pred.standingsContext.away.ppg.toFixed(2)} ppg)` : '-'}`}
               >
                 <span>
                   {pred.standingsContext.home ? `#${pred.standingsContext.home.rank}` : '#-'}
@@ -1532,35 +1531,34 @@ const MatchDetailDrawerContent: React.FC<{
                                 <div className="flex items-center justify-between gap-1">
                                   <span className="text-theme-dim">xG / HA Scale</span>
                                   <span className="font-semibold text-theme-main">
-                                    {(typeof activeLeagueRule.goalScale === 'number' ? activeLeagueRule.goalScale : 1.0).toFixed(2)}× / {(typeof activeLeagueRule.homeAdvScale === 'number' ? activeLeagueRule.homeAdvScale : 1.0).toFixed(2)}×
+                                    {activeLeagueRule.goalScale.toFixed(2)}× / {activeLeagueRule.homeAdvScale.toFixed(2)}×
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-1">
                                   <span className="text-theme-dim">Draw % · ρ</span>
                                   <span className="font-semibold text-theme-main">
-                                    {((typeof activeLeagueRule.empiricalDrawRate === 'number' ? activeLeagueRule.empiricalDrawRate : 0.26) * 100).toFixed(0)}% · {(typeof activeLeagueRule.dixonColesRho === 'number' ? activeLeagueRule.dixonColesRho : 0).toFixed(2)}
+                                    {(activeLeagueRule.empiricalDrawRate * 100).toFixed(0)}% · {activeLeagueRule.dixonColesRho.toFixed(2)}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-1">
                                   <span className="text-theme-dim">1X2 Pen / Safe</span>
                                   <span className="font-semibold text-theme-main">
-                                    -{((typeof activeLeagueRule.oneX2Penalty === 'number' ? activeLeagueRule.oneX2Penalty : 0) * 100).toFixed(1)}% / +{((typeof activeLeagueRule.safeMarketBoost === 'number' ? activeLeagueRule.safeMarketBoost : 0) * 100).toFixed(1)}%
+                                    -{(activeLeagueRule.oneX2Penalty * 100).toFixed(1)}% / +{(activeLeagueRule.safeMarketBoost * 100).toFixed(1)}%
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-1">
                                   <span className="text-theme-dim">1X2 Gate</span>
                                   <span className="font-semibold text-theme-primary">
-                                    ≥{Math.round((activeLeagueRule.straight1X2MinProb ?? 0.5) * 100)}%
+                                    ≥{Math.round(activeLeagueRule.straight1X2MinProb * 100)}%
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-1">
                                   <span className="text-theme-dim">Skip Floor</span>
                                   <span className="font-semibold text-theme-warning">
-                                    &lt;{Math.round((activeLeagueRule.minActionableProb ?? 0.45) * 100)}% · D≥{activeLeagueRule.minTeamDepth ?? 4}
+                                    &lt;{Math.round(activeLeagueRule.minActionableProb * 100)}% · D≥{activeLeagueRule.minTeamDepth}
                                   </span>
                                 </div>
                                 {activeLeagueRule.historicalHitRate !== undefined &&
-                                  typeof activeLeagueRule.historicalHitRate === 'number' &&
                                   activeLeagueRule.settledPredictionsCount > 0 && (
                                     <div className="flex items-center justify-between gap-1">
                                       <span className="text-theme-dim">History Hit</span>
@@ -1599,18 +1597,16 @@ const MatchDetailDrawerContent: React.FC<{
                           </div>
                         )}
 
-                        {pred?.monteCarlo &&
-                          typeof pred.monteCarlo.homeGoalsP10 === 'number' &&
-                          typeof pred.monteCarlo.awayGoalsP10 === 'number' && (
+                        {pred?.monteCarlo && (
                           <div className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between flex-wrap gap-x-2 gap-y-0.5">
                             <span className="text-theme-sub font-normal">Monte Carlo xG (P10–P90)</span>
                             <div className="font-semibold text-theme-main shrink-0">
                               <span className="text-theme-primary">
-                                {pred.monteCarlo.homeGoalsP10.toFixed(2)}–{(typeof pred.monteCarlo.homeGoalsP90 === 'number' ? pred.monteCarlo.homeGoalsP90 : pred.monteCarlo.homeGoalsP10).toFixed(2)}
+                                {pred.monteCarlo.homeGoalsP10.toFixed(2)}–{pred.monteCarlo.homeGoalsP90.toFixed(2)}
                               </span>
                               <span aria-hidden="true" className="text-theme-dim px-1.5 font-normal">vs</span>
                               <span className="text-theme-info">
-                                {pred.monteCarlo.awayGoalsP10.toFixed(2)}–{(typeof pred.monteCarlo.awayGoalsP90 === 'number' ? pred.monteCarlo.awayGoalsP90 : pred.monteCarlo.awayGoalsP10).toFixed(2)}
+                                {pred.monteCarlo.awayGoalsP10.toFixed(2)}–{pred.monteCarlo.awayGoalsP90.toFixed(2)}
                               </span>
                             </div>
                           </div>
@@ -1621,14 +1617,10 @@ const MatchDetailDrawerContent: React.FC<{
                             <span className="text-theme-sub font-normal">League Volatility (V_L / T)</span>
                             <div className="font-semibold text-theme-main shrink-0">
                               <span className="text-theme-primary">
-                                V_L {(typeof pred.volatilityContext.volatilityCoefficient === 'number' ? pred.volatilityContext.volatilityCoefficient : 1.0).toFixed(2)}
+                                V_L {pred.volatilityContext.volatilityCoefficient.toFixed(2)}
                               </span>
-                              {typeof pred.volatilityContext.temperature === 'number' && (
-                                <>
-                                  <span aria-hidden="true" className="text-theme-dim px-1.5 font-normal">·</span>
-                                  <span>T {pred.volatilityContext.temperature.toFixed(2)}</span>
-                                </>
-                              )}
+                              <span aria-hidden="true" className="text-theme-dim px-1.5 font-normal">·</span>
+                              <span>T {pred.volatilityContext.temperature.toFixed(2)}</span>
                               {pred.volatilityContext.isFallback && (
                                 <span className="text-theme-dim font-normal text-xs pl-1.5">(Fallback)</span>
                               )}
@@ -2571,9 +2563,9 @@ const MatchDetailDrawerContent: React.FC<{
                 recommendedPick?.convictionTier !== 'SKIP' && (() => {
                 const vb = pred.bestValueBet;
                 const isVbSelected = isSel(vb.key);
-                const evPct = (typeof vb.evEdge === 'number' ? vb.evEdge * 100 : 0).toFixed(1);
-                const kellyPct = (typeof vb.kellyFraction === 'number' ? vb.kellyFraction * 100 : 0).toFixed(1);
-                const probPct = (typeof vb.probability === 'number' ? vb.probability * 100 : 0).toFixed(1);
+                const evPct = (vb.evEdge * 100).toFixed(1);
+                const kellyPct = (vb.kellyFraction * 100).toFixed(1);
+                const probPct = (vb.probability * 100).toFixed(1);
                 return (
                   <button
                     type="button"
@@ -2594,7 +2586,7 @@ const MatchDetailDrawerContent: React.FC<{
                         >
                           Melbet Value Edge (+{evPct}% EV)
                         </span>
-                        {typeof vb.kellyFraction === 'number' && vb.kellyFraction > 0 && (
+                        {vb.kellyFraction > 0 && (
                           <>
                             <span aria-hidden="true" className={isVbSelected ? 'text-theme-primary-text/50 text-2xs' : 'text-theme-dim text-2xs'}>·</span>
                             <span className={`text-2xs font-medium ${isVbSelected ? 'text-theme-primary-text/80' : 'text-theme-sub'}`}>
@@ -2614,7 +2606,7 @@ const MatchDetailDrawerContent: React.FC<{
                           isVbSelected ? 'text-theme-primary-text' : 'text-theme-primary'
                         }`}
                       >
-                        @{(typeof vb.marketOdds === 'number' ? vb.marketOdds : 1.0).toFixed(2)}
+                        @{vb.marketOdds.toFixed(2)}
                       </span>
                       <span
                         className={`block text-2xs font-semibold mt-0.5 ${

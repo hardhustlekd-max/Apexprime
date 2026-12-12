@@ -112,7 +112,7 @@ fixturesRouter.get('/leagues', async (_req, res) => {
   }
 });
 
-fixturesRouter.get('/leagues/performance', async (req, res) => {
+fixturesRouter.get('/leagues/performance', async (_req, res) => {
   try {
     if (!isSqliteEnabled()) {
       return res.json({
@@ -121,60 +121,14 @@ fixturesRouter.get('/leagues/performance', async (req, res) => {
         totalLeagues: 0,
         topWinningCount: 0,
         mostLosingCount: 0,
-        importedLeaguesCount: 0,
         rankings: [],
       });
     }
     await db.init().catch(() => {});
     await predictionsDb.init().catch(() => {});
-    const force = req.query.force === '1' || req.query.force === 'true';
-    if (force) {
-      leaguePerformanceDb.recomputeAndPersistRankings();
-    }
     return res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to load league performance rankings' });
-  }
-});
-
-fixturesRouter.post('/leagues/performance/recompute', async (_req, res) => {
-  try {
-    if (!isSqliteEnabled()) {
-      return res.status(409).json({
-        success: false,
-        sqliteBlocked: true,
-        sqliteGate: getSqliteGateState(),
-        error: 'SQLite database is switched off. Enable Load Data before recomputing league rankings.',
-      });
-    }
-    await db.init();
-    await predictionsDb.init();
-    await predictionsDb.reconcileAndSyncResults({ force: true }).catch(() => {});
-    leaguePerformanceDb.recomputeAndPersistRankings();
-    fixturesWorkerService.invalidate();
-    return res.json(leaguePerformanceDb.getResponse());
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to recompute league performance rankings' });
-  }
-});
-
-fixturesRouter.post('/leagues/performance/clear-imported', async (_req, res) => {
-  try {
-    if (!isSqliteEnabled()) {
-      return res.status(409).json({
-        success: false,
-        sqliteBlocked: true,
-        sqliteGate: getSqliteGateState(),
-        error: 'SQLite database is switched off. Enable Load Data before clearing imported rankings.',
-      });
-    }
-    await db.init();
-    await predictionsDb.init();
-    leaguePerformanceDb.clearImportedOutcomes();
-    fixturesWorkerService.invalidate();
-    return res.json(leaguePerformanceDb.getResponse());
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to clear imported league outcomes' });
   }
 });
 
@@ -505,7 +459,6 @@ fixturesRouter.post('/predictions/evaluate-imported', async (req, res) => {
     await db.init();
     await predictionsDb.init();
     const result = predictionsDb.evaluateImportedPredictions(req.body);
-    fixturesWorkerService.invalidate();
     res.json(result);
   } catch (err: any) {
     console.error('Error evaluating imported predictions:', err);

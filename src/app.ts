@@ -63,7 +63,6 @@ export function createApp(): Express {
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
-  app.use(express.raw({ type: ['application/octet-stream', 'application/x-sqlite3', 'application/gzip'], limit: '100mb' }));
 
   const healthHandler = (_req: express.Request, res: express.Response) => {
     const storage = getPersistentStorageInfo();

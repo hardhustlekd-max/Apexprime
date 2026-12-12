@@ -156,7 +156,7 @@ async function evaluateAndSyncBets(forceLive: boolean): Promise<{ count: number;
               const hasScore =
                 probe.homeScore !== undefined && probe.awayScore !== undefined;
               statusUpdates.push({
-                id: fid.startsWith('fs_') || fid.startsWith('mb_') ? fid : `fs_${cid}`,
+                id: fid.startsWith('fs_') ? fid : `fs_${cid}`,
                 status: probe.status,
                 kickOffTime:
                   probe.status === 'FINISHED'
