@@ -12,8 +12,6 @@ import { ServerEngine } from '../core/serverEngine.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { resolveTierRuleFallback, toLeagueRuleContext } from '../core/leagueRules.js';
-import { formatCompetitionLabel, isOutOfHomeLeagueCompetition } from '../core/competitionScope.js';
-import { resolveTeamSide, teamMatchScore } from '../core/feedParser.js';
 import { loggerService } from './loggerService.js';
 
 function buildFallbackTeamStats(teamName: string, recentMatches: TeamFormMatch[]): TeamStatsSummary {
@@ -187,121 +185,6 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
         };
       }
       stored.h2hMatches = h2hData.recentH2H || stored.h2hMatches || [];
-    }
-  }
-
-  // Enrich team recent matches with historical SQLite records so both teams have full
-  // domestic/home-league form available when meeting in cups, friendlies, or continental competitions.
-  const isCrossLeagueMeeting = isOutOfHomeLeagueCompetition(
-    stored.league,
-    stored.leagueName,
-    stored.stage,
-    stored.leagueUrl
-  );
-  const currentH2H = stored.measurements?.h2h;
-  const currentHomeRecent = currentH2H?.homeRecentMatches || stored.homeStats?.recentMatches || [];
-  const currentAwayRecent = currentH2H?.awayRecentMatches || stored.awayStats?.recentMatches || [];
-
-  if (isCrossLeagueMeeting || currentHomeRecent.length < 10 || currentAwayRecent.length < 10) {
-    const fixtureDateNorm = normalizeDateStr(stored.matchDate);
-    const mergeTeamHistoricalMatches = (
-      teamName: string,
-      existing: TeamFormMatch[]
-    ): TeamFormMatch[] => {
-      if (!teamName) return existing;
-      const histRows = db.getTeamHistoricalMatches(teamName, 25);
-      if (!histRows || histRows.length === 0) return existing;
-
-      const merged: TeamFormMatch[] = [...existing];
-      const toMs = (d: string) => {
-        const parsed = Date.parse(normalizeDateStr(d));
-        return Number.isFinite(parsed) ? parsed : 0;
-      };
-
-      for (const hm of histRows) {
-        if (isSimulationLeague(hm.div, hm.leagueName, undefined, undefined, undefined, hm.homeTeam, hm.awayTeam)) {
-          continue;
-        }
-        const hmDateNorm = normalizeDateStr(hm.matchDate);
-        if (fixtureDateNorm && hmDateNorm && hmDateNorm >= fixtureDateNorm) {
-          continue;
-        }
-        const side = resolveTeamSide(teamName, hm.homeTeam, hm.awayTeam);
-        if (!side) continue;
-        const isHome = side === 'HOME';
-        const opponent = isHome ? hm.awayTeam : hm.homeTeam;
-        const hmMs = toMs(hmDateNorm);
-
-        const isDuplicate = merged.some((ex) => {
-          const exNorm = normalizeDateStr(ex.date);
-          const exMs = toMs(exNorm);
-          const closeDate =
-            exMs > 0 && hmMs > 0
-              ? Math.abs(exMs - hmMs) <= 86_400_000 * 1.5
-              : exNorm === hmDateNorm;
-          return closeDate && teamMatchScore(ex.opponent, opponent) > 0;
-        });
-        if (isDuplicate) continue;
-
-        const gf = isHome ? hm.fthg : hm.ftag;
-        const ga = isHome ? hm.ftag : hm.fthg;
-        const res: 'W' | 'D' | 'L' = gf > ga ? 'W' : gf < ga ? 'L' : 'D';
-        merged.push({
-          date: hmDateNorm,
-          opponent,
-          isHome,
-          goalsFor: gf,
-          goalsAgainst: ga,
-          result: res,
-          competition: formatCompetitionLabel(hm.leagueName || hm.div) || hm.div,
-          shotsFor: isHome ? hm.hs : hm.asShots,
-          shotsAgainst: isHome ? hm.asShots : hm.hs,
-          shotsOnTargetFor: isHome ? hm.hst : hm.ast,
-          shotsOnTargetAgainst: isHome ? hm.ast : hm.hst,
-        });
-      }
-
-      return merged
-        .sort((a, b) => normalizeDateStr(b.date).localeCompare(normalizeDateStr(a.date)))
-        .slice(0, 24);
-    };
-
-    const enrichedHomeRecent = mergeTeamHistoricalMatches(stored.homeTeam, currentHomeRecent);
-    const enrichedAwayRecent = mergeTeamHistoricalMatches(stored.awayTeam, currentAwayRecent);
-
-    if (
-      enrichedHomeRecent.length > currentHomeRecent.length ||
-      enrichedAwayRecent.length > currentAwayRecent.length
-    ) {
-      const nextH2H = {
-        matchesCount: currentH2H?.matchesCount ?? 0,
-        homeWins: currentH2H?.homeWins ?? 0,
-        draws: currentH2H?.draws ?? 0,
-        awayWins: currentH2H?.awayWins ?? 0,
-        homeGoalsAvg: currentH2H?.homeGoalsAvg ?? 0,
-        awayGoalsAvg: currentH2H?.awayGoalsAvg ?? 0,
-        h2hMultiplierHome: currentH2H?.h2hMultiplierHome ?? 1.0,
-        h2hMultiplierAway: currentH2H?.h2hMultiplierAway ?? 1.0,
-        recentH2H: currentH2H?.recentH2H || stored.h2hMatches || [],
-        ...currentH2H,
-        homeClub: currentH2H?.homeClub || stored.homeTeam,
-        awayClub: currentH2H?.awayClub || stored.awayTeam,
-        homeRecentMatches: enrichedHomeRecent,
-        awayRecentMatches: enrichedAwayRecent,
-      };
-      stored.measurements = {
-        ...(stored.measurements || {}),
-        h2h: nextH2H,
-      };
-      if (stored.prediction) {
-        stored.prediction = {
-          ...stored.prediction,
-          measurements: {
-            ...(stored.prediction.measurements || {}),
-            h2h: nextH2H,
-          },
-        };
-      }
     }
   }
 

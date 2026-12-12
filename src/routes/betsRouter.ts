@@ -1,5 +1,4 @@
 import { Router, Response } from 'express';
-import { PUBLIC_ACCESS_MODE, PUBLIC_WORKSPACE_USER } from '../core/accessConfig.js';
 import { AuthenticatedRequest, requireAuth } from '../core/auth.js';
 import { db } from '../core/db.js';
 import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
@@ -225,8 +224,7 @@ async function evaluateAndSyncBets(forceLive: boolean): Promise<{ count: number;
 }
 
 router.get('/', async (req: AuthenticatedRequest, res: Response) => {
-  const isPublicMode = PUBLIC_ACCESS_MODE || !req.authSession;
-  const userId = req.authUser?.id || PUBLIC_WORKSPACE_USER.id;
+  const userId = req.authUser!.id;
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     if (!isSqliteEnabled()) {
@@ -242,30 +240,26 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     const forceLive = req.query.live === '1' || req.query.force === '1';
     const now = Date.now();
 
-    // Fast path: Return cached evaluation filtered to the current user (or all in public mode)
+    // Fast path: Return cached evaluation filtered to the current user
     if (!forceLive && lastEvaluatedBetsResponse && (now - lastEvaluatedBetsTime < BETS_CACHE_TTL_MS)) {
-      const visibleBets = isPublicMode
-        ? lastEvaluatedBetsResponse.bets
-        : lastEvaluatedBetsResponse.bets.filter((b) => b.userId === userId);
+      const userBets = lastEvaluatedBetsResponse.bets.filter((b) => b.userId === userId);
       return res.json({
         success: true,
         cached: true,
-        count: visibleBets.length,
-        bets: visibleBets,
+        count: userBets.length,
+        bets: userBets,
       });
     }
 
     // Coalesce concurrent requests into a single in-flight evaluation
     if (inFlightBetsEvaluation) {
       const coalesced = await inFlightBetsEvaluation;
-      const visibleBets = isPublicMode
-        ? coalesced.bets
-        : coalesced.bets.filter((b) => b.userId === userId);
+      const userBets = coalesced.bets.filter((b) => b.userId === userId);
       return res.json({
         success: true,
         coalesced: true,
-        count: visibleBets.length,
-        bets: visibleBets,
+        count: userBets.length,
+        bets: userBets,
       });
     }
 
@@ -291,19 +285,17 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
       });
 
     const result = await inFlightBetsEvaluation;
-    const visibleBets = isPublicMode
-      ? result.bets
-      : result.bets.filter((b) => b.userId === userId);
+    const userBets = result.bets.filter((b) => b.userId === userId);
     return res.json({
       success: true,
-      count: visibleBets.length,
-      bets: visibleBets,
+      count: userBets.length,
+      bets: userBets,
     });
   } catch (err: any) {
     console.error('[BetsRouter] Error in bets get handler:', err);
-    // Graceful fallback to existing bets rather than throwing 500
+    // Graceful fallback to existing user bets rather than throwing 500
     try {
-      const fallbackBets = isSqliteEnabled() ? db.getAllBets(isPublicMode ? undefined : userId) : [];
+      const fallbackBets = isSqliteEnabled() ? db.getAllBets(userId) : [];
       return res.json({
         success: true,
         degraded: true,
@@ -332,7 +324,7 @@ router.post('/', (req: AuthenticatedRequest, res: Response) => {
     }
     db.saveBet({
       ...bet,
-      userId: req.authUser?.id || PUBLIC_WORKSPACE_USER.id,
+      userId: req.authUser!.id,
     });
     db.evaluateBets();
 
@@ -357,10 +349,9 @@ router.delete('/:id', (req: AuthenticatedRequest, res: Response) => {
       });
     }
     const { id } = req.params;
-    const isPublicMode = PUBLIC_ACCESS_MODE || !req.authSession;
-    const deleted = db.deleteBet(id, isPublicMode ? undefined : req.authUser!.id);
+    const deleted = db.deleteBet(id, req.authUser!.id);
     if (!deleted) {
-      return res.status(404).json({ success: false, error: 'Bet slip not found' });
+      return res.status(404).json({ success: false, error: 'Bet slip not found for this account' });
     }
 
     // Invalidate evaluation cache

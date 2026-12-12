@@ -17,7 +17,6 @@ import { BetSlipDrawer } from './components/BetSlipDrawer.js';
 import { PublicLandingPage } from './components/PublicLandingPage.js';
 import { AccountManagementModal } from './components/AccountManagementModal.js';
 import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
-import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
 import { LoadDataOverlayCard, SavedOverlayToast, Toast } from './components/ui/index.js';
 import {
   Fixture,
@@ -60,14 +59,11 @@ import {
 } from './core/favoriteLeagues.js';
 
 export default function App() {
-  const { data: sessionData, isPending: rawIsAuthPending, refetch: refetchSession } = useAuthSession();
-  const isAuthPending = ACCOUNT_MANAGEMENT_ENABLED ? rawIsAuthPending : false;
-  const authUser = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.user || null : null;
-  const currentSessionId = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.session?.id || null : null;
-  const isAuthenticated = PUBLIC_ACCESS_MODE || Boolean(authUser);
-  const isAdmin =
-    PUBLIC_ACCESS_MODE ||
-    String((authUser as { role?: string | null } | null)?.role || 'user').toLowerCase() === 'admin';
+  const { data: sessionData, isPending: isAuthPending, refetch: refetchSession } = useAuthSession();
+  const authUser = sessionData?.user || null;
+  const currentSessionId = sessionData?.session?.id || null;
+  const isAuthenticated = Boolean(authUser);
+  const isAdmin = String((authUser as { role?: string | null } | null)?.role || 'user').toLowerCase() === 'admin';
 
   const isDesktopViewport = useMediaQuery('(min-width: 1024px)');
   const [isAccountModalOpen, setIsAccountModalOpen] = useState<boolean>(false);
@@ -78,15 +74,6 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>(() =>
     getRootWorkspaceState('activeTab', 'FIXTURES')
   );
-  const [historyOpenEpoch, setHistoryOpenEpoch] = useState<number>(1);
-  const prevActiveTabForHistoryRef = useRef(activeTab);
-  useEffect(() => {
-    if (activeTab === 'HISTORY' && prevActiveTabForHistoryRef.current !== 'HISTORY') {
-      setHistoryOpenEpoch((n) => n + 1);
-    }
-    prevActiveTabForHistoryRef.current = activeTab;
-  }, [activeTab]);
-
   const [betSelections, setBetSelections] = useState<BetSelection[]>(() =>
     getRootWorkspaceState('betSelections', [])
   );
@@ -659,11 +646,7 @@ export default function App() {
   };
 
   const toggleTheme = useCallback(() => {
-    setTheme((prevTheme) => {
-      const nextTheme = prevTheme === 'light' ? 'dark' : 'light';
-      setThemeMode(nextTheme);
-      return nextTheme;
-    });
+    setTheme((prevTheme) => (prevTheme === 'light' ? 'dark' : 'light'));
     triggerSavedOverlay('Settings Saved');
   }, [triggerSavedOverlay]);
 
@@ -1234,7 +1217,7 @@ export default function App() {
     () => {
       void fetchLiveScores();
     },
-    activeScope === 'LIVE' ? 15000 : 30000,
+    15000,
     isAuthenticated && isDataInteractive
   );
 
@@ -1531,6 +1514,15 @@ export default function App() {
     [leaguesCatalog]
   );
 
+  const handleLeagueRankingsUpdated = useCallback(() => {
+    if (!isLoadDataEnabled) return;
+    void EngineService.getLeaguesCatalog(true).then((catalog) => {
+      if (Array.isArray(catalog)) {
+        setLeaguesCatalog(catalog);
+      }
+    });
+  }, [isLoadDataEnabled]);
+
   const handleSelectTeamSuggestion = useCallback(
     (team: TeamSuggestionDTO) => {
       const cleanName = team.name.trim();
@@ -1627,7 +1619,7 @@ export default function App() {
     await refetchSession();
   }, [clearAllUiData, refetchSession]);
 
-  if (ACCOUNT_MANAGEMENT_ENABLED && isAuthPending) {
+  if (isAuthPending) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex items-center justify-center font-sans">
         <div className="flex items-center gap-2.5 text-sm text-theme-sub">
@@ -1638,7 +1630,7 @@ export default function App() {
     );
   }
 
-  if (ACCOUNT_MANAGEMENT_ENABLED && (!isAuthenticated || !authUser)) {
+  if (!isAuthenticated || !authUser) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
         <Toast
@@ -1693,8 +1685,8 @@ export default function App() {
       <Header
         activeTab={activeTab}
         onOpenSettings={handleOpenSettings}
-        authUser={ACCOUNT_MANAGEMENT_ENABLED ? authUser : null}
-        onOpenAccount={ACCOUNT_MANAGEMENT_ENABLED ? handleOpenAccount : undefined}
+        authUser={authUser}
+        onOpenAccount={handleOpenAccount}
         searchQuery={searchQuery}
         setSearchQuery={setSearchQuery}
         fixtures={fixtures}
@@ -1885,9 +1877,9 @@ export default function App() {
                     onTriggerFullSync={handleResetAndSyncData}
                     onSelectDetail={handleSelectFixture}
                     refreshKey={dataRefreshVersion}
-                    reopenEpoch={historyOpenEpoch}
                     onShowToast={showNotification}
                     isLoadDataEnabled={isDataInteractive}
+                    onLeagueRankingsUpdated={handleLeagueRankingsUpdated}
                   />
                 </div>
               )}
@@ -1993,20 +1985,16 @@ export default function App() {
           onToggleLoadData={handleToggleLoadData}
           onTriggerSavedOverlay={triggerSavedOverlay}
           onShowToast={showNotification}
-          authUser={ACCOUNT_MANAGEMENT_ENABLED ? authUser : null}
-          onOpenAccount={
-            ACCOUNT_MANAGEMENT_ENABLED
-              ? () => {
-                  setIsSettingsOpen(false);
-                  setIsAccountModalOpen(true);
-                }
-              : undefined
-          }
+          authUser={authUser}
+          onOpenAccount={() => {
+            setIsSettingsOpen(false);
+            setIsAccountModalOpen(true);
+          }}
         />
       )}
 
       {/* Account Management & Admin User Panel Modal */}
-      {ACCOUNT_MANAGEMENT_ENABLED && isAccountModalOpen && authUser && (
+      {isAccountModalOpen && (
         <AccountManagementModal
           isOpen={isAccountModalOpen}
           onClose={handleCloseAccount}

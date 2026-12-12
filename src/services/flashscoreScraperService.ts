@@ -5,7 +5,6 @@ import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
-import { runtimeConstraints } from '../core/runtimeProfile.js';
 
 export function extractShotsFromStatsArray(
   statistics?: Array<{ category?: string; homeValue?: any; awayValue?: any }>
@@ -569,7 +568,7 @@ export class FlashscoreScraperService {
       const dayOffsets = [0, 1, 2, 3, 4, 5, 6, 7];
       const feedResults: Array<{ feedPath: string; feedText: string | null }> = [];
 
-      const batchSize = runtimeConstraints.isLowMemoryMode ? 2 : 4;
+      const batchSize = 4;
       for (let i = 0; i < dayOffsets.length; i += batchSize) {
         const batch = dayOffsets.slice(i, i + batchSize);
         const batchResults = await Promise.all(
@@ -1566,7 +1565,7 @@ export class FlashscoreScraperService {
     if (candidates.length === 0) return 0;
 
     let count = 0;
-    const batchSize = Math.max(1, Math.min(runtimeConstraints.scraperMaxConcurrency, concurrency));
+    const batchSize = Math.max(1, Math.min(8, concurrency));
     for (let i = 0; i < candidates.length; i += batchSize) {
       if (!isScrapingEnabled() || !isSqliteEnabled()) break;
       const slice = candidates.slice(i, i + batchSize);
@@ -1624,7 +1623,7 @@ export class FlashscoreScraperService {
 
     if (candidates.length === 0) return 0;
 
-    const batchSize = Math.max(1, Math.min(runtimeConstraints.scraperMaxConcurrency, concurrency));
+    const batchSize = Math.max(1, Math.min(8, concurrency));
     const updatesToPersist: Array<{ id: string; information: Array<{ category: string; value: string }> }> = [];
 
     for (let i = 0; i < candidates.length; i += batchSize) {
@@ -1766,7 +1765,7 @@ export class FlashscoreScraperService {
       ast?: number;
       statistics?: Array<{ category: string; homeValue?: string; awayValue?: string }>;
     }> = [];
-    const batchSize = Math.max(1, Math.min(runtimeConstraints.scraperMaxConcurrency, concurrency));
+    const batchSize = Math.max(1, Math.min(8, concurrency));
 
     for (let i = 0; i < missingTargets.length; i += batchSize) {
       if (!isScrapingEnabled() || !isSqliteEnabled()) break;

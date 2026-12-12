@@ -1,7 +1,11 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { Fixture, LeagueRuleProfile, LeagueRuleTier, MarketOption, ScrapedMarketOdds } from '../core/types.js';
-import { ClientCache } from '../core/clientCache.js';
+import { Fixture, LeagueRuleProfile, LeagueRuleTier, MarketOption, PersistedLeaguePerformanceRecord, ScrapedMarketOdds } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
+import {
+  CachedCalibrationTelemetry,
+  CachedLeagueRulesImpact,
+  ClientCache,
+} from '../core/clientCache.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
   CheckCircle2,
@@ -49,11 +53,13 @@ import {
   resolveMelbetMarketOdds,
 } from '../core/marketEvaluator.js';
 import {
+  isFavoriteLeagueMatch,
   isLeagueFavorited,
+  parseLeagueCountryAndName,
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
-import { rankTopWinningLeagues } from '../core/topWinningLeagues.js';
+import { computeWilsonLowerBound, rankTopWinningLeagues } from '../core/topWinningLeagues.js';
 import {
   TIER_RULE_PRIORS,
   formatLeagueRuleBadge,
@@ -81,9 +87,9 @@ interface PredictionHistoryViewProps {
   onTriggerFullSync?: () => void;
   onSelectDetail?: (fixture: Fixture) => void;
   refreshKey?: number;
-  reopenEpoch?: number;
   onShowToast?: (message: string, type?: 'success' | 'info' | 'danger') => void;
   isLoadDataEnabled?: boolean;
+  onLeagueRankingsUpdated?: () => void;
 }
 
 interface EvaluatedImportItem {
@@ -705,11 +711,12 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   onTriggerFullSync,
   onSelectDetail,
   refreshKey = 0,
-  reopenEpoch = 0,
   onShowToast,
   isLoadDataEnabled = true,
+  onLeagueRankingsUpdated,
 }) => {
   const [history, setHistory] = useState<Fixture[]>([]);
+  const [persistedLeagueRankings, setPersistedLeagueRankings] = useState<PersistedLeaguePerformanceRecord[]>([]);
   const [summary, setSummary] = useState<{
     upcomingFixturesInDb: number;
     totalPredictions: number;
@@ -810,58 +817,96 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   const [isRecomputingRules, setIsRecomputingRules] = useState<boolean>(false);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const deferredLeagueRuleSearch = useDeferredValue(leagueRuleSearch);
+  const featuredTipsSyncedInOpenRef = useRef<boolean>(false);
 
-  const lastHistorySyncKeyRef = useRef<string>('');
+  const extractCalibrationSnapshot = (res: any): {
+    telemetry: CachedCalibrationTelemetry | null;
+    rules: LeagueRuleProfile[];
+    impact: CachedLeagueRulesImpact | null;
+  } | null => {
+    if (!res?.success || !res.calibration) return null;
+    const audit = res.calibration.settledAudit;
+    const wf = res.calibration.latestWalkForward?.summary;
+    const rules = Array.isArray(res.calibration.leagueRules) ? res.calibration.leagueRules : [];
+    const impact = (wf?.leagueRulesImpact || null) as CachedLeagueRulesImpact | null;
+    let telemetry: CachedCalibrationTelemetry | null = null;
+    if (audit || wf) {
+      const vClv = audit?.valueAndClv;
+      telemetry = {
+        settledCount: audit?.totalSettled ?? audit?.settledCount ?? 0,
+        overallHitRate: audit?.tipPerformance?.overallHitRate ?? audit?.overallHitRate ?? 0,
+        gatedActionableHitRate:
+          audit?.tipPerformance?.gatedTipPerformance?.actionableHitRate ??
+          audit?.gatedActionableHitRate ??
+          0,
+        gatedActionableCount:
+          audit?.tipPerformance?.gatedTipPerformance?.actionableCount ??
+          audit?.gatedActionableCount ??
+          0,
+        wfEce: wf?.oneX2?.ece,
+        wfTipHit: wf?.tipPerformance?.overallHitRate ?? wf?.tipMarket?.hitRate,
+        clvSampleCount: vClv?.clvSampleCount,
+        avgHomeClvPct: vClv?.avgHomeClvPct,
+        beatClosingLineRate: vClv?.beatClosingLineRate,
+        tipWithOddsCount: vClv?.tipWithOddsCount,
+        tipFlatRoiPct: vClv?.tipFlatRoiPct,
+        bestValueCount: vClv?.bestValueCount,
+        bestValueFlatRoiPct: vClv?.bestValueFlatRoiPct,
+      };
+    }
+    return { telemetry, rules, impact };
+  };
 
-  // Restore any persisted full imported JSON evaluation from local IndexedDB cache on mount
-  useEffect(() => {
-    let cancelled = false;
-    ClientCache.getCachedImportedEvaluation<ImportedEvaluationData>()
-      .then((entry) => {
-        if (!cancelled && entry?.data?.evaluated && entry?.data?.summary) {
-          setImportedEvaluation(entry.data);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const runFullEvaluationUpdate = async (options?: {
+    showRefreshing?: boolean;
+    forceRefresh?: boolean;
+    silent?: boolean;
+    isCancelled?: () => boolean;
+  }) => {
+    const showRefreshing = Boolean(options?.showRefreshing);
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const silent = Boolean(options?.silent);
+    const isCancelled = options?.isCancelled || (() => false);
 
-  const fetchHistory = async (showRefreshing = false) => {
     if (!isLoadDataEnabled) {
       setHistory([]);
+      setPersistedLeagueRankings([]);
       setSummary(null);
+      setCalibrationTelemetry(null);
+      setLeagueRules([]);
+      setLeagueRulesImpact(null);
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
+
     if (showRefreshing) {
       setIsRefreshing(true);
-    } else {
-      const cachedSnapshot = await EngineService.getCachedHistoricalEvaluationSnapshot('ALL', 0);
-      if (cachedSnapshot && Array.isArray(cachedSnapshot.matches)) {
-        const cachedEvaluatedOnly = cachedSnapshot.matches.filter(
-          (f) =>
-            f.prediction !== undefined &&
-            f.status === 'FINISHED' &&
-            f.score?.home !== undefined &&
-            f.score?.away !== undefined
-        );
-        setSummary(cachedSnapshot.summary);
-        setHistory(cachedEvaluatedOnly);
-        setIsLoading(false);
-      } else {
-        setIsLoading(true);
-      }
+    } else if (!silent) {
+      setIsLoading(true);
     }
+
     try {
-      // Fetch complete historical predictions set (limit = 0) and paginate at the bottom
-      const { matches, summary: evalSummary } = await EngineService.getHistoricalEvaluation(
-        'ALL',
-        0,
-        showRefreshing
-      );
+      // Fetch complete historical predictions set (limit = 0), persisted rankings, and calibration telemetry/rules
+      const [evalRes, rankingsRes, calRes] = await Promise.all([
+        EngineService.getHistoricalEvaluation('ALL', 0, forceRefresh),
+        EngineService.getLeaguePerformanceRankings(forceRefresh),
+        EngineService.getCalibrationStats(forceRefresh).catch(() => null),
+      ]);
+      if (isCancelled()) return;
+
+      const { matches, summary: evalSummary, sqliteBlocked } = evalRes;
+      if (sqliteBlocked) {
+        setHistory([]);
+        setPersistedLeagueRankings([]);
+        setSummary(null);
+        return;
+      }
+
+      if (silent && evalSummary === null && (!matches || matches.length === 0)) {
+        return;
+      }
+
       setSummary(evalSummary);
 
       const evaluatedOnly = (matches || []).filter(
@@ -873,79 +918,117 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       );
 
       setHistory(evaluatedOnly);
+
+      const nextRankings =
+        rankingsRes.success && !rankingsRes.sqliteBlocked && Array.isArray(rankingsRes.leagues)
+          ? rankingsRes.leagues
+          : [];
+      setPersistedLeagueRankings(nextRankings);
+
+      const calParsed = extractCalibrationSnapshot(calRes);
+      if (calParsed) {
+        if (calParsed.rules.length > 0 || Array.isArray(calRes?.calibration?.leagueRules)) {
+          setLeagueRules(calParsed.rules);
+        }
+        setLeagueRulesImpact(calParsed.impact);
+        if (calParsed.telemetry) {
+          setCalibrationTelemetry(calParsed.telemetry);
+        }
+      }
+
+      // Persist complete evaluation snapshot to browser IndexedDB once full evaluation is done
+      if (!evalRes.sqliteBlocked) {
+        const existingSnap = await ClientCache.getCachedPredictionEvaluation();
+        await ClientCache.setCachedPredictionEvaluation({
+          history: evaluatedOnly,
+          summary: evalSummary,
+          persistedLeagueRankings: nextRankings,
+          calibrationTelemetry: calParsed?.telemetry ?? existingSnap?.data?.calibrationTelemetry ?? null,
+          leagueRules:
+            calParsed && (calParsed.rules.length > 0 || Array.isArray(calRes?.calibration?.leagueRules))
+              ? calParsed.rules
+              : existingSnap?.data?.leagueRules ?? [],
+          leagueRulesImpact:
+            calParsed !== null
+              ? calParsed.impact
+              : existingSnap?.data?.leagueRulesImpact ?? null,
+          completedAt: Date.now(),
+        });
+      }
     } catch (err) {
       console.error('Error fetching historical predictions:', err);
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (!isCancelled()) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   };
 
+  const fetchHistory = async (showRefreshing = false) => {
+    await runFullEvaluationUpdate({
+      showRefreshing,
+      forceRefresh: showRefreshing,
+      silent: false,
+    });
+  };
+
+  // Hydrate immediately from browser IndexedDB cache and update ONLY when Evaluation page is opened/reopened
   useEffect(() => {
     if (!isLoadDataEnabled) {
-      lastHistorySyncKeyRef.current = '';
       setHistory([]);
+      setPersistedLeagueRankings([]);
       setSummary(null);
+      setCalibrationTelemetry(null);
+      setLeagueRules([]);
+      setLeagueRulesImpact(null);
+      setImportedEvaluation(null);
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
-    const syncKey = `${reopenEpoch}:${refreshKey}`;
-    if (lastHistorySyncKeyRef.current === syncKey) {
-      return;
-    }
-    lastHistorySyncKeyRef.current = syncKey;
-    void fetchHistory(false);
-  }, [isLoadDataEnabled, refreshKey, reopenEpoch]);
 
-  useEffect(() => {
-    if (!isLoadDataEnabled) {
-      setCalibrationTelemetry(null);
-      setLeagueRules([]);
-      setLeagueRulesImpact(null);
-      return;
-    }
     let cancelled = false;
-    if (importedEvaluation) return;
-    EngineService.getCalibrationStats()
-      .then((res) => {
-        if (cancelled || !res.success || !res.calibration) return;
-        const audit = res.calibration.settledAudit;
-        const wf = res.calibration.latestWalkForward?.summary;
-        if (Array.isArray(res.calibration.leagueRules)) {
-          setLeagueRules(res.calibration.leagueRules);
-        }
-        setLeagueRulesImpact(wf?.leagueRulesImpact || null);
-        if (audit || wf) {
-          const vClv = audit?.valueAndClv;
-          setCalibrationTelemetry({
-            settledCount: audit?.totalSettled ?? audit?.settledCount ?? 0,
-            overallHitRate: audit?.tipPerformance?.overallHitRate ?? audit?.overallHitRate ?? 0,
-            gatedActionableHitRate:
-              audit?.tipPerformance?.gatedTipPerformance?.actionableHitRate ??
-              audit?.gatedActionableHitRate ??
-              0,
-            gatedActionableCount:
-              audit?.tipPerformance?.gatedTipPerformance?.actionableCount ??
-              audit?.gatedActionableCount ??
-              0,
-            wfEce: wf?.oneX2?.ece,
-            wfTipHit: wf?.tipPerformance?.overallHitRate ?? wf?.tipMarket?.hitRate,
-            clvSampleCount: vClv?.clvSampleCount,
-            avgHomeClvPct: vClv?.avgHomeClvPct,
-            beatClosingLineRate: vClv?.beatClosingLineRate,
-            tipWithOddsCount: vClv?.tipWithOddsCount,
-            tipFlatRoiPct: vClv?.tipFlatRoiPct,
-            bestValueCount: vClv?.bestValueCount,
-            bestValueFlatRoiPct: vClv?.bestValueFlatRoiPct,
-          });
-        }
-      })
-      .catch(() => {});
+    (async () => {
+      const [cachedEval, cachedImported] = await Promise.all([
+        ClientCache.getCachedPredictionEvaluation(),
+        ClientCache.getCachedImportedEvaluation(),
+      ]);
+      if (cancelled) return;
+
+      if (cachedImported?.data) {
+        setImportedEvaluation({
+          fileName: cachedImported.data.fileName,
+          summary: cachedImported.data.summary,
+          evaluated: cachedImported.data.evaluated,
+        });
+      }
+
+      const hasCachedEval = Boolean(cachedEval?.data);
+      if (cachedEval?.data) {
+        setHistory(cachedEval.data.history || []);
+        setSummary(cachedEval.data.summary ?? null);
+        setPersistedLeagueRankings(cachedEval.data.persistedLeagueRankings || []);
+        setCalibrationTelemetry(cachedEval.data.calibrationTelemetry ?? null);
+        setLeagueRules(cachedEval.data.leagueRules || []);
+        setLeagueRulesImpact(cachedEval.data.leagueRulesImpact ?? null);
+        setIsLoading(false);
+      }
+
+      await runFullEvaluationUpdate({
+        showRefreshing: false,
+        forceRefresh: false,
+        silent: hasCachedEval,
+        isCancelled: () => cancelled,
+      });
+    })();
+
     return () => {
       cancelled = true;
     };
-  }, [isLoadDataEnabled, refreshKey, importedEvaluation]);
+    // Intentionally omit refreshKey so background app polling never re-runs evaluation while page stays open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLoadDataEnabled]);
 
   const filteredLeagueRules = useMemo(() => {
     const q = deferredLeagueRuleSearch.trim().toLowerCase();
@@ -988,6 +1071,14 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       const res = await EngineService.recomputeLeagueRules();
       if (res.success && Array.isArray(res.leagueRules)) {
         setLeagueRules(res.leagueRules);
+        const existingSnap = await ClientCache.getCachedPredictionEvaluation();
+        if (existingSnap?.data) {
+          await ClientCache.setCachedPredictionEvaluation({
+            ...existingSnap.data,
+            leagueRules: res.leagueRules,
+            completedAt: Date.now(),
+          });
+        }
         onShowToast?.(`Recalculated ${res.leagueRules.length} league learning rules`, 'success');
       } else if (res.sqliteBlocked) {
         onShowToast?.('Turn on Load Data to recompute league rules from SQLite', 'info');
@@ -1064,17 +1155,47 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
 
       const res = await EngineService.evaluateImportedPredictions(parsed);
       if (res.success && res.summary && res.evaluated) {
-        const importPayload: ImportedEvaluationData = {
+        const updateCachedSnapshotRankings = async (nextRankings: PersistedLeaguePerformanceRecord[]) => {
+          const existingSnap = await ClientCache.getCachedPredictionEvaluation();
+          if (existingSnap?.data) {
+            await ClientCache.setCachedPredictionEvaluation({
+              ...existingSnap.data,
+              persistedLeagueRankings: nextRankings,
+              completedAt: Date.now(),
+            });
+          }
+        };
+
+        if (Array.isArray(res.leagueRankings)) {
+          setPersistedLeagueRankings(res.leagueRankings);
+          void updateCachedSnapshotRankings(res.leagueRankings);
+        } else if (isLoadDataEnabled) {
+          void EngineService.getLeaguePerformanceRankings(true).then((rankRes) => {
+            if (rankRes.success && !rankRes.sqliteBlocked && Array.isArray(rankRes.leagues)) {
+              setPersistedLeagueRankings(rankRes.leagues);
+              void updateCachedSnapshotRankings(rankRes.leagues);
+            }
+          });
+        }
+        onLeagueRankingsUpdated?.();
+        const importedSnapshot = {
           fileName: file.name,
           summary: res.summary,
           evaluated: res.evaluated,
         };
-        setImportedEvaluation(importPayload);
-        await ClientCache.setCachedImportedEvaluation(importPayload);
-        void EngineService.getLeaguesCatalog(true).catch(() => {});
+        setImportedEvaluation(importedSnapshot);
+        void ClientCache.setCachedImportedEvaluation({
+          ...importedSnapshot,
+          evaluatedAt: Date.now(),
+        });
         setOutcomeFilter('ALL');
         setCurrentPage(1);
-        onShowToast?.(`Evaluated ${res.summary.totalImported} predictions from ${file.name}`, 'success');
+        onShowToast?.(
+          res.rankingsUpdated
+            ? `Evaluated ${res.summary.totalImported} predictions from ${file.name} & updated league rankings`
+            : `Evaluated ${res.summary.totalImported} predictions from ${file.name}`,
+          'success'
+        );
       } else {
         setImportError(res.error || 'Failed to evaluate imported predictions.');
       }
@@ -1291,13 +1412,91 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       }
     }
 
-    const ranked = rankTopWinningLeagues(Array.from(map.values()), 15);
+    const entries = Array.from(map.values());
+    let ranked;
+
+    if (persistedLeagueRankings.length > 0) {
+      const assignedWinRanks = new Set<number>();
+      const assignedLossRanks = new Set<number>();
+
+      ranked = entries.map((item) => {
+        const parsed = parseLeagueCountryAndName(item.name, undefined, item.code);
+        const matched = persistedLeagueRankings.find((pr) =>
+          isFavoriteLeagueMatch(
+            { code: pr.code || pr.name, name: pr.name, country: pr.country },
+            item.code,
+            parsed.name,
+            parsed.country
+          )
+        );
+
+        const won = matched ? matched.won : item.won;
+        const lost = matched ? matched.lost : item.lost;
+        const voidCount = matched ? matched.voidCount : item.voidCount;
+        const settled = matched ? matched.settled : won + lost;
+        const winRate = matched
+          ? matched.winRate
+          : settled > 0
+          ? Number(((won / settled) * 100).toFixed(1))
+          : 0;
+        const lossRate = matched
+          ? matched.lossRate
+          : settled > 0
+          ? Number(((lost / settled) * 100).toFixed(1))
+          : 0;
+        const wilsonScore = matched ? matched.wilsonScore : computeWilsonLowerBound(won, settled, 1.28);
+        const lossWilsonScore = matched
+          ? matched.lossWilsonScore
+          : computeWilsonLowerBound(lost, settled, 1.28);
+
+        let isTopWinning = false;
+        let topWinningRank: number | undefined = undefined;
+        if (matched?.isTopWinning && matched.topWinningRank !== undefined) {
+          isTopWinning = true;
+          if (!assignedWinRanks.has(matched.topWinningRank)) {
+            assignedWinRanks.add(matched.topWinningRank);
+            topWinningRank = matched.topWinningRank;
+          }
+        }
+
+        let isMostLosing = false;
+        let mostLosingRank: number | undefined = undefined;
+        if (matched?.isMostLosing && matched.mostLosingRank !== undefined) {
+          isMostLosing = true;
+          if (!assignedLossRanks.has(matched.mostLosingRank)) {
+            assignedLossRanks.add(matched.mostLosingRank);
+            mostLosingRank = matched.mostLosingRank;
+          }
+        }
+
+        return {
+          ...item,
+          code: item.code || matched?.code || item.name,
+          name: item.name,
+          won,
+          lost,
+          voidCount,
+          settled,
+          winRate,
+          lossRate,
+          wilsonScore,
+          lossWilsonScore,
+          isTopWinning,
+          topWinningRank,
+          isMostLosing,
+          mostLosingRank,
+        };
+      });
+    } else {
+      ranked = rankTopWinningLeagues(entries, 15);
+    }
+
     return ranked.sort((a, b) => {
       if (a.isFav !== b.isFav) return a.isFav ? -1 : 1;
       if (b.count !== a.count) return b.count - a.count;
       return a.label.localeCompare(b.label);
     });
-  }, [history, importedEvaluation, favorites]);
+  }, [history, importedEvaluation, persistedLeagueRankings, favorites]);
 
   const topWinningLeagues = useMemo(() => {
     return leagueOptions
@@ -1904,7 +2103,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           items={[
             { id: 'ALL_MATCHES', label: 'All Match Predictions', count: history.length },
             { id: 'FEATURED_TIPS', label: 'Featured Tips & Accumulators' },
-            { id: 'VALUE_BETS', label: 'Melbet Value Edge' },
+            { id: 'VALUE_BETS', label: 'Melbet Value Edge Recommendations' },
           ]}
           value={evalSection}
           onChange={setEvalSection}
@@ -1914,19 +2113,21 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         />
       )}
 
-      {!importedEvaluation && evalSection === 'FEATURED_TIPS' ? (
-        <FeaturedTipsEvaluationSection
-          onSelectDetail={onSelectDetail}
-          refreshKey={refreshKey}
-          reopenEpoch={reopenEpoch}
-          isLoadDataEnabled={isLoadDataEnabled}
-        />
-      ) : !importedEvaluation && evalSection === 'VALUE_BETS' ? (
+      {!importedEvaluation && evalSection === 'VALUE_BETS' ? (
         <ValueBetsEvaluationSection
           onSelectDetail={onSelectDetail}
           refreshKey={refreshKey}
-          reopenEpoch={reopenEpoch}
           isLoadDataEnabled={isLoadDataEnabled}
+        />
+      ) : !importedEvaluation && evalSection === 'FEATURED_TIPS' ? (
+        <FeaturedTipsEvaluationSection
+          onSelectDetail={onSelectDetail}
+          refreshKey={refreshKey}
+          isLoadDataEnabled={isLoadDataEnabled}
+          skipInitialRevalidate={featuredTipsSyncedInOpenRef.current}
+          onSyncedInOpen={() => {
+            featuredTipsSyncedInOpenRef.current = true;
+          }}
         />
       ) : (
         <>

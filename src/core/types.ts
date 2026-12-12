@@ -908,6 +908,42 @@ export interface LeagueOptionDTO {
   mostLosingRank?: number;
 }
 
+export type LeaguePerformanceCategory = 'WINNING' | 'LOSING' | 'NEUTRAL';
+
+export interface PersistedLeaguePerformanceRecord {
+  leagueKey: string;
+  code: string;
+  name: string;
+  country?: string;
+  won: number;
+  lost: number;
+  voidCount: number;
+  settled: number;
+  winRate: number;
+  lossRate: number;
+  wilsonScore: number;
+  lossWilsonScore: number;
+  category: LeaguePerformanceCategory;
+  isTopWinning: boolean;
+  topWinningRank?: number;
+  isMostLosing: boolean;
+  mostLosingRank?: number;
+  updatedAt: string;
+}
+
+export interface LeaguePerformanceRankingsResponse {
+  success: boolean;
+  sqliteBlocked?: boolean;
+  sqliteGate?: SqliteGateState;
+  count: number;
+  topWinningCount: number;
+  mostLosingCount: number;
+  topWinningLeagues: PersistedLeaguePerformanceRecord[];
+  mostLosingLeagues: PersistedLeaguePerformanceRecord[];
+  leagues: PersistedLeaguePerformanceRecord[];
+  updatedAt?: string;
+}
+
 export interface StandingsCatalogItem {
   code: string;
   name: string;
@@ -1119,43 +1155,8 @@ export interface TeamSuggestionsResponse {
   teams: TeamSuggestionDTO[];
 }
 
-export interface PersistedLeaguePerformanceRecord {
-  leagueKey: string;
-  leagueCode: string;
-  leagueName: string;
-  country?: string;
-  dbWon: number;
-  dbLost: number;
-  dbVoid: number;
-  importedWon: number;
-  importedLost: number;
-  importedVoid: number;
-  totalWon: number;
-  totalLost: number;
-  totalVoid: number;
-  settledCount: number;
-  winRate: number;
-  lossRate: number;
-  wilsonScore: number;
-  lossWilsonScore: number;
-  isTopWinning: boolean;
-  topWinningRank?: number;
-  isMostLosing: boolean;
-  mostLosingRank?: number;
-  updatedAt: string;
-}
-
-export interface LeaguePerformanceRankingsResponse {
-  success: boolean;
-  sqliteBlocked?: boolean;
-  totalLeagues: number;
-  topWinningCount: number;
-  mostLosingCount: number;
-  rankings: PersistedLeaguePerformanceRecord[];
-}
-
 export type ValueEdgeRecommendationStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID';
-export type ValueEdgeTier = 'STRONG' | 'MODERATE' | 'SLIGHT';
+export type ValueEdgeTier = 'HIGH' | 'MODERATE' | 'BALANCED';
 
 export interface ValueEdgeRecommendationRecord {
   id: string;
@@ -1169,26 +1170,26 @@ export interface ValueEdgeRecommendationRecord {
   timestamp?: number;
   marketKey: string;
   marketName: string;
-  category: string;
+  marketCategory: string;
   modelProb: number;
   melbetOdds: number;
-  impliedProb: number;
   fairOdds: number;
   evEdge: number;
-  minEvThreshold: number;
+  minEvRequired: number;
   kellyFraction: number;
-  tier: ValueEdgeTier;
-  convictionTier?: string;
+  isBestValue: boolean;
   status: ValueEdgeRecommendationStatus;
-  homeScore: number | null;
-  awayScore: number | null;
+  homeScore?: number | null;
+  awayScore?: number | null;
   snapshotLocked: boolean;
   createdAt: string;
-  updatedAt: string;
   settledAt?: string | null;
 }
 
 export interface ValueEdgeTierStats {
+  tier: ValueEdgeTier;
+  label: string;
+  edgeRange: string;
   total: number;
   settled: number;
   won: number;
@@ -1196,13 +1197,17 @@ export interface ValueEdgeTierStats {
   voidCount: number;
   pending: number;
   winRate: number;
-  flatRoiPct: number;
   avgEvEdge: number;
+  avgModelProb: number;
   avgOdds: number;
+  flatRoiPct: number;
+  kellyRoiPct: number;
+  unitsProfit: number;
 }
 
 export interface ValueEdgeCategoryStats {
   category: string;
+  label: string;
   total: number;
   settled: number;
   won: number;
@@ -1210,31 +1215,53 @@ export interface ValueEdgeCategoryStats {
   voidCount: number;
   pending: number;
   winRate: number;
-  flatRoiPct: number;
+  avgOdds: number;
   avgEvEdge: number;
+  flatRoiPct: number;
+  unitsProfit: number;
 }
 
 export interface ValueEdgeEvaluationSummary {
-  totalPicks: number;
-  settledPicks: number;
-  wonPicks: number;
-  lostPicks: number;
-  voidPicks: number;
-  pendingPicks: number;
+  totalRecommendations: number;
+  settledRecommendations: number;
+  wonRecommendations: number;
+  lostRecommendations: number;
+  voidRecommendations: number;
+  pendingRecommendations: number;
   hitRate: number;
   avgModelProb: number;
   avgMelbetOdds: number;
   avgEvEdge: number;
   flatRoiPct: number;
-  totalProfitUnits: number;
-  byTier: Record<ValueEdgeTier, ValueEdgeTierStats>;
+  kellyRoiPct: number;
+  unitsProfit: number;
+  bestValueOnly: {
+    total: number;
+    settled: number;
+    won: number;
+    lost: number;
+    voidCount: number;
+    pending: number;
+    hitRate: number;
+    avgEvEdge: number;
+    avgOdds: number;
+    flatRoiPct: number;
+    unitsProfit: number;
+  };
+  byTier: {
+    HIGH: ValueEdgeTierStats;
+    MODERATE: ValueEdgeTierStats;
+    BALANCED: ValueEdgeTierStats;
+  };
   byCategory: ValueEdgeCategoryStats[];
 }
 
 export interface ValueEdgeEvaluationResponse {
   success: boolean;
   sqliteBlocked?: boolean;
-  sqliteGate?: any;
   summary: ValueEdgeEvaluationSummary;
   recommendations: ValueEdgeRecommendationRecord[];
+  updatedAt?: string;
 }
+
+

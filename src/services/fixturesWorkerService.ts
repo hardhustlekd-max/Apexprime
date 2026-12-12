@@ -1,12 +1,11 @@
 import crypto from 'crypto';
 import { db } from '../core/db.js';
-import { LeagueModelAccuracyRecord, predictionsDb } from '../core/predictionsDb.js';
+import { predictionsDb } from '../core/predictionsDb.js';
+import { findPersistedLeagueRanking } from '../core/leaguePerformanceDb.js';
 import { createEmptyFeaturedEvaluationSummary, featuredTipsDb } from '../core/featuredTipsDb.js';
-import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
-import { createEmptyValueEdgeSummary, valueEdgeDb } from '../core/valueEdgeDb.js';
+import { valueEdgeDb } from '../core/valueEdgeDb.js';
 import { getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
-import { runtimeConstraints } from '../core/runtimeProfile.js';
 import {
   AccumulatorTier,
   cleanFixtureId,
@@ -23,6 +22,7 @@ import {
   LeagueGroupDTO,
   LeagueOptionDTO,
   MarketOption,
+  PersistedLeaguePerformanceRecord,
   ScrapedMarketOdds,
   StandingsCatalogItem,
 } from '../core/types.js';
@@ -33,15 +33,10 @@ import { cleanStr, getLeagueAliases, isSimulationLeague, matchesLeague } from '.
 import { teamMatchScore } from '../core/feedParser.js';
 import { isFavoriteLeagueMatch, matchesAnyFavoriteLeague } from '../core/favoriteLeagues.js';
 import {
-  extractMostLosingRefs,
-  extractTopWinningRefs,
   matchesMostLosingLeagueRefs,
   matchesTopWinningLeagueRefs,
   MostLosingLeagueRef,
-  rankTopWinningLeagues,
-  TopWinningLeagueInput,
   TopWinningLeagueRef,
-  TopWinningLeagueStat,
 } from '../core/topWinningLeagues.js';
 import { GLOBAL_LEAGUES_DATASET } from '../core/globalLeaguesDataset.js';
 import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
@@ -706,7 +701,7 @@ class FixturesWorkerService {
   private queryCache = new Map<string, CachedSerializedResponse>();
   private featuredTipsCache: CachedSerializedResponse | null = null;
   private featuredEvaluationCache: CachedSerializedResponse | null = null;
-  private valueEdgeEvaluationCache: CachedSerializedResponse | null = null;
+  private valueEdgeEvaluationCache = new Map<string, CachedSerializedResponse>();
   private leaguesCatalogCache: CachedSerializedResponse | null = null;
   private standingsCatalogCache: CachedSerializedResponse | null = null;
   private liveQueryCache = new Map<string, CachedSerializedResponse>();
@@ -715,27 +710,8 @@ class FixturesWorkerService {
   private liveScoresPromise: Promise<LiveScore[]> | null = null;
 
   private readonly INDEX_TTL_MS = 5 * 60 * 1000; // Warm 5m index, auto-invalidated on DB writes
-  private readonly QUERY_CACHE_MAX = runtimeConstraints.workerQueryCacheMax;
-  private readonly LIVE_QUERY_CACHE_MAX = runtimeConstraints.workerLiveQueryCacheMax;
+  private readonly QUERY_CACHE_MAX = 64;
   private readonly LIVE_SCORES_TTL_MS = 8 * 1000; // 8s live cache deduplicates concurrent pollers while keeping 10s polls fresh
-
-  /**
-   * Releases transient worker caches and materialized fixture index during idle periods
-   * to keep Railway Free container RSS comfortably below 505 MB. Rebuilds transparently on next request.
-   */
-  public trimIdleMemory(): void {
-    this.indexBuiltAt = 0;
-    this.records = [];
-    this.byCleanId.clear();
-    this.queryCache.clear();
-    this.featuredTipsCache = null;
-    this.featuredEvaluationCache = null;
-    this.valueEdgeEvaluationCache = null;
-    this.leaguesCatalogCache = null;
-    this.standingsCatalogCache = null;
-    this.liveQueryCache.clear();
-    this.liveScoresCache = null;
-  }
 
   /**
    * Invalidates all materialized server projections & response caches immediately on DB mutation.
@@ -743,14 +719,14 @@ class FixturesWorkerService {
   public invalidate(): void {
     this.indexBuiltAt = 0;
     this.indexVersion++;
-    if (!isSqliteEnabled() || runtimeConstraints.isLowMemoryMode) {
+    if (!isSqliteEnabled()) {
       this.records = [];
       this.byCleanId.clear();
     }
     this.queryCache.clear();
     this.featuredTipsCache = null;
     this.featuredEvaluationCache = null;
-    this.valueEdgeEvaluationCache = null;
+    this.valueEdgeEvaluationCache.clear();
     this.leaguesCatalogCache = null;
     this.standingsCatalogCache = null;
     this.liveQueryCache.clear();
@@ -763,36 +739,19 @@ class FixturesWorkerService {
     this.queryCache.clear();
   }
 
-  private getRankedHistoricalLeagues(): Array<TopWinningLeagueInput & TopWinningLeagueStat> {
+  private getRankedHistoricalLeagues(): PersistedLeaguePerformanceRecord[] {
     if (!isSqliteEnabled()) return [];
-    const persisted = leaguePerformanceDb.getPersistedRankings(true);
-    if (persisted.length === 0) return [];
-
-    return persisted.map((rec) => ({
-      code: rec.leagueCode,
-      name: rec.leagueName,
-      country: rec.country,
-      won: rec.totalWon,
-      lost: rec.totalLost,
-      voidCount: rec.totalVoid,
-      settled: rec.settledCount,
-      winRate: rec.winRate,
-      lossRate: rec.lossRate,
-      wilsonScore: rec.wilsonScore,
-      lossWilsonScore: rec.lossWilsonScore,
-      isTopWinning: rec.isTopWinning,
-      topWinningRank: rec.topWinningRank,
-      isMostLosing: rec.isMostLosing,
-      mostLosingRank: rec.mostLosingRank,
-    }));
+    return predictionsDb.getPersistedLeagueRankings();
   }
 
   private getTopWinningLeagueRefs(): TopWinningLeagueRef[] {
-    return extractTopWinningRefs(this.getRankedHistoricalLeagues());
+    if (!isSqliteEnabled()) return [];
+    return predictionsDb.getPersistedTopWinningRefs();
   }
 
   private getMostLosingLeagueRefs(): MostLosingLeagueRef[] {
-    return extractMostLosingRefs(this.getRankedHistoricalLeagues());
+    if (!isSqliteEnabled()) return [];
+    return predictionsDb.getPersistedMostLosingRefs();
   }
 
   /**
@@ -985,9 +944,6 @@ class FixturesWorkerService {
         this.featuredTipsCache = null;
         this.leaguesCatalogCache = null;
         this.liveQueryCache.clear();
-        predMap.clear();
-        mergedMap.clear();
-        recByObj.clear();
       } finally {
         this.indexPromise = null;
       }
@@ -1465,9 +1421,8 @@ class FixturesWorkerService {
     const jsonPayload = JSON.stringify(payloadObj);
     const etag = makeEtag(jsonPayload);
 
-    if (this.liveQueryCache.size >= this.LIVE_QUERY_CACHE_MAX) {
-      const firstKey = this.liveQueryCache.keys().next().value;
-      if (firstKey !== undefined) this.liveQueryCache.delete(firstKey);
+    if (this.liveQueryCache.size > 32) {
+      this.liveQueryCache.clear();
     }
     this.liveQueryCache.set(cacheKey, {
       jsonPayload,
@@ -1533,20 +1488,9 @@ class FixturesWorkerService {
     const minEvBase = settings.minEvBase ?? 0.03;
     const kellyBase = settings.kellyBaseFraction ?? 0.25;
 
-    const leagueAccMap = predictionsDb.getLeagueModelAccuracies();
-    const lookupLeagueAccuracy = (league?: string, leagueName?: string): LeagueModelAccuracyRecord | null => {
-      const keys = [
-        cleanStr(leagueName || ''),
-        cleanStr(league || ''),
-        (leagueName || '').trim().toLowerCase(),
-        (league || '').trim().toLowerCase(),
-      ];
-      for (const k of keys) {
-        if (k && leagueAccMap.has(k)) {
-          return leagueAccMap.get(k)!;
-        }
-      }
-      return null;
+    const persistedLeagueRankings = predictionsDb.getPersistedLeagueRankings();
+    const lookupLeagueAccuracy = (league?: string, leagueName?: string): PersistedLeaguePerformanceRecord | null => {
+      return findPersistedLeagueRanking(persistedLeagueRankings, league, leagueName);
     };
 
     const resolvePickSteamDelta = (
@@ -1642,7 +1586,7 @@ class FixturesWorkerService {
         const minEvRequired = Number((minEvBase * vL).toFixed(4));
         const kellyScale = Number((kellyBase / vL).toFixed(4));
         const accStat = lookupLeagueAccuracy(f.league, f.leagueName);
-        const leagueAccuracy = accStat && accStat.settled > 0 ? accStat.accuracy : undefined;
+        const leagueAccuracy = accStat && accStat.settled > 0 ? accStat.winRate : undefined;
         const leagueSettledMatches = accStat && accStat.settled > 0 ? accStat.settled : undefined;
         const leagueWonMatches = accStat && accStat.settled > 0 ? accStat.won : undefined;
 
@@ -2184,60 +2128,99 @@ class FixturesWorkerService {
     return { jsonPayload, etag };
   }
 
-  public async getValueEdgeEvaluation(forceRefresh = false): Promise<{ jsonPayload: string; etag: string }> {
+  public async getValueEdgeEvaluation(params?: {
+    tier?: string;
+    onlyBestValue?: boolean;
+    category?: string;
+    status?: string;
+    search?: string;
+    sortBy?: string;
+    forceRefresh?: boolean;
+  }): Promise<{ jsonPayload: string; etag: string }> {
     if (!isSqliteEnabled()) {
       const jsonPayload = JSON.stringify({
         success: true,
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
-        summary: createEmptyValueEdgeSummary(),
+        summary: {
+          totalRecommendations: 0,
+          settledRecommendations: 0,
+          wonRecommendations: 0,
+          lostRecommendations: 0,
+          voidRecommendations: 0,
+          pendingRecommendations: 0,
+          hitRate: 0,
+          avgModelProb: 0,
+          avgMelbetOdds: 0,
+          avgEvEdge: 0,
+          flatRoiPct: 0,
+          kellyRoiPct: 0,
+          unitsProfit: 0,
+          bestValueOnly: {
+            total: 0,
+            settled: 0,
+            won: 0,
+            lost: 0,
+            voidCount: 0,
+            pending: 0,
+            hitRate: 0,
+            avgEvEdge: 0,
+            avgOdds: 0,
+            flatRoiPct: 0,
+            unitsProfit: 0,
+          },
+          byTier: {
+            HIGH: { tier: 'HIGH', label: 'High Edge', edgeRange: '≥ 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
+            MODERATE: { tier: 'MODERATE', label: 'Moderate Edge', edgeRange: '8.0% – 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
+            BALANCED: { tier: 'BALANCED', label: 'Balanced Edge', edgeRange: '3.0% – 8.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
+          },
+          byCategory: [],
+        },
         recommendations: [],
       });
       return { jsonPayload, etag: makeEtag(jsonPayload) };
     }
 
-    if (forceRefresh) {
-      this.valueEdgeEvaluationCache = null;
+    const cacheKey = JSON.stringify({
+      tier: params?.tier || 'ALL',
+      onlyBestValue: Boolean(params?.onlyBestValue),
+      category: params?.category || 'ALL',
+      status: params?.status || 'ALL',
+      search: params?.search || '',
+      sortBy: params?.sortBy || 'EV_DESC',
+    });
+
+    if (params?.forceRefresh) {
+      this.valueEdgeEvaluationCache.delete(cacheKey);
+      try {
+        await predictionsDb.reconcileStaleMatches();
+        valueEdgeDb.reconcileValueEdgeOutcomes();
+      } catch {}
     }
 
-    if (
-      this.valueEdgeEvaluationCache &&
-      !forceRefresh &&
-      Date.now() - this.valueEdgeEvaluationCache.timestamp < 20_000
-    ) {
-      return {
-        jsonPayload: this.valueEdgeEvaluationCache.jsonPayload,
-        etag: this.valueEdgeEvaluationCache.etag,
-      };
+    const cached = this.valueEdgeEvaluationCache.get(cacheKey);
+    if (cached && !params?.forceRefresh && Date.now() - cached.timestamp < 15_000) {
+      return { jsonPayload: cached.jsonPayload, etag: cached.etag };
     }
 
-    await predictionsDb.reconcileStaleMatches();
-    const report = valueEdgeDb.getEvaluationReport();
+    const report = valueEdgeDb.getValueEdgeEvaluation({
+      tier: params?.tier as any,
+      onlyBestValue: params?.onlyBestValue,
+      category: params?.category,
+      status: params?.status as any,
+      search: params?.search,
+      sortBy: params?.sortBy as any,
+    });
     const jsonPayload = JSON.stringify(report);
     const etag = makeEtag(jsonPayload);
 
-    this.valueEdgeEvaluationCache = {
+    this.valueEdgeEvaluationCache.set(cacheKey, {
       jsonPayload,
       etag,
       timestamp: Date.now(),
-    };
+    });
 
     return { jsonPayload, etag };
-  }
-
-  public async reconcileValueEdgeEvaluation(): Promise<{
-    updatedCount: number;
-    lockedCount: number;
-    seededCount: number;
-  }> {
-    if (!isSqliteEnabled()) {
-      return { updatedCount: 0, lockedCount: 0, seededCount: 0 };
-    }
-    this.valueEdgeEvaluationCache = null;
-    await predictionsDb.reconcileStaleMatches();
-    const seededCount = valueEdgeDb.seedFromExistingUpcomingFixtures();
-    const { updatedCount, lockedCount } = valueEdgeDb.reconcileValueEdgeOutcomes();
-    return { updatedCount, lockedCount, seededCount };
   }
 
   /**

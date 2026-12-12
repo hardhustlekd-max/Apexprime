@@ -1,5 +1,4 @@
 import { db } from '../core/db.js';
-import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
@@ -11,7 +10,6 @@ import { cleanFixtureId, Fixture } from '../core/types.js';
 import { getRelativeDateStr, isMatchStarted } from '../core/dateUtils.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { LiveScore } from '../providers/types.js';
-import { runtimeConstraints } from '../core/runtimeProfile.js';
 
 export async function collectEngineStatsSummary() {
   const baseStats = db.getStatsSummary();
@@ -112,16 +110,18 @@ export interface SyncJobState {
 const FULL_SYNC_MAX_DURATION_MS = 8 * 60 * 1000; // 8 minutes hard cap
 const PREDICTION_JOB_MAX_DURATION_MS = 15 * 60 * 1000; // 15 minutes hard cap for huge fixture lists
 const JOB_INACTIVITY_TIMEOUT_MS = 120 * 1000; // 120s without heartbeat/progress = stalled
-const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
+const COMPLETED_JOB_RETENTION_MS = 30 * 60 * 1000; // prune terminal jobs older than 30 min
 const WATCHDOG_INTERVAL_MS = 5000;
 
 export class SyncJobService {
   private jobs: Map<string, SyncJobState> = new Map();
   private abortControllers: Map<string, AbortController> = new Map();
-  private maxStoredJobs = runtimeConstraints.isLowMemoryMode ? 8 : 15;
+  private maxStoredJobs = 15;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor() {}
+  constructor() {
+    this.startWatchdog();
+  }
 
   private startWatchdog(): void {
     if (this.watchdogTimer) return;
@@ -130,13 +130,6 @@ export class SyncJobService {
     }, WATCHDOG_INTERVAL_MS);
     if (typeof (this.watchdogTimer as any)?.unref === 'function') {
       (this.watchdogTimer as any).unref();
-    }
-  }
-
-  private stopWatchdogIfEmpty(): void {
-    if (this.jobs.size === 0 && this.watchdogTimer) {
-      clearInterval(this.watchdogTimer);
-      this.watchdogTimer = null;
     }
   }
 
@@ -196,7 +189,6 @@ export class SyncJobService {
         this.abortControllers.delete(id);
       }
     }
-    this.stopWatchdogIfEmpty();
   }
 
   public getJob(jobId: string): SyncJobState | null {
@@ -274,7 +266,6 @@ export class SyncJobService {
     this.jobs.set(jobId, job);
     this.abortControllers.set(jobId, new AbortController());
     this.cleanOldJobs();
-    this.startWatchdog();
 
     // Detach execution so HTTP response returns immediately (202 Accepted)
     setTimeout(() => {
@@ -324,7 +315,6 @@ export class SyncJobService {
     this.jobs.set(jobId, job);
     this.abortControllers.set(jobId, new AbortController());
     this.cleanOldJobs();
-    this.startWatchdog();
 
     setTimeout(() => {
       this.executePredictionJob(jobId, opts).catch((err) => {
@@ -622,7 +612,7 @@ export class SyncJobService {
           melbetOddsService.prefetchOddsForUpcomingFixtures(
             upcoming,
             0, // 0 = all upcoming matches across all active leagues without limit
-            runtimeConstraints.scraperMaxConcurrency,
+            6, // balanced concurrency
             (processed, total, fetchedCount) => {
               if (this.isTerminated(jobId)) return;
               const pct = total > 0 ? Math.min(88, Math.round(80 + (processed / total) * 8)) : 84;
@@ -659,12 +649,7 @@ export class SyncJobService {
         jobId,
         'Shot statistics enrichment',
         45_000,
-        () =>
-          flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(
-            upcoming,
-            70,
-            runtimeConstraints.scraperMaxConcurrency
-          )
+        () => flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(upcoming, 70, 6)
       ).catch((shotErr: any) => {
         if (this.isTerminated(jobId)) return 0;
         loggerService.addLog({
@@ -683,7 +668,7 @@ export class SyncJobService {
           ServerEngine.refreshAndPersistLeagueRules();
         } catch {}
         try {
-          leaguePerformanceDb.recomputeAndPersistRankings();
+          predictionsDb.recomputeAndPersistLeagueRankings();
         } catch {}
       }
 
@@ -955,7 +940,7 @@ export class SyncJobService {
 
       if (isSqliteEnabled()) {
         try {
-          leaguePerformanceDb.recomputeAndPersistRankings();
+          predictionsDb.recomputeAndPersistLeagueRankings();
         } catch {}
       }
 

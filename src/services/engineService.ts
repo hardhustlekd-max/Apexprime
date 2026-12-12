@@ -6,6 +6,8 @@ import {
   LiveFixturesResponse,
   LeagueOptionDTO,
   LeagueGroupDTO,
+  LeaguePerformanceRankingsResponse,
+  PersistedLeaguePerformanceRecord,
   EngineSettings,
   ProviderStatus,
   HeadToHeadMeasurement,
@@ -20,7 +22,6 @@ import {
   PublicPerformanceSummary,
   FavoriteLeagueEntry,
   ValueEdgeEvaluationResponse,
-  LeaguePerformanceRankingsResponse,
 } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import { loggerService, TerminalLogEntry } from './loggerService.js';
@@ -92,6 +93,48 @@ export class EngineService {
       },
       accumulators: [],
       legs: [],
+    };
+  }
+
+  private static buildBlockedValueEdgeEvaluation(): ValueEdgeEvaluationResponse {
+    return {
+      success: false,
+      sqliteBlocked: true,
+      summary: {
+        totalRecommendations: 0,
+        settledRecommendations: 0,
+        wonRecommendations: 0,
+        lostRecommendations: 0,
+        voidRecommendations: 0,
+        pendingRecommendations: 0,
+        hitRate: 0,
+        avgModelProb: 0,
+        avgMelbetOdds: 0,
+        avgEvEdge: 0,
+        flatRoiPct: 0,
+        kellyRoiPct: 0,
+        unitsProfit: 0,
+        bestValueOnly: {
+          total: 0,
+          settled: 0,
+          won: 0,
+          lost: 0,
+          voidCount: 0,
+          pending: 0,
+          hitRate: 0,
+          avgEvEdge: 0,
+          avgOdds: 0,
+          flatRoiPct: 0,
+          unitsProfit: 0,
+        },
+        byTier: {
+          HIGH: { tier: 'HIGH', label: 'High Edge', edgeRange: '≥ 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
+          MODERATE: { tier: 'MODERATE', label: 'Moderate Edge', edgeRange: '8.0% – 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
+          BALANCED: { tier: 'BALANCED', label: 'Balanced Edge', edgeRange: '3.0% – 8.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
+        },
+        byCategory: [],
+      },
+      recommendations: [],
     };
   }
 
@@ -457,12 +500,6 @@ export class EngineService {
     return cached?.data || { success: false, count: 0, totalOdds: 1.0, tips: [], accumulators: [] };
   }
 
-  public static async getCachedFeaturedTipsEvaluationSnapshot(): Promise<FeaturedTipsEvaluationResponse | null> {
-    if (this.isClientLoadDataBlocked()) return null;
-    const cached = await ClientCache.getCachedFeaturedTipsEvaluation();
-    return cached?.data || null;
-  }
-
   public static async getFeaturedTipsEvaluation(
     forceRefresh = false
   ): Promise<FeaturedTipsEvaluationResponse> {
@@ -470,33 +507,36 @@ export class EngineService {
       return this.buildBlockedFeaturedTipsEvaluation();
     }
 
-    const cached = await ClientCache.getCachedFeaturedTipsEvaluation();
-    const url = forceRefresh
-      ? '/api/fixtures/featured-tips/evaluation?force=1'
-      : '/api/fixtures/featured-tips/evaluation';
+    const cached = forceRefresh ? null : await ClientCache.getCachedFeaturedTipsEvaluation();
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (!forceRefresh && cached?.etag) {
       headers['If-None-Match'] = cached.etag;
     }
+
+    const url = forceRefresh
+      ? '/api/fixtures/featured-tips/evaluation?force=1'
+      : '/api/fixtures/featured-tips/evaluation';
 
     try {
       const res = await fetch(url, {
         method: 'GET',
         credentials: 'include',
         headers: buildClientAuthHeaders(headers),
+        cache: forceRefresh ? 'no-store' : 'no-cache',
       });
       if (res.status === 304 && cached?.data) {
         return cached.data;
       }
       if (res.ok) {
-        const data = (await res.json()) as FeaturedTipsEvaluationResponse;
+        const data = await res.json();
         if (data?.sqliteBlocked) {
+          void ClientCache.clearDynamicData();
           return { ...this.buildBlockedFeaturedTipsEvaluation(), ...data, success: true, sqliteBlocked: true };
         }
         if (data && data.success && data.summary) {
           const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setCachedFeaturedTipsEvaluation(data, etag);
-          return data;
+          void ClientCache.setCachedFeaturedTipsEvaluation(data as FeaturedTipsEvaluationResponse, etag);
+          return data as FeaturedTipsEvaluationResponse;
         }
       }
     } catch {}
@@ -537,119 +577,82 @@ export class EngineService {
     };
   }
 
-  private static buildBlockedValueEdgeEvaluation(): ValueEdgeEvaluationResponse {
-    return {
-      success: true,
-      sqliteBlocked: true,
-      summary: {
-        totalPicks: 0,
-        settledPicks: 0,
-        wonPicks: 0,
-        lostPicks: 0,
-        voidPicks: 0,
-        pendingPicks: 0,
-        hitRate: 0,
-        avgModelProb: 0,
-        avgMelbetOdds: 0,
-        avgEvEdge: 0,
-        flatRoiPct: 0,
-        totalProfitUnits: 0,
-        byTier: {
-          STRONG: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgEvEdge: 0, avgOdds: 0 },
-          MODERATE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgEvEdge: 0, avgOdds: 0 },
-          SLIGHT: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgEvEdge: 0, avgOdds: 0 },
-        },
-        byCategory: [],
-      },
-      recommendations: [],
-    };
-  }
-
-  public static async getCachedValueEdgeEvaluationSnapshot(): Promise<ValueEdgeEvaluationResponse | null> {
-    if (this.isClientLoadDataBlocked()) return null;
-    const cached = await ClientCache.getCachedValueEdgeEvaluation();
-    return cached?.data || null;
-  }
-
   public static async getValueEdgeEvaluation(
+    filters?: {
+      tier?: string;
+      onlyBestValue?: boolean;
+      category?: string;
+      status?: string;
+      search?: string;
+      sortBy?: string;
+    },
     forceRefresh = false
   ): Promise<ValueEdgeEvaluationResponse> {
     if (this.isClientLoadDataBlocked()) {
       return this.buildBlockedValueEdgeEvaluation();
     }
 
-    const cached = await ClientCache.getCachedValueEdgeEvaluation();
-    const url = forceRefresh
-      ? '/api/fixtures/value-bets/evaluation?force=1'
-      : '/api/fixtures/value-bets/evaluation';
+    const cached = forceRefresh ? null : await ClientCache.getCachedValueEdgeEvaluation();
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (!forceRefresh && cached?.etag) {
       headers['If-None-Match'] = cached.etag;
     }
+
+    const query = new URLSearchParams();
+    if (forceRefresh) query.set('force', '1');
+    if (filters?.tier && filters.tier !== 'ALL') query.set('tier', filters.tier);
+    if (filters?.onlyBestValue) query.set('onlyBestValue', '1');
+    if (filters?.category && filters.category !== 'ALL') query.set('category', filters.category);
+    if (filters?.status && filters.status !== 'ALL') query.set('status', filters.status);
+    if (filters?.search) query.set('search', filters.search);
+    if (filters?.sortBy) query.set('sortBy', filters.sortBy);
+
+    const queryString = query.toString();
+    const url = `/api/fixtures/value-bets/evaluation${queryString ? `?${queryString}` : ''}`;
 
     try {
       const res = await fetch(url, {
         method: 'GET',
         credentials: 'include',
         headers: buildClientAuthHeaders(headers),
+        cache: forceRefresh ? 'no-store' : 'no-cache',
       });
       if (res.status === 304 && cached?.data) {
         return cached.data;
       }
       if (res.ok) {
-        const data = (await res.json()) as ValueEdgeEvaluationResponse;
+        const data = await res.json();
         if (data?.sqliteBlocked) {
+          void ClientCache.clearDynamicData();
           return { ...this.buildBlockedValueEdgeEvaluation(), ...data, success: true, sqliteBlocked: true };
         }
         if (data && data.success && data.summary) {
           const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setCachedValueEdgeEvaluation(data, etag);
-          return data;
+          void ClientCache.setCachedValueEdgeEvaluation(data as ValueEdgeEvaluationResponse, etag);
+          return data as ValueEdgeEvaluationResponse;
         }
       }
     } catch {}
 
-    return cached?.data || { ...this.buildBlockedValueEdgeEvaluation(), success: false, sqliteBlocked: false };
+    if (cached?.data) {
+      return cached.data;
+    }
+
+    return this.buildBlockedValueEdgeEvaluation();
   }
 
-  public static async reconcileValueEdgeOutcomes(): Promise<ValueEdgeEvaluationResponse> {
-    if (this.isClientLoadDataBlocked()) {
-      return this.buildBlockedValueEdgeEvaluation();
-    }
-    const res = await this.safeJsonFetch('/api/fixtures/value-bets/reconcile', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    });
-    if (res && res.success && res.summary) {
-      const typed = res as ValueEdgeEvaluationResponse;
-      void ClientCache.setCachedValueEdgeEvaluation(typed);
-      return typed;
-    }
-    return this.getValueEdgeEvaluation(true);
-  }
-
-  public static async getLeaguePerformanceRankings(): Promise<LeaguePerformanceRankingsResponse> {
-    if (this.isClientLoadDataBlocked()) {
-      return {
-        success: true,
-        sqliteBlocked: true,
-        totalLeagues: 0,
-        topWinningCount: 0,
-        mostLosingCount: 0,
-        rankings: [],
-      };
-    }
-    const res = await this.safeJsonFetch('/api/fixtures/leagues/performance', { cache: 'no-store' });
-    if (res && res.success && Array.isArray(res.rankings)) {
-      return res as LeaguePerformanceRankingsResponse;
-    }
-    return {
-      success: false,
-      totalLeagues: 0,
-      topWinningCount: 0,
-      mostLosingCount: 0,
-      rankings: [],
-    };
+  public static async reconcileValueEdgeOutcomes(): Promise<{ success: boolean; updatedCount: number }> {
+    try {
+      const res = await fetch('/api/fixtures/value-bets/reconcile', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildClientAuthHeaders({ 'Content-Type': 'application/json' }),
+      });
+      if (res.ok) {
+        return await res.json();
+      }
+    } catch {}
+    return { success: false, updatedCount: 0 };
   }
 
   public static async getLeaguesCatalog(forceRefresh = false): Promise<LeagueOptionDTO[]> {
@@ -1485,34 +1488,6 @@ export class EngineService {
     return cached?.data || [];
   }
 
-  public static async getCachedHistoricalEvaluationSnapshot(
-    league = 'ALL',
-    limit = 0,
-    options?: {
-      search?: string;
-      sortBy?: string;
-      marketFilter?: string;
-      popularMarkets?: string[];
-    }
-  ): Promise<{
-    matches: Fixture[];
-    groups: LeagueGroupDTO[];
-    summary: any;
-  } | null> {
-    if (this.isClientLoadDataBlocked()) return null;
-    const search = (options?.search || '').trim();
-    const sortBy = options?.sortBy || 'DEFAULT';
-    const marketFilter = options?.marketFilter || 'MOST_LIKELY';
-    const popularKey =
-      marketFilter === 'POPULAR' && options?.popularMarkets?.length
-        ? options.popularMarkets.slice(0, 3).join(',')
-        : '';
-    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
-    const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
-    const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
-    return cached?.data || null;
-  }
-
   public static async getHistoricalEvaluation(
     league = 'ALL',
     limit = 200,
@@ -1555,7 +1530,9 @@ export class EngineService {
         : '';
     const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
     const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
-    const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
+    const cached = refresh
+      ? null
+      : await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
 
     const params = new URLSearchParams();
     if (league !== 'ALL') params.set('league', league);
@@ -1690,6 +1667,8 @@ export class EngineService {
       awayPicksCount: number;
     };
     evaluated?: any[];
+    leagueRankings?: PersistedLeaguePerformanceRecord[];
+    rankingsUpdated?: boolean;
     error?: string;
   }> {
     const serverData = await this.safeJsonFetch('/api/fixtures/predictions/evaluate-imported', {
@@ -1698,6 +1677,10 @@ export class EngineService {
       body: JSON.stringify(payload),
     });
     if (serverData && serverData.success) {
+      await Promise.all([
+        ClientCache.invalidateLeaguesCache().catch(() => {}),
+        ClientCache.invalidateFixturesCaches().catch(() => {}),
+      ]);
       return serverData;
     }
     return {
@@ -1972,9 +1955,20 @@ export class EngineService {
         if (res && res.success) {
           this.cachedCalibrationData = res;
           this.cachedCalibrationTime = Date.now();
+          void ClientCache.setCachedCalibrationStats(res);
           return res;
         }
-        return this.cachedCalibrationData || { success: false, sqliteBlocked: Boolean(res?.sqliteBlocked), calibration: null };
+        const idbCached = !this.cachedCalibrationData
+          ? await ClientCache.getCachedCalibrationStats()
+          : null;
+        return (
+          this.cachedCalibrationData ||
+          idbCached?.data || {
+            success: false,
+            sqliteBlocked: Boolean(res?.sqliteBlocked),
+            calibration: null,
+          }
+        );
       } finally {
         this.inFlightCalibrationPromise = null;
       }
@@ -1999,6 +1993,104 @@ export class EngineService {
       return res;
     }
     return { success: false, sqliteBlocked: Boolean(res?.sqliteBlocked), leagueRules: [] };
+  }
+
+  public static async getLeaguePerformanceRankings(
+    forceRefresh = false
+  ): Promise<LeaguePerformanceRankingsResponse> {
+    if (this.isClientLoadDataBlocked()) {
+      return {
+        success: true,
+        sqliteBlocked: true,
+        count: 0,
+        topWinningCount: 0,
+        mostLosingCount: 0,
+        topWinningLeagues: [],
+        mostLosingLeagues: [],
+        leagues: [],
+      };
+    }
+
+    const cached = forceRefresh ? null : await ClientCache.getCachedLeagueRankings();
+    const url = forceRefresh
+      ? '/api/stats/league-rankings?refresh=1'
+      : '/api/stats/league-rankings';
+    const res = await this.safeJsonFetch(url, {
+      cache: forceRefresh ? 'no-store' : 'default',
+    });
+    if (res && res.success) {
+      const mapped: LeaguePerformanceRankingsResponse = {
+        success: true,
+        sqliteBlocked: Boolean(res.sqliteBlocked),
+        sqliteGate: res.sqliteGate,
+        count: Number(res.count || 0),
+        topWinningCount: Number(res.topWinningCount || 0),
+        mostLosingCount: Number(res.mostLosingCount || 0),
+        topWinningLeagues: Array.isArray(res.topWinningLeagues) ? res.topWinningLeagues : [],
+        mostLosingLeagues: Array.isArray(res.mostLosingLeagues) ? res.mostLosingLeagues : [],
+        leagues: Array.isArray(res.leagues) ? res.leagues : [],
+        updatedAt: res.updatedAt,
+      };
+      if (!mapped.sqliteBlocked) {
+        void ClientCache.setCachedLeagueRankings(mapped);
+      }
+      return mapped;
+    }
+    if (cached?.data) {
+      return cached.data;
+    }
+    return {
+      success: false,
+      sqliteBlocked: Boolean(res?.sqliteBlocked),
+      count: 0,
+      topWinningCount: 0,
+      mostLosingCount: 0,
+      topWinningLeagues: [],
+      mostLosingLeagues: [],
+      leagues: [],
+    };
+  }
+
+  public static async recomputeLeaguePerformanceRankings(): Promise<LeaguePerformanceRankingsResponse> {
+    if (this.isClientLoadDataBlocked()) {
+      return {
+        success: false,
+        sqliteBlocked: true,
+        count: 0,
+        topWinningCount: 0,
+        mostLosingCount: 0,
+        topWinningLeagues: [],
+        mostLosingLeagues: [],
+        leagues: [],
+      };
+    }
+
+    const res = await this.safeJsonFetch('/api/stats/league-rankings/recompute', {
+      method: 'POST',
+    });
+    if (res && res.success) {
+      return {
+        success: true,
+        sqliteBlocked: Boolean(res.sqliteBlocked),
+        count: Number(res.count || 0),
+        topWinningCount: Number(res.topWinningCount || 0),
+        mostLosingCount: Number(res.mostLosingCount || 0),
+        topWinningLeagues: Array.isArray(res.topWinningLeagues) ? res.topWinningLeagues : [],
+        mostLosingLeagues: Array.isArray(res.mostLosingLeagues) ? res.mostLosingLeagues : [],
+        leagues: Array.isArray(res.leagues) ? res.leagues : [],
+        updatedAt: res.updatedAt,
+      };
+    }
+    return {
+      success: false,
+      sqliteBlocked: Boolean(res?.sqliteBlocked),
+      count: 0,
+      topWinningCount: 0,
+      mostLosingCount: 0,
+      topWinningLeagues: [],
+      mostLosingLeagues: [],
+      leagues: [],
+    };
   }
 
   public static async exportHistoricalEvaluation(params: {
@@ -2136,43 +2228,5 @@ export class EngineService {
       body: JSON.stringify(prefs),
     });
     return Boolean(res?.success);
-  }
-
-  public static async requestEmailVerificationCode(email: string): Promise<{
-    success: boolean;
-    message?: string;
-    error?: string;
-  }> {
-    const res = await this.safeJsonFetch('/api/account/verification/request', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email }),
-    });
-    if (res && res.success) {
-      return { success: true, message: res.message };
-    }
-    return {
-      success: false,
-      error: res?.error || 'Failed to send verification code.',
-    };
-  }
-
-  public static async verifyEmailCode(
-    email: string,
-    code: string
-  ): Promise<{ success: boolean; verified?: boolean; error?: string }> {
-    const res = await this.safeJsonFetch('/api/account/verification/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, code }),
-    });
-    if (res && res.success && res.verified) {
-      return { success: true, verified: true };
-    }
-    return {
-      success: false,
-      verified: false,
-      error: res?.error || 'Invalid or expired verification code.',
-    };
   }
 }

@@ -5,7 +5,6 @@ import { PWAInstallButton } from './PWAInstallButton.js';
 import { Fixture, TeamSuggestionDTO, cleanFixtureId } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import { EngineService } from '../services/engineService.js';
-import { ACCOUNT_MANAGEMENT_ENABLED } from '../core/accessConfig.js';
 
 interface HeaderProps {
   activeTab: 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS';
@@ -569,7 +568,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             {TAB_TITLES[activeTab]}
           </span>
           <PWAInstallButton compact />
-          {ACCOUNT_MANAGEMENT_ENABLED && authUser && onOpenAccount && (
+          {authUser && onOpenAccount && (
             <button
               id="open-account-modal-btn"
               type="button"

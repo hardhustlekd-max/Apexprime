@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../core/auth.js';
-import { pruneAndCheckpointAuthDb, saveUserPreferences } from '../core/authDb.js';
+import { saveUserPreferences } from '../core/authDb.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { DEFAULT_ENGINE_SETTINGS, EngineSettings } from '../core/types.js';
@@ -14,10 +14,7 @@ import {
   getSqliteGateState,
   isLoadDataEnabled,
   isSqliteEnabled,
-  runSqliteStorageMaintenance,
 } from '../core/sqliteClient.js';
-import { getPersistentStorageInfo, getPersistentVolumeUsage } from '../core/dataDir.js';
-import { getRuntimeMemoryStats } from '../core/runtimeProfile.js';
 import { getScrapingGateState } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { syncJobService } from '../services/syncJobService.js';
@@ -57,18 +54,12 @@ const getStorageStatusHandler = (_req: any, res: any) => {
   const stats = getSqliteDbStats();
   const gate = getSqliteGateState();
   const scrapingGate = getScrapingGateState();
-  const storageInfo = getPersistentStorageInfo();
-  const volumeUsage = getPersistentVolumeUsage();
-  const runtime = getRuntimeMemoryStats();
   const loadDataEnabled = gate.enabled && scrapingGate.enabled;
   res.json({
     success: true,
     loadDataEnabled,
     sqliteGate: gate,
     scrapingGate,
-    storage: storageInfo,
-    volumeUsage,
-    runtime,
     storageEngine: {
       status: gate.enabled ? (gate.initialized ? 'ONLINE' : 'STANDBY') : 'BLOCKED',
       mode: gate.enabled ? 'LOCAL_SQLITE_WAL' : 'MANUAL_SWITCH_REQUIRED',
@@ -78,10 +69,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
       dbExists: gate.dbExists,
       blockedReason: gate.blockedReason,
       dbPath: stats.path,
-      storageSource: storageInfo.source,
-      railwayVolumeMounted: storageInfo.isRailwayVolume,
-      volumeLimitMB: volumeUsage.volumeLimitMB,
-      volumeUsagePct: volumeUsage.usagePct,
       sizeMB: stats.sizeMB,
       sizeBytes: stats.sizeBytes,
       journalMode: stats.journalMode,
@@ -110,23 +97,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
 };
 
 settingsRouter.get('/storage-status', getStorageStatusHandler);
-
-settingsRouter.post('/storage-compact', requireAdmin, (_req, res) => {
-  try {
-    pruneAndCheckpointAuthDb();
-    const result = runSqliteStorageMaintenance({ vacuumIfTight: true, quiet: false });
-    return res.json({
-      success: true,
-      ...result,
-      runtime: getRuntimeMemoryStats(),
-    });
-  } catch (err: any) {
-    return res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to compact persistent storage',
-    });
-  }
-});
 
 const toggleLoadDataHandler = async (req: any, res: any) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');

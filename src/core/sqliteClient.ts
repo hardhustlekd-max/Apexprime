@@ -4,8 +4,6 @@ import fs from 'fs';
 import zlib from 'zlib';
 import { loggerService } from '../services/loggerService.js';
 import { DEFAULT_ENGINE_SETTINGS } from './types.js';
-import { PERSISTENT_DATA_DIR, getPersistentVolumeUsage } from './dataDir.js';
-import { runtimeConstraints } from './runtimeProfile.js';
 import {
   disableScrapingManually,
   enableScrapingManually,
@@ -14,6 +12,8 @@ import {
   setScrapingGateEnabled,
   type ScrapingGateState,
 } from './scrapingGate.js';
+import { closeAuthDb } from './authDb.js';
+import { PERSISTENT_DATA_DIR } from './dataDir.js';
 
 const dbMutationListeners: Array<() => void> = [];
 
@@ -45,6 +45,49 @@ function persistLoadDataGateFile(enabled: boolean, scrapingEnabled: boolean): vo
       JSON.stringify({ enabled, scrapingEnabled, updatedAt: new Date().toISOString() }),
       'utf-8'
     );
+    // Schema Migration: Ensure melbet_value_edge_recommendations table exists on upgraded DBs
+    try {
+      const activeDb = getSqliteDb();
+      activeDb.exec(`
+        CREATE TABLE IF NOT EXISTS melbet_value_edge_recommendations (
+          id TEXT PRIMARY KEY,
+          fixture_id TEXT NOT NULL,
+          league TEXT NOT NULL,
+          league_name TEXT NOT NULL,
+          home_team TEXT NOT NULL,
+          away_team TEXT NOT NULL,
+          match_date TEXT NOT NULL,
+          kick_off_time TEXT NOT NULL,
+          timestamp INTEGER,
+          market_key TEXT NOT NULL,
+          market_name TEXT NOT NULL,
+          market_category TEXT NOT NULL,
+          model_prob REAL NOT NULL,
+          melbet_odds REAL NOT NULL,
+          fair_odds REAL NOT NULL,
+          ev_edge REAL NOT NULL,
+          min_ev_required REAL NOT NULL DEFAULT 0.03,
+          kelly_fraction REAL NOT NULL DEFAULT 0,
+          is_best_value INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          home_score INTEGER,
+          away_score INTEGER,
+          snapshot_locked INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          settled_at TEXT,
+          UNIQUE(fixture_id, market_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mve_date ON melbet_value_edge_recommendations(match_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_mve_status ON melbet_value_edge_recommendations(status);
+        CREATE INDEX IF NOT EXISTS idx_mve_fixture ON melbet_value_edge_recommendations(fixture_id);
+        CREATE INDEX IF NOT EXISTS idx_mve_ev_edge ON melbet_value_edge_recommendations(ev_edge DESC);
+        CREATE INDEX IF NOT EXISTS idx_mve_league ON melbet_value_edge_recommendations(league);
+        CREATE INDEX IF NOT EXISTS idx_mve_category ON melbet_value_edge_recommendations(market_category);
+        CREATE INDEX IF NOT EXISTS idx_mve_best_value ON melbet_value_edge_recommendations(is_best_value);
+      `);
+    } catch (migErr: any) {
+      console.warn('[SQLite] Migration note for melbet_value_edge_recommendations:', migErr?.message);
+    }
   } catch (err: any) {
     console.warn('[SQLite] Failed to persist Load Data gate state:', err?.message || err);
   }
@@ -209,11 +252,11 @@ const RECOVERY_TABLES = [
   'flashscore_scraped_matches',
   'league_standings',
   'league_volatility',
+  'league_performance_rankings',
   'model_backtests',
   'bets',
   'featured_tip_legs',
   'featured_accumulators',
-  'league_performance_rankings',
   'melbet_value_edge_recommendations',
 ];
 
@@ -233,10 +276,8 @@ function createRawDbInstance(): Database.Database {
   db.pragma('busy_timeout = 10000');
   db.pragma('journal_mode = DELETE');
   db.pragma('synchronous = FULL');
-  db.pragma(runtimeConstraints.isLowMemoryMode ? 'temp_store = FILE' : 'temp_store = MEMORY');
-  db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
-  db.pragma('mmap_size = 0');
-  db.pragma('journal_size_limit = 4194304');
+  db.pragma('temp_store = MEMORY');
+  db.pragma('cache_size = -64000'); // 64 MB memory page cache
   db.pragma('foreign_keys = ON');
   return db;
 }
@@ -260,131 +301,16 @@ function cleanupOldCorruptBackups(): void {
       .filter((f) => /^football_engine\.db\.corrupt\.\d+$/.test(f))
       .sort()
       .reverse();
-    const vol = getPersistentVolumeUsage();
-    const maxAgeMs = vol.nearLimit || runtimeConstraints.isLowMemoryMode ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
-    const now = Date.now();
-    // On tight Railway 0.5 GB volumes, prune large backup copies aggressively once active DB is healthy
-    const keepCount = vol.nearLimit ? 0 : 1;
-    const keepSet = new Set(corruptMainDbs.slice(0, keepCount));
+    // Keep only the single most recent corrupt main DB file; remove older files and all corrupt WAL/SHM sidecars
+    const keepSet = new Set(corruptMainDbs.slice(0, 1));
     for (const f of files) {
-      if (f.includes('.corrupt.') || f.includes('.pre_restore.')) {
-        const fullPath = path.join(DATA_DIR, f);
+      if (f.includes('.corrupt.') && !keepSet.has(f)) {
         try {
-          const st = fs.statSync(fullPath);
-          if (!keepSet.has(f) || now - st.mtimeMs > maxAgeMs || vol.nearLimit) {
-            fs.unlinkSync(fullPath);
-          }
+          fs.unlinkSync(path.join(DATA_DIR, f));
         } catch {}
       }
     }
   } catch {}
-}
-
-/**
- * Reclaims space from expired transient caches (raw daily feeds >14d, stale odds >7d, stale measurements >21d)
- * without removing any predictions, historical matches, value edge picks, featured accumulators, rankings, or user bets.
- */
-export function runSqliteStorageMaintenance(options?: {
-  vacuumIfTight?: boolean;
-  quiet?: boolean;
-}): {
-  prunedRawFeeds: number;
-  prunedOddsCache: number;
-  prunedMeasurements: number;
-  vacuumed: boolean;
-  volumeUsage: ReturnType<typeof getPersistentVolumeUsage>;
-} {
-  cleanupOldCorruptBackups();
-  let prunedRawFeeds = 0;
-  let prunedOddsCache = 0;
-  let prunedMeasurements = 0;
-  let vacuumed = false;
-
-  if (sqliteManualEnabled && rawDbInstance) {
-    try {
-      const r1 = rawDbInstance
-        .prepare("DELETE FROM raw_feed_data WHERE scraped_at < datetime('now', '-14 days')")
-        .run();
-      prunedRawFeeds = Number(r1.changes || 0);
-    } catch {}
-
-    try {
-      const r2 = rawDbInstance
-        .prepare(
-          `DELETE FROM match_odds_cache
-           WHERE fetched_at < datetime('now', '-7 days')
-             AND fixture_id NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )
-             AND ('fs_' || fixture_id) NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )`
-        )
-        .run();
-      prunedOddsCache = Number(r2.changes || 0);
-    } catch {}
-
-    try {
-      const r3 = rawDbInstance
-        .prepare(
-          `DELETE FROM prediction_measurements_cache
-           WHERE calculated_at < datetime('now', '-21 days')
-             AND fixture_id NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )
-             AND ('fs_' || fixture_id) NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )`
-        )
-        .run();
-      prunedMeasurements = Number(r3.changes || 0);
-    } catch {}
-
-    try {
-      rawDbInstance.pragma('optimize');
-      rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
-    } catch {}
-
-    try {
-      const volBefore = getPersistentVolumeUsage();
-      if (options?.vacuumIfTight && (volBefore.nearLimit || volBefore.totalMB >= 320)) {
-        const freePages = Number(rawDbInstance.pragma('freelist_count', { simple: true }) || 0);
-        const pageSize = Number(rawDbInstance.pragma('page_size', { simple: true }) || 4096);
-        const reclaimableMB = (freePages * pageSize) / (1024 * 1024);
-        if (reclaimableMB >= 12) {
-          rawDbInstance.exec('VACUUM;');
-          vacuumed = true;
-        }
-      }
-    } catch (vacErr: any) {
-      console.warn('[SQLite] Storage maintenance vacuum notice:', vacErr?.message);
-    }
-
-    if (!options?.quiet && (prunedRawFeeds > 0 || prunedOddsCache > 0 || prunedMeasurements > 0 || vacuumed)) {
-      loggerService.addLog({
-        level: 'INFO',
-        category: 'DATABASE',
-        source: 'StorageMaintenance',
-        message: `SQLite storage tidy: pruned ${prunedRawFeeds} raw feeds, ${prunedOddsCache} stale odds, ${prunedMeasurements} stale H2H caches${vacuumed ? ' + compacted DB' : ''}`,
-      });
-    }
-  }
-
-  // Keep optional debug log bounded on ephemeral/volume storage
-  try {
-    const dbgPath = path.join(process.cwd(), 'sqlite_debug.log');
-    if (fs.existsSync(dbgPath) && fs.statSync(dbgPath).size > 512 * 1024) {
-      fs.writeFileSync(dbgPath, '', 'utf-8');
-    }
-  } catch {}
-
-  return {
-    prunedRawFeeds,
-    prunedOddsCache,
-    prunedMeasurements,
-    vacuumed,
-    volumeUsage: getPersistentVolumeUsage(),
-  };
 }
 
 /**
@@ -960,6 +886,44 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_featured_accas_tier_status ON featured_accumulators(tier, status);
     CREATE INDEX IF NOT EXISTS idx_featured_accas_created ON featured_accumulators(created_at DESC);
 
+    -- MELBET VALUE EDGE RECOMMENDATIONS TABLE
+    -- Persists pre-match positive EV edge recommendations backed by real Melbet decimal odds
+    CREATE TABLE IF NOT EXISTS melbet_value_edge_recommendations (
+      id TEXT PRIMARY KEY,
+      fixture_id TEXT NOT NULL,
+      league TEXT NOT NULL,
+      league_name TEXT NOT NULL,
+      home_team TEXT NOT NULL,
+      away_team TEXT NOT NULL,
+      match_date TEXT NOT NULL,
+      kick_off_time TEXT NOT NULL,
+      timestamp INTEGER,
+      market_key TEXT NOT NULL,
+      market_name TEXT NOT NULL,
+      market_category TEXT NOT NULL,
+      model_prob REAL NOT NULL,
+      melbet_odds REAL NOT NULL,
+      fair_odds REAL NOT NULL,
+      ev_edge REAL NOT NULL,
+      min_ev_required REAL NOT NULL DEFAULT 0.03,
+      kelly_fraction REAL NOT NULL DEFAULT 0,
+      is_best_value INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      home_score INTEGER,
+      away_score INTEGER,
+      snapshot_locked INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      settled_at TEXT,
+      UNIQUE(fixture_id, market_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_mve_date ON melbet_value_edge_recommendations(match_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_mve_status ON melbet_value_edge_recommendations(status);
+    CREATE INDEX IF NOT EXISTS idx_mve_fixture ON melbet_value_edge_recommendations(fixture_id);
+    CREATE INDEX IF NOT EXISTS idx_mve_ev_edge ON melbet_value_edge_recommendations(ev_edge DESC);
+    CREATE INDEX IF NOT EXISTS idx_mve_league ON melbet_value_edge_recommendations(league);
+    CREATE INDEX IF NOT EXISTS idx_mve_category ON melbet_value_edge_recommendations(market_category);
+    CREATE INDEX IF NOT EXISTS idx_mve_best_value ON melbet_value_edge_recommendations(is_best_value);
+
     -- ARCHIVAL: Single-Instance Compressed Raw Feeds (strictly 1 row per daily feed)
     CREATE TABLE IF NOT EXISTS raw_feed_data (
       feed_path TEXT PRIMARY KEY,
@@ -1055,25 +1019,21 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_model_backtests_created ON model_backtests(scope, created_at DESC);
 
+    -- LEAGUE WINNING & LOSING RANKINGS (Persisted Wilson-Ranked Prediction Performance)
     CREATE TABLE IF NOT EXISTS league_performance_rankings (
       league_key TEXT PRIMARY KEY,
       league_code TEXT NOT NULL,
       league_name TEXT NOT NULL,
       country TEXT,
-      db_won INTEGER NOT NULL DEFAULT 0,
-      db_lost INTEGER NOT NULL DEFAULT 0,
-      db_void INTEGER NOT NULL DEFAULT 0,
-      imported_won INTEGER NOT NULL DEFAULT 0,
-      imported_lost INTEGER NOT NULL DEFAULT 0,
-      imported_void INTEGER NOT NULL DEFAULT 0,
-      total_won INTEGER NOT NULL DEFAULT 0,
-      total_lost INTEGER NOT NULL DEFAULT 0,
-      total_void INTEGER NOT NULL DEFAULT 0,
-      settled_count INTEGER NOT NULL DEFAULT 0,
+      won INTEGER NOT NULL DEFAULT 0,
+      lost INTEGER NOT NULL DEFAULT 0,
+      void_count INTEGER NOT NULL DEFAULT 0,
+      settled INTEGER NOT NULL DEFAULT 0,
       win_rate REAL NOT NULL DEFAULT 0,
       loss_rate REAL NOT NULL DEFAULT 0,
       wilson_score REAL NOT NULL DEFAULT 0,
       loss_wilson_score REAL NOT NULL DEFAULT 0,
+      category TEXT NOT NULL DEFAULT 'NEUTRAL',
       is_top_winning INTEGER NOT NULL DEFAULT 0,
       top_winning_rank INTEGER,
       is_most_losing INTEGER NOT NULL DEFAULT 0,
@@ -1082,43 +1042,7 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_lpr_top_winning ON league_performance_rankings(is_top_winning, top_winning_rank);
     CREATE INDEX IF NOT EXISTS idx_lpr_most_losing ON league_performance_rankings(is_most_losing, most_losing_rank);
-
-    -- POSITIVE EV MELBET VALUE EDGE RECOMMENDATIONS
-    CREATE TABLE IF NOT EXISTS melbet_value_edge_recommendations (
-      id TEXT PRIMARY KEY,
-      fixture_id TEXT NOT NULL,
-      league TEXT,
-      league_name TEXT,
-      home_team TEXT NOT NULL,
-      away_team TEXT NOT NULL,
-      match_date TEXT NOT NULL,
-      kick_off_time TEXT,
-      timestamp INTEGER,
-      market_key TEXT NOT NULL,
-      market_name TEXT NOT NULL,
-      category TEXT,
-      model_prob REAL NOT NULL,
-      melbet_odds REAL NOT NULL,
-      implied_prob REAL NOT NULL,
-      fair_odds REAL NOT NULL,
-      ev_edge REAL NOT NULL,
-      min_ev_threshold REAL NOT NULL DEFAULT 0.03,
-      kelly_fraction REAL NOT NULL DEFAULT 0,
-      tier TEXT NOT NULL DEFAULT 'SLIGHT',
-      conviction_tier TEXT,
-      status TEXT NOT NULL DEFAULT 'PENDING',
-      home_score INTEGER,
-      away_score INTEGER,
-      snapshot_locked INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      settled_at TEXT,
-      UNIQUE(fixture_id, market_key)
-    );
-    CREATE INDEX IF NOT EXISTS idx_value_edge_date ON melbet_value_edge_recommendations(match_date DESC);
-    CREATE INDEX IF NOT EXISTS idx_value_edge_status ON melbet_value_edge_recommendations(status);
-    CREATE INDEX IF NOT EXISTS idx_value_edge_fixture ON melbet_value_edge_recommendations(fixture_id);
-    CREATE INDEX IF NOT EXISTS idx_value_edge_tier_status ON melbet_value_edge_recommendations(tier, status);
+    CREATE INDEX IF NOT EXISTS idx_lpr_category ON league_performance_rankings(category);
 
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
@@ -1267,6 +1191,7 @@ export function initSqliteSchema(): void {
         DELETE FROM league_standings WHERE lower(league_code) LIKE 'bra%' OR lower(league_code) LIKE 'lbr%' OR lower(league_code) LIKE 'cmr%' OR lower(league_code) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq') OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
         DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq');
         DELETE FROM league_volatility WHERE lower(league_id) LIKE 'bra%' OR lower(league_id) LIKE 'lbr%' OR lower(league_id) LIKE 'cmr%' OR lower(league_id) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
+        DELETE FROM league_performance_rankings WHERE lower(league_code) IN ('mls', 'mls1') OR lower(league_code) LIKE 'usa_mls%' OR lower(league_code) LIKE 'usa_msl%' OR lower(league_code) LIKE 'usa_major_league_soccer%' OR lower(league_code) LIKE 'bra%' OR lower(league_code) LIKE 'lbr%' OR lower(league_code) LIKE 'cmr%' OR lower(league_code) LIKE 'irq%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
 
         DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
         UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';
@@ -1343,6 +1268,8 @@ export function getSqliteDbStats(): {
     'league_standings',
     'league_volatility',
     'league_performance_rankings',
+    'featured_tip_legs',
+    'featured_accumulators',
     'melbet_value_edge_recommendations',
   ];
 
@@ -1515,8 +1442,20 @@ export async function replaceSqliteDbFromFile(
   }
 }
 
-// Flush WAL and close DB handle cleanly on process exit (signals are managed by server.ts)
-process.on('exit', () => {
+// Process exit handlers to flush WAL and close DB handles cleanly
+process.on('SIGINT', () => {
   closeSqliteDb();
+  closeAuthDb();
+  process.exit(0);
 });
 
+process.on('SIGTERM', () => {
+  closeSqliteDb();
+  closeAuthDb();
+  process.exit(0);
+});
+
+process.on('exit', () => {
+  closeSqliteDb();
+  closeAuthDb();
+});

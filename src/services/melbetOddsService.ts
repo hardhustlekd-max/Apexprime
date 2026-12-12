@@ -3,14 +3,12 @@ import { foldLatinAccents, teamMatchScore } from '../core/feedParser.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { db } from '../core/db.js';
-import { predictionsDb } from '../core/predictionsDb.js';
-import { valueEdgeDb } from '../core/valueEdgeDb.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { getLeaguePriority } from '../core/leaguePriority.js';
 import { powerDevig2Way, powerDevig3Way, powerDevigOdds } from '../core/oddsMath.js';
 import { loggerService } from './loggerService.js';
-import { runtimeConstraints } from '../core/runtimeProfile.js';
+import { valueEdgeDb } from '../core/valueEdgeDb.js';
 
 const ALLOWLISTED_MELBET_ORIGINS = [
   'https://melbet.com',
@@ -136,12 +134,6 @@ export class MelbetOddsService {
   private searchCache = new Map<string, { fetchedAt: number; games: MelbetGameSummary[] }>();
   private inFlightSearches = new Map<string, Promise<MelbetGameSummary[]>>();
   private gameMatchCache = new Map<string, { resolvedAt: number; gameId: number | null; isLive: boolean }>();
-
-  public trimIdleCaches(): void {
-    this.listingCache = null;
-    this.searchCache.clear();
-    this.gameMatchCache.clear();
-  }
 
   private async fetchMelbetJson<T = any>(pathAndQuery: string): Promise<T | null> {
     if (!isScrapingEnabled()) return null;
@@ -279,10 +271,8 @@ export class MelbetOddsService {
           }
         }
 
-        const maxSearchEntries = runtimeConstraints.isLowMemoryMode ? 120 : 300;
-        if (this.searchCache.size >= maxSearchEntries) {
-          const oldest = this.searchCache.keys().next().value;
-          if (oldest !== undefined) this.searchCache.delete(oldest);
+        if (this.searchCache.size > 400) {
+          this.searchCache.clear();
         }
         this.searchCache.set(cacheKey, { fetchedAt: Date.now(), games: merged });
         return merged;
@@ -411,10 +401,8 @@ export class MelbetOddsService {
       }
     }
 
-    const maxMatchEntries = runtimeConstraints.isLowMemoryMode ? 300 : 1200;
-    if (this.gameMatchCache.size >= maxMatchEntries) {
-      const oldest = this.gameMatchCache.keys().next().value;
-      if (oldest !== undefined) this.gameMatchCache.delete(oldest);
+    if (this.gameMatchCache.size > 1500) {
+      this.gameMatchCache.clear();
     }
 
     if (!matched || typeof matched.I !== 'number') {
@@ -1019,31 +1007,18 @@ export class MelbetOddsService {
     let processedCount = 0;
     const pendingBatch: Array<{ fixtureId: string; odds: ScrapedMarketOdds }> = [];
     const candidateByCleanId = new Map<string, Fixture>();
-    const safeConcurrency = Math.max(1, Math.min(runtimeConstraints.scraperMaxConcurrency, concurrency));
+    const safeConcurrency = Math.max(1, Math.min(8, concurrency));
 
     const flushPendingBatch = () => {
       if (pendingBatch.length === 0 || !isSqliteEnabled()) return;
       const batchToSave = pendingBatch.splice(0, pendingBatch.length);
       try {
         const mergedMap = db.saveMatchOddsBatch(batchToSave);
-        const fixturesToSaveValueEdge: Fixture[] = [];
         for (const [cleanId, mergedOdds] of mergedMap.entries()) {
           const target = candidateByCleanId.get(cleanId);
           if (target) {
             target.marketOdds = mergedOdds;
-            if (target.prediction) {
-              fixturesToSaveValueEdge.push(target);
-              continue;
-            }
           }
-          const predictedFixture = predictionsDb.getPredictionById(cleanId);
-          if (predictedFixture && predictedFixture.prediction) {
-            predictedFixture.marketOdds = mergedOdds;
-            fixturesToSaveValueEdge.push(predictedFixture);
-          }
-        }
-        if (fixturesToSaveValueEdge.length > 0) {
-          valueEdgeDb.saveValueEdgeRecommendations(fixturesToSaveValueEdge);
         }
       } catch (err: any) {
         console.warn('[MelbetOddsService] Non-fatal batch save notice:', err?.message);
@@ -1103,6 +1078,14 @@ export class MelbetOddsService {
 
     // Flush any remaining matches
     flushPendingBatch();
+    try {
+      const candidatesWithOdds = candidates.filter((c) => Boolean(c.marketOdds));
+      if (candidatesWithOdds.length > 0) {
+        valueEdgeDb.saveValueEdgeRecommendations(candidatesWithOdds);
+      }
+    } catch (veErr: any) {
+      console.warn('[MelbetOddsService] Non-fatal value edge persistence notice:', veErr?.message);
+    }
 
     loggerService.addLog({
       level: 'SUCCESS',

@@ -181,6 +181,7 @@ export class FootballDB {
         sqliteDb.exec('DELETE FROM league_standings;');
         sqliteDb.exec('DELETE FROM league_performance_rankings;');
         sqliteDb.exec('DELETE FROM melbet_value_edge_recommendations;');
+        sqliteDb.prepare('DELETE FROM app_settings WHERE key = ?').run('imported_league_evaluation_outcomes');
         if (clearRaw) {
           sqliteDb.exec('DELETE FROM raw_feed_data;');
         }

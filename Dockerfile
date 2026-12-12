@@ -14,7 +14,7 @@ RUN npm_config_engine_strict=false npm ci --include=dev
 COPY . .
 RUN mkdir -p data \
   && npm run lint \
-  && NODE_OPTIONS="--max-old-space-size=1024" npm run build \
+  && NODE_OPTIONS="--max-old-space-size=1536" npm run build \
   && npm prune --omit=dev
 
 FROM node:22-bookworm-slim AS runner
@@ -23,7 +23,6 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
-ENV NODE_OPTIONS="--max-old-space-size=352"
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules

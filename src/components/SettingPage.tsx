@@ -27,7 +27,6 @@ import { KNOWN_VOLATILE_LEAGUES } from '../core/volatileLeagues.js';
 import { EngineService } from '../services/engineService.js';
 import { COLOR_THEMES, applyColorTheme, getActiveColorThemeId } from '../core/themeEngine.js';
 import { usePersistedState, useRestoredContainerScroll } from '../core/workspacePersistence.js';
-import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from '../core/accessConfig.js';
 import { PWAInstallButton } from './PWAInstallButton.js';
 import {
   AppLogo,
@@ -108,7 +107,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   authUser,
   onOpenAccount,
 }) => {
-  const isAdmin = PUBLIC_ACCESS_MODE || String(authUser?.role || '').toLowerCase() === 'admin';
+  const isAdmin = String(authUser?.role || '').toLowerCase() === 'admin';
   const [activeTab, setActiveTab] = usePersistedState<SettingsTab>('settings.activeTab', 'DATA');
   const [activeThemeId, setActiveThemeId] = useState<string>(
     settings?.colorTheme || getActiveColorThemeId()
@@ -444,7 +443,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
         <div className="max-w-4xl mx-auto w-full p-3 sm:p-5 space-y-3">
         {activeTab === 'DATA' && (
           <div className="space-y-2.5">
-            {ACCOUNT_MANAGEMENT_ENABLED && authUser && (
+            {authUser && (
               <Card surface="elevated" padding="sm" radius="2xl" className="sm:p-3.5">
                 <div className="flex items-center justify-between gap-2.5 flex-wrap">
                   <div className="flex items-center gap-2.5 min-w-0">

@@ -37,10 +37,6 @@ import {
 } from '../core/leagueRules.js';
 import { EloTrendChartCard } from './EloTrendChartCard.js';
 import { computeTeamEloTrend } from '../core/eloTrend.js';
-import {
-  formatCompetitionLabel,
-  resolveFixtureCompetitionFormBreakdown,
-} from '../core/competitionScope.js';
 
 export interface MatchDetailViewProps {
   fixture: Fixture | null;
@@ -973,30 +969,8 @@ const MatchDetailDrawerContent: React.FC<{
     };
   }, [rawH2H, isSwappedH2H, fixture.homeTeam, fixture.awayTeam]);
 
-  const homeRecentMatchesList = useMemo(
-    () =>
-      h2h.homeRecentMatches && h2h.homeRecentMatches.length > 0
-        ? h2h.homeRecentMatches
-        : homeStats?.recentMatches || [],
-    [h2h.homeRecentMatches, homeStats?.recentMatches]
-  );
-  const awayRecentMatchesList = useMemo(
-    () =>
-      h2h.awayRecentMatches && h2h.awayRecentMatches.length > 0
-        ? h2h.awayRecentMatches
-        : awayStats?.recentMatches || [],
-    [h2h.awayRecentMatches, awayStats?.recentMatches]
-  );
-
-  const competitionFormBreakdown = useMemo(
-    () =>
-      resolveFixtureCompetitionFormBreakdown(
-        fixture,
-        homeRecentMatchesList,
-        awayRecentMatchesList
-      ),
-    [fixture, homeRecentMatchesList, awayRecentMatchesList]
-  );
+  const homeRecentMatchesList = useMemo(() => h2h.homeRecentMatches || [], [h2h.homeRecentMatches]);
+  const awayRecentMatchesList = useMemo(() => h2h.awayRecentMatches || [], [h2h.awayRecentMatches]);
 
   const resolvedHomeElo = pred?.eloRatings?.homeElo ?? homeStats?.eloRating ?? 1500;
   const resolvedAwayElo = pred?.eloRatings?.awayElo ?? awayStats?.eloRating ?? 1500;
@@ -2056,11 +2030,7 @@ const MatchDetailDrawerContent: React.FC<{
         )}
 
         {/* TAB 3: TEAMS & FORM */}
-        {activeTab === 'TEAMS' && (() => {
-          const hasAnySeparateForm = Boolean(
-            competitionFormBreakdown.homeSeparateForm || competitionFormBreakdown.awaySeparateForm
-          );
-          return (
+        {activeTab === 'TEAMS' && (
           <div className={`grid gap-2.5 ${isPanel ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'}`}>
             {[
               {
@@ -2068,7 +2038,6 @@ const MatchDetailDrawerContent: React.FC<{
                 sideLabel: 'Home Form',
                 recentForm: homeRecentFormList,
                 recentMatches: homeRecentMatchesList,
-                separateForm: competitionFormBreakdown.homeSeparateForm,
                 attackStrength: pred?.homeAttackStrength ?? 1.0,
                 defenseStrength: pred?.homeDefenseStrength ?? 1.0,
                 goalsScored: homeGoalsScored,
@@ -2082,7 +2051,6 @@ const MatchDetailDrawerContent: React.FC<{
                 sideLabel: 'Away Form',
                 recentForm: awayRecentFormList,
                 recentMatches: awayRecentMatchesList,
-                separateForm: competitionFormBreakdown.awaySeparateForm,
                 attackStrength: pred?.awayAttackStrength ?? 1.0,
                 defenseStrength: pred?.awayDefenseStrength ?? 1.0,
                 goalsScored: awayGoalsScored,
@@ -2101,9 +2069,7 @@ const MatchDetailDrawerContent: React.FC<{
                 {side.recentForm.length > 0 && (
                   <div className="px-3 pb-2 space-y-1 min-w-0">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="text-theme-sub font-medium">
-                        {competitionFormBreakdown.isOutOfHomeLeague ? 'Overall Form Guide' : 'Form Guide'}
-                      </span>
+                      <span className="text-theme-sub font-medium">Form Guide</span>
                       <span className="tabular-nums font-normal text-theme-dim">
                         Last {Math.min(10, side.recentForm.length)}
                       </span>
@@ -2142,120 +2108,13 @@ const MatchDetailDrawerContent: React.FC<{
                 )}
 
                 {side.recentMatches.length > 0 && (
-                  <div className="pt-1 pb-1.5">
+                  <div className="pt-1 pb-1">
                     <div className="min-h-[1.875rem] px-3 py-1 flex items-center">
-                      <SectionHeader
-                        title={
-                          competitionFormBreakdown.isOutOfHomeLeague
-                            ? 'Recent Matches · All Comps'
-                            : 'Recent Matches'
-                        }
-                        size="sm"
-                        className="w-full"
-                      />
+                      <SectionHeader title="Recent Matches" size="sm" className="w-full" />
                     </div>
-                    <div className="tabular-nums text-sm">
-                      {side.recentMatches.slice(0, 8).map((m, idx) => {
-                        const compLabel =
-                          competitionFormBreakdown.isOutOfHomeLeague &&
-                          m.competition &&
-                          m.competition.toLowerCase() !== 'league'
-                            ? formatCompetitionLabel(m.competition)
-                            : '';
-                        return (
-                          <div
-                            key={idx}
-                            className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between gap-2 odd:bg-transparent even:bg-theme-card/55"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                {!compLabel && (
-                                  <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
-                                )}
-                                <span
-                                  className={`w-[0.875rem] text-center text-2xs font-semibold shrink-0 ${
-                                    m.isHome ? 'text-theme-main' : 'text-theme-sub'
-                                  }`}
-                                >
-                                  {m.isHome ? 'H' : 'A'}
-                                </span>
-                                <span className="font-medium text-theme-main truncate">vs {m.opponent}</span>
-                              </div>
-                              {compLabel && (
-                                <div className="text-2xs text-theme-dim truncate pl-[1.25rem]">
-                                  {m.date} · {compLabel}
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="font-semibold text-theme-main">
-                                {m.goalsFor}-{m.goalsAgainst}
-                              </span>
-                              <span
-                                className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-2xs leading-none font-bold shrink-0 ${
-                                  m.result === 'W'
-                                    ? side.winBgClass
-                                    : m.result === 'D'
-                                    ? 'bg-amber-400 text-slate-950'
-                                    : 'bg-theme-live text-white'
-                                }`}
-                              >
-                                {m.result}
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {competitionFormBreakdown.isOutOfHomeLeague && side.separateForm && (
-                  <div className="mx-2 mb-2.5 mt-1 rounded-xl bg-theme-subtle/55 overflow-hidden">
-                    <div className="min-h-[2rem] px-3 pt-2 pb-1 flex items-center justify-between gap-2">
-                      <SectionHeader
-                        title={side.separateForm.title}
-                        size="sm"
-                        action={
-                          <span className="text-2xs font-medium text-theme-sub truncate max-w-[9.5rem] block">
-                            {side.separateForm.competitionName}
-                          </span>
-                        }
-                        className="w-full"
-                      />
-                    </div>
-
-                    <div className="px-3 pb-2 space-y-1.5">
-                      <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-                        <div className="flex flex-wrap items-center gap-1">
-                          {side.separateForm.recentForm.slice(0, 10).map((r, i) => (
-                            <span
-                              key={i}
-                              className={`w-[1.125rem] h-[1.125rem] rounded-full text-2xs leading-none font-bold flex items-center justify-center shrink-0 ${
-                                r === 'W'
-                                  ? side.winBgClass
-                                  : r === 'D'
-                                  ? 'bg-amber-400 text-slate-950'
-                                  : 'bg-theme-live text-white'
-                              }`}
-                            >
-                              {r}
-                            </span>
-                          ))}
-                        </div>
-                        <span className="text-theme-sub shrink-0">
-                          {side.separateForm.goalsScored}-{side.separateForm.goalsConceded} goals
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="tabular-nums text-sm pb-1">
-                      {side.separateForm.matches.slice(0, 8).map((m, idx) => (
-                        <div
-                          key={idx}
-                          className="min-h-[1.875rem] px-3 py-1 flex items-center justify-between gap-2 odd:bg-transparent even:bg-theme-card-elevated/45"
-                        >
+                    <div className="divide-y divide-[var(--border-subdued)] tabular-nums text-sm">
+                      {side.recentMatches.slice(0, 8).map((m, idx) => (
+                        <div key={idx} className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0 flex-1">
                             <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
                             <span
@@ -2289,17 +2148,10 @@ const MatchDetailDrawerContent: React.FC<{
                     </div>
                   </div>
                 )}
-
-                {competitionFormBreakdown.isOutOfHomeLeague && !side.separateForm && hasAnySeparateForm && (
-                  <div className="mx-2 mb-2.5 mt-1 rounded-xl bg-theme-subtle/40 px-3 py-2 text-xs text-theme-sub">
-                    No separate home league recent matches available for {side.teamName}.
-                  </div>
-                )}
               </Card>
             ))}
           </div>
-          );
-        })()}
+        )}
 
         {/* TAB 5: PREDICTIONS */}
         {activeTab === 'PREDICTIONS' && (() => {
