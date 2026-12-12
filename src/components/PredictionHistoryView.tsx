@@ -839,6 +839,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   const deferredWinLossSearch = useDeferredValue(winLossPanelSearch);
 
   const lastHistorySyncKeyRef = useRef<string>('');
+  const prevHistoryRefreshKeyRef = useRef<number>(refreshKey);
 
   // Restore any persisted full imported JSON evaluation from local IndexedDB cache on mount
   useEffect(() => {
@@ -865,25 +866,11 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     }
     if (showRefreshing) {
       setIsRefreshing(true);
-    } else {
-      const cachedSnapshot = await EngineService.getCachedHistoricalEvaluationSnapshot('ALL', 0);
-      if (cachedSnapshot && Array.isArray(cachedSnapshot.matches)) {
-        const cachedEvaluatedOnly = cachedSnapshot.matches.filter(
-          (f) =>
-            f.prediction !== undefined &&
-            f.status === 'FINISHED' &&
-            f.score?.home !== undefined &&
-            f.score?.away !== undefined
-        );
-        setSummary(cachedSnapshot.summary);
-        setHistory(cachedEvaluatedOnly);
-        setIsLoading(false);
-      } else {
-        setIsLoading(true);
-      }
+    } else if (history.length === 0) {
+      setIsLoading(true);
     }
     try {
-      // Fetch complete historical predictions set (limit = 0) and paginate at the bottom
+      // Query Server SQLite first (EngineService falls back to IndexedDB automatically if server fails)
       const { matches, summary: evalSummary } = await EngineService.getHistoricalEvaluation(
         'ALL',
         0,
@@ -932,8 +919,10 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     if (lastHistorySyncKeyRef.current === syncKey) {
       return;
     }
+    const isRefreshBump = refreshKey !== prevHistoryRefreshKeyRef.current && refreshKey > 0;
+    prevHistoryRefreshKeyRef.current = refreshKey;
     lastHistorySyncKeyRef.current = syncKey;
-    void fetchHistory(false);
+    void fetchHistory(isRefreshBump);
   }, [isLoadDataEnabled, refreshKey, reopenEpoch]);
 
   useEffect(() => {

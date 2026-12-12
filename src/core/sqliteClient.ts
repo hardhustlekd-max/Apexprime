@@ -180,9 +180,13 @@ export function restoreLoadDataGateIfPersisted(options?: {
   deferSchemaInit?: boolean;
 }): LoadDataGateState {
   const persisted = readPersistedLoadDataGateFile();
-  if (persisted?.enabled) {
+  const shouldEnable = persisted ? Boolean(persisted.enabled) : true;
+  if (shouldEnable) {
     sqliteManualEnabled = true;
-    setScrapingGateEnabled(persisted.scrapingEnabled !== false);
+    setScrapingGateEnabled(persisted ? persisted.scrapingEnabled !== false : true);
+    if (!persisted) {
+      persistLoadDataGateFile(true, true);
+    }
     if (!options?.deferSchemaInit) {
       initSqliteSchema();
       notifyDbMutation();

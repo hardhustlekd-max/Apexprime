@@ -28,11 +28,9 @@ import {
   SqliteGateState,
   ScrapingGateState,
   TeamSuggestionDTO,
-  PoissonPrediction,
   cleanFixtureId,
 } from './core/types.js';
-import { getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
-import { matchesLeague } from './core/leagueMapper.js';
+import { isMatchStarted, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
 import { TerminalLogEntry } from './services/loggerService.js';
@@ -59,10 +57,6 @@ import {
   syncFavoriteLeaguesFromSettings,
   useFavoriteLeagues,
 } from './core/favoriteLeagues.js';
-import {
-  matchesMostLosingLeagueRefs,
-  matchesTopWinningLeagueRefs,
-} from './core/topWinningLeagues.js';
 
 export default function App() {
   const { data: sessionData, isPending: rawIsAuthPending, refetch: refetchSession } = useAuthSession();
@@ -136,14 +130,7 @@ export default function App() {
   const [selectedLeague, setSelectedLeague] = useState<string>(() =>
     getRootWorkspaceState('selectedLeague', 'ALL')
   );
-  const [dateFilter, setDateFilter] = useState<string>(() => {
-    const saved = getRootWorkspaceState('dateFilter', 'TODAY');
-    const today = getUtcDateStr(0);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(saved) && saved < today) {
-      return 'TODAY';
-    }
-    return saved || 'TODAY';
-  });
+  const [dateFilter, setDateFilter] = useState<string>('TODAY');
   const [marketChoiceFilter, setMarketChoiceFilter] = useState<string>(() =>
     getRootWorkspaceState('marketChoiceFilter', 'MOST_LIKELY')
   );
@@ -213,10 +200,16 @@ export default function App() {
   const [uiReloadEpoch, setUiReloadEpoch] = useState<number>(0);
   const [hasBrowserStoredDb, setHasBrowserStoredDb] = useState<boolean>(false);
   const hasCheckedResumeJobRef = useRef<boolean>(false);
-  const skipNextAutoFixturesFetchRef = useRef<boolean>(false);
   const forceNextFixturesRefreshRef = useRef<boolean>(false);
   const isRunningStartupSyncRef = useRef<boolean>(false);
   const loadDataGateEpochRef = useRef<number>(0);
+  const lastCatalogRefreshVersionRef = useRef<number>(0);
+  const skipFixturesRefreshVersionRef = useRef<number>(-1);
+  const skipLiveRefreshVersionRef = useRef<number>(-1);
+  const prevFixturesDataVersionRef = useRef<number>(0);
+  const prevLiveDataVersionRef = useRef<number>(0);
+  const hasUserSelectedDetailRef = useRef<boolean>(false);
+  const hasValidatedInitialSelectionRef = useRef<boolean>(false);
 
   const isLoadDataEnabled = Boolean(hasResolvedLoadDataGate && sqliteGate?.enabled && scrapingGate?.enabled);
   const isLoadDataEnabledRef = useRef<boolean>(isLoadDataEnabled);
@@ -235,19 +228,6 @@ export default function App() {
     EngineService.setClientLoadDataEnabled(isLoadDataEnabled, hasResolvedLoadDataGate);
   }, [isLoadDataEnabled, hasResolvedLoadDataGate]);
 
-
-
-  const initialPersistedDateFilter = getRootWorkspaceState('dateFilter', '');
-  const utcTodayStr = getUtcDateStr(0);
-  const isValidFuturePersistedDate = Boolean(
-    initialPersistedDateFilter &&
-    initialPersistedDateFilter !== 'TODAY' &&
-    initialPersistedDateFilter !== 'AUTO' &&
-    /^\d{4}-\d{2}-\d{2}$/.test(initialPersistedDateFilter) &&
-    initialPersistedDateFilter >= utcTodayStr
-  );
-  const hasInitializedDateFilterRef = useRef<boolean>(isValidFuturePersistedDate);
-  const skipNextDateFilterFetchRef = useRef<boolean>(false);
   const fixturesCountRef = useRef<number>(0);
   fixturesCountRef.current = fixtures.length;
   const liveFixturesCountRef = useRef<number>(0);
@@ -412,6 +392,7 @@ export default function App() {
   }, [showNotification]);
 
   const handleSelectFixture = useCallback((f: Fixture) => {
+    hasUserSelectedDetailRef.current = true;
     setSelectedDetailFixture(f);
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setIsMobileDetailOpen(true);
@@ -423,6 +404,7 @@ export default function App() {
     if (fixtures.length === 0 && liveFixtures.length === 0) return;
     setSelectedDetailFixture((prev) => {
       if (!prev && fixtures.length > 0) {
+        hasValidatedInitialSelectionRef.current = true;
         const highValue = fixtures.find((f) => f.prediction && f.prediction.homeWinProb >= 0.55);
         return highValue || fixtures.find((f) => Boolean(f.prediction)) || fixtures[0];
       }
@@ -431,7 +413,18 @@ export default function App() {
       const updated =
         fixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId)) ||
         liveFixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId));
-      return updated || prev;
+      if (updated) {
+        hasValidatedInitialSelectionRef.current = true;
+        return updated;
+      }
+      // Replace stale restored fixture from a previous day on initial startup load
+      if (!hasValidatedInitialSelectionRef.current && !hasUserSelectedDetailRef.current && fixtures.length > 0) {
+        hasValidatedInitialSelectionRef.current = true;
+        const highValue = fixtures.find((f) => f.prediction && f.prediction.homeWinProb >= 0.55);
+        return highValue || fixtures.find((f) => Boolean(f.prediction)) || fixtures[0];
+      }
+      hasValidatedInitialSelectionRef.current = true;
+      return prev;
     });
   }, [fixtures, liveFixtures]);
 
@@ -485,7 +478,6 @@ export default function App() {
 
   const clearAllUiData = useCallback(() => {
     upcomingAbortRef.current?.abort();
-    hasInitializedDateFilterRef.current = false;
     lastLiveScoresSigRef.current = '';
     setFixtures([]);
     setFixtureGroups([]);
@@ -519,7 +511,7 @@ export default function App() {
     try {
       if (shouldReset) {
         clearAllUiData();
-        await EngineService.clearClientStorage().catch(() => {});
+        await ClientCache.clearDynamicData().catch(() => {});
       }
       setIsSyncingData(true);
       setActiveSyncJob({
@@ -608,7 +600,7 @@ export default function App() {
     try {
       if (shouldReset) {
         clearAllUiData();
-        await EngineService.clearClientStorage().catch(() => {});
+        await ClientCache.clearDynamicData().catch(() => {});
       }
       setIsCalculatingPredictions(true);
       setActiveSyncJob({
@@ -713,6 +705,56 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
+  const hydrateFromBrowserIndexedDb = useCallback(async (): Promise<boolean> => {
+    if (!isAuthenticated) return false;
+    try {
+      const params = latestQueryParamsRef.current;
+      const queryDateFilter = params.dateFilter || 'TODAY';
+      const activePopularMarkets =
+        params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
+      const cacheKey = EngineService.buildQueryFixturesCacheKey({
+        league: params.selectedLeague,
+        dateFilter: queryDateFilter,
+        search: params.debouncedSearchQuery,
+        sortBy: params.sortBy,
+        marketFilter: params.marketChoiceFilter,
+        popularMarkets: activePopularMarkets,
+      });
+
+      const [cachedLeagues, cachedQuery] = await Promise.all([
+        ClientCache.getCachedLeagues(),
+        ClientCache.getCachedQueryResponse(cacheKey),
+      ]);
+
+      let hydrated = false;
+
+      if (Array.isArray(cachedLeagues?.data) && cachedLeagues.data.length > 0) {
+        setLeaguesCatalog(cachedLeagues.data);
+        hydrated = true;
+      }
+
+      const cachedFixtures = (cachedQuery?.data?.fixtures || []).filter((f) => !isMatchStarted(f));
+      if (cachedQuery?.data && !cachedQuery.data.sqliteBlocked && cachedFixtures.length > 0) {
+        const upcomingIds = new Set(cachedFixtures.map((f) => f.id));
+        const filteredGroups = (cachedQuery.data.groups || [])
+          .map((g) => ({
+            ...g,
+            fixtureIds: g.fixtureIds.filter((id) => upcomingIds.has(id)),
+          }))
+          .filter((g) => g.fixtureIds.length > 0);
+        setFixtures(cachedFixtures);
+        setFixtureGroups(filteredGroups);
+        setTotalDatabaseCount(cachedQuery.data.totalDatabaseCount ?? cachedFixtures.length);
+        setIsLoadingFixtures(false);
+        return true;
+      }
+
+      return hydrated;
+    } catch {
+      return false;
+    }
+  }, [isAuthenticated]);
+
   const fetchFixtures = useCallback(async (options?: { forceRefresh?: boolean }) => {
     upcomingAbortRef.current?.abort();
 
@@ -725,44 +767,25 @@ export default function App() {
     }
 
     if (!isLoadDataEnabled) {
+      setIsLoadingFixtures(false);
       return;
     }
 
     const controller = new AbortController();
     upcomingAbortRef.current = controller;
     const gateEpoch = loadDataGateEpochRef.current;
-
     const params = latestQueryParamsRef.current;
-    const isInitialAuto = !hasInitializedDateFilterRef.current;
-    const queryDateFilter = isInitialAuto ? 'AUTO' : params.dateFilter;
+    const queryDateFilter = params.dateFilter || 'TODAY';
 
     try {
-      const activePopularMarkets =
-        params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
-      const cacheKey = EngineService.buildQueryFixturesCacheKey({
-        league: params.selectedLeague,
-        dateFilter: queryDateFilter,
-        search: params.debouncedSearchQuery,
-        sortBy: params.sortBy,
-        marketFilter: params.marketChoiceFilter,
-        popularMarkets: activePopularMarkets,
-      });
-
-      if (!options?.forceRefresh && isLoadDataEnabled) {
-        const cached = await ClientCache.getCachedQueryResponse(cacheKey);
-        if (controller.signal.aborted || gateEpoch !== loadDataGateEpochRef.current) return;
-        if (cached?.data && !cached.data.sqliteBlocked && Array.isArray(cached.data.fixtures)) {
-          setFixtures(cached.data.fixtures);
-          setFixtureGroups(cached.data.groups || []);
-          setTotalDatabaseCount(cached.data.totalDatabaseCount ?? cached.data.fixtures.length);
-          setIsLoadingFixtures(false);
-        } else if (fixturesCountRef.current === 0) {
-          setIsLoadingFixtures(true);
-        }
-      } else if (fixturesCountRef.current === 0) {
+      if (fixturesCountRef.current === 0 || options?.forceRefresh) {
         setIsLoadingFixtures(true);
       }
 
+      const activePopularMarkets =
+        params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
+
+      // Primary source: Server SQLite DB
       const res = await EngineService.queryFixtures(
         {
           league: params.selectedLeague,
@@ -788,23 +811,19 @@ export default function App() {
         return;
       }
 
-      if (res && Array.isArray(res.fixtures)) {
+      if (res?.success && Array.isArray(res.fixtures)) {
         setFixtures(res.fixtures);
         setFixtureGroups(res.groups || []);
         setTotalDatabaseCount(res.totalDatabaseCount ?? res.fixtures.length);
-
-        if (isInitialAuto) {
-          hasInitializedDateFilterRef.current = true;
-          if (res.resolvedDateFilter && res.resolvedDateFilter !== params.dateFilter) {
-            skipNextDateFilterFetchRef.current = true;
-            setDateFilter(res.resolvedDateFilter);
-          }
-        }
+      } else {
+        // Fallback to Browser IndexedDB cache only when Server SQLite query fails
+        await hydrateFromBrowserIndexedDb();
       }
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
-        console.error('Failed to fetch fixtures:', e);
-        if (fixturesCountRef.current === 0) {
+        console.error('Failed to fetch fixtures from server SQLite:', e);
+        const restored = await hydrateFromBrowserIndexedDb();
+        if (!restored && fixturesCountRef.current === 0) {
           showNotification('Server Error: ' + (e?.message || 'Failed to fetch fixtures from server'), 'info');
         }
       }
@@ -813,10 +832,10 @@ export default function App() {
         setIsLoadingFixtures(false);
       }
     }
-  }, [isAuthenticated, isLoadDataEnabled, hasResolvedLoadDataGate, showNotification]);
+  }, [isAuthenticated, isLoadDataEnabled, hydrateFromBrowserIndexedDb, showNotification]);
 
-  const fetchSettingsAndProviders = useCallback(async () => {
-    if (!isAuthenticated) return;
+  const fetchSettingsAndProviders = useCallback(async (): Promise<boolean> => {
+    if (!isAuthenticated) return false;
     const gateEpoch = loadDataGateEpochRef.current;
     try {
       const [storageData, pData, accountPrefs] = await Promise.all([
@@ -826,7 +845,7 @@ export default function App() {
       ]);
 
       if (gateEpoch !== loadDataGateEpochRef.current) {
-        return;
+        return false;
       }
 
       setProviders(pData);
@@ -836,8 +855,10 @@ export default function App() {
       }
 
       if (!storageData) {
+        setIsLoadingFixtures(false);
+        setIsLoadingLivePredictions(false);
         setHasResolvedLoadDataGate(true);
-        return;
+        return false;
       }
 
       const nextSqliteGate = storageData.sqliteGate || null;
@@ -871,8 +892,10 @@ export default function App() {
           hasHydratedSettingsFavsRef.current = true;
         }
         setStats({ totalMatches: 0, totalTeams: 0, leagues: [], upcomingCount: 0, predictionsCount: 0 });
+        setIsLoadingFixtures(false);
+        setIsLoadingLivePredictions(false);
         setHasResolvedLoadDataGate(true);
-        return;
+        return true;
       }
 
       const [sData, statsData] = await Promise.all([
@@ -881,7 +904,7 @@ export default function App() {
       ]);
 
       if (gateEpoch !== loadDataGateEpochRef.current) {
-        return;
+        return false;
       }
 
       const mergedSettings = accountPrefs?.colorTheme
@@ -904,9 +927,13 @@ export default function App() {
         setSqliteGate(statsData.sqliteGate);
       }
       setHasResolvedLoadDataGate(true);
+      return true;
     } catch (e) {
       console.error('Failed to fetch settings/providers/stats:', e);
+      setIsLoadingFixtures(false);
+      setIsLoadingLivePredictions(false);
       setHasResolvedLoadDataGate(true);
+      return false;
     }
   }, [isAuthenticated]);
 
@@ -959,284 +986,34 @@ export default function App() {
   const prevLoadDataEnabledRef = useRef<boolean>(isLoadDataEnabled);
   useEffect(() => {
     if (!prevLoadDataEnabledRef.current && isLoadDataEnabled) {
-      hasInitializedDateFilterRef.current = false;
       forceNextFixturesRefreshRef.current = true;
     }
     prevLoadDataEnabledRef.current = isLoadDataEnabled;
   }, [isLoadDataEnabled]);
 
-  const hydrateFromBrowserIndexedDb = useCallback(async (): Promise<boolean> => {
-    if (!isAuthenticated) return false;
-    try {
-      const params = latestQueryParamsRef.current;
-      const queryDateFilter = !hasInitializedDateFilterRef.current ? 'AUTO' : params.dateFilter;
-      const activePopularMarkets =
-        params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
-      const cacheKey = EngineService.buildQueryFixturesCacheKey({
-        league: params.selectedLeague,
-        dateFilter: queryDateFilter,
-        search: params.debouncedSearchQuery,
-        sortBy: params.sortBy,
-        marketFilter: params.marketChoiceFilter,
-        popularMarkets: activePopularMarkets,
-      });
-
-      const [cachedLeagues, cachedRankings, cachedQuery, fullSnapshot] = await Promise.all([
-        ClientCache.getCachedLeagues(),
-        ClientCache.getCachedLeaguePerformanceRankings(),
-        ClientCache.getCachedQueryResponse(cacheKey),
-        ClientCache.getCachedFullUpcomingSnapshot(),
-      ]);
-
-      let hydrated = false;
-
-      if (Array.isArray(cachedLeagues?.data) && cachedLeagues.data.length > 0) {
-        setLeaguesCatalog(cachedLeagues.data);
-        hydrated = true;
-      }
-
-      // Check for available matches in full snapshot
-      const fullSnapshotFixtures = (fullSnapshot?.data?.fixtures || []).filter((f) => !isMatchStarted(f));
-      const hasFullSnapshot = Boolean(
-        fullSnapshot?.data &&
-          !fullSnapshot.data.sqliteBlocked &&
-          fullSnapshotFixtures.length > 0
-      );
-
-      // Collect all available predictions from fullSnapshot
-      const snapshotPredictions = new Map<string, PoissonPrediction>();
-      for (const f of fullSnapshot?.data?.fixtures || []) {
-        if (
-          f.id &&
-          f.prediction &&
-          ((f.prediction.homeWinProb && f.prediction.homeWinProb > 0) ||
-            (f.prediction.drawProb && f.prediction.drawProb > 0) ||
-            (f.prediction.awayWinProb && f.prediction.awayWinProb > 0))
-        ) {
-          snapshotPredictions.set(f.id, f.prediction);
-        }
-      }
-
-      const exactCachedFixtures = (cachedQuery?.data?.fixtures || []).filter((f) => !isMatchStarted(f));
-      const hasExactCachedQuery = Boolean(
-        cachedQuery?.data &&
-          !cachedQuery.data.sqliteBlocked &&
-          exactCachedFixtures.length > 0
-      );
-
-      // Count predictions in exact cached query
-      const cachedQueryPredCount = exactCachedFixtures.filter((f) =>
-        Boolean(
-          f.prediction &&
-            ((f.prediction.homeWinProb && f.prediction.homeWinProb > 0) ||
-              (f.prediction.drawProb && f.prediction.drawProb > 0) ||
-              (f.prediction.awayWinProb && f.prediction.awayWinProb > 0))
-        )
-      ).length;
-
-      // If cachedQuery has matches, enrich any missing predictions from snapshotPredictions
-      const enrichedCachedFixtures = exactCachedFixtures.map((f) => {
-        const hasPred = Boolean(
-          f.prediction &&
-            ((f.prediction.homeWinProb && f.prediction.homeWinProb > 0) ||
-              (f.prediction.drawProb && f.prediction.drawProb > 0) ||
-              (f.prediction.awayWinProb && f.prediction.awayWinProb > 0))
-        );
-        if (!hasPred && snapshotPredictions.has(f.id)) {
-          return { ...f, prediction: snapshotPredictions.get(f.id), hasPrediction: true };
-        }
-        return f;
-      });
-
-      // Use exact cached query if it has matches AND (either has predictions or fullSnapshot doesn't have more)
-      const shouldUseExactCache =
-        hasExactCachedQuery &&
-        enrichedCachedFixtures.length > 0 &&
-        (!hasFullSnapshot ||
-          cachedQueryPredCount > 0 ||
-          snapshotPredictions.size === 0 ||
-          (cachedQuery?.timestamp || 0) >= (fullSnapshot?.timestamp || 0) - 2000);
-
-      if (shouldUseExactCache) {
-        const upcomingIds = new Set(enrichedCachedFixtures.map((f) => f.id));
-        const filteredGroups = (cachedQuery!.data!.groups || [])
-          .map((g) => ({
-            ...g,
-            fixtureIds: g.fixtureIds.filter((id) => upcomingIds.has(id)),
-          }))
-          .filter((g) => g.fixtureIds.length > 0);
-        setFixtures(enrichedCachedFixtures);
-        setFixtureGroups(filteredGroups);
-        setTotalDatabaseCount(
-          cachedQuery!.data!.totalDatabaseCount ?? fullSnapshot?.data?.fixtures?.length ?? enrichedCachedFixtures.length
-        );
-        setIsLoadingFixtures(false);
-        return true;
-      }
-
-      if (hasFullSnapshot && fullSnapshot?.data) {
-        const q = (params.debouncedSearchQuery || '').trim().toLowerCase();
-        const cachedRankingRows = cachedRankings?.data?.rankings || [];
-        const cachedTopWinningRefs = (
-          (cachedLeagues?.data || [])
-            .filter((l) => l.isTopWinning && l.topWinningRank !== undefined)
-            .map((l) => ({
-              code: l.code,
-              name: l.name,
-              country: l.country,
-              won: l.historyWon ?? 0,
-              lost: l.historyLost ?? 0,
-              settled: l.historySettled ?? 0,
-              winRate: l.historyWinRate ?? 0,
-              topWinningRank: l.topWinningRank!,
-            }))
-        );
-        const topWinningRefs =
-          cachedTopWinningRefs.length > 0
-            ? cachedTopWinningRefs
-            : cachedRankingRows
-                .filter((r) => r.isTopWinning && r.topWinningRank !== undefined)
-                .map((r) => ({
-                  code: r.leagueCode,
-                  name: r.leagueName,
-                  country: r.country,
-                  won: r.totalWon,
-                  lost: r.totalLost,
-                  settled: r.settledCount,
-                  winRate: r.winRate,
-                  topWinningRank: r.topWinningRank!,
-                }));
-
-        const cachedMostLosingRefs = (
-          (cachedLeagues?.data || [])
-            .filter((l) => l.isMostLosing && l.mostLosingRank !== undefined)
-            .map((l) => ({
-              code: l.code,
-              name: l.name,
-              country: l.country,
-              won: l.historyWon ?? 0,
-              lost: l.historyLost ?? 0,
-              settled: l.historySettled ?? 0,
-              lossRate: l.historyLossRate ?? 0,
-              mostLosingRank: l.mostLosingRank!,
-            }))
-        );
-        const mostLosingRefs =
-          cachedMostLosingRefs.length > 0
-            ? cachedMostLosingRefs
-            : cachedRankingRows
-                .filter((r) => r.isMostLosing && r.mostLosingRank !== undefined)
-                .map((r) => ({
-                  code: r.leagueCode,
-                  name: r.leagueName,
-                  country: r.country,
-                  won: r.totalWon,
-                  lost: r.totalLost,
-                  settled: r.settledCount,
-                  lossRate: r.lossRate,
-                  mostLosingRank: r.mostLosingRank!,
-                }));
-
-        const upperSelectedLeague = (params.selectedLeague || '').toUpperCase();
-        const baseMatches = fullSnapshot.data.fixtures.filter((f) => {
-          if (isMatchStarted(f)) return false;
-          if (upperSelectedLeague === 'FAVORITES') {
-            if (!isLeagueFavorited(f.league, f.leagueName)) return false;
-          } else if (upperSelectedLeague === 'TOP_WINNING') {
-            if (
-              topWinningRefs.length > 0 &&
-              !matchesTopWinningLeagueRefs(f.league, f.leagueName, topWinningRefs)
-            ) {
-              return false;
-            }
-          } else if (upperSelectedLeague === 'EXCLUDE_LOSING') {
-            if (
-              mostLosingRefs.length > 0 &&
-              matchesMostLosingLeagueRefs(f.league, f.leagueName, mostLosingRefs)
-            ) {
-              return false;
-            }
-          } else if (params.selectedLeague && upperSelectedLeague !== 'ALL') {
-            if (!matchesLeague(f.league, f.leagueName, params.selectedLeague)) return false;
-          }
-          if (q) {
-            const hay = `${f.homeTeam} ${f.awayTeam} ${f.leagueName || ''} ${f.league || ''}`.toLowerCase();
-            if (!hay.includes(q)) return false;
-          }
-          return true;
-        });
-
-        let finalMatches: Fixture[] = [];
-        if (!hasInitializedDateFilterRef.current) {
-          const todayResolved = resolveDateFilter('TODAY');
-          const todayMatches = baseMatches.filter((f) => matchesResolvedDateFilter(f, todayResolved));
-          if (todayMatches.length > 0) {
-            finalMatches = todayMatches;
-          } else {
-            const tomorrowResolved = resolveDateFilter('TOMORROW');
-            const tomorrowMatches = baseMatches.filter((f) => matchesResolvedDateFilter(f, tomorrowResolved));
-            finalMatches = tomorrowMatches.length > 0 ? tomorrowMatches : baseMatches;
-          }
-        } else {
-          const resolved = resolveDateFilter(params.dateFilter);
-          const filterMatches = baseMatches.filter((f) => matchesResolvedDateFilter(f, resolved));
-          finalMatches = filterMatches.length > 0 ? filterMatches : baseMatches;
-        }
-
-        if (finalMatches.length > 0) {
-          const matchedIds = new Set(finalMatches.map((f) => f.id));
-          const hydratedGroups: LeagueGroupDTO[] = (fullSnapshot.data.groups || [])
-            .map((g) => ({
-              ...g,
-              fixtureIds: g.fixtureIds.filter((id) => matchedIds.has(id)),
-            }))
-            .filter((g) => g.fixtureIds.length > 0);
-
-          setFixtures(finalMatches);
-          setFixtureGroups(hydratedGroups);
-          setTotalDatabaseCount(fullSnapshot.data.totalDatabaseCount ?? fullSnapshot.data.fixtures.length);
-          setIsLoadingFixtures(false);
-          hydrated = true;
-        }
-      }
-
-      return hydrated;
-    } catch {
-      return false;
-    }
-  }, [isAuthenticated]);
-
   const reloadAllUiDataAfterProcess = useCallback(async (signal?: AbortSignal) => {
     if (signal?.aborted) return;
 
-    hasInitializedDateFilterRef.current = false;
     lastLiveScoresSigRef.current = '';
+    // Evict stale dynamic query caches BEFORE pulling fresh data from Server SQLite
+    await ClientCache.clearDynamicData().catch(() => {});
 
     const params = latestQueryParamsRef.current;
     const activePopularMarkets =
       params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
+    const activeDateFilter = params.dateFilter || 'TODAY';
 
-    const [, catalog, fixturesRes, fullUpcomingRes, scores, liveRes] = await Promise.all([
+    const [, catalog, fixturesRes, scores, liveRes] = await Promise.all([
       fetchSettingsAndProviders(),
       EngineService.getLeaguesCatalog(true),
       EngineService.queryFixtures(
         {
           league: params.selectedLeague,
-          dateFilter: 'AUTO',
-          search: '',
+          dateFilter: activeDateFilter,
+          search: params.debouncedSearchQuery,
           sortBy: params.sortBy,
           marketFilter: params.marketChoiceFilter,
           popularMarkets: activePopularMarkets,
-        },
-        { forceRefresh: true, signal }
-      ),
-      EngineService.queryFixtures(
-        {
-          league: 'ALL',
-          dateFilter: 'ALL',
-          search: '',
-          sortBy: 'DEFAULT',
-          marketFilter: 'MOST_LIKELY',
         },
         { forceRefresh: true, signal }
       ),
@@ -1244,7 +1021,7 @@ export default function App() {
       activeScope === 'LIVE'
         ? EngineService.queryLiveFixtures({
             league: params.selectedLeague,
-            search: '',
+            search: params.debouncedSearchQuery,
             sortBy: params.sortBy,
             marketFilter: params.marketChoiceFilter,
             popularMarkets: activePopularMarkets,
@@ -1257,7 +1034,6 @@ export default function App() {
 
     if (signal?.aborted) return;
 
-    await ClientCache.clearDynamicData().catch(() => {});
     const freshStats = await EngineService.getStats().catch(() => null);
     if (freshStats) {
       setStats(freshStats);
@@ -1270,62 +1046,11 @@ export default function App() {
       setLeaguesCatalog(catalog);
     }
 
-    let nextFixtures: Fixture[] = [];
-    let nextGroups: LeagueGroupDTO[] = [];
-    let resolvedDate: string | undefined = undefined;
-
-    if (fixturesRes?.success && Array.isArray(fixturesRes.fixtures) && fixturesRes.fixtures.length > 0) {
-      nextFixtures = fixturesRes.fixtures;
-      nextGroups = fixturesRes.groups || [];
-      resolvedDate = fixturesRes.resolvedDateFilter;
-    } else if (fullUpcomingRes?.success && Array.isArray(fullUpcomingRes.fixtures) && fullUpcomingRes.fixtures.length > 0) {
-      const upcoming = fullUpcomingRes.fixtures.filter((f) => !isMatchStarted(f));
-      if (upcoming.length > 0) {
-        const todayResolved = resolveDateFilter('TODAY');
-        const todayMatches = upcoming.filter((f) => matchesResolvedDateFilter(f, todayResolved));
-        if (todayMatches.length > 0) {
-          nextFixtures = todayMatches;
-          resolvedDate = 'TODAY';
-        } else {
-          const tomorrowResolved = resolveDateFilter('TOMORROW');
-          const tomorrowMatches = upcoming.filter((f) => matchesResolvedDateFilter(f, tomorrowResolved));
-          if (tomorrowMatches.length > 0) {
-            nextFixtures = tomorrowMatches;
-            resolvedDate = 'TOMORROW';
-          } else {
-            nextFixtures = upcoming;
-            resolvedDate = 'ALL';
-          }
-        }
-        const matchedIds = new Set(nextFixtures.map((f) => f.id));
-        nextGroups = (fullUpcomingRes.groups || [])
-          .map((g) => ({
-            ...g,
-            fixtureIds: g.fixtureIds.filter((id) => matchedIds.has(id)),
-          }))
-          .filter((g) => g.fixtureIds.length > 0);
-      }
+    if (fixturesRes?.success && Array.isArray(fixturesRes.fixtures)) {
+      setFixtures(fixturesRes.fixtures);
+      setFixtureGroups(fixturesRes.groups || []);
+      setTotalDatabaseCount(fixturesRes.totalDatabaseCount ?? fixturesRes.fixtures.length);
     }
-
-    if (nextFixtures.length > 0) {
-      setFixtures(nextFixtures);
-      setFixtureGroups(nextGroups);
-      hasInitializedDateFilterRef.current = true;
-      if (resolvedDate && resolvedDate !== params.dateFilter) {
-        skipNextDateFilterFetchRef.current = true;
-        setDateFilter(resolvedDate);
-      }
-    } else {
-      hasInitializedDateFilterRef.current = false;
-      forceNextFixturesRefreshRef.current = true;
-    }
-
-    setTotalDatabaseCount(
-      fullUpcomingRes?.totalDatabaseCount ??
-        fixturesRes?.totalDatabaseCount ??
-        fullUpcomingRes?.fixtures?.length ??
-        nextFixtures.length
-    );
 
     if (Array.isArray(scores)) {
       const nextSig = scores
@@ -1342,9 +1067,15 @@ export default function App() {
 
     setIsLoadingFixtures(false);
     setIsLoadingLivePredictions(false);
-    setDataRefreshVersion((v) => v + 1);
+    setDataRefreshVersion((v) => {
+      const next = v + 1;
+      skipFixturesRefreshVersionRef.current = next;
+      skipLiveRefreshVersionRef.current = next;
+      return next;
+    });
     setUiReloadEpoch((v) => v + 1);
 
+    // Update fallback browser IndexedDB snapshot asynchronously from Server SQLite
     const saveDbRes = await EngineService.saveDatabaseToBrowser({ quiet: true });
     if (saveDbRes.success && !signal?.aborted) {
       setHasBrowserStoredDb(true);
@@ -1405,18 +1136,16 @@ export default function App() {
     }
     if (!isLoadDataEnabled) {
       upcomingAbortRef.current?.abort();
+      setIsLoadingFixtures(false);
       return;
     }
     if (isProcessingActive) {
       upcomingAbortRef.current?.abort();
       return;
     }
-    if (skipNextAutoFixturesFetchRef.current) {
-      skipNextAutoFixturesFetchRef.current = false;
-      return;
-    }
-    if (skipNextDateFilterFetchRef.current) {
-      skipNextDateFilterFetchRef.current = false;
+    const versionChanged = dataRefreshVersion !== prevFixturesDataVersionRef.current;
+    prevFixturesDataVersionRef.current = dataRefreshVersion;
+    if (versionChanged && skipFixturesRefreshVersionRef.current === dataRefreshVersion) {
       return;
     }
     const shouldForceRefresh = forceNextFixturesRefreshRef.current;
@@ -1534,6 +1263,11 @@ export default function App() {
       setIsLoadingLivePredictions(false);
       return;
     }
+    const versionChanged = dataRefreshVersion !== prevLiveDataVersionRef.current;
+    prevLiveDataVersionRef.current = dataRefreshVersion;
+    if (versionChanged && skipLiveRefreshVersionRef.current === dataRefreshVersion) {
+      return;
+    }
     void fetchLivePredictions();
   }, [
     isAuthenticated,
@@ -1583,10 +1317,13 @@ export default function App() {
       }
       return;
     }
+    const isRefreshBump =
+      dataRefreshVersion !== lastCatalogRefreshVersionRef.current && dataRefreshVersion > 0;
+    lastCatalogRefreshVersionRef.current = dataRefreshVersion;
     let cancelled = false;
     void Promise.all([
-      EngineService.getLeaguesCatalog(dataRefreshVersion > 0),
-      EngineService.getLeaguePerformanceRankings(dataRefreshVersion > 0).catch(() => null),
+      EngineService.getLeaguesCatalog(isRefreshBump),
+      EngineService.getLeaguePerformanceRankings(isRefreshBump).catch(() => null),
     ]).then(([catalog]) => {
       if (!cancelled && Array.isArray(catalog)) {
         setLeaguesCatalog(catalog);
@@ -1658,16 +1395,23 @@ export default function App() {
 
       if (!isAuthenticated) return;
 
-      // Immediately hydrate stored upcoming matches & predictions from Browser IndexedDB on startup
-      await hydrateFromBrowserIndexedDb();
+      // 1. Primary path: resolve Server SQLite storage gate, settings, and stats first
+      const serverReachable = await fetchSettingsAndProviders();
       if (isCancelled) return;
 
+      if (!serverReachable) {
+        // Offline / server unreachable fallback: hydrate from Browser IndexedDB cache
+        await hydrateFromBrowserIndexedDb();
+        return;
+      }
+
+      // 2. Non-blocking check: restore Server SQLite from Browser IndexedDB ONLY if server DB is empty/missing,
+      //    or back up newer Server SQLite data to Browser IndexedDB fallback
       isRunningStartupSyncRef.current = true;
       try {
         const syncResult = await EngineService.autoSyncDatabase({
           onRestored: (msg) => {
             if (!isCancelled) {
-              hasInitializedDateFilterRef.current = false;
               forceNextFixturesRefreshRef.current = true;
               setHasBrowserStoredDb(true);
               showNotification(msg, 'success');
@@ -1681,32 +1425,16 @@ export default function App() {
         });
         if (!isCancelled && syncResult.action === 'RESTORED') {
           await ClientCache.clearDynamicData().catch(() => {});
-          hasInitializedDateFilterRef.current = false;
+          await fetchSettingsAndProviders();
           forceNextFixturesRefreshRef.current = true;
           setDataRefreshVersion((v) => v + 1);
-          void fetchFixtures({ forceRefresh: true });
         }
       } catch {
-        // Non-fatal startup browser DB sync notice
+        // Non-fatal startup fallback backup sync notice
       } finally {
         isRunningStartupSyncRef.current = false;
       }
 
-      if (isCancelled) return;
-      await fetchSettingsAndProviders();
-      if (!isCancelled && !EngineService.isClientLoadDataBlocked()) {
-        // Ensure full upcoming match list + predictions snapshot exists in Browser IndexedDB
-        const cachedFull = await ClientCache.getCachedFullUpcomingSnapshot().catch(() => null);
-        if (!cachedFull?.data?.fixtures?.length) {
-          void EngineService.queryFixtures({
-            league: 'ALL',
-            dateFilter: 'ALL',
-            search: '',
-            sortBy: 'DEFAULT',
-            marketFilter: 'MOST_LIKELY',
-          }).catch(() => null);
-        }
-      }
       if (!isCancelled && isAdmin) {
         void checkForNewErrorLogs(true);
       }
@@ -1716,7 +1444,6 @@ export default function App() {
 
     const onDbRestored = () => {
       setHasBrowserStoredDb(true);
-      hasInitializedDateFilterRef.current = false;
       forceNextFixturesRefreshRef.current = true;
       if (isRunningStartupSyncRef.current) return;
       const wasEnabled = isLoadDataEnabledRef.current;
@@ -1849,6 +1576,8 @@ export default function App() {
       resumeController.abort();
     };
   }, [
+    isAuthenticated,
+    isAdmin,
     hasResolvedLoadDataGate,
     isLoadDataEnabled,
     reloadAllUiDataAfterProcess,
@@ -1892,15 +1621,23 @@ export default function App() {
   };
 
   const handleRefresh = async () => {
-    // 1. Immediately retrieve and load upcoming matches & predictions from Browser IndexedDB
-    await hydrateFromBrowserIndexedDb();
+    // 1. Query Server SQLite primary storage first
+    const serverReachable = await fetchSettingsAndProviders();
+    if (!serverReachable) {
+      // Fallback to Browser IndexedDB cache when server is unreachable
+      await hydrateFromBrowserIndexedDb();
+      return;
+    }
 
-    // 2. Restore server DB/predictions from Browser IndexedDB if server restarted or lost predictions
+    if (EngineService.isClientLoadDataBlocked()) {
+      return;
+    }
+
+    // 2. If Server SQLite is empty and a fallback backup exists in IndexedDB, restore it
     isRunningStartupSyncRef.current = true;
     try {
       const syncRes = await EngineService.autoSyncDatabase({
         onRestored: (msg) => {
-          hasInitializedDateFilterRef.current = false;
           forceNextFixturesRefreshRef.current = true;
           setHasBrowserStoredDb(true);
           showNotification(msg, 'success');
@@ -1911,40 +1648,16 @@ export default function App() {
       });
       if (syncRes.action === 'RESTORED') {
         await ClientCache.clearDynamicData().catch(() => {});
+        await fetchSettingsAndProviders();
       }
     } catch {
-      // Non-fatal pull-to-refresh browser DB sync check
+      // Non-fatal fallback sync check
     } finally {
       isRunningStartupSyncRef.current = false;
     }
 
-    await fetchSettingsAndProviders();
-    if (EngineService.isClientLoadDataBlocked()) {
-      return;
-    }
-
-    const params = latestQueryParamsRef.current;
-    const isAlreadyFullUpcomingQuery =
-      params.selectedLeague === 'ALL' &&
-      params.dateFilter === 'ALL' &&
-      !params.debouncedSearchQuery.trim() &&
-      params.sortBy === 'DEFAULT' &&
-      params.marketChoiceFilter === 'MOST_LIKELY';
-
     await Promise.all([
       fetchFixtures({ forceRefresh: true }),
-      !isAlreadyFullUpcomingQuery
-        ? EngineService.queryFixtures(
-            {
-              league: 'ALL',
-              dateFilter: 'ALL',
-              search: '',
-              sortBy: 'DEFAULT',
-              marketFilter: 'MOST_LIKELY',
-            },
-            { forceRefresh: true }
-          ).catch(() => null)
-        : Promise.resolve(null),
       EngineService.getLeaguesCatalog(true).then((catalog) => {
         if (Array.isArray(catalog)) setLeaguesCatalog(catalog);
       }),
@@ -1953,14 +1666,11 @@ export default function App() {
       activeScope === 'LIVE' ? fetchLivePredictions() : Promise.resolve(),
     ]);
 
-    skipNextAutoFixturesFetchRef.current = true;
-    setDataRefreshVersion((v) => v + 1);
-
-    // Keep Browser IndexedDB synchronized if server has newer predictions/upcoming fixtures
-    void EngineService.autoSyncDatabase({
-      onSaved: () => {
-        setHasBrowserStoredDb(true);
-      },
+    setDataRefreshVersion((v) => {
+      const next = v + 1;
+      skipFixturesRefreshVersionRef.current = next;
+      skipLiveRefreshVersionRef.current = next;
+      return next;
     });
   };
 
@@ -1996,7 +1706,6 @@ export default function App() {
 
       if (enabled) {
         EngineService.setClientLoadDataEnabled(true, true);
-        hasInitializedDateFilterRef.current = false;
         forceNextFixturesRefreshRef.current = true;
         await fetchSettingsAndProviders();
         showNotification(res.message || 'Load Data switched ON.', 'success');

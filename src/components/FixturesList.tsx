@@ -161,11 +161,16 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     });
   }, []);
 
+  const prevCatalogRefreshKeyRef = useRef<number>(refreshKey);
+  const prevHistoryRefreshKeyRef = useRef<number>(refreshKey);
+
   useEffect(() => {
     if (!isLoadDataEnabled) {
       setFetchedLeaguesCatalog([]);
       return;
     }
+    const isRefreshBump = refreshKey !== prevCatalogRefreshKeyRef.current && refreshKey > 0;
+    prevCatalogRefreshKeyRef.current = refreshKey;
     const fetchCatalog = (force = false) => {
       EngineService.getLeaguesCatalog(force).then((list) => {
         if (Array.isArray(list)) {
@@ -173,8 +178,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         }
       });
     };
-    if (!propLeaguesCatalog || propLeaguesCatalog.length === 0 || refreshKey > 0) {
-      fetchCatalog(refreshKey > 0);
+    if (!propLeaguesCatalog || propLeaguesCatalog.length === 0 || isRefreshBump) {
+      fetchCatalog(isRefreshBump);
     }
     const handlePerfUpdated = () => fetchCatalog(true);
     window.addEventListener('league-performance-updated', handlePerfUpdated);
@@ -343,13 +348,15 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       return;
     }
     let isCancelled = false;
+    const isRefreshBump = refreshKey !== prevHistoryRefreshKeyRef.current && refreshKey > 0;
+    prevHistoryRefreshKeyRef.current = refreshKey;
     async function fetchHistory() {
       try {
         setIsLoadingHistory(true);
         const { matches, groups, summary } = await EngineService.getHistoricalEvaluation(
           selectedLeague,
           200,
-          refreshKey > 0,
+          isRefreshBump,
           {
             search: debouncedHistorySearch,
             sortBy,
@@ -679,7 +686,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 
   const emptyTitle =
     activeScope === 'UPCOMING'
-      ? 'No upcoming fixtures found'
+      ? canonicalDateFilter === 'TODAY'
+        ? 'No matches scheduled for today'
+        : 'No upcoming fixtures found'
       : activeScope === 'LIVE'
       ? 'No live matches found'
       : 'No historical predictions found';

@@ -98,7 +98,7 @@ const getStorageStatusHandler = (_req: any, res: any) => {
       configured: gate.dbExists,
       status: gate.enabled ? 'CONNECTED' : 'BLOCKED',
       url: gate.enabled
-        ? `Local SQLite (${stats.sizeMB} MB, WAL Mode)`
+        ? `Local SQLite (${stats.sizeMB} MB, ${stats.journalMode} Mode)`
         : gate.dbExists
         ? `Blocked (${stats.sizeMB} MB on disk — Load Data Off)`
         : 'Not initialized (No DB file on preview)',

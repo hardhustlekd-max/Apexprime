@@ -139,6 +139,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   const [pageSize, setPageSize] = useState<number>(25);
 
   const lastSyncedKeyRef = useRef<string>('');
+  const prevRefreshKeyRef = useRef<number>(refreshKey);
 
   const loadReport = useCallback(async (force = false) => {
     if (!isLoadDataEnabled) {
@@ -149,14 +150,8 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
     }
     if (force) {
       setIsRefreshing(true);
-    } else {
-      const cached = await EngineService.getCachedFeaturedTipsEvaluationSnapshot();
-      if (cached && cached.summary) {
-        setReport(cached);
-        setIsLoading(false);
-      } else {
-        setIsLoading(true);
-      }
+    } else if (!report) {
+      setIsLoading(true);
     }
     try {
       const res = await EngineService.getFeaturedTipsEvaluation(force);
@@ -167,7 +162,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, [isLoadDataEnabled]);
+  }, [isLoadDataEnabled, report]);
 
   useEffect(() => {
     if (!isLoadDataEnabled) {
@@ -179,8 +174,10 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
     }
     const syncKey = `${reopenEpoch}:${refreshKey}`;
     if (lastSyncedKeyRef.current === syncKey) return;
+    const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
+    prevRefreshKeyRef.current = refreshKey;
     lastSyncedKeyRef.current = syncKey;
-    void loadReport(false);
+    void loadReport(isRefreshBump);
   }, [isLoadDataEnabled, loadReport, refreshKey, reopenEpoch]);
 
   useEffect(() => {

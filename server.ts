@@ -160,13 +160,6 @@ async function startServer() {
           });
         }
 
-        try {
-          const { enableLoadDataManually } = await import('./src/core/sqliteClient.js');
-          restored = enableLoadDataManually();
-        } catch (gateErr: any) {
-          console.warn('[SQLite] Deferred auto-enable gate notice:', gateErr?.message || gateErr);
-        }
-
         if (restored.enabled) {
           await db.init().catch((err) => {
             console.warn('[SQLite] Deferred db.init notice:', err?.message || err);
@@ -180,13 +173,13 @@ async function startServer() {
             ServerEngine.scheduleCalibrationBootstrapIfNeeded();
           }, bootstrapDelayMs);
           console.log(
-            `[SQLite] Restored persisted Load Data state (sqlite=${restored.sqliteGate.enabled}, scraping=${restored.scrapingGate.enabled}).`
+            `[SQLite] Active primary SQLite storage initialized (sqlite=${restored.sqliteGate.enabled}, scraping=${restored.scrapingGate.enabled}).`
           );
         } else {
           pruneAndCheckpointAuthDb();
           const gate = getSqliteGateState();
           console.log(
-            `[SQLite] Startup initialization blocked (enabled=${gate.enabled}, dbExists=${gate.dbExists}). Waiting for manual switch.`
+            `[SQLite] Startup initialization paused (enabled=${gate.enabled}, dbExists=${gate.dbExists}). Waiting for manual switch.`
           );
         }
       } catch (err: any) {

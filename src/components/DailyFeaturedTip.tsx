@@ -136,6 +136,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [excludeMostLosing, setExcludeMostLosing] = usePersistedState<boolean>('featured.excludeMostLosing', false);
   const favorites = useFavoriteLeagues();
   const hasLoadedRef = useRef<boolean>(false);
+  const prevRefreshKeyRef = useRef<number>(refreshKey);
 
   useEffect(() => {
     if (!isLoadDataEnabled) {
@@ -149,13 +150,16 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       return;
     }
 
+    const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
+    prevRefreshKeyRef.current = refreshKey;
+
     let isCancelled = false;
     async function loadFeaturedTips() {
       try {
         if (!hasLoadedRef.current) {
           setIsLoading(true);
         }
-        const res = await EngineService.getFeaturedTips(refreshKey > 0);
+        const res = await EngineService.getFeaturedTips(isRefreshBump);
         if (!isCancelled) {
           const sanitizedTips = (res.tips || []).filter((tip) => {
             const key = String(tip.market?.key || '').toUpperCase();

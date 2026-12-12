@@ -1174,7 +1174,7 @@ class FixturesWorkerService {
         provider: 'MELBET',
         count: 0,
         totalDatabaseCount: 0,
-        resolvedDateFilter: params.dateFilter || 'ALL',
+        resolvedDateFilter: params.dateFilter && params.dateFilter.toUpperCase() !== 'AUTO' ? params.dateFilter : 'TODAY',
         fixtures: [],
         groups: [],
       };
@@ -1182,7 +1182,7 @@ class FixturesWorkerService {
       return {
         jsonPayload,
         etag: makeEtag(jsonPayload),
-        resolvedDateFilter: params.dateFilter || 'ALL',
+        resolvedDateFilter: params.dateFilter && params.dateFilter.toUpperCase() !== 'AUTO' ? params.dateFilter : 'TODAY',
         count: 0,
       };
     }
@@ -1219,7 +1219,7 @@ class FixturesWorkerService {
     const resolvedMostLosingLeagues = isExcludeLosingFilter
       ? this.getMostLosingLeagueRefs()
       : [];
-    const rawDateFilter = (params.dateFilter || 'ALL').trim();
+    const rawDateFilter = (params.dateFilter || 'TODAY').trim();
     const dateParam = params.date;
     const startDate = params.startDate;
     const endDate = params.endDate;
@@ -1313,31 +1313,12 @@ class FixturesWorkerService {
       return true;
     };
 
-    // Resolve 'AUTO' -> 'TODAY' -> 'TOMORROW' -> 'ALL' cleanly on server with pre-resolved date descriptors
-    let resolvedDateFilter = rawDateFilter;
-    let resolvedDateObj = resolveDateFilter(rawDateFilter);
-    if (rawDateFilter.toUpperCase() === 'AUTO') {
-      const todayResolved = resolveDateFilter('TODAY');
-      const tomorrowResolved = resolveDateFilter('TOMORROW');
-      const hasTodayCandidate = nonLiveRecords.some(
-        (r) => candidateMatchesQueryFilters(r.slimFixture, r.searchBlob) && matchesResolvedDateFilter(r.slimFixture, todayResolved)
-      );
-      if (hasTodayCandidate) {
-        resolvedDateFilter = 'TODAY';
-        resolvedDateObj = todayResolved;
-      } else {
-        const hasTomorrowCandidate = nonLiveRecords.some(
-          (r) => candidateMatchesQueryFilters(r.slimFixture, r.searchBlob) && matchesResolvedDateFilter(r.slimFixture, tomorrowResolved)
-        );
-        if (hasTomorrowCandidate) {
-          resolvedDateFilter = 'TOMORROW';
-          resolvedDateObj = tomorrowResolved;
-        } else {
-          resolvedDateFilter = 'ALL';
-          resolvedDateObj = { kind: 'ALL', canonicalKey: 'ALL' };
-        }
-      }
-    } else if (!dateParam && !startDate && !endDate) {
+    // Default upcoming fixture list strictly to TODAY (remove multi-day AUTO fallback)
+    const effectiveRawFilter =
+      rawDateFilter.toUpperCase() === 'AUTO' || rawDateFilter === '' ? 'TODAY' : rawDateFilter;
+    let resolvedDateFilter = effectiveRawFilter;
+    const resolvedDateObj = resolveDateFilter(effectiveRawFilter);
+    if (!dateParam && !startDate && !endDate) {
       resolvedDateFilter = resolvedDateObj.canonicalKey;
     }
 

@@ -205,13 +205,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   };
 
   useEffect(() => {
-    if (!isOpen || activeTab !== 'DATA') return;
-    void fetchBrowserDbMeta();
-    void fetchStorageStatus();
-    void fetchFreshStats();
-  }, [isOpen, activeTab]);
-
-  useEffect(() => {
     void fetchBrowserDbMeta();
     const onSynced = (e: any) => {
       if (e.detail) setBrowserDbMeta(e.detail);
@@ -703,17 +696,17 @@ export const SettingPage: React.FC<SettingPageProps> = ({
               )}
             </Card>
 
-            {/* Browser-Stored Database & SQLite Engine Section */}
+            {/* Primary Server SQLite Storage & Browser IndexedDB Fallback Backup Section */}
             <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
               <div className="min-h-[2.125rem] px-3.5 pt-2.5 pb-1.5 flex items-center justify-between gap-2 flex-wrap">
                 <SectionHeader
-                  title="Database Storage (Browser IndexedDB)"
+                  title="Database Storage (Server SQLite Primary)"
                   icon={<HardDrive className="w-3.5 h-3.5 text-theme-primary" />}
                   size="sm"
                 />
                 <div className="flex items-center gap-1.5">
-                  <Badge variant={browserDbMeta ? 'accent' : 'warning'} size="xs">
-                    {browserDbMeta ? 'STORED IN BROWSER' : 'NOT STORED IN BROWSER'}
+                  <Badge variant={isSqliteActive ? 'success' : 'warning'} size="xs">
+                    {isSqliteActive ? 'SQLITE PRIMARY' : 'SQLITE PAUSED'}
                   </Badge>
                   <Button
                     variant="secondary"
@@ -730,16 +723,22 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 <div className="p-2.5 rounded-xl bg-theme-subtle border border-theme-subdued space-y-1.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-theme-sub font-normal">Primary Storage:</span>
-                    <strong className="text-theme-primary font-semibold">Browser IndexedDB (Local)</strong>
+                    <strong className="text-theme-primary font-semibold">Server SQLite (Local Disk)</strong>
                   </div>
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-theme-sub font-normal">Browser Database Size:</span>
-                    <span className="text-theme-main font-semibold">
-                      {browserDbMeta ? `${browserDbMeta.sizeMB} MB` : 'Not saved yet'}
+                    <span className="text-theme-sub font-normal">Fallback Backup:</span>
+                    <span className="text-theme-main font-medium">
+                      {browserDbMeta ? `Browser IndexedDB (${browserDbMeta.sizeMB} MB)` : 'Browser IndexedDB (Empty)'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-theme-sub font-normal">Stored Matches / Predictions:</span>
+                    <span className="text-theme-sub font-normal">Server Database Size:</span>
+                    <span className="text-theme-main font-semibold">
+                      {storageStatus?.storageEngine?.sizeMB ?? 0} MB ({storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'DELETE' : 'OFF')})
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-theme-sub font-normal">Fallback Snapshot Records:</span>
                     <span className="text-theme-main font-medium">
                       {browserDbMeta
                         ? `${browserDbMeta.historicalCount + browserDbMeta.upcomingCount} fixtures · ${browserDbMeta.predictionsCount} predictions`
@@ -747,9 +746,9 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-theme-sub font-normal">Dev Server Restart Immunity:</span>
+                    <span className="text-theme-sub font-normal">Recovery Mode:</span>
                     <span className="text-theme-success font-medium">
-                      Active (Auto-Restores on Server Restart)
+                      Auto-Restores Fallback if Server DB Empty
                     </span>
                   </div>
                 </div>
@@ -759,27 +758,19 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   <span className="text-theme-main font-medium">
                     {storageStatus?.storageEngine?.dbPath || 'data/football_engine.db'}
                   </span>
-                  {' · '}
-                  Server Disk:{' '}
-                  <strong className="text-theme-main font-semibold">
-                    {storageStatus?.storageEngine?.sizeMB ?? 0} MB
-                  </strong>
-                  {' ('}
-                  {storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'WAL Mode' : 'OFF')}
-                  {')'}
                 </div>
 
-                {/* Storage Actions: Save to Browser, Restore to Server, Download, Upload */}
+                {/* Storage Actions: Save Fallback to Browser, Restore Fallback to Server, Download, Upload */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
                   <Button
                     variant="primary"
                     size="xs"
                     onClick={handleSaveToBrowser}
                     disabled={isSavingToBrowser || isRestoringFromBrowser || !isSqliteActive}
-                    title="Snapshot current server SQLite database into this browser's IndexedDB"
+                    title="Save fallback snapshot of server SQLite database into this browser's IndexedDB"
                   >
                     <Save className="w-3 h-3 shrink-0" />
-                    <span>{isSavingToBrowser ? 'Saving...' : 'Save to Browser'}</span>
+                    <span>{isSavingToBrowser ? 'Saving...' : 'Save Backup'}</span>
                   </Button>
 
                   <Button
@@ -787,10 +778,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                     size="xs"
                     onClick={handleRestoreFromBrowser}
                     disabled={isSavingToBrowser || isRestoringFromBrowser || !browserDbMeta}
-                    title="Send browser-stored database to dev server"
+                    title="Restore browser IndexedDB fallback snapshot to server SQLite"
                   >
                     <RefreshCw className={`w-3 h-3 shrink-0 ${isRestoringFromBrowser ? 'animate-spin' : ''}`} />
-                    <span>{isRestoringFromBrowser ? 'Restoring...' : 'Restore to Server'}</span>
+                    <span>{isRestoringFromBrowser ? 'Restoring...' : 'Restore Backup'}</span>
                   </Button>
 
                   <Button

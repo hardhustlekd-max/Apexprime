@@ -126,9 +126,10 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
   const [pageSize, setPageSize] = useState<number>(25);
 
   const lastSyncedKeyRef = useRef<string>('');
+  const prevRefreshKeyRef = useRef<number>(refreshKey);
 
   const loadReport = useCallback(
-    async (mode: 'mount_or_reopen' | 'reconcile') => {
+    async (mode: 'mount_or_reopen' | 'reconcile' | 'force_refresh') => {
       if (!isLoadDataEnabled) {
         setReport(null);
         setIsLoading(false);
@@ -136,23 +137,17 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
         return;
       }
 
-      if (mode === 'reconcile') {
+      if (mode === 'reconcile' || mode === 'force_refresh') {
         setIsRefreshing(true);
-      } else {
-        const cached = await EngineService.getCachedValueEdgeEvaluationSnapshot();
-        if (cached && cached.summary) {
-          setReport(cached);
-          setIsLoading(false);
-        } else {
-          setIsLoading(true);
-        }
+      } else if (!report) {
+        setIsLoading(true);
       }
 
       try {
         const res =
           mode === 'reconcile'
             ? await EngineService.reconcileValueEdgeOutcomes()
-            : await EngineService.getValueEdgeEvaluation(false);
+            : await EngineService.getValueEdgeEvaluation(mode === 'force_refresh');
         if (res && res.summary) {
           setReport(res);
         }
@@ -163,7 +158,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
         setIsRefreshing(false);
       }
     },
-    [isLoadDataEnabled]
+    [isLoadDataEnabled, report]
   );
 
   useEffect(() => {
@@ -179,8 +174,10 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
     if (lastSyncedKeyRef.current === syncKey) {
       return;
     }
+    const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
+    prevRefreshKeyRef.current = refreshKey;
     lastSyncedKeyRef.current = syncKey;
-    void loadReport('mount_or_reopen');
+    void loadReport(isRefreshBump ? 'force_refresh' : 'mount_or_reopen');
   }, [isLoadDataEnabled, refreshKey, reopenEpoch, loadReport]);
 
   useEffect(() => {

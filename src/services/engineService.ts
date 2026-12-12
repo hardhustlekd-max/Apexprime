@@ -321,7 +321,7 @@ export class EngineService {
       'query',
       params?.league || 'ALL',
       favKey,
-      params?.dateFilter || 'ALL',
+      params?.dateFilter || 'TODAY',
       params?.startDate || '',
       params?.endDate || '',
       (params?.search || '').trim().toLowerCase(),
@@ -351,7 +351,7 @@ export class EngineService {
         provider: 'FLASHSCORE',
         count: 0,
         totalDatabaseCount: 0,
-        resolvedDateFilter: params?.dateFilter === 'AUTO' ? 'TODAY' : (params?.dateFilter || 'ALL'),
+        resolvedDateFilter: params?.dateFilter || 'TODAY',
         fixtures: [],
         groups: [],
         sqliteBlocked: true,
@@ -426,14 +426,6 @@ export class EngineService {
           if (serverData && serverData.success && Array.isArray(serverData.fixtures)) {
             const etag = res.headers.get('ETag') || undefined;
             void ClientCache.setCachedQueryResponse(cacheKey, serverData, etag);
-            // Also cache under resolved dateFilter key so AUTO -> TODAY reuses immediately
-            if (params?.dateFilter === 'AUTO' && serverData.resolvedDateFilter) {
-              const resolvedKey = this.buildQueryFixturesCacheKey({
-                ...params,
-                dateFilter: serverData.resolvedDateFilter,
-              });
-              void ClientCache.setCachedQueryResponse(resolvedKey, serverData, etag);
-            }
             return serverData;
           }
         }
@@ -458,7 +450,7 @@ export class EngineService {
       provider: 'FLASHSCORE',
       count: 0,
       totalDatabaseCount: 0,
-      resolvedDateFilter: params?.dateFilter === 'AUTO' ? 'TODAY' : (params?.dateFilter || 'ALL'),
+      resolvedDateFilter: params?.dateFilter || 'TODAY',
       fixtures: [],
       groups: [],
     };
@@ -768,11 +760,6 @@ export class EngineService {
       return { ...localSettings };
     }
 
-    const cached = await ClientCache.getCachedSettings();
-    if (cached) {
-      localSettings = cached;
-    }
-
     const serverData = await this.safeJsonFetch('/api/settings');
     if (serverData && serverData.success && serverData.settings) {
       localSettings = serverData.settings;
@@ -781,6 +768,14 @@ export class EngineService {
       }
       return serverData.settings;
     }
+
+    // Fallback to IndexedDB cached settings only when Server SQLite is unreachable
+    const cached = await ClientCache.getCachedSettings();
+    if (cached) {
+      localSettings = cached;
+      return cached;
+    }
+
     return localSettings;
   }
 
@@ -1049,8 +1044,8 @@ export class EngineService {
     }
     const resetData = Boolean(options?.resetData);
 
-    // Purge browser cookies, storage, and client cache before starting prediction calculation
-    await this.clearClientStorage().catch(() => {});
+    // Clear stale client query cache before starting prediction calculation (preserve auth & fallback DB backup)
+    await ClientCache.clearDynamicData().catch(() => {});
 
     const startRes = await this.safeJsonFetch('/api/settings/update-predictions', {
       method: 'POST',
@@ -1174,31 +1169,10 @@ export class EngineService {
     }
   }
 
-  public static async clearClientStorage(): Promise<void> {
-    try {
-      this.clearBrowserCookies();
-    } catch {}
+  public static async clearClientStorage(options?: { includeSqliteBackup?: boolean }): Promise<void> {
+    await ClientCache.clearDynamicData().catch(() => {});
 
-    if (typeof localStorage !== 'undefined') {
-      const theme = localStorage.getItem('theme');
-      const colorTheme = localStorage.getItem('app_color_theme');
-      const favLeagues = localStorage.getItem('apex_favorite_leagues_v1');
-      const workspaceLocal = localStorage.getItem('apex_workspace_state_v1');
-      localStorage.clear();
-      if (theme) localStorage.setItem('theme', theme);
-      if (colorTheme) localStorage.setItem('app_color_theme', colorTheme);
-      if (favLeagues) localStorage.setItem('apex_favorite_leagues_v1', favLeagues);
-      if (workspaceLocal) localStorage.setItem('apex_workspace_state_v1', workspaceLocal);
-    }
-    if (typeof sessionStorage !== 'undefined') {
-      const workspaceSession = sessionStorage.getItem('apex_workspace_session_v1');
-      sessionStorage.clear();
-      if (workspaceSession) sessionStorage.setItem('apex_workspace_session_v1', workspaceSession);
-    }
-
-    await ClientCache.clearAll().catch(() => {});
-
-    if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+    if (options?.includeSqliteBackup && typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
       try {
         const dbs = await indexedDB.databases();
         for (const dbInfo of dbs) {
@@ -1249,8 +1223,8 @@ export class EngineService {
     }
     const resetData = Boolean(options?.resetData);
 
-    // 0. Purge all browser cookies, client storage, and cached data at initialization
-    await this.clearClientStorage().catch(() => {});
+    // 0. Clear stale dynamic client caches while preserving session cookies & fallback DB snapshot
+    await ClientCache.clearDynamicData().catch(() => {});
 
     // 1. Initiate async background sync job respecting resetData choice
     const startRes = await this.startSyncJob(

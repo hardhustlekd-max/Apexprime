@@ -1114,8 +1114,8 @@ const MatchDetailDrawerContent: React.FC<{
   }, [awayRecentMatchesList]);
 
   const rawStatistics = useMemo(() => {
-    return fixture.statistics || [];
-  }, [fixture.statistics]);
+    return enrichedFixture.statistics || fixture.statistics || [];
+  }, [enrichedFixture.statistics, fixture.statistics]);
 
   const parsedStatsSummary = useMemo(() => {
     return parseDynamicStatistics(rawStatistics);

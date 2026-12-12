@@ -344,9 +344,6 @@ export class ClientCache {
   public static async clearDynamicData(): Promise<void> {
     const keepKeys = new Set([
       'engine_settings',
-      'leagues_catalog',
-      'league_performance_rankings_v1',
-      'full_upcoming_snapshot_v1',
       'eval_imported_v1',
     ]);
     for (const key of Array.from(memoryCache.keys())) {
