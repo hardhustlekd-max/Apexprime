@@ -13,6 +13,7 @@ import { getRelativeDateStr, isMatchStarted } from '../core/dateUtils.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { LiveScore } from '../providers/types.js';
 import { getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
+import { invalidatePublicPerformanceCache } from './publicMetricsService.js';
 
 export async function collectEngineStatsSummary() {
   const baseStats = db.getStatsSummary();
@@ -827,6 +828,7 @@ export class SyncJobService {
           await fixturesWorkerService.ensureIndexReady(true);
         } catch {}
       }
+      invalidatePublicPerformanceCache();
 
       const updatedStats = await collectEngineStatsSummary();
       const totalStoredPredictions = updatedStats.predictionsCount;
@@ -1063,27 +1065,33 @@ export class SyncJobService {
         currentStep: `Calculating Melbet-calibrated markets & combo predictions for ${totalCount} matches in chunks...`,
       });
 
-      const { predictedCount, skippedCount } = await ServerEngine.recalculateUpcomingFromDbInChunks(
-        upcoming,
-        150,
-        (processed, total, predicted, skipped) => {
-          if (this.isTerminated(jobId)) return;
-          const pct = Math.min(95, Math.round(15 + (processed / total) * 80));
-          this.updateProgress(jobId, {
-            progress: pct,
-            matchesCount: predicted,
-            skippedCount: skipped,
-            upcomingCount: totalCount,
-            predictionsCount: existingCompletedCount + predicted,
-            currentStep: `Calculated all markets & combos for ${processed}/${total} matches (${predicted} predicted, ${skipped} skipped)`,
-          });
-        },
-        {
-          skipRemoteH2H: true,
-          alreadyClearedUpcoming: true,
-          collectFixtures: false,
-          shouldCancel: () => this.isTerminated(jobId),
-        }
+      const { predictedCount, skippedCount } = await this.runStepWithTimeout(
+        jobId,
+        'Prediction calculation',
+        PREDICTION_JOB_MAX_DURATION_MS - 60_000,
+        () =>
+          ServerEngine.recalculateUpcomingFromDbInChunks(
+            upcoming,
+            150,
+            (processed, total, predicted, skipped) => {
+              if (this.isTerminated(jobId)) return;
+              const pct = total > 0 ? Math.min(95, Math.round(22 + (processed / total) * 73)) : 95;
+              this.updateProgress(jobId, {
+                progress: pct,
+                matchesCount: predicted,
+                skippedCount: skipped,
+                upcomingCount: totalCount,
+                predictionsCount: existingCompletedCount + predicted,
+                currentStep: `Calculated all markets & combos for ${processed}/${total} matches (${predicted} predicted, ${skipped} skipped)`,
+              });
+            },
+            {
+              skipRemoteH2H: true,
+              alreadyClearedUpcoming: true,
+              collectFixtures: false,
+              shouldCancel: () => this.isTerminated(jobId),
+            }
+          )
       );
 
       if (this.isTerminated(jobId)) return;
@@ -1108,6 +1116,7 @@ export class SyncJobService {
           await fixturesWorkerService.ensureIndexReady(true);
         } catch {}
       }
+      invalidatePublicPerformanceCache();
 
       if (this.isTerminated(jobId)) return;
 

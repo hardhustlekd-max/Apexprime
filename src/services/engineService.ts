@@ -1250,7 +1250,7 @@ export class EngineService {
       signal,
       pollIntervalMs: 1000,
       inactivityTimeoutMs: 135_000,
-      maxDurationMs: 9 * 60 * 1000,
+      maxDurationMs: 21 * 60 * 1000,
     });
 
     if (pollRes.success && pollRes.job) {

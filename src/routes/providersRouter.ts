@@ -103,8 +103,8 @@ providersRouter.post('/sync/start', requireAdmin, (req, res) => {
         error: 'Data scraping is switched off. Enable Data Scraping manually before starting Full Data Sync.',
       });
     }
-    const resetDatabase = req.body?.resetDatabase ?? true;
-    const resetRawFeeds = req.body?.resetRawFeeds ?? true;
+    const resetDatabase = Boolean(req.body?.resetDatabase);
+    const resetRawFeeds = Boolean(req.body?.resetRawFeeds);
     const job = syncJobService.startJob({ resetDatabase, resetRawFeeds });
     res.status(202).json({
       success: true,

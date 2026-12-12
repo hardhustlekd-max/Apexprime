@@ -78,7 +78,7 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
                 {job?.upcomingCount ?? '—'}
               </span>
               <span>
-                Skipped (&lt;90% data):{' '}
+                Skipped (&lt;70% data):{' '}
                 <strong className="text-theme-warning font-semibold">{job?.skippedCount ?? 0}</strong>
               </span>
             </div>

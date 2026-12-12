@@ -520,7 +520,7 @@ export default function App() {
         jobType: 'FULL',
         progress: 5,
         currentStep: shouldReset
-          ? 'Cleaning UI, cookies & cache and initializing Full Data Sync...'
+          ? 'Clearing dynamic cache and initializing Full Data Sync...'
           : 'Connecting Flashscore live scraper and initializing Full Data Sync...',
         stepIndex: 1,
         totalSteps: 8,
@@ -609,7 +609,7 @@ export default function App() {
         jobType: 'PREDICTIONS',
         progress: 10,
         currentStep: shouldReset
-          ? 'Cleaning UI, cookies & cache and clearing existing predictions...'
+          ? 'Clearing dynamic cache and clearing existing predictions...'
           : 'Querying upcoming fixtures and calculating predictions...',
         stepIndex: 1,
         totalSteps: 3,
@@ -1550,7 +1550,7 @@ export default function App() {
           signal: resumeController.signal,
           pollIntervalMs: 900,
           inactivityTimeoutMs: 135_000,
-          maxDurationMs: isPred ? 6 * 60 * 1000 : 9 * 60 * 1000,
+          maxDurationMs: isPred ? 16 * 60 * 1000 : 21 * 60 * 1000,
         });
 
         if (pollRes.success && !resumeController.signal.aborted) {

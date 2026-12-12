@@ -1509,7 +1509,8 @@ export class FlashscoreScraperService {
         });
       }
 
-      if (!feedText && isScrapingEnabled()) {
+      const isMelbetFixtureId = /^mb_/i.test(cleanId);
+      if (!isMelbetFixtureId && !feedText && isScrapingEnabled()) {
         try {
           const fetched = await this.fetchFlashscoreFeed(`df_hh_1_${cleanId}`);
           if (fetched && (fetched.includes('KB÷') || fetched.includes('KC÷'))) {
@@ -1666,7 +1667,8 @@ export class FlashscoreScraperService {
         if (hasTacticalMetadata(f.information)) return false;
         const dt = getFixtureSortableDateTime(f);
         if (Number.isFinite(dt) && dt > horizonMs) return false;
-        return Boolean(cleanFixtureId(f.id));
+        const cid = cleanFixtureId(f.id);
+        return Boolean(cid) && !/^mb_/i.test(cid);
       })
       .sort((a, b) => {
         const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);
@@ -1878,7 +1880,7 @@ export class FlashscoreScraperService {
   }> {
     const cleanId = String(matchId || '').replace(/^fs_/, '').replace(/^hist_/, '').trim();
     const empty = { information: [], homeMissingCount: 0, awayMissingCount: 0 };
-    if (!cleanId || !isScrapingEnabled()) return empty;
+    if (!cleanId || /^mb_/i.test(cleanId) || !isScrapingEnabled()) return empty;
 
     try {
       const [lineupFeed, summaryFeed] = await Promise.all([
