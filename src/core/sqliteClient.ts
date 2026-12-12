@@ -4,7 +4,7 @@ import fs from 'fs';
 import zlib from 'zlib';
 import { loggerService } from '../services/loggerService.js';
 import { DEFAULT_ENGINE_SETTINGS } from './types.js';
-import { PERSISTENT_DATA_DIR, getPersistentVolumeUsage } from './dataDir.js';
+import { PERSISTENT_DATA_DIR, getPersistentVolumeUsage, ensurePersistentDataDir, seedPersistentVolumeIfNeeded } from './dataDir.js';
 import { runtimeConstraints } from './runtimeProfile.js';
 import {
   disableScrapingManually,
@@ -228,24 +228,18 @@ const RECOVERY_TABLES = [
 
 function createRawDbInstance(): Database.Database {
   assertSqliteAllowed();
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
+  ensurePersistentDataDir();
+  seedPersistentVolumeIfNeeded(DATA_DIR);
 
-  // Clean up any legacy WAL/SHM sidecars to prevent cross-restart page errors
-  try {
-    if (fs.existsSync(`${DB_PATH}-wal`)) fs.unlinkSync(`${DB_PATH}-wal`);
-    if (fs.existsSync(`${DB_PATH}-shm`)) fs.unlinkSync(`${DB_PATH}-shm`);
-  } catch {}
-
-  const db = new Database(DB_PATH, { timeout: 10000 });
-  db.pragma('busy_timeout = 10000');
-  db.pragma('journal_mode = DELETE');
-  db.pragma(runtimeConstraints.isRailwayRuntime ? 'synchronous = NORMAL' : 'synchronous = FULL');
+  const db = new Database(DB_PATH, { timeout: 15000 });
+  db.pragma('busy_timeout = 15000');
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = NORMAL');
+  db.pragma('wal_autocheckpoint = 1000');
   db.pragma(runtimeConstraints.isLowMemoryMode ? 'temp_store = FILE' : 'temp_store = MEMORY');
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
   db.pragma('mmap_size = 0');
-  db.pragma('journal_size_limit = 4194304');
+  db.pragma('journal_size_limit = 8388608');
   db.pragma('foreign_keys = ON');
   return db;
 }

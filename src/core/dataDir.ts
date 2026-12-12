@@ -44,38 +44,47 @@ function resolvePersistentDataDir(): {
   );
 
   const dbDir = process.env.DB_DIR?.trim();
-  if (dbDir && tryEnsureWritableDir(dbDir)) {
-    return {
-      dir: dbDir,
-      source: 'DB_DIR',
-      isRailwayVolume: Boolean(
-        process.env.RAILWAY_VOLUME_MOUNT_PATH ||
-          hasRailwayEnv ||
-          dbDir.startsWith('/data')
-      ),
-    };
+  if (dbDir) {
+    const resolvedPath = path.resolve(dbDir);
+    if (tryEnsureWritableDir(resolvedPath)) {
+      return {
+        dir: resolvedPath,
+        source: 'DB_DIR',
+        isRailwayVolume: Boolean(
+          process.env.RAILWAY_VOLUME_MOUNT_PATH ||
+            hasRailwayEnv ||
+            resolvedPath.startsWith('/data')
+        ),
+      };
+    }
   }
 
   const dataDir = process.env.DATA_DIR?.trim();
-  if (dataDir && tryEnsureWritableDir(dataDir)) {
-    return {
-      dir: dataDir,
-      source: 'DATA_DIR',
-      isRailwayVolume: Boolean(
-        process.env.RAILWAY_VOLUME_MOUNT_PATH ||
-          hasRailwayEnv ||
-          dataDir.startsWith('/data')
-      ),
-    };
+  if (dataDir) {
+    const resolvedPath = path.resolve(dataDir);
+    if (tryEnsureWritableDir(resolvedPath)) {
+      return {
+        dir: resolvedPath,
+        source: 'DATA_DIR',
+        isRailwayVolume: Boolean(
+          process.env.RAILWAY_VOLUME_MOUNT_PATH ||
+            hasRailwayEnv ||
+            resolvedPath.startsWith('/data')
+        ),
+      };
+    }
   }
 
   const railwayMount = process.env.RAILWAY_VOLUME_MOUNT_PATH?.trim();
-  if (railwayMount && tryEnsureWritableDir(railwayMount)) {
-    return {
-      dir: railwayMount,
-      source: 'RAILWAY_VOLUME_MOUNT_PATH',
-      isRailwayVolume: true,
-    };
+  if (railwayMount) {
+    const resolvedPath = path.resolve(railwayMount);
+    if (tryEnsureWritableDir(resolvedPath)) {
+      return {
+        dir: resolvedPath,
+        source: 'RAILWAY_VOLUME_MOUNT_PATH',
+        isRailwayVolume: true,
+      };
+    }
   }
 
   if (hasRailwayEnv && isWritableDir('/data')) {
@@ -86,7 +95,7 @@ function resolvePersistentDataDir(): {
     };
   }
 
-  const localDir = path.join(process.cwd(), 'data');
+  const localDir = path.resolve(process.cwd(), 'data');
   if (tryEnsureWritableDir(localDir)) {
     return {
       dir: localDir,
@@ -95,7 +104,7 @@ function resolvePersistentDataDir(): {
     };
   }
 
-  const tmpFallback = path.join(os.tmpdir(), 'football-engine-data');
+  const tmpFallback = path.resolve(os.tmpdir(), 'football-engine-data');
   tryEnsureWritableDir(tmpFallback);
   console.warn(`[DataDir] Falling back to writable temporary directory: ${tmpFallback}`);
   return {
@@ -114,11 +123,77 @@ export function isRailwayVolumeMounted(): boolean {
   return resolved.isRailwayVolume;
 }
 
+/**
+ * Automatically seeds an empty or newly mounted volume with bundled repository template databases
+ */
+export function seedPersistentVolumeIfNeeded(targetDir: string = PERSISTENT_DATA_DIR): void {
+  try {
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
+
+    const targetDbPath = path.join(targetDir, 'football_engine.db');
+    const targetDbStat = fs.existsSync(targetDbPath) ? fs.statSync(targetDbPath) : null;
+    const targetDbEmpty = !targetDbStat || targetDbStat.size === 0;
+
+    const candidateDirs = [
+      path.resolve('/app/data_seed'),
+      path.resolve('/app/data'),
+      path.resolve(process.cwd(), 'data_seed'),
+      path.resolve(process.cwd(), 'data'),
+    ];
+
+    let foundSeedDir: string | null = null;
+    for (const dir of candidateDirs) {
+      if (path.resolve(dir) === path.resolve(targetDir)) continue;
+      const candidateDb = path.join(dir, 'football_engine.db');
+      if (fs.existsSync(candidateDb)) {
+        try {
+          const st = fs.statSync(candidateDb);
+          if (st.size > 100_000) {
+            foundSeedDir = dir;
+            break;
+          }
+        } catch {}
+      }
+    }
+
+    if (targetDbEmpty && foundSeedDir) {
+      console.log(`[Storage] Target volume at ${targetDir} has no active database. Seeding from bundled template at ${foundSeedDir}...`);
+      const seedFiles = [
+        'football_engine.db',
+        'auth.db',
+        '.load_data_gate.json',
+        '.better-auth-secret',
+      ];
+      for (const fileName of seedFiles) {
+        const srcFile = path.join(foundSeedDir, fileName);
+        const destFile = path.join(targetDir, fileName);
+        if (fs.existsSync(srcFile) && !fs.existsSync(destFile)) {
+          try {
+            fs.copyFileSync(srcFile, destFile);
+            const copiedSize = (fs.statSync(destFile).size / (1024 * 1024)).toFixed(2);
+            console.log(`[Storage] Successfully seeded ${fileName} (${copiedSize} MB) -> ${destFile}`);
+          } catch (err: any) {
+            console.warn(`[Storage] Notice copying seed ${fileName}:`, err?.message);
+          }
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Storage] Notice during volume seed check:', err?.message || err);
+  }
+}
+
+// Ensure target directory exists and is seeded with baseline databases if empty
+seedPersistentVolumeIfNeeded(PERSISTENT_DATA_DIR);
+
 export function ensurePersistentDataDir(): string {
   try {
     if (!fs.existsSync(PERSISTENT_DATA_DIR)) {
       fs.mkdirSync(PERSISTENT_DATA_DIR, { recursive: true });
     }
+    seedPersistentVolumeIfNeeded(PERSISTENT_DATA_DIR);
   } catch (err: any) {
     console.warn(`[DataDir] Could not ensure directory ${PERSISTENT_DATA_DIR}:`, err?.message || err);
   }
