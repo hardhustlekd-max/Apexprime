@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 make g+
   && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
-RUN npm ci --include=dev --no-audit --no-fund
+RUN npm ci --include=dev --no-audit --no-fund || npm install --include=dev --no-audit --no-fund
 
 # Ensure architecture-matched native binaries exist even when package-lock.json was generated on linux-x64
 # and Railway builds on linux-arm64 (or vice versa), and verify better-sqlite3 native binding compiles cleanly.
@@ -18,8 +18,12 @@ RUN node -e '\
   const fs = require("fs"); \
   const path = require("path"); \
   const { execSync } = require("child_process"); \
-  const readVer = (pkg) => JSON.parse(fs.readFileSync(path.join("node_modules", pkg, "package.json"), "utf8")).version; \
+  const readVer = (pkg) => { \
+    const pkgJson = path.join("node_modules", pkg, "package.json"); \
+    return fs.existsSync(pkgJson) ? JSON.parse(fs.readFileSync(pkgJson, "utf8")).version : null; \
+  }; \
   const ensurePkg = (pkg, ver) => { \
+    if (!ver) return; \
     const target = path.join("node_modules", ...pkg.split("/")); \
     if (!fs.existsSync(target)) { \
       console.log("[Docker] Installing platform native binary:", pkg + "@" + ver); \
@@ -66,7 +70,7 @@ COPY --from=builder /app/dist ./dist
 RUN mkdir -p /app/data \
   && test -f /app/dist/index.html \
   && test -f /app/dist/server.cjs \
-  && node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close(); console.log('[Docker] Production runner verified on', process.platform, process.arch);"
+  && node -e "for (const m of ['express', 'compression', 'better-auth', 'react']) require(m); const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close(); console.log('[Docker] Production runner verified on', process.platform, process.arch);"
 
 EXPOSE 3000
 

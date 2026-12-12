@@ -55,7 +55,12 @@ async function startServer() {
 
   const distPath = path.join(process.cwd(), 'dist');
   const distIndexPath = path.join(distPath, 'index.html');
-  const isProdEnv = process.env.NODE_ENV === 'production';
+  const isRailwayEnv = Boolean(
+    process.env.RAILWAY_ENVIRONMENT ||
+      process.env.RAILWAY_ENVIRONMENT_ID ||
+      process.env.RAILWAY_SERVICE_ID
+  );
+  const isProdEnv = process.env.NODE_ENV === 'production' || (isRailwayEnv && fs.existsSync(distIndexPath));
 
   // Register Vite dev middleware or production static asset serving BEFORE listening
   // so neither '/' nor '/api/health' ever 404s while DB subsystems initialize.
