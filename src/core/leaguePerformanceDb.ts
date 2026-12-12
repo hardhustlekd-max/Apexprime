@@ -243,6 +243,10 @@ class LeaguePerformanceDatabase {
     return this.recomputeAndPersistRankings();
   }
 
+  public getImportedOutcomes(): ImportedLeagueOutcomeAggregate[] {
+    return Array.from(this.readImportedOutcomesMap().values());
+  }
+
   public clearImportedOutcomes(): PersistedLeaguePerformanceRecord[] {
     if (!isSqliteEnabled()) return [];
     try {

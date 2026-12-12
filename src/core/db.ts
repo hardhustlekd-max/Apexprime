@@ -649,6 +649,28 @@ export class FootballDB {
     }
   }
 
+  purgeUnstartedLegacyUpcomingFixtures(): number {
+    if (!isSqliteEnabled()) return 0;
+    try {
+      const res = sqliteDb
+        .prepare(
+          `DELETE FROM upcoming_fixtures
+           WHERE id NOT LIKE 'mb_%'
+             AND COALESCE(UPPER(provider_id), '') != 'MELBET'
+             AND UPPER(COALESCE(status, 'SCHEDULED')) IN ('SCHEDULED', 'TIMED')`
+        )
+        .run();
+      const removed = Number(res.changes || 0);
+      if (removed > 0) {
+        notifyDbMutation();
+      }
+      return removed;
+    } catch (err: any) {
+      console.warn('[FootballDB] Error purging legacy unstarted upcoming fixtures:', err?.message);
+      return 0;
+    }
+  }
+
   purgeCyrillicFixtures(): number {
     if (!isSqliteEnabled()) return 0;
     try {

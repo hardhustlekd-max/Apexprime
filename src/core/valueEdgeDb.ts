@@ -659,6 +659,16 @@ class ValueEdgeDatabase {
     return { updatedCount, lockedCount };
   }
 
+  public clearValueEdgeRecommendationsSync(): void {
+    if (!isSqliteEnabled()) return;
+    try {
+      sqliteDb.exec('DELETE FROM melbet_value_edge_recommendations;');
+      notifyDbMutation();
+    } catch (err: any) {
+      console.warn('[ValueEdgeDB] Error clearing value edge recommendations:', err?.message);
+    }
+  }
+
   public getEvaluationReport(): ValueEdgeEvaluationResponse {
     const emptySummary = createEmptyValueEdgeSummary();
     if (!isSqliteEnabled()) {

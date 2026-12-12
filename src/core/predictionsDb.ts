@@ -10,19 +10,7 @@ import { teamMatchScore } from './feedParser.js';
 import { featuredTipsDb } from './featuredTipsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import { ApexEngine } from './poisson.js';
-import {
-  clearPersistedLeagueRankingsSync,
-  getImportedEvaluationOutcomes,
-  getPersistedLeagueRankingsFromDb,
-  getPersistedMostLosingLeaguesFromDb,
-  getPersistedMostLosingRefsFromDb,
-  getPersistedTopWinningLeaguesFromDb,
-  getPersistedTopWinningRefsFromDb,
-  hasPersistedLeagueRankings,
-  ImportedEvaluationOutcomeRecord,
-  recomputeAndPersistFromAccuracies,
-  upsertImportedEvaluationOutcomes,
-} from './leaguePerformanceDb.js';
+import { leaguePerformanceDb } from './leaguePerformanceDb.js';
 import type { MostLosingLeagueRef, TopWinningLeagueRef } from './topWinningLeagues.js';
 
 function getPersistedEngineSettings(): EngineSettings {
@@ -670,7 +658,7 @@ export class PredictionsDB {
     try {
       if (effectiveState === 'all') {
         sqliteDb.exec('DELETE FROM predictions;');
-        clearPersistedLeagueRankingsSync();
+        leaguePerformanceDb.clearAllRankings();
         try {
           valueEdgeDb.clearValueEdgeRecommendationsSync();
         } catch {}
@@ -717,7 +705,7 @@ export class PredictionsDB {
       } else {
         sqliteDb.prepare('DELETE FROM predictions WHERE match_state = ?').run(effectiveState);
         if (effectiveState === 'completed') {
-          clearPersistedLeagueRankingsSync();
+          leaguePerformanceDb.clearAllRankings();
         } else {
           notifyDbMutation();
         }
@@ -1072,16 +1060,27 @@ export class PredictionsDB {
         );
       }
 
-      const importedOutcomes = getImportedEvaluationOutcomes();
+      const importedOutcomes = leaguePerformanceDb.getImportedOutcomes();
       for (const imp of importedOutcomes) {
-        if (imp.cleanId && dbCleanIds.has(imp.cleanId)) continue;
-        if (imp.matchSig && dbMatchSigs.has(imp.matchSig)) continue;
-        this.recordLeagueAccuracyOutcome(
-          accMap,
-          imp.league || '',
-          imp.leagueName || imp.league || 'Unknown League',
-          imp.outcome
-        );
+        const key = (imp.leagueCode || imp.leagueName || '').toLowerCase();
+        if (!key) continue;
+        const settled = Number(imp.won || 0) + Number(imp.lost || 0);
+        if (settled <= 0 && Number(imp.voidCount || 0) <= 0) continue;
+        const entry = accMap.get(key) || {
+          league: imp.leagueCode || imp.leagueName,
+          leagueName: imp.leagueName || imp.leagueCode,
+          settled: 0,
+          won: 0,
+          lost: 0,
+          void: 0,
+          accuracy: 0,
+        };
+        entry.settled += settled;
+        entry.won += Number(imp.won || 0);
+        entry.lost += Number(imp.lost || 0);
+        entry.void += Number(imp.voidCount || 0);
+        entry.accuracy = entry.settled > 0 ? Number(((entry.won / entry.settled) * 100).toFixed(1)) : 0;
+        accMap.set(key, entry);
       }
     } catch (err: any) {
       console.warn('[PredictionsDB] Error computing league model accuracies:', err?.message);
@@ -1094,10 +1093,9 @@ export class PredictionsDB {
    * Computes Top Winning & Most Losing league rankings from settled historical predictions
    * and persists them in the dedicated SQLite `league_performance_rankings` table.
    */
-  recomputeAndPersistLeagueRankings(maxTopCount = 15): PersistedLeaguePerformanceRecord[] {
+  recomputeAndPersistLeagueRankings(_maxTopCount = 15): PersistedLeaguePerformanceRecord[] {
     if (!isSqliteEnabled()) return [];
-    const accMap = this.getLeagueModelAccuracies();
-    return recomputeAndPersistFromAccuracies(accMap, maxTopCount);
+    return leaguePerformanceDb.recomputeAndPersistRankings();
   }
 
   /**
@@ -1106,12 +1104,7 @@ export class PredictionsDB {
    */
   ensureLeagueRankingsPersisted(): PersistedLeaguePerformanceRecord[] {
     if (!isSqliteEnabled()) return [];
-    const existing = getPersistedLeagueRankingsFromDb();
-    if (existing.length > 0) return existing;
-    if (this.countHistoricalPredictions() > 0 || getImportedEvaluationOutcomes().length > 0) {
-      return this.recomputeAndPersistLeagueRankings();
-    }
-    return [];
+    return leaguePerformanceDb.getPersistedRankings(true);
   }
 
   getPersistedLeagueRankings(): PersistedLeaguePerformanceRecord[] {
@@ -1119,23 +1112,37 @@ export class PredictionsDB {
   }
 
   getPersistedTopWinningLeagues(): PersistedLeaguePerformanceRecord[] {
-    this.ensureLeagueRankingsPersisted();
-    return getPersistedTopWinningLeaguesFromDb();
+    return this.ensureLeagueRankingsPersisted().filter((r) => r.isTopWinning);
   }
 
   getPersistedMostLosingLeagues(): PersistedLeaguePerformanceRecord[] {
-    this.ensureLeagueRankingsPersisted();
-    return getPersistedMostLosingLeaguesFromDb();
+    return this.ensureLeagueRankingsPersisted().filter((r) => r.isMostLosing);
   }
 
   getPersistedTopWinningRefs(): TopWinningLeagueRef[] {
-    this.ensureLeagueRankingsPersisted();
-    return getPersistedTopWinningRefsFromDb();
+    return this.getPersistedTopWinningLeagues().map((r, idx) => ({
+      code: r.leagueCode,
+      name: r.leagueName,
+      country: r.country,
+      won: r.totalWon,
+      lost: r.totalLost,
+      settled: r.settledCount,
+      winRate: r.winRate,
+      topWinningRank: r.topWinningRank ?? idx + 1,
+    }));
   }
 
   getPersistedMostLosingRefs(): MostLosingLeagueRef[] {
-    this.ensureLeagueRankingsPersisted();
-    return getPersistedMostLosingRefsFromDb();
+    return this.getPersistedMostLosingLeagues().map((r, idx) => ({
+      code: r.leagueCode,
+      name: r.leagueName,
+      country: r.country,
+      won: r.totalWon,
+      lost: r.totalLost,
+      settled: r.settledCount,
+      lossRate: r.lossRate,
+      mostLosingRank: r.mostLosingRank ?? idx + 1,
+    }));
   }
 
   private applyMatchOutcomeToDb(
@@ -1504,7 +1511,7 @@ export class PredictionsDB {
       if (updatedCount > 0) {
         console.log(`[PredictionsDB] Local reconciliation updated ${updatedCount} prediction record(s).`);
         this.recomputeAndPersistLeagueRankings();
-      } else if (!hasPersistedLeagueRankings() && this.countHistoricalPredictions() > 0) {
+      } else if (leaguePerformanceDb.getPersistedRankings(false).length === 0 && this.countHistoricalPredictions() > 0) {
         this.recomputeAndPersistLeagueRankings();
       }
 
@@ -2384,48 +2391,20 @@ export class PredictionsDB {
     let leagueRankings: PersistedLeaguePerformanceRecord[] | undefined;
     let rankingsUpdated = false;
     if (sqliteActive) {
-      const settledOutcomes: ImportedEvaluationOutcomeRecord[] = [];
-      for (const item of evaluated) {
-        if (
-          item.evaluationState !== 'WON' &&
-          item.evaluationState !== 'LOST' &&
-          item.evaluationState !== 'VOID'
-        ) {
-          continue;
-        }
-        const rawId = String(item.fixtureId || '').trim();
-        const isSyntheticId = !rawId || rawId.startsWith('import_');
-        const cId = isSyntheticId ? undefined : getCleanId(rawId);
-        const mDate = normalizeDateStr(item.matchDate || '');
-        const hClean = cleanStr(item.homeTeam || '');
-        const aClean = cleanStr(item.awayTeam || '');
-        const matchSig = mDate && hClean && aClean ? `${mDate}|${hClean}|${aClean}` : undefined;
-        const matchKey = cId
-          ? `id:${cId}`
-          : matchSig
-          ? `m:${matchSig}`
-          : `f:${cleanStr(item.leagueName || item.league)}|${mDate}|${rawId}`;
-
-        settledOutcomes.push({
-          matchKey,
-          ...(cId ? { cleanId: cId } : {}),
-          ...(matchSig ? { matchSig } : {}),
-          league: item.league,
-          leagueName: item.leagueName,
-          outcome: item.evaluationState,
-          matchDate: mDate,
-        });
-      }
-
-      if (settledOutcomes.length > 0) {
-        upsertImportedEvaluationOutcomes(settledOutcomes);
-        leagueRankings = this.recomputeAndPersistLeagueRankings();
+      const hasSettledImported = evaluated.some(
+        (item) =>
+          item.evaluationState === 'WON' ||
+          item.evaluationState === 'LOST' ||
+          item.evaluationState === 'VOID'
+      );
+      if (hasSettledImported) {
+        leagueRankings = leaguePerformanceDb.recordImportedOutcomes(evaluated);
         rankingsUpdated = true;
         try {
           valueEdgeDb.reconcileValueEdgeOutcomes();
         } catch {}
       } else {
-        leagueRankings = this.getPersistedLeagueRankings();
+        leagueRankings = leaguePerformanceDb.getPersistedRankings(true);
       }
     }
 

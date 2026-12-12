@@ -26,6 +26,12 @@ import {
 import { LiveScore } from '../providers/types.js';
 import { loggerService, TerminalLogEntry } from './loggerService.js';
 import { ClientCache } from '../core/clientCache.js';
+import {
+  BrowserSqliteMetadata,
+  getBrowserSqliteMetadata,
+  getBrowserSqliteRecord,
+  saveBrowserSqliteRecord,
+} from '../core/browserSqliteStore.js';
 import { buildFavoriteFilterTokens, getFavoriteLeagues } from '../core/favoriteLeagues.js';
 import { buildClientAuthHeaders, clearInMemoryAuthToken } from '../lib/authClient.js';
 
@@ -97,40 +103,38 @@ export class EngineService {
   }
 
   private static buildBlockedValueEdgeEvaluation(): ValueEdgeEvaluationResponse {
+    const emptyTier = {
+      total: 0,
+      settled: 0,
+      won: 0,
+      lost: 0,
+      voidCount: 0,
+      pending: 0,
+      winRate: 0,
+      flatRoiPct: 0,
+      avgEvEdge: 0,
+      avgOdds: 0,
+    };
     return {
       success: false,
       sqliteBlocked: true,
       summary: {
-        totalRecommendations: 0,
-        settledRecommendations: 0,
-        wonRecommendations: 0,
-        lostRecommendations: 0,
-        voidRecommendations: 0,
-        pendingRecommendations: 0,
+        totalPicks: 0,
+        settledPicks: 0,
+        wonPicks: 0,
+        lostPicks: 0,
+        voidPicks: 0,
+        pendingPicks: 0,
         hitRate: 0,
         avgModelProb: 0,
         avgMelbetOdds: 0,
         avgEvEdge: 0,
         flatRoiPct: 0,
-        kellyRoiPct: 0,
-        unitsProfit: 0,
-        bestValueOnly: {
-          total: 0,
-          settled: 0,
-          won: 0,
-          lost: 0,
-          voidCount: 0,
-          pending: 0,
-          hitRate: 0,
-          avgEvEdge: 0,
-          avgOdds: 0,
-          flatRoiPct: 0,
-          unitsProfit: 0,
-        },
+        totalProfitUnits: 0,
         byTier: {
-          HIGH: { tier: 'HIGH', label: 'High Edge', edgeRange: '≥ 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
-          MODERATE: { tier: 'MODERATE', label: 'Moderate Edge', edgeRange: '8.0% – 15.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
-          BALANCED: { tier: 'BALANCED', label: 'Balanced Edge', edgeRange: '3.0% – 8.0% EV', total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, avgEvEdge: 0, avgModelProb: 0, avgOdds: 0, flatRoiPct: 0, kellyRoiPct: 0, unitsProfit: 0 },
+          STRONG: { ...emptyTier },
+          MODERATE: { ...emptyTier },
+          SLIGHT: { ...emptyTier },
         },
         byCategory: [],
       },
@@ -577,17 +581,36 @@ export class EngineService {
     };
   }
 
+  public static async getCachedFeaturedTipsEvaluationSnapshot(): Promise<FeaturedTipsEvaluationResponse | null> {
+    const cached = await ClientCache.getCachedFeaturedTipsEvaluation();
+    return cached?.data || null;
+  }
+
+  public static async getCachedValueEdgeEvaluationSnapshot(): Promise<ValueEdgeEvaluationResponse | null> {
+    const cached = await ClientCache.getCachedValueEdgeEvaluation();
+    return cached?.data || null;
+  }
+
   public static async getValueEdgeEvaluation(
-    filters?: {
-      tier?: string;
-      onlyBestValue?: boolean;
-      category?: string;
-      status?: string;
-      search?: string;
-      sortBy?: string;
-    },
-    forceRefresh = false
+    forceRefreshOrFilters?:
+      | boolean
+      | {
+          tier?: string;
+          onlyBestValue?: boolean;
+          category?: string;
+          status?: string;
+          search?: string;
+          sortBy?: string;
+        },
+    forceRefreshArg = false
   ): Promise<ValueEdgeEvaluationResponse> {
+    const forceRefresh =
+      typeof forceRefreshOrFilters === 'boolean' ? forceRefreshOrFilters : forceRefreshArg;
+    const filters =
+      typeof forceRefreshOrFilters === 'object' && forceRefreshOrFilters !== null
+        ? forceRefreshOrFilters
+        : undefined;
+
     if (this.isClientLoadDataBlocked()) {
       return this.buildBlockedValueEdgeEvaluation();
     }
@@ -641,18 +664,18 @@ export class EngineService {
     return this.buildBlockedValueEdgeEvaluation();
   }
 
-  public static async reconcileValueEdgeOutcomes(): Promise<{ success: boolean; updatedCount: number }> {
+  public static async reconcileValueEdgeOutcomes(): Promise<ValueEdgeEvaluationResponse> {
+    if (this.isClientLoadDataBlocked()) {
+      return this.buildBlockedValueEdgeEvaluation();
+    }
     try {
-      const res = await fetch('/api/fixtures/value-bets/reconcile', {
+      await fetch('/api/fixtures/value-bets/reconcile', {
         method: 'POST',
         credentials: 'include',
         headers: buildClientAuthHeaders({ 'Content-Type': 'application/json' }),
       });
-      if (res.ok) {
-        return await res.json();
-      }
     } catch {}
-    return { success: false, updatedCount: 0 };
+    return this.getValueEdgeEvaluation(true);
   }
 
   public static async getLeaguesCatalog(forceRefresh = false): Promise<LeagueOptionDTO[]> {
@@ -1505,6 +1528,40 @@ export class EngineService {
     return cached?.data || [];
   }
 
+  public static async getCachedHistoricalEvaluationSnapshot(
+    league = 'ALL',
+    limit = 200,
+    options?: {
+      search?: string;
+      sortBy?: string;
+      marketFilter?: string;
+      popularMarkets?: string[];
+    }
+  ): Promise<{
+    matches: Fixture[];
+    groups: LeagueGroupDTO[];
+    summary: {
+      upcomingFixturesInDb: number;
+      totalPredictions: number;
+      upcomingPredictions: number;
+      livePredictions: number;
+      completedWithScore: number;
+      completedAwaitingScore: number;
+    } | null;
+  } | null> {
+    const search = (options?.search || '').trim();
+    const sortBy = options?.sortBy || 'DEFAULT';
+    const marketFilter = options?.marketFilter || 'MOST_LIKELY';
+    const popularKey =
+      marketFilter === 'POPULAR' && options?.popularMarkets?.length
+        ? options.popularMarkets.slice(0, 3).join(',')
+        : '';
+    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
+    const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
+    const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
+    return cached?.data || null;
+  }
+
   public static async getHistoricalEvaluation(
     league = 'ALL',
     limit = 200,
@@ -2019,16 +2076,15 @@ export class EngineService {
       return {
         success: true,
         sqliteBlocked: true,
-        count: 0,
+        totalLeagues: 0,
         topWinningCount: 0,
         mostLosingCount: 0,
-        topWinningLeagues: [],
-        mostLosingLeagues: [],
-        leagues: [],
+        importedLeaguesCount: 0,
+        rankings: [],
       };
     }
 
-    const cached = forceRefresh ? null : await ClientCache.getCachedLeagueRankings();
+    const cached = forceRefresh ? null : await ClientCache.getCachedLeaguePerformanceRankings();
     const url = forceRefresh
       ? '/api/stats/league-rankings?refresh=1'
       : '/api/stats/league-rankings';
@@ -2036,20 +2092,22 @@ export class EngineService {
       cache: forceRefresh ? 'no-store' : 'default',
     });
     if (res && res.success) {
+      const rankings: PersistedLeaguePerformanceRecord[] = Array.isArray(res.rankings)
+        ? res.rankings
+        : Array.isArray(res.leagues)
+        ? res.leagues
+        : [];
       const mapped: LeaguePerformanceRankingsResponse = {
         success: true,
         sqliteBlocked: Boolean(res.sqliteBlocked),
-        sqliteGate: res.sqliteGate,
-        count: Number(res.count || 0),
+        totalLeagues: Number(res.totalLeagues ?? res.count ?? rankings.length),
         topWinningCount: Number(res.topWinningCount || 0),
         mostLosingCount: Number(res.mostLosingCount || 0),
-        topWinningLeagues: Array.isArray(res.topWinningLeagues) ? res.topWinningLeagues : [],
-        mostLosingLeagues: Array.isArray(res.mostLosingLeagues) ? res.mostLosingLeagues : [],
-        leagues: Array.isArray(res.leagues) ? res.leagues : [],
-        updatedAt: res.updatedAt,
+        importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+        rankings,
       };
       if (!mapped.sqliteBlocked) {
-        void ClientCache.setCachedLeagueRankings(mapped);
+        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
       }
       return mapped;
     }
@@ -2059,12 +2117,11 @@ export class EngineService {
     return {
       success: false,
       sqliteBlocked: Boolean(res?.sqliteBlocked),
-      count: 0,
+      totalLeagues: 0,
       topWinningCount: 0,
       mostLosingCount: 0,
-      topWinningLeagues: [],
-      mostLosingLeagues: [],
-      leagues: [],
+      importedLeaguesCount: 0,
+      rankings: [],
     };
   }
 
@@ -2073,12 +2130,11 @@ export class EngineService {
       return {
         success: false,
         sqliteBlocked: true,
-        count: 0,
+        totalLeagues: 0,
         topWinningCount: 0,
         mostLosingCount: 0,
-        topWinningLeagues: [],
-        mostLosingLeagues: [],
-        leagues: [],
+        importedLeaguesCount: 0,
+        rankings: [],
       };
     }
 
@@ -2086,27 +2142,78 @@ export class EngineService {
       method: 'POST',
     });
     if (res && res.success) {
-      return {
+      const rankings: PersistedLeaguePerformanceRecord[] = Array.isArray(res.rankings)
+        ? res.rankings
+        : Array.isArray(res.leagues)
+        ? res.leagues
+        : [];
+      const mapped: LeaguePerformanceRankingsResponse = {
         success: true,
         sqliteBlocked: Boolean(res.sqliteBlocked),
-        count: Number(res.count || 0),
+        totalLeagues: Number(res.totalLeagues ?? res.count ?? rankings.length),
         topWinningCount: Number(res.topWinningCount || 0),
         mostLosingCount: Number(res.mostLosingCount || 0),
-        topWinningLeagues: Array.isArray(res.topWinningLeagues) ? res.topWinningLeagues : [],
-        mostLosingLeagues: Array.isArray(res.mostLosingLeagues) ? res.mostLosingLeagues : [],
-        leagues: Array.isArray(res.leagues) ? res.leagues : [],
-        updatedAt: res.updatedAt,
+        importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+        rankings,
       };
+      if (!mapped.sqliteBlocked) {
+        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+      }
+      return mapped;
     }
     return {
       success: false,
       sqliteBlocked: Boolean(res?.sqliteBlocked),
-      count: 0,
+      totalLeagues: 0,
       topWinningCount: 0,
       mostLosingCount: 0,
-      topWinningLeagues: [],
-      mostLosingLeagues: [],
-      leagues: [],
+      importedLeaguesCount: 0,
+      rankings: [],
+    };
+  }
+
+  public static async clearImportedLeagueOutcomes(): Promise<LeaguePerformanceRankingsResponse> {
+    if (this.isClientLoadDataBlocked()) {
+      return {
+        success: false,
+        sqliteBlocked: true,
+        totalLeagues: 0,
+        topWinningCount: 0,
+        mostLosingCount: 0,
+        importedLeaguesCount: 0,
+        rankings: [],
+      };
+    }
+
+    const res = await this.safeJsonFetch('/api/stats/league-rankings/clear-imported', {
+      method: 'POST',
+    });
+    if (res && res.success) {
+      const rankings: PersistedLeaguePerformanceRecord[] = Array.isArray(res.rankings)
+        ? res.rankings
+        : [];
+      const mapped: LeaguePerformanceRankingsResponse = {
+        success: true,
+        sqliteBlocked: Boolean(res.sqliteBlocked),
+        totalLeagues: Number(res.totalLeagues ?? rankings.length),
+        topWinningCount: Number(res.topWinningCount || 0),
+        mostLosingCount: Number(res.mostLosingCount || 0),
+        importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+        rankings,
+      };
+      if (!mapped.sqliteBlocked) {
+        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+      }
+      return mapped;
+    }
+    return {
+      success: false,
+      sqliteBlocked: Boolean(res?.sqliteBlocked),
+      totalLeagues: 0,
+      topWinningCount: 0,
+      mostLosingCount: 0,
+      importedLeaguesCount: 0,
+      rankings: [],
     };
   }
 
@@ -2245,5 +2352,214 @@ export class EngineService {
       body: JSON.stringify(prefs),
     });
     return Boolean(res?.success);
+  }
+
+  public static async requestEmailVerificationCode(email: string): Promise<{
+    success: boolean;
+    message?: string;
+    error?: string;
+  }> {
+    const res = await this.safeJsonFetch('/api/account/verification/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    return res || { success: false, error: 'Failed to request verification code.' };
+  }
+
+  public static async verifyEmailCode(
+    email: string,
+    code: string
+  ): Promise<{ success: boolean; verified?: boolean; error?: string }> {
+    const res = await this.safeJsonFetch('/api/account/verification/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, code }),
+    });
+    return res || { success: false, verified: false, error: 'Failed to verify code.' };
+  }
+
+  public static async getBrowserDatabaseMetadata(): Promise<BrowserSqliteMetadata | null> {
+    return getBrowserSqliteMetadata();
+  }
+
+  public static async saveDatabaseToBrowser(options?: { quiet?: boolean }): Promise<{
+    success: boolean;
+    metadata?: BrowserSqliteMetadata;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/settings/browser-db-export', {
+        method: 'GET',
+        credentials: 'include',
+        headers: buildClientAuthHeaders(),
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        return { success: false, error: `Export failed (HTTP ${res.status})` };
+      }
+      const buffer = await res.arrayBuffer();
+      if (!buffer || buffer.byteLength < 100) {
+        return { success: false, error: 'Exported SQLite snapshot is empty.' };
+      }
+      let tableCounts: Record<string, number> = {};
+      try {
+        const rawCounts = res.headers.get('x-table-counts');
+        if (rawCounts) tableCounts = JSON.parse(rawCounts);
+      } catch {}
+      const metadata: BrowserSqliteMetadata = {
+        sizeBytes: buffer.byteLength,
+        sizeMB: (buffer.byteLength / (1024 * 1024)).toFixed(2),
+        updatedAt: res.headers.get('x-updated-at') || new Date().toISOString(),
+        predictionsCount: Number(tableCounts.predictions || 0),
+        upcomingCount: Number(tableCounts.upcoming_fixtures || 0),
+        historicalCount: Number(tableCounts.historical_matches || 0),
+        tableCounts,
+      };
+      const ok = await saveBrowserSqliteRecord(buffer, metadata);
+      if (!ok) {
+        return { success: false, error: 'Browser IndexedDB storage unavailable.' };
+      }
+      if (!options?.quiet && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('browser-db-synced', { detail: metadata }));
+      }
+      return { success: true, metadata };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to save database to browser.' };
+    }
+  }
+
+  public static async restoreDatabaseFromBrowser(): Promise<{
+    success: boolean;
+    metadata?: BrowserSqliteMetadata;
+    error?: string;
+  }> {
+    try {
+      const rec = await getBrowserSqliteRecord();
+      if (!rec) {
+        return { success: false, error: 'No database snapshot found in browser storage.' };
+      }
+      const res = await fetch('/api/settings/browser-db-restore', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildClientAuthHeaders({ 'Content-Type': 'application/octet-stream' }),
+        body: rec.buffer,
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Restore failed (HTTP ${res.status})` };
+      }
+      await ClientCache.invalidateLeaguesCache().catch(() => {});
+      await ClientCache.invalidateFixturesCaches().catch(() => {});
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('browser-db-restored', { detail: rec.metadata }));
+      }
+      return { success: true, metadata: rec.metadata };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to restore database from browser.' };
+    }
+  }
+
+  public static async downloadDatabaseFile(): Promise<void> {
+    const res = await fetch('/api/settings/browser-db-export?download=1', {
+      method: 'GET',
+      credentials: 'include',
+      headers: buildClientAuthHeaders(),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to download database (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `football_engine_${new Date().toISOString().slice(0, 10)}.db`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  public static async importDatabaseFile(file: File): Promise<{
+    success: boolean;
+    message?: string;
+    error?: string;
+  }> {
+    try {
+      const buffer = await file.arrayBuffer();
+      const res = await fetch('/api/settings/browser-db-restore', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildClientAuthHeaders({ 'Content-Type': 'application/octet-stream' }),
+        body: buffer,
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.error || `Import failed (HTTP ${res.status})` };
+      }
+      const counts = json?.stats?.tableCounts || {};
+      const metadata: BrowserSqliteMetadata = {
+        sizeBytes: buffer.byteLength,
+        sizeMB: (buffer.byteLength / (1024 * 1024)).toFixed(2),
+        updatedAt: new Date().toISOString(),
+        predictionsCount: Number(counts.predictions || 0),
+        upcomingCount: Number(counts.upcoming_fixtures || 0),
+        historicalCount: Number(counts.historical_matches || 0),
+        tableCounts: counts,
+      };
+      await saveBrowserSqliteRecord(buffer, metadata);
+      await ClientCache.invalidateLeaguesCache().catch(() => {});
+      await ClientCache.invalidateFixturesCaches().catch(() => {});
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('browser-db-synced', { detail: metadata }));
+      }
+      return { success: true, message: json.message || 'SQLite database imported successfully.' };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to import database file.' };
+    }
+  }
+
+  public static async autoSyncDatabase(options?: {
+    onRestored?: (message: string) => void;
+    onSaved?: () => void;
+  }): Promise<{ action: 'RESTORED' | 'SAVED' | 'NONE'; message?: string }> {
+    try {
+      const status = await this.safeJsonFetch('/api/settings/browser-db-status', { cache: 'no-store' });
+      if (!status?.success) {
+        return { action: 'NONE' };
+      }
+      const browserMeta = await getBrowserSqliteMetadata();
+      const browserHasData = Boolean(
+        browserMeta &&
+          (browserMeta.predictionsCount > 0 ||
+            browserMeta.upcomingCount > 0 ||
+            browserMeta.historicalCount > 0)
+      );
+      const serverHasData = Boolean(
+        Number(status.predictionsCount || 0) > 0 ||
+          Number(status.upcomingCount || 0) > 0 ||
+          Number(status.historicalCount || 0) > 0
+      );
+
+      // Server SQLite is primary; restore from browser IndexedDB only when server DB is missing or empty
+      if (status.needsBrowserRestore && browserHasData) {
+        const restored = await this.restoreDatabaseFromBrowser();
+        if (restored.success) {
+          const msg = `Restored ${browserMeta?.predictionsCount || 0} predictions from browser fallback backup.`;
+          options?.onRestored?.(msg);
+          return { action: 'RESTORED', message: msg };
+        }
+      }
+
+      if (serverHasData && (!browserHasData || Number(status.predictionsCount || 0) > Number(browserMeta?.predictionsCount || 0))) {
+        const saved = await this.saveDatabaseToBrowser({ quiet: true });
+        if (saved.success) {
+          options?.onSaved?.();
+          return { action: 'SAVED' };
+        }
+      }
+    } catch {}
+    return { action: 'NONE' };
   }
 }

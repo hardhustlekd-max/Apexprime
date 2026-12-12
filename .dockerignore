@@ -4,8 +4,6 @@ dist
 .aistudio
 public/assets/aistudio
 bun.lock
-api
-vercel.json
 DESIGN_SYSTEM.md
 README.md
 *.tsbuildinfo

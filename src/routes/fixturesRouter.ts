@@ -163,15 +163,7 @@ fixturesRouter.get('/value-bets/evaluation', async (req, res) => {
     const search = req.query.search as string | undefined;
     const sortBy = req.query.sortBy as string | undefined;
 
-    const result = await fixturesWorkerService.getValueEdgeEvaluation({
-      tier,
-      onlyBestValue,
-      category,
-      status,
-      search,
-      sortBy,
-      forceRefresh,
-    });
+    const result = await fixturesWorkerService.getValueEdgeEvaluation(forceRefresh);
 
     res.setHeader('ETag', result.etag);
     res.setHeader('Cache-Control', 'private, no-cache');
@@ -193,8 +185,8 @@ fixturesRouter.get('/value-bets/evaluation', async (req, res) => {
 fixturesRouter.post('/value-bets/reconcile', async (req, res) => {
   try {
     await predictionsDb.reconcileStaleMatches();
-    const updatedCount = valueEdgeDb.reconcileValueEdgeOutcomes();
-    return res.status(200).json({ success: true, updatedCount });
+    const { updatedCount, lockedCount } = valueEdgeDb.reconcileValueEdgeOutcomes();
+    return res.status(200).json({ success: true, updatedCount, lockedCount });
   } catch (err: any) {
     res.status(500).json({
       success: false,

@@ -238,3 +238,56 @@ statsRouter.post('/league-rules/recompute', requireAdmin, async (_req, res) => {
   }
 });
 
+statsRouter.get('/league-rankings', async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.json(leaguePerformanceDb.getResponse());
+    }
+    await db.init().catch(() => {});
+    await predictionsDb.init().catch(() => {});
+    if (req.query.refresh === '1' || req.query.refresh === 'true') {
+      leaguePerformanceDb.recomputeAndPersistRankings();
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(leaguePerformanceDb.getResponse());
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to load league rankings' });
+  }
+});
+
+statsRouter.post('/league-rankings/recompute', async (_req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.json({
+        ...leaguePerformanceDb.getResponse(),
+        success: false,
+        sqliteBlocked: true,
+      });
+    }
+    await db.init().catch(() => {});
+    await predictionsDb.init().catch(() => {});
+    leaguePerformanceDb.recomputeAndPersistRankings();
+    res.json(leaguePerformanceDb.getResponse());
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to recompute league rankings' });
+  }
+});
+
+statsRouter.post('/league-rankings/clear-imported', async (_req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.json({
+        ...leaguePerformanceDb.getResponse(),
+        success: false,
+        sqliteBlocked: true,
+      });
+    }
+    await db.init().catch(() => {});
+    await predictionsDb.init().catch(() => {});
+    leaguePerformanceDb.clearImportedOutcomes();
+    res.json(leaguePerformanceDb.getResponse());
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to clear imported league outcomes' });
+  }
+});
+

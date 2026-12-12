@@ -1225,9 +1225,9 @@ export class FlashscoreScraperService {
   async syncHistoricalData(
     daysBack = 7,
     _shouldClear = false,
-    options?: { skipUpcomingRefresh?: boolean; skipStandings?: boolean }
+    options?: { skipUpcomingRefresh?: boolean; skipStandings?: boolean; shouldStop?: () => boolean }
   ): Promise<{ success: boolean; matchesCount: number; message: string }> {
-    if (!isScrapingEnabled() || !isSqliteEnabled()) {
+    if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) {
       return {
         success: false,
         matchesCount: 0,
@@ -1252,7 +1252,7 @@ export class FlashscoreScraperService {
     const seenHistIds = new Set<string>();
 
     for (const offset of historyDayOffsets) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
+      if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) break;
       const feedPath = `f_1_${offset}_3_en_1`;
       const feedText = await this.fetchAndPersistRawFeed(feedPath);
       if (!feedText) continue;
@@ -1368,11 +1368,11 @@ export class FlashscoreScraperService {
 
     const archiveBatchSize = 5;
     for (let i = 0; i < tournamentPages.length; i += archiveBatchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
+      if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) break;
       const batch = tournamentPages.slice(i, i + archiveBatchSize);
       await Promise.allSettled(
         batch.map(async (t) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return;
+          if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return;
           const archivedMatches = await this.scrapeLeagueArchive(t.path, t.code, 3, false);
           for (const am of archivedMatches) {
             if (!seenHistIds.has(am.id)) {
@@ -1587,8 +1587,13 @@ export class FlashscoreScraperService {
    * Skips already-fresh H2H caches (parserVersion >= H2H_PARSER_VERSION) and finished matches,
    * prioritizing top competitions and imminent kickoffs.
    */
-  async prefetchH2HForUpcomingFixtures(upcoming: Fixture[], limit = 140, concurrency = 6): Promise<number> {
-    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
+  async prefetchH2HForUpcomingFixtures(
+    upcoming: Fixture[],
+    limit = 140,
+    concurrency = 6,
+    shouldStop?: () => boolean
+  ): Promise<number> {
+    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
     const existingH2H = db.getAllPredictionMeasurements();
     const candidates = upcoming
@@ -1616,11 +1621,11 @@ export class FlashscoreScraperService {
     let count = 0;
     const batchSize = Math.max(1, Math.min(8, concurrency));
     for (let i = 0; i < candidates.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
+      if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) break;
       const slice = candidates.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
         slice.map(async (f) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return false;
+          if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return false;
           const cleanId = cleanFixtureId(f.id);
           if (!cleanId) return false;
           await this.getMatchHeadToHead(cleanId, f.homeTeam, f.awayTeam);
@@ -1641,9 +1646,10 @@ export class FlashscoreScraperService {
   async prefetchTacticalSummariesForUpcomingFixtures(
     upcoming: Fixture[],
     limit = 80,
-    concurrency = 6
+    concurrency = 6,
+    shouldStop?: () => boolean
   ): Promise<number> {
-    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
+    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
     const nowMs = Date.now();
     const horizonMs = nowMs + 48 * 3600_000;
@@ -1676,11 +1682,11 @@ export class FlashscoreScraperService {
     const updatesToPersist: Array<{ id: string; information: Array<{ category: string; value: string }> }> = [];
 
     for (let i = 0; i < candidates.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
+      if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) break;
       const slice = candidates.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
         slice.map(async (f) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return null;
+          if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return null;
           const cleanId = cleanFixtureId(f.id);
           const tactical = await this.getMatchTacticalSummary(cleanId, f.homeTeam, f.awayTeam);
           if (!tactical || tactical.information.length === 0) return null;
@@ -1784,9 +1790,10 @@ export class FlashscoreScraperService {
   public async enrichHistoricalShotStatsForUpcomingTeams(
     upcoming: Fixture[],
     limit = 70,
-    concurrency = 6
+    concurrency = 6,
+    shouldStop?: () => boolean
   ): Promise<number> {
-    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
+    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
     const prioritizedUpcoming = upcoming
       .filter((f) => f.status !== 'FINISHED' && f.status !== 'CANCELLED' && f.status !== 'POSTPONED')
@@ -1817,11 +1824,11 @@ export class FlashscoreScraperService {
     const batchSize = Math.max(1, Math.min(8, concurrency));
 
     for (let i = 0; i < missingTargets.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled()) break;
+      if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) break;
       const slice = missingTargets.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
         slice.map(async (item) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled()) return null;
+          if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return null;
           const parsed = await this.fetchMatchStatisticsFeed(item.matchId);
           if (!parsed || (parsed.hs === undefined && parsed.hst === undefined && parsed.statistics.length === 0)) {
             return null;
@@ -2285,9 +2292,10 @@ export class FlashscoreScraperService {
    * upcoming fixtures, and the global catalog during Full Sync.
    */
   async syncAllCatalogStandings(
-    onProgress?: (processed: number, total: number, saved: number) => void
+    onProgress?: (processed: number, total: number, saved: number) => void,
+    options?: { shouldStop?: () => boolean }
   ): Promise<{ totalAttempted: number; savedCount: number }> {
-    if (!isScrapingEnabled() || !isSqliteEnabled()) {
+    if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) {
       return { totalAttempted: 0, savedCount: 0 };
     }
     type CatalogTarget = {
@@ -2414,7 +2422,7 @@ export class FlashscoreScraperService {
 
     const runBatches = async (list: CatalogTarget[], concurrency: number) => {
       for (let i = 0; i < list.length; i += concurrency) {
-        if (!isScrapingEnabled() || !isSqliteEnabled()) break;
+        if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) break;
         const batch = list.slice(i, i + concurrency);
         const results = await Promise.allSettled(
           batch.map((t) => this.fetchAndSaveLeagueStandings(t))

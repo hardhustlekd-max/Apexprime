@@ -323,6 +323,24 @@ export class ClientCache {
     } catch {}
   }
 
+  public static async getCachedCalibrationStats<T = any>(): Promise<CacheEntry<T> | null> {
+    return this.getEntry<T>('calibration_stats_v1');
+  }
+
+  public static async setCachedCalibrationStats<T = any>(data: T, etag?: string): Promise<void> {
+    await this.setEntry<T>('calibration_stats_v1', data, etag);
+  }
+
+  public static async invalidateLeaguesCache(): Promise<void> {
+    await this.removeEntry('leagues_catalog');
+    await this.removeEntry('league_performance_rankings_v1');
+  }
+
+  public static async invalidateFixturesCaches(): Promise<void> {
+    await this.removeEntry('full_upcoming_snapshot_v1');
+    await this.clearDynamicData();
+  }
+
   public static async clearDynamicData(): Promise<void> {
     const keepKeys = new Set([
       'engine_settings',
