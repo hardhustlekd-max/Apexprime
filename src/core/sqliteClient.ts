@@ -1158,28 +1158,36 @@ export function initSqliteSchema(): void {
 
     // Schema Migration: Ensure halftime columns exist in historical_matches
     try {
-      db.exec("ALTER TABLE historical_matches ADD COLUMN hthg INTEGER;");
-    } catch {}
-    try {
-      db.exec("ALTER TABLE historical_matches ADD COLUMN htag INTEGER;");
+      const hmCols = db.prepare("PRAGMA table_info(historical_matches)").all() as any[];
+      const hmColNames = hmCols.map((c) => c.name);
+      if (!hmColNames.includes('hthg')) {
+        db.exec("ALTER TABLE historical_matches ADD COLUMN hthg INTEGER;");
+      }
+      if (!hmColNames.includes('htag')) {
+        db.exec("ALTER TABLE historical_matches ADD COLUMN htag INTEGER;");
+      }
     } catch {}
 
     // Schema Migration: Ensure new columns exist in upcoming_fixtures
     try {
-      db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN information_json TEXT;");
-    } catch {}
-    try {
-      db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN statistics_json TEXT;");
-    } catch {}
-    try {
-      db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN market_odds_json TEXT;");
-    } catch {}
-    try {
-      db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN timestamp INTEGER;");
-      db.exec("UPDATE upcoming_fixtures SET timestamp = CAST(strftime('%s', match_date || ' ' || substr(kick_off_time, 1, 5) || ':00') AS INTEGER) WHERE timestamp IS NULL AND kick_off_time GLOB '[0-2][0-9]:[0-5][0-9]*' AND match_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]';");
-    } catch {}
-    try {
-      db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN league_url TEXT;");
+      const upCols = db.prepare("PRAGMA table_info(upcoming_fixtures)").all() as any[];
+      const upColNames = upCols.map((c) => c.name);
+      if (!upColNames.includes('information_json')) {
+        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN information_json TEXT;");
+      }
+      if (!upColNames.includes('statistics_json')) {
+        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN statistics_json TEXT;");
+      }
+      if (!upColNames.includes('market_odds_json')) {
+        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN market_odds_json TEXT;");
+      }
+      if (!upColNames.includes('timestamp')) {
+        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN timestamp INTEGER;");
+        db.exec("UPDATE upcoming_fixtures SET timestamp = CAST(strftime('%s', match_date || ' ' || substr(kick_off_time, 1, 5) || ':00') AS INTEGER) WHERE timestamp IS NULL AND kick_off_time GLOB '[0-2][0-9]:[0-5][0-9]*' AND match_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]';");
+      }
+      if (!upColNames.includes('league_url')) {
+        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN league_url TEXT;");
+      }
     } catch (migErr: any) {
       console.warn('[SQLite] Migration note for upcoming_fixtures:', migErr?.message);
     }
