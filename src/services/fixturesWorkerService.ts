@@ -1356,10 +1356,31 @@ class FixturesWorkerService {
       filtered.push(activeMarketPick ? { ...f, activeMarketPick } : f);
     }
 
-    const sorted =
+    let sorted =
       sortBy === 'DEFAULT'
         ? filtered // already sorted by popularity + datetime descending in index!
         : sortFixturesForQuery(filtered, sortBy, marketFilter);
+
+    if (sorted.length === 0 && effectiveRawFilter.toUpperCase() === 'TODAY' && nonLiveRecords.length > 0 && !dateParam && !startDate && !endDate) {
+      const fallbackFiltered: Fixture[] = [];
+      for (const r of nonLiveRecords) {
+        const f = r.slimFixture;
+        if (!candidateMatchesQueryFilters(f, r.searchBlob)) continue;
+        if ((!checkLeague || isExcludeLosingFilter) && excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) {
+          continue;
+        }
+        if (hasSearch && !r.searchBlob.includes(search)) {
+          continue;
+        }
+        const activeMarketPick = resolveMarketPickForMarkets(r.fullMarkets, marketFilter, popularMarkets, r.marketOdds);
+        if (activeMarketPick === null) continue;
+        fallbackFiltered.push(activeMarketPick ? { ...f, activeMarketPick } : f);
+      }
+      if (fallbackFiltered.length > 0) {
+        sorted = sortBy === 'DEFAULT' ? fallbackFiltered : sortFixturesForQuery(fallbackFiltered, sortBy, marketFilter);
+        resolvedDateFilter = 'ALL';
+      }
+    }
 
     const groups = buildGroupsForFixtures(sorted);
 
