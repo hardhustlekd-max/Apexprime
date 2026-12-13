@@ -494,3 +494,61 @@ export function mapTournamentToLeagueCode(
   return { code: nativeCode || 'all', name: name || 'Football' };
 }
 
+/**
+ * Resolves a raw division code, Flashscore slug, or competition string into a clean human-readable competition name.
+ */
+export function resolveDisplayCompetitionName(
+  codeOrDiv?: string | null,
+  leagueName?: string | null
+): string {
+  const rawName = String(leagueName || '').trim();
+  const rawCode = String(codeOrDiv || '').trim();
+
+  const isGeneric = (v: string) => {
+    const low = v.toLowerCase();
+    return !v || low === 'flashscore' || low === 'melbet' || low === 'league' || low === 'all' || low === 'unknown';
+  };
+
+  if (!isGeneric(rawName)) {
+    const dsByNameCode = DATASET_BY_CODE.get(rawName.toUpperCase());
+    if (dsByNameCode) return dsByNameCode.name;
+    // If rawName looks like a snake_case slug (e.g. "england_premier_league"), convert nicely
+    if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(rawName)) {
+      const mapped = REVERSE_MAPPING[rawName.toLowerCase()];
+      if (mapped && DATASET_BY_CODE.has(mapped)) {
+        return DATASET_BY_CODE.get(mapped)!.name;
+      }
+      return rawName
+        .split('_')
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ');
+    }
+    return rawName;
+  }
+
+  if (!isGeneric(rawCode)) {
+    const up = rawCode.toUpperCase();
+    const ds = DATASET_BY_CODE.get(up);
+    if (ds) return ds.name;
+
+    const slug = MAPPING[up] || cleanStr(rawCode);
+    const revCode = REVERSE_MAPPING[slug];
+    if (revCode && DATASET_BY_CODE.has(revCode)) {
+      return DATASET_BY_CODE.get(revCode)!.name;
+    }
+
+    if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(rawCode)) {
+      return rawCode
+        .split('_')
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ');
+    }
+    return rawCode;
+  }
+
+  return 'League';
+}
+
+

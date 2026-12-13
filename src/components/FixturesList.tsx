@@ -178,7 +178,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         }
       });
     };
-    if (!propLeaguesCatalog || propLeaguesCatalog.length === 0 || isRefreshBump) {
+    if (propLeaguesCatalog === undefined || isRefreshBump) {
       fetchCatalog(isRefreshBump);
     }
     const handlePerfUpdated = () => fetchCatalog(true);
@@ -609,13 +609,19 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 
   useEffect(() => {
     setExpandedLeagues((prev) => {
+      const prevKeys = Object.keys(prev);
+      let changed = prevKeys.length !== groupedByLeague.length;
       const next: Record<string, boolean> = {};
       for (const g of groupedByLeague) {
-        next[g.headerKey] = prev[g.headerKey] ?? true;
+        const val = prev[g.headerKey] ?? true;
+        next[g.headerKey] = val;
+        if (!changed && prev[g.headerKey] !== val) {
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
-  }, [groupedByLeague]);
+  }, [groupedByLeague, setExpandedLeagues]);
 
   const totalCardsLeaguePages = Math.max(1, Math.ceil(groupedByLeague.length / cardsLeaguesPageSize));
   const safeCardsLeaguesPage = Math.min(cardsLeaguesPage, totalCardsLeaguePages);

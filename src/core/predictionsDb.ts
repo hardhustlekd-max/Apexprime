@@ -618,16 +618,30 @@ export class PredictionsDB {
   getPredictionById(fixtureId: string): Fixture | null {
     if (!isSqliteEnabled() || !fixtureId) return null;
     const cleanId = getCleanId(fixtureId);
+    const universalCleanId = cleanFixtureId(fixtureId);
+    const idVariants = Array.from(
+      new Set(
+        [
+          fixtureId,
+          cleanId,
+          universalCleanId,
+          `fs_${universalCleanId}`,
+          `mb_${universalCleanId}`,
+          `hist_${universalCleanId}`,
+          `fs_hist_${universalCleanId}`,
+          `scraped_${universalCleanId}`,
+        ].filter(Boolean)
+      )
+    );
+    const placeholders = idVariants.map(() => '?').join(', ');
 
     try {
       const row = sqliteDb.prepare(`
         SELECT full_fixture_json, status, match_state, kick_off_time, home_score, away_score
         FROM predictions
-        WHERE fixture_id = ? OR fixture_id = ? OR fixture_id = ? OR fixture_id = ? OR fixture_id = ?
+        WHERE fixture_id IN (${placeholders})
         LIMIT 1
-      `).get(
-        fixtureId, cleanId, `fs_${cleanId}`, `hist_${cleanId}`, `fs_hist_${cleanId}`
-      ) as any;
+      `).get(...idVariants) as any;
 
       if (row && row.full_fixture_json) {
         const hydrated = this.hydrateFixtureFromRow(row);
@@ -656,8 +670,10 @@ export class PredictionsDB {
         if (cId) {
           candidateIds.add(cId);
           candidateIds.add(`fs_${cId}`);
+          candidateIds.add(`mb_${cId}`);
           candidateIds.add(`hist_${cId}`);
           candidateIds.add(`fs_hist_${cId}`);
+          candidateIds.add(`scraped_${cId}`);
         }
       }
 
@@ -686,6 +702,7 @@ export class PredictionsDB {
           if (cKey) {
             result.set(cKey, hydrated);
             result.set(`fs_${cKey}`, hydrated);
+            result.set(`mb_${cKey}`, hydrated);
           }
         }
       }

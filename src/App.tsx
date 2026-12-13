@@ -30,7 +30,7 @@ import {
   TeamSuggestionDTO,
   cleanFixtureId,
 } from './core/types.js';
-import { isMatchStarted, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
+import { matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
 import { TerminalLogEntry } from './services/loggerService.js';
@@ -198,10 +198,8 @@ export default function App() {
   const [hasResolvedLoadDataGate, setHasResolvedLoadDataGate] = useState<boolean>(false);
   const [isTogglingLoadData, setIsTogglingLoadData] = useState<boolean>(false);
   const [uiReloadEpoch, setUiReloadEpoch] = useState<number>(0);
-  const [hasBrowserStoredDb, setHasBrowserStoredDb] = useState<boolean>(false);
   const hasCheckedResumeJobRef = useRef<boolean>(false);
   const forceNextFixturesRefreshRef = useRef<boolean>(false);
-  const isRunningStartupSyncRef = useRef<boolean>(false);
   const loadDataGateEpochRef = useRef<number>(0);
   const lastCatalogRefreshVersionRef = useRef<number>(0);
   const skipFixturesRefreshVersionRef = useRef<number>(-1);
@@ -705,56 +703,6 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  const hydrateFromBrowserIndexedDb = useCallback(async (): Promise<boolean> => {
-    if (!isAuthenticated) return false;
-    try {
-      const params = latestQueryParamsRef.current;
-      const queryDateFilter = params.dateFilter || 'TODAY';
-      const activePopularMarkets =
-        params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
-      const cacheKey = EngineService.buildQueryFixturesCacheKey({
-        league: params.selectedLeague,
-        dateFilter: queryDateFilter,
-        search: params.debouncedSearchQuery,
-        sortBy: params.sortBy,
-        marketFilter: params.marketChoiceFilter,
-        popularMarkets: activePopularMarkets,
-      });
-
-      const [cachedLeagues, cachedQuery] = await Promise.all([
-        ClientCache.getCachedLeagues(),
-        ClientCache.getCachedQueryResponse(cacheKey),
-      ]);
-
-      let hydrated = false;
-
-      if (Array.isArray(cachedLeagues?.data) && cachedLeagues.data.length > 0) {
-        setLeaguesCatalog(cachedLeagues.data);
-        hydrated = true;
-      }
-
-      const cachedFixtures = (cachedQuery?.data?.fixtures || []).filter((f) => !isMatchStarted(f));
-      if (cachedQuery?.data && !cachedQuery.data.sqliteBlocked && cachedFixtures.length > 0) {
-        const upcomingIds = new Set(cachedFixtures.map((f) => f.id));
-        const filteredGroups = (cachedQuery.data.groups || [])
-          .map((g) => ({
-            ...g,
-            fixtureIds: g.fixtureIds.filter((id) => upcomingIds.has(id)),
-          }))
-          .filter((g) => g.fixtureIds.length > 0);
-        setFixtures(cachedFixtures);
-        setFixtureGroups(filteredGroups);
-        setTotalDatabaseCount(cachedQuery.data.totalDatabaseCount ?? cachedFixtures.length);
-        setIsLoadingFixtures(false);
-        return true;
-      }
-
-      return hydrated;
-    } catch {
-      return false;
-    }
-  }, [isAuthenticated]);
-
   const fetchFixtures = useCallback(async (options?: { forceRefresh?: boolean }) => {
     upcomingAbortRef.current?.abort();
 
@@ -815,15 +763,11 @@ export default function App() {
         setFixtures(res.fixtures);
         setFixtureGroups(res.groups || []);
         setTotalDatabaseCount(res.totalDatabaseCount ?? res.fixtures.length);
-      } else {
-        // Fallback to Browser IndexedDB cache only when Server SQLite query fails
-        await hydrateFromBrowserIndexedDb();
       }
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
         console.error('Failed to fetch fixtures from server SQLite:', e);
-        const restored = await hydrateFromBrowserIndexedDb();
-        if (!restored && fixturesCountRef.current === 0) {
+        if (fixturesCountRef.current === 0) {
           showNotification('Server Error: ' + (e?.message || 'Failed to fetch fixtures from server'), 'info');
         }
       }
@@ -832,7 +776,7 @@ export default function App() {
         setIsLoadingFixtures(false);
       }
     }
-  }, [isAuthenticated, isLoadDataEnabled, hydrateFromBrowserIndexedDb, showNotification]);
+  }, [isAuthenticated, isLoadDataEnabled, showNotification]);
 
   const fetchSettingsAndProviders = useCallback(async (): Promise<boolean> => {
     if (!isAuthenticated) return false;
@@ -1074,12 +1018,6 @@ export default function App() {
       return next;
     });
     setUiReloadEpoch((v) => v + 1);
-
-    // Update fallback browser IndexedDB snapshot asynchronously from Server SQLite
-    const saveDbRes = await EngineService.saveDatabaseToBrowser({ quiet: true });
-    if (saveDbRes.success && !signal?.aborted) {
-      setHasBrowserStoredDb(true);
-    }
   }, [activeScope, fetchSettingsAndProviders]);
 
   const popularMarketsKey = marketChoiceFilter === 'POPULAR' ? popularMarkets.join(',') : '';
@@ -1227,13 +1165,34 @@ export default function App() {
     window.addEventListener('touchstart', cancelOnUserScroll, { passive: true, once: true });
     window.addEventListener('blur', cancelOnUserScroll, { once: true });
 
+    const isUnfocusedIframe = () => {
+      try {
+        return (
+          window.self !== window.top &&
+          typeof document.hasFocus === 'function' &&
+          !document.hasFocus()
+        );
+      } catch {
+        return false;
+      }
+    };
+
     const attemptRestore = () => {
       if (cancelled || hasRestoredWindowScrollRef.current || document.hidden) return;
+      if (isUnfocusedIframe()) {
+        hasRestoredWindowScrollRef.current = true;
+        return;
+      }
       const docHeight = document.documentElement?.scrollHeight ?? 0;
       const winHeight = window.innerHeight || 0;
       if (docHeight >= targetY + Math.min(200, winHeight * 0.25)) {
         requestAnimationFrame(() => {
-          if (!cancelled && !hasRestoredWindowScrollRef.current && !document.hidden) {
+          if (
+            !cancelled &&
+            !hasRestoredWindowScrollRef.current &&
+            !document.hidden &&
+            !isUnfocusedIframe()
+          ) {
             window.scrollTo({ top: targetY, behavior: 'auto' });
             hasRestoredWindowScrollRef.current = true;
           }
@@ -1387,53 +1346,10 @@ export default function App() {
 
     const runStartup = async () => {
       applyColorTheme(getActiveColorThemeId());
-      const meta = await EngineService.getBrowserDatabaseMetadata().catch(() => null);
-      if (isCancelled) return;
-      setHasBrowserStoredDb(
-        Boolean(meta && (meta.predictionsCount > 0 || meta.upcomingCount > 0 || meta.historicalCount > 0))
-      );
-
       if (!isAuthenticated) return;
 
-      // 1. Primary path: resolve Server SQLite storage gate, settings, and stats first
-      const serverReachable = await fetchSettingsAndProviders();
+      await fetchSettingsAndProviders();
       if (isCancelled) return;
-
-      if (!serverReachable) {
-        // Offline / server unreachable fallback: hydrate from Browser IndexedDB cache
-        await hydrateFromBrowserIndexedDb();
-        return;
-      }
-
-      // 2. Non-blocking check: restore Server SQLite from Browser IndexedDB ONLY if server DB is empty/missing,
-      //    or back up newer Server SQLite data to Browser IndexedDB fallback
-      isRunningStartupSyncRef.current = true;
-      try {
-        const syncResult = await EngineService.autoSyncDatabase({
-          onRestored: (msg) => {
-            if (!isCancelled) {
-              forceNextFixturesRefreshRef.current = true;
-              setHasBrowserStoredDb(true);
-              showNotification(msg, 'success');
-            }
-          },
-          onSaved: () => {
-            if (!isCancelled) {
-              setHasBrowserStoredDb(true);
-            }
-          },
-        });
-        if (!isCancelled && syncResult.action === 'RESTORED') {
-          await ClientCache.clearDynamicData().catch(() => {});
-          await fetchSettingsAndProviders();
-          forceNextFixturesRefreshRef.current = true;
-          setDataRefreshVersion((v) => v + 1);
-        }
-      } catch {
-        // Non-fatal startup fallback backup sync notice
-      } finally {
-        isRunningStartupSyncRef.current = false;
-      }
 
       if (!isCancelled && isAdmin) {
         void checkForNewErrorLogs(true);
@@ -1441,26 +1357,6 @@ export default function App() {
     };
 
     void runStartup();
-
-    const onDbRestored = () => {
-      setHasBrowserStoredDb(true);
-      forceNextFixturesRefreshRef.current = true;
-      if (isRunningStartupSyncRef.current) return;
-      const wasEnabled = isLoadDataEnabledRef.current;
-      void (async () => {
-        await ClientCache.clearDynamicData().catch(() => {});
-        await fetchSettingsAndProviders();
-        if (wasEnabled) {
-          setDataRefreshVersion((v) => v + 1);
-        }
-      })();
-    };
-    const onDbSynced = () => {
-      setHasBrowserStoredDb(true);
-    };
-
-    window.addEventListener('browser-db-restored', onDbRestored);
-    window.addEventListener('browser-db-synced', onDbSynced);
 
     const handleWindowError = (event: ErrorEvent) => {
       const details = {
@@ -1509,12 +1405,10 @@ export default function App() {
     return () => {
       isCancelled = true;
       upcomingAbortRef.current?.abort();
-      window.removeEventListener('browser-db-restored', onDbRestored);
-      window.removeEventListener('browser-db-synced', onDbSynced);
       window.removeEventListener('error', handleWindowError);
       window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
-  }, [isAuthenticated, isAdmin, hydrateFromBrowserIndexedDb, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError, showNotification]);
+  }, [isAuthenticated, isAdmin, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError]);
 
   useVisibilityPausedInterval(
     () => {
@@ -1621,39 +1515,13 @@ export default function App() {
   };
 
   const handleRefresh = async () => {
-    // 1. Query Server SQLite primary storage first
     const serverReachable = await fetchSettingsAndProviders();
     if (!serverReachable) {
-      // Fallback to Browser IndexedDB cache when server is unreachable
-      await hydrateFromBrowserIndexedDb();
       return;
     }
 
     if (EngineService.isClientLoadDataBlocked()) {
       return;
-    }
-
-    // 2. If Server SQLite is empty and a fallback backup exists in IndexedDB, restore it
-    isRunningStartupSyncRef.current = true;
-    try {
-      const syncRes = await EngineService.autoSyncDatabase({
-        onRestored: (msg) => {
-          forceNextFixturesRefreshRef.current = true;
-          setHasBrowserStoredDb(true);
-          showNotification(msg, 'success');
-        },
-        onSaved: () => {
-          setHasBrowserStoredDb(true);
-        },
-      });
-      if (syncRes.action === 'RESTORED') {
-        await ClientCache.clearDynamicData().catch(() => {});
-        await fetchSettingsAndProviders();
-      }
-    } catch {
-      // Non-fatal fallback sync check
-    } finally {
-      isRunningStartupSyncRef.current = false;
     }
 
     await Promise.all([
@@ -2006,38 +1874,12 @@ export default function App() {
                 canEnable={isAdmin}
                 title={
                   sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW'
-                    ? hasBrowserStoredDb
-                      ? 'Server Restarted — DB in Browser'
-                      : 'Load Data Off — No Local DB'
+                    ? 'Load Data Off — No Local DB'
                     : 'Load Data Switched Off'
                 }
-                subtitle={
-                  sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW' && hasBrowserStoredDb
-                    ? 'A full database snapshot is safely preserved in your browser. Click below to restore instantly.'
-                    : undefined
-                }
-                actionLabel={
-                  sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW' && hasBrowserStoredDb
-                    ? 'Restore DB from Browser'
-                    : 'Load Data ON'
-                }
+                actionLabel="Load Data ON"
                 onEnableLoadData={() => {
-                  if (sqliteGate?.blockedReason === 'MISSING_DB_ON_PREVIEW' && hasBrowserStoredDb) {
-                    setIsTogglingLoadData(true);
-                    void EngineService.restoreDatabaseFromBrowser()
-                      .then((res) => {
-                        if (res.success) {
-                          showNotification('Database successfully restored from browser storage!', 'success');
-                          return handleToggleLoadData(true);
-                        } else {
-                          showNotification(res.error || 'Failed to restore database from browser.', 'danger');
-                          return handleToggleLoadData(true);
-                        }
-                      })
-                      .finally(() => setIsTogglingLoadData(false));
-                  } else {
-                    void handleToggleLoadData(true);
-                  }
+                  void handleToggleLoadData(true);
                 }}
               />
 

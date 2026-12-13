@@ -12,7 +12,6 @@ import {
   Download,
   Upload,
   HardDrive,
-  Save,
   Cloud,
   AlertTriangle,
   Search,
@@ -30,7 +29,6 @@ import {
 import { KNOWN_VOLATILE_LEAGUES } from '../core/volatileLeagues.js';
 import { EngineService } from '../services/engineService.js';
 import { ClientCache } from '../core/clientCache.js';
-import type { BrowserSqliteMetadata } from '../core/browserSqliteStore.js';
 import { COLOR_THEMES, applyColorTheme, getActiveColorThemeId } from '../core/themeEngine.js';
 import {
   clearWorkspacePersistence,
@@ -197,70 +195,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     if (stats) setLocalStats(stats);
   }, [stats]);
 
-  const [browserDbMeta, setBrowserDbMeta] = useState<BrowserSqliteMetadata | null>(null);
-  const [isSavingToBrowser, setIsSavingToBrowser] = useState<boolean>(false);
-  const [isRestoringFromBrowser, setIsRestoringFromBrowser] = useState<boolean>(false);
   const [isUploadingDb, setIsUploadingDb] = useState<boolean>(false);
   const [isWipingAll, setIsWipingAll] = useState<boolean>(false);
   const [isConfirmingWipeAll, setIsConfirmingWipeAll] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const fetchBrowserDbMeta = async () => {
-    try {
-      const meta = await EngineService.getBrowserDatabaseMetadata();
-      setBrowserDbMeta(meta);
-    } catch {}
-  };
-
-  useEffect(() => {
-    void fetchBrowserDbMeta();
-    const onSynced = (e: any) => {
-      if (e.detail) setBrowserDbMeta(e.detail);
-    };
-    const onCleared = () => {
-      setBrowserDbMeta(null);
-    };
-    window.addEventListener('browser-db-synced', onSynced);
-    window.addEventListener('browser-db-restored', onSynced);
-    window.addEventListener('browser-db-cleared', onCleared);
-    return () => {
-      window.removeEventListener('browser-db-synced', onSynced);
-      window.removeEventListener('browser-db-restored', onSynced);
-      window.removeEventListener('browser-db-cleared', onCleared);
-    };
-  }, []);
-
-  const handleSaveToBrowser = async () => {
-    setIsSavingToBrowser(true);
-    try {
-      const res = await EngineService.saveDatabaseToBrowser();
-      if (res.success && res.metadata) {
-        setBrowserDbMeta(res.metadata);
-        onShowToast?.(`Saved SQLite database to browser storage (${res.metadata.sizeMB} MB, ${res.metadata.predictionsCount} predictions).`, 'success');
-      } else {
-        onShowToast?.(res.error || 'Failed to save database to browser.', 'danger');
-      }
-    } finally {
-      setIsSavingToBrowser(false);
-    }
-  };
-
-  const handleRestoreFromBrowser = async () => {
-    setIsRestoringFromBrowser(true);
-    try {
-      const res = await EngineService.restoreDatabaseFromBrowser();
-      if (res.success) {
-        onShowToast?.('Database successfully restored from browser storage to server!', 'success');
-        await fetchStorageStatus();
-        await fetchFreshStats();
-        await onRefreshMetrics?.();
-      } else {
-        onShowToast?.(res.error || 'Failed to restore database from browser.', 'danger');
-      }
-    } finally {
-      setIsRestoringFromBrowser(false);
-    }
-  };
 
   const handleDownloadDbFile = async () => {
     try {
@@ -281,7 +219,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
         onShowToast?.(res.message || 'SQLite database imported and restored successfully.', 'success');
         await fetchStorageStatus();
         await fetchFreshStats();
-        await fetchBrowserDbMeta();
         await onRefreshMetrics?.();
       } else {
         onShowToast?.(res.error || 'Failed to import SQLite database file.', 'danger');
@@ -303,13 +240,12 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       clearWorkspacePersistence(true);
       await EngineService.clearClientStorage({ includeSqliteBackup: true });
       await ClientCache.clearAll();
-      setBrowserDbMeta(null);
       try {
         localStorage.clear();
         sessionStorage.clear();
       } catch {}
       onShowToast?.(
-        res.message || 'Factory reset complete: Railway SQLite DB, IndexedDB, and browser caches wiped.',
+        res.message || 'Factory reset complete: Railway SQLite DB and browser caches wiped.',
         'success'
       );
       setTimeout(() => {
@@ -329,7 +265,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       if (data) {
         setStorageStatus(data);
       }
-      void fetchBrowserDbMeta();
     } catch (err) {
       console.error('Error checking database storage status:', err);
     } finally {
@@ -735,7 +670,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
               )}
             </Card>
 
-            {/* Primary Server SQLite Storage & Browser IndexedDB Fallback Backup Section */}
+            {/* Primary Server SQLite Storage Section */}
             <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
               <div className="min-h-[2.125rem] px-3.5 pt-2.5 pb-1.5 flex items-center justify-between gap-2 flex-wrap">
                 <SectionHeader
@@ -765,29 +700,9 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                     <strong className="text-theme-primary font-semibold">Server SQLite (Local Disk)</strong>
                   </div>
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-theme-sub font-normal">Fallback Backup:</span>
-                    <span className="text-theme-main font-medium">
-                      {browserDbMeta ? `Browser IndexedDB (${browserDbMeta.sizeMB} MB)` : 'Browser IndexedDB (Empty)'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs">
                     <span className="text-theme-sub font-normal">Server Database Size:</span>
                     <span className="text-theme-main font-semibold">
                       {storageStatus?.storageEngine?.sizeMB ?? 0} MB ({storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'DELETE' : 'OFF')})
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-theme-sub font-normal">Fallback Snapshot Records:</span>
-                    <span className="text-theme-main font-medium">
-                      {browserDbMeta
-                        ? `${browserDbMeta.historicalCount + browserDbMeta.upcomingCount} fixtures · ${browserDbMeta.predictionsCount} predictions`
-                        : '—'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-theme-sub font-normal">Recovery Mode:</span>
-                    <span className="text-theme-success font-medium">
-                      Auto-Restores Fallback if Server DB Empty
                     </span>
                   </div>
                 </div>
@@ -799,30 +714,8 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   </span>
                 </div>
 
-                {/* Storage Actions: Save Fallback to Browser, Restore Fallback to Server, Download, Upload */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    onClick={handleSaveToBrowser}
-                    disabled={isSavingToBrowser || isRestoringFromBrowser || !isSqliteActive}
-                    title="Save fallback snapshot of server SQLite database into this browser's IndexedDB"
-                  >
-                    <Save className="w-3 h-3 shrink-0" />
-                    <span>{isSavingToBrowser ? 'Saving...' : 'Save Backup'}</span>
-                  </Button>
-
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={handleRestoreFromBrowser}
-                    disabled={isSavingToBrowser || isRestoringFromBrowser || !browserDbMeta}
-                    title="Restore browser IndexedDB fallback snapshot to server SQLite"
-                  >
-                    <RefreshCw className={`w-3 h-3 shrink-0 ${isRestoringFromBrowser ? 'animate-spin' : ''}`} />
-                    <span>{isRestoringFromBrowser ? 'Restoring...' : 'Restore Backup'}</span>
-                  </Button>
-
+                {/* Storage Actions: Download, Upload */}
+                <div className="grid grid-cols-2 gap-1.5 pt-1">
                   <Button
                     variant="secondary"
                     size="xs"
@@ -869,14 +762,14 @@ export const SettingPage: React.FC<SettingPageProps> = ({
               <Card surface="elevated" padding="sm" radius="2xl" className="sm:p-3.5 space-y-2.5 border border-amber-500/30">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <SectionHeader
-                    title="Factory Reset (Railway Volume, IndexedDB & Cache)"
+                    title="Factory Reset (Railway Volume & Browser Cache)"
                     size="sm"
                     icon={<AlertTriangle className="w-3.5 h-3.5 text-theme-warning" />}
                   />
                   <Badge variant="warning" size="xs">DANGER ZONE</Badge>
                 </div>
                 <p className="text-xs text-theme-sub">
-                  Resets the Railway SQLite database and volume to factory defaults, deletes Browser IndexedDB backups, and clears all browser caches and saved state.
+                  Resets the Railway SQLite database and volume to factory defaults and clears all browser caches and saved state.
                 </p>
                 {!isConfirmingWipeAll ? (
                   <Button

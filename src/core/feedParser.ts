@@ -7,9 +7,63 @@ import {
   TeamFormMatch,
 } from './types.js';
 import { getStandardDateStr, normalizeDateStr } from './dateUtils.js';
-import { isExcludedLeague, isSimulationLeague } from './leagueMapper.js';
+import { isExcludedLeague, isSimulationLeague, resolveDisplayCompetitionName } from './leagueMapper.js';
 
 export const H2H_PARSER_VERSION = 3;
+
+export function isPopulatedH2HMeasurement(m?: HeadToHeadMeasurement | null): boolean {
+  if (!m) return false;
+  return Boolean(
+    (m.matchesCount ?? 0) > 0 ||
+      (m.homeRecentMatches && m.homeRecentMatches.length > 0) ||
+      (m.awayRecentMatches && m.awayRecentMatches.length > 0) ||
+      (m.recentH2H && m.recentH2H.length > 0)
+  );
+}
+
+/**
+ * Aligns a cached HeadToHeadMeasurement so its home/away perspective matches (fixtureHomeTeam, fixtureAwayTeam).
+ * Returns null if the team pair contradicts both direct and swapped alignments.
+ */
+export function alignH2HMeasurementToFixture(
+  m: HeadToHeadMeasurement,
+  fixtureHomeTeam?: string,
+  fixtureAwayTeam?: string
+): HeadToHeadMeasurement | null {
+  if (!m) return null;
+  if (!fixtureHomeTeam || !fixtureAwayTeam || (!m.homeClub && !m.awayClub)) {
+    return m;
+  }
+  const alignment = resolveFixtureAlignment(
+    fixtureHomeTeam,
+    fixtureAwayTeam,
+    m.homeClub,
+    m.awayClub
+  );
+  if (!alignment.matched) {
+    return null;
+  }
+  if (alignment.isHomeFixture) {
+    return {
+      ...m,
+      homeClub: fixtureHomeTeam,
+      awayClub: fixtureAwayTeam,
+    };
+  }
+  return {
+    ...m,
+    homeClub: fixtureHomeTeam,
+    awayClub: fixtureAwayTeam,
+    homeWins: m.awayWins,
+    awayWins: m.homeWins,
+    homeGoalsAvg: m.awayGoalsAvg,
+    awayGoalsAvg: m.homeGoalsAvg,
+    h2hMultiplierHome: m.h2hMultiplierAway,
+    h2hMultiplierAway: m.h2hMultiplierHome,
+    homeRecentMatches: m.awayRecentMatches || [],
+    awayRecentMatches: m.homeRecentMatches || [],
+  };
+}
 
 export interface ScrapedRawMatch {
   matchId: string;
@@ -126,13 +180,37 @@ function normCoreTeam(name?: string): string {
   return normSpacedTeam(name).replace(TEAM_AFFIX_REGEX, ' ').replace(/\s+/g, ' ').trim();
 }
 
+const COMMON_TEAM_TOKEN_SYNONYMS: Record<string, string> = {
+  utd: 'united',
+  u: 'united',
+  st: 'saint',
+  athl: 'athletic',
+  ath: 'athletic',
+  atlet: 'athletic',
+  wed: 'wednesday',
+  alb: 'albion',
+  wand: 'wanderers',
+  rov: 'rovers',
+  dep: 'deportivo',
+  deport: 'deportivo',
+  sp: 'sporting',
+  inter: 'internazionale',
+  cty: 'city',
+  munchen: 'munich',
+  gladbach: 'monchengladbach',
+  wolves: 'wolverhampton',
+  sheff: 'sheffield',
+};
+
 interface TeamProfile {
   category: TeamCategory;
   compact: string;
+  canonicalCompact: string;
   coreCompact: string;
   spaced: string;
   padded: string;
   tokens: string[];
+  canonicalTokens: string[];
 }
 
 const teamProfileCache = new Map<string, TeamProfile>();
@@ -152,13 +230,17 @@ function getTeamProfile(name?: string): TeamProfile | null {
   const spaced = normSpacedTeam(raw);
   const coreCompact = normCoreTeam(raw).replace(/\s+/g, '');
   const tokens = spaced.split(' ').filter(Boolean);
+  const canonicalTokens = tokens.map((t) => COMMON_TEAM_TOKEN_SYNONYMS[t] || t);
+  const canonicalCompact = canonicalTokens.join('');
   const profile: TeamProfile = {
     category,
     compact,
+    canonicalCompact,
     coreCompact,
     spaced,
     padded: ` ${spaced} `,
     tokens,
+    canonicalTokens,
   };
 
   if (teamProfileCache.size > 15000) {
@@ -171,6 +253,7 @@ function getTeamProfile(name?: string): TeamProfile | null {
 function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
   if (pTarget.category !== pCand.category) return 0;
   if (pTarget.compact === pCand.compact) return 1000;
+  if (pTarget.canonicalCompact && pCand.canonicalCompact && pTarget.canonicalCompact === pCand.canonicalCompact) return 950;
   if (pTarget.coreCompact && pCand.coreCompact && pTarget.coreCompact === pCand.coreCompact) return 800;
 
   if (pTarget.padded.includes(pCand.padded) && pCand.compact.length >= 3) {
@@ -192,13 +275,14 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
   }
 
   let sharedCount = 0;
-  for (const t of pTarget.tokens) {
-    if (t.length >= 3 && pCand.tokens.includes(t)) {
+  for (const t of pTarget.canonicalTokens) {
+    if (t.length >= 3 && pCand.canonicalTokens.includes(t)) {
       sharedCount++;
     }
   }
-  if (sharedCount > 0 && sharedCount === Math.min(pTarget.tokens.length, pCand.tokens.length)) {
-    return 80 + sharedCount * 10;
+  const minTokens = Math.min(pTarget.canonicalTokens.length, pCand.canonicalTokens.length);
+  if (sharedCount > 0 && sharedCount === minTokens) {
+    return 90 + sharedCount * 10;
   }
 
   return 0;
@@ -876,7 +960,7 @@ function mapTeamRecentFromHistorical(teamName: string, matches: HistoricalMatch[
       goalsFor: gf,
       goalsAgainst: ga,
       result: res,
-      competition: m.div,
+      competition: resolveDisplayCompetitionName(m.div, m.leagueName),
     });
   }
   return out;
@@ -928,7 +1012,7 @@ export function buildFallbackH2HFromHistoricalDb(
       awayTeam: m.awayTeam,
       score: `${m.fthg}-${m.ftag}`,
       winner: m.fthg > m.ftag ? 'HOME' : m.ftag > m.fthg ? 'AWAY' : 'DRAW',
-      competition: m.div,
+      competition: resolveDisplayCompetitionName(m.div, m.leagueName),
     };
   });
 
@@ -964,6 +1048,17 @@ export function buildFallbackH2HFromHistoricalDb(
   };
 }
 
+function isGenericCompetitionLabel(label?: string): boolean {
+  const low = String(label || '').trim().toLowerCase();
+  return !low || low === 'league' || low === 'flashscore' || low === 'melbet' || low === 'football';
+}
+
+function pickPreferredCompetition(a?: string, b?: string): string | undefined {
+  if (a && !isGenericCompetitionLabel(a)) return a;
+  if (b && !isGenericCompetitionLabel(b)) return b;
+  return a || b;
+}
+
 function mergeTeamRecentMatches(
   primary: TeamFormMatch[] | undefined,
   secondary: TeamFormMatch[] | undefined,
@@ -975,9 +1070,37 @@ function mergeTeamRecentMatches(
     if (!item || !item.opponent) return;
     const normDate = normalizeDateStr(item.date || '');
     const oppKey = normCompactTeam(item.opponent);
-    const key = `${normDate}::${item.isHome ? 'H' : 'A'}::${oppKey}::${item.goalsFor}-${item.goalsAgainst}`;
-    if (seen.has(key)) return;
-    seen.add(key);
+    const exactKey = `${normDate}::${item.isHome ? 'H' : 'A'}::${oppKey}::${item.goalsFor}-${item.goalsAgainst}`;
+    if (seen.has(exactKey)) {
+      const existing = merged.find(
+        (m) =>
+          (normalizeDateStr(m.date || '') === normDate &&
+            m.isHome === item.isHome &&
+            normCompactTeam(m.opponent) === oppKey &&
+            m.goalsFor === item.goalsFor &&
+            m.goalsAgainst === item.goalsAgainst)
+      );
+      if (existing) {
+        existing.competition = pickPreferredCompetition(existing.competition, item.competition);
+      }
+      return;
+    }
+
+    // Also detect team-alias duplicates on the exact same date, venue, and scoreline
+    const fuzzyDup = merged.find(
+      (m) =>
+        normalizeDateStr(m.date || '') === normDate &&
+        m.isHome === item.isHome &&
+        m.goalsFor === item.goalsFor &&
+        m.goalsAgainst === item.goalsAgainst &&
+        teamMatchScore(m.opponent, item.opponent) > 0
+    );
+    if (fuzzyDup) {
+      fuzzyDup.competition = pickPreferredCompetition(fuzzyDup.competition, item.competition);
+      return;
+    }
+
+    seen.add(exactKey);
     merged.push({ ...item, date: normDate || item.date });
   };
 
@@ -1014,7 +1137,30 @@ export function mergeH2HMeasurements(
     if (!rec) continue;
     const normDate = normalizeDateStr(rec.date || '');
     const key = `${normDate}::${normCompactTeam(rec.homeTeam)}::${normCompactTeam(rec.awayTeam)}::${rec.score}`;
-    if (seenH2H.has(key)) continue;
+    if (seenH2H.has(key)) {
+      const existing = h2hMerged.find(
+        (r) =>
+          normalizeDateStr(r.date || '') === normDate &&
+          normCompactTeam(r.homeTeam) === normCompactTeam(rec.homeTeam) &&
+          normCompactTeam(r.awayTeam) === normCompactTeam(rec.awayTeam) &&
+          r.score === rec.score
+      );
+      if (existing) {
+        existing.competition = pickPreferredCompetition(existing.competition, rec.competition);
+      }
+      continue;
+    }
+    const fuzzyH2HDup = h2hMerged.find(
+      (r) =>
+        normalizeDateStr(r.date || '') === normDate &&
+        r.score === rec.score &&
+        teamMatchScore(r.homeTeam, rec.homeTeam) > 0 &&
+        teamMatchScore(r.awayTeam, rec.awayTeam) > 0
+    );
+    if (fuzzyH2HDup) {
+      fuzzyH2HDup.competition = pickPreferredCompetition(fuzzyH2HDup.competition, rec.competition);
+      continue;
+    }
     seenH2H.add(key);
     h2hMerged.push({ ...rec, date: normDate || rec.date });
   }

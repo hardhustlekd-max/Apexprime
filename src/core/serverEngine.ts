@@ -21,7 +21,12 @@ import { matchesLeague, getLeagueAliases, cleanStr, isSimulationLeague } from '.
 import { GLOBAL_LEAGUES_DATASET } from './globalLeaguesDataset.js';
 import { getRelativeDateStr, getCurrentSeason, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
 import { OnDemandParser } from './onDemandParser.js';
-import { parseHeadToHeadFeedText, getTeamHistoricalMatches, teamMatchScore } from './feedParser.js';
+import {
+  parseHeadToHeadFeedText,
+  getTeamHistoricalMatches,
+  teamMatchScore,
+  isPopulatedH2HMeasurement,
+} from './feedParser.js';
 import { checkpointSqliteWal, isSqliteEnabled, sqliteDb } from './sqliteClient.js';
 import { runtimeConstraints } from './runtimeProfile.js';
 import {
@@ -988,38 +993,57 @@ export class ServerEngine {
         const hasExistingPred = Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined;
 
         try {
+          const predH2H = f.prediction?.measurements?.h2h;
           let cachedH2H =
             cachedH2HMap.get(cleanId) ||
             cachedH2HMap.get(f.id) ||
-            (f.prediction?.measurements?.h2h &&
-            ((f.prediction.measurements.h2h.homeRecentMatches && f.prediction.measurements.h2h.homeRecentMatches.length > 0) ||
-              (f.prediction.measurements.h2h.awayRecentMatches && f.prediction.measurements.h2h.awayRecentMatches.length > 0))
-              ? f.prediction.measurements.h2h
-              : null);
+            (isPopulatedH2HMeasurement(predH2H) ? predH2H! : null);
 
-          if (!cachedH2H && (rawFeedPaths.has(cleanId) || rawFeedPaths.has(`df_hh_1_${cleanId}`))) {
-            // Check local raw SQLite H2H feed only when feed_path is known to exist
-            const rawStored = db.getRawFeed(cleanId, true);
-            if (rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))) {
-              const parsedLocal = parseHeadToHeadFeedText(rawStored.rawText, cleanId, f.homeTeam, f.awayTeam);
-              if (parsedLocal) {
-                cachedH2H = parsedLocal;
-                newMeasurementsBatch.push({ fixtureId: cleanId, h2h: parsedLocal });
-                cachedH2HMap.set(cleanId, parsedLocal);
+          if (!cachedH2H) {
+            const pairedH2H = db.getPredictionMeasurement(f.id, f.homeTeam, f.awayTeam);
+            if (isPopulatedH2HMeasurement(pairedH2H)) {
+              cachedH2H = pairedH2H;
+              cachedH2HMap.set(cleanId, pairedH2H!);
+            }
+          }
+
+          if (!cachedH2H) {
+            const fsPairedId =
+              f.providerId === 'FLASHSCORE' || f.id.startsWith('fs_')
+                ? cleanId
+                : db.findFlashscoreMatchIdByTeams(f.homeTeam, f.awayTeam);
+            const rawCandidates = [cleanId, ...(fsPairedId && fsPairedId !== cleanId ? [fsPairedId] : [])];
+            const hasRaw = rawCandidates.some(
+              (cid) => rawFeedPaths.has(cid) || rawFeedPaths.has(`df_hh_1_${cid}`)
+            );
+            if (hasRaw) {
+              const rawStored = db.getRawFeed(cleanId, true, fsPairedId ? [fsPairedId] : undefined);
+              if (rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))) {
+                const parsedLocal = parseHeadToHeadFeedText(
+                  rawStored.rawText,
+                  fsPairedId || cleanId,
+                  f.homeTeam,
+                  f.awayTeam
+                );
+                if (isPopulatedH2HMeasurement(parsedLocal)) {
+                  cachedH2H = parsedLocal;
+                  newMeasurementsBatch.push({ fixtureId: cleanId, h2h: parsedLocal! });
+                  if (fsPairedId && fsPairedId !== cleanId) {
+                    newMeasurementsBatch.push({ fixtureId: fsPairedId, h2h: parsedLocal! });
+                  }
+                  cachedH2HMap.set(cleanId, parsedLocal!);
+                }
               }
             }
           }
 
           if (!cachedH2H && !skipRemoteH2H) {
             try {
-              cachedH2H = await flashscoreScraperService.getMatchHeadToHead(cleanId, f.homeTeam, f.awayTeam);
-              if (
-                cachedH2H &&
-                (cachedH2H.matchesCount > 0 ||
-                  (cachedH2H.homeRecentMatches && cachedH2H.homeRecentMatches.length > 0) ||
-                  (cachedH2H.awayRecentMatches && cachedH2H.awayRecentMatches.length > 0))
-              ) {
-                cachedH2HMap.set(cleanId, cachedH2H);
+              cachedH2H = await flashscoreScraperService.getMatchHeadToHead(f.id, f.homeTeam, f.awayTeam);
+              if (isPopulatedH2HMeasurement(cachedH2H)) {
+                cachedH2HMap.set(cleanId, cachedH2H!);
+              } else {
+                cachedH2H = null;
               }
             } catch {}
           }

@@ -9,7 +9,54 @@ import {
   ValueEdgeEvaluationResponse,
 } from './types.js';
 import { LiveScore } from '../providers/types.js';
-import { wipeAllBrowserIndexedDbs } from './browserSqliteStore.js';
+
+const KNOWN_APP_INDEXED_DBS = [
+  'football_engine_sqlite_backup',
+  'football_engine_cache',
+  'keyval-store',
+];
+
+function deleteIndexedDbByName(name: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !name) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, 1500);
+    try {
+      const req = window.indexedDB.deleteDatabase(name);
+      req.onsuccess = done;
+      req.onerror = done;
+      req.onblocked = done;
+    } catch {
+      done();
+    }
+  });
+}
+
+export async function wipeAllBrowserIndexedDbs(): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+
+  const names = new Set<string>(KNOWN_APP_INDEXED_DBS);
+  if (typeof window.indexedDB.databases === 'function') {
+    try {
+      const dbs = await window.indexedDB.databases();
+      for (const dbInfo of dbs) {
+        if (dbInfo.name && !dbInfo.name.startsWith('workbox-')) {
+          names.add(dbInfo.name);
+        }
+      }
+    } catch {}
+  }
+
+  await Promise.all(Array.from(names).map((name) => deleteIndexedDbByName(name)));
+}
 
 export interface CacheEntry<T> {
   data: T;

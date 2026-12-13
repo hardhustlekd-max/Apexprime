@@ -108,13 +108,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
       latencyMs: gate.enabled ? 1 : 0,
       sizeMB: stats.sizeMB,
     },
-    browserStorage: {
-      supported: true,
-      mode: 'BROWSER_INDEXEDDB',
-      dbPath: stats.path,
-      sizeMB: stats.sizeMB,
-      isDevPreview: gate.isDevPreview,
-    },
     predictionsDb: {
       configured: gate.dbExists,
       status: gate.enabled ? 'CONNECTED' : 'BLOCKED',
@@ -127,42 +120,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
 };
 
 settingsRouter.get('/storage-status', getStorageStatusHandler);
-
-settingsRouter.get('/browser-db-status', (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  try {
-    const gate = getSqliteGateState();
-    const stats = getSqliteDbStats();
-    const dbExists = fs.existsSync(DB_PATH);
-    let mtime: string | null = null;
-    try {
-      if (dbExists) {
-        mtime = fs.statSync(DB_PATH).mtime.toISOString();
-      }
-    } catch {}
-    const predictionsCount = stats.tableCounts['predictions'] || 0;
-    const upcomingCount = stats.tableCounts['upcoming_fixtures'] || 0;
-    const historicalCount = stats.tableCounts['historical_matches'] || 0;
-    const isEmptyOrMissing = !dbExists || (predictionsCount === 0 && upcomingCount === 0 && historicalCount === 0);
-
-    res.json({
-      success: true,
-      dbExists,
-      enabled: gate.enabled,
-      sizeMB: stats.sizeMB,
-      sizeBytes: stats.sizeBytes,
-      mtime,
-      tableCounts: stats.tableCounts,
-      predictionsCount,
-      upcomingCount,
-      historicalCount,
-      needsBrowserRestore: isEmptyOrMissing,
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to check database status' });
-  }
-});
 
 settingsRouter.get('/browser-db-export', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');

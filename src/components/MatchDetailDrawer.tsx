@@ -1,13 +1,14 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Clock, History, Target, Trophy, Copy, Check, ShieldCheck, TrendingUp } from 'lucide-react';
-import { Fixture, HeadToHeadMeasurement, LeagueStandingEntry, LeagueStandingTable, MarketOption, BetSelection } from '../core/types.js';
+import { Fixture, HeadToHeadMeasurement, LeagueStandingEntry, LeagueStandingTable, MarketOption, BetSelection, TeamFormMatch } from '../core/types.js';
 import { TacticalAnalysis } from './TacticalAnalysis.js';
 import { parseDynamicStatistics, StatCategoryGroup } from '../core/statisticsParser.js';
 import { EngineService } from '../services/engineService.js';
 import { LeagueStandings } from './LeagueStandings.js';
 import { getProbValue } from '../core/formatters.js';
 import { teamMatchScore, resolveFixtureAlignment, resolveTeamSide } from '../core/feedParser.js';
+import { resolveDisplayCompetitionName } from '../core/leagueMapper.js';
 import { formatMatchDateTime, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr } from '../core/dateUtils.js';
 import {
   usePersistedState,
@@ -76,6 +77,88 @@ function getComboSubGroup(key: string): Exclude<ComboSubFilter, 'ALL'> {
   if (key.includes('BTTS')) return 'BTTS_COMBOS';
   if (key.startsWith('COMBO_1X_') || key.startsWith('COMBO_X2_') || key.startsWith('COMBO_12_')) return 'DC_GOALS';
   return 'WIN_GOALS';
+}
+
+interface TeamLeagueGroup {
+  competition: string;
+  isCurrentLeague: boolean;
+  matches: TeamFormMatch[];
+  wins: number;
+  draws: number;
+  losses: number;
+  goalsFor: number;
+  goalsAgainst: number;
+}
+
+function normalizeCompetitionTag(rawComp?: string | null): string {
+  const raw = String(rawComp || '').trim();
+  if (!raw) return 'Other Competitions';
+  const low = raw.toLowerCase();
+  if (low === 'league' || low === 'flashscore' || low === 'melbet' || low === 'unknown' || low === 'all') {
+    return 'Other Competitions';
+  }
+  const resolved = resolveDisplayCompetitionName(raw, raw);
+  return resolved === 'League' ? 'Other Competitions' : resolved;
+}
+
+function isSameFixtureCompetition(
+  competitionLabel: string,
+  fixtureLeagueName?: string | null,
+  fixtureLeagueCode?: string | null,
+  fixtureStage?: string | null
+): boolean {
+  if (!competitionLabel || competitionLabel === 'Other Competitions') return false;
+  const targetName = resolveDisplayCompetitionName(
+    fixtureLeagueCode,
+    fixtureLeagueName || fixtureStage
+  ).toLowerCase();
+  const compLow = competitionLabel.toLowerCase();
+  if (!targetName || targetName === 'league') return false;
+  if (compLow === targetName) return true;
+  if (compLow.length >= 4 && targetName.length >= 4) {
+    return targetName.includes(compLow) || compLow.includes(targetName);
+  }
+  return false;
+}
+
+function groupRecentMatchesByLeague(
+  matches: TeamFormMatch[],
+  fixtureLeagueName?: string | null,
+  fixtureLeagueCode?: string | null,
+  fixtureStage?: string | null
+): TeamLeagueGroup[] {
+  const map = new Map<string, TeamLeagueGroup>();
+  for (const m of matches) {
+    const comp = normalizeCompetitionTag(m.competition);
+    let group = map.get(comp);
+    if (!group) {
+      group = {
+        competition: comp,
+        isCurrentLeague: isSameFixtureCompetition(comp, fixtureLeagueName, fixtureLeagueCode, fixtureStage),
+        matches: [],
+        wins: 0,
+        draws: 0,
+        losses: 0,
+        goalsFor: 0,
+        goalsAgainst: 0,
+      };
+      map.set(comp, group);
+    }
+    group.matches.push(m);
+    if (m.result === 'W') group.wins += 1;
+    else if (m.result === 'D') group.draws += 1;
+    else group.losses += 1;
+    group.goalsFor += Number(m.goalsFor) || 0;
+    group.goalsAgainst += Number(m.goalsAgainst) || 0;
+  }
+
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.isCurrentLeague !== b.isCurrentLeague) return a.isCurrentLeague ? -1 : 1;
+    if (b.matches.length !== a.matches.length) return b.matches.length - a.matches.length;
+    if (a.competition === 'Other Competitions') return 1;
+    if (b.competition === 'Other Competitions') return -1;
+    return a.competition.localeCompare(b.competition);
+  });
 }
 
 const MARKET_KEY_SORT_ORDER: Record<string, number> = {
@@ -427,6 +510,13 @@ const MatchDetailDrawerContent: React.FC<{
     'matchDetail.comboSubFilter',
     'ALL'
   );
+  const [teamMatchesViewMode, setTeamMatchesViewMode] = usePersistedState<'LIST' | 'BY_LEAGUE'>(
+    'matchDetail.teamMatchesViewMode',
+    'LIST'
+  );
+  const [homeTeamLeagueFilter, setHomeTeamLeagueFilter] = useState<string>('ALL');
+  const [awayTeamLeagueFilter, setAwayTeamLeagueFilter] = useState<string>('ALL');
+  const [h2hLeagueFilter, setH2HLeagueFilter] = useState<string>('ALL');
   const detailScrollRef = useRef<HTMLDivElement>(null);
   useRestoredContainerScroll(
     isPanel ? 'matchDetailPanel' : 'matchDetailMobile',
@@ -559,6 +649,9 @@ const MatchDetailDrawerContent: React.FC<{
       setMarketCategoryFilter('ALL');
       setCollapsedMarketSections({});
       setComboSubFilter('ALL');
+      setHomeTeamLeagueFilter('ALL');
+      setAwayTeamLeagueFilter('ALL');
+      setH2HLeagueFilter('ALL');
     }
     return () => {
       if (copyTimerRef.current) {
@@ -749,17 +842,34 @@ const MatchDetailDrawerContent: React.FC<{
     });
   }, [fixture.status, fixture.minute, fixture.score?.home, fixture.score?.away]);
 
+  const lastStandingsReqKeyRef = useRef<string>('');
+
   useEffect(() => {
     if (!isLoadDataEnabled) {
+      lastStandingsReqKeyRef.current = '';
       setStandingsTable(null);
       setIsLoadingStandings(false);
       return;
     }
 
+    const targetLeague = enrichedFixture.league || enrichedFixture.leagueName || 'ALL';
+    const reqKey = [
+      fixture.id,
+      targetLeague,
+      enrichedFixture.leagueUrl || '',
+      enrichedFixture.leagueName || '',
+      enrichedFixture.homeTeam || '',
+      enrichedFixture.awayTeam || '',
+    ].join('|');
+
+    if (lastStandingsReqKeyRef.current === reqKey) {
+      return;
+    }
+    lastStandingsReqKeyRef.current = reqKey;
+
     let isCancelled = false;
 
     async function loadFixtureStandings() {
-      const targetLeague = enrichedFixture.league || enrichedFixture.leagueName || 'ALL';
       try {
         setIsLoadingStandings(true);
         const data = await EngineService.getLeagueStandings(targetLeague, {
@@ -1999,245 +2109,537 @@ const MatchDetailDrawerContent: React.FC<{
         )}
 
         {/* TAB 2: HEAD TO HEAD */}
-        {activeTab === 'H2H' && (
-          <div className="space-y-2.5">
-            <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
-              <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1.5 flex items-center">
-                <SectionHeader
-                  title="Head to Head"
-                  icon={<History className="w-3.5 h-3.5" />}
-                  size="sm"
-                  className="w-full"
-                />
-              </div>
+        {activeTab === 'H2H' && (() => {
+          const allH2HEncounters = h2h.recentH2H || [];
+          const h2hCompCounts = new Map<string, number>();
+          for (const enc of allH2HEncounters) {
+            const label = normalizeCompetitionTag(enc.competition);
+            h2hCompCounts.set(label, (h2hCompCounts.get(label) || 0) + 1);
+          }
+          const h2hCompList = Array.from(h2hCompCounts.entries())
+            .sort((a, b) => {
+              const aCurr = isSameFixtureCompetition(a[0], fixture.leagueName, fixture.league, fixture.stage);
+              const bCurr = isSameFixtureCompetition(b[0], fixture.leagueName, fixture.league, fixture.stage);
+              if (aCurr !== bCurr) return aCurr ? -1 : 1;
+              if (b[1] !== a[1]) return b[1] - a[1];
+              return a[0].localeCompare(b[0]);
+            });
+          const activeH2HFilter =
+            h2hLeagueFilter !== 'ALL' && h2hCompCounts.has(h2hLeagueFilter)
+              ? h2hLeagueFilter
+              : 'ALL';
+          const visibleH2HEncounters =
+            activeH2HFilter === 'ALL'
+              ? allH2HEncounters
+              : allH2HEncounters.filter(
+                  (enc) => normalizeCompetitionTag(enc.competition) === activeH2HFilter
+                );
 
-              {isLoadingH2H ? (
-                <div className="px-2.5 pb-2 grid grid-cols-3 gap-1.5 text-center tabular-nums">
-                  {[0, 1, 2].map((i) => (
-                    <div key={i} className="p-2.5 rounded-xl bg-theme-card animate-pulse">
-                      <div className="h-3 w-12 mx-auto bg-theme-subtle rounded-md" />
-                      <div className="h-5 w-6 mx-auto bg-theme-subtle rounded-md mt-1.5" />
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="px-2.5 pb-2 grid grid-cols-3 gap-1.5">
-                  <StatTile label={`${fixture.homeTeam}`} value={h2h.homeWins} tone="accent" surface="card" />
-                  <StatTile label="Draws" value={h2h.draws} tone="warning" surface="card" />
-                  <StatTile label={`${fixture.awayTeam}`} value={h2h.awayWins} tone="info" surface="card" />
-                </div>
-              )}
+          let displayHomeWins = h2h.homeWins;
+          let displayDraws = h2h.draws;
+          let displayAwayWins = h2h.awayWins;
+          let displayHomeAvg = h2h.homeGoalsAvg;
+          let displayAwayAvg = h2h.awayGoalsAvg;
 
-              {!isLoadingH2H && (
-                <div className="px-3 pb-2.5 pt-0.5 space-y-1 text-sm tabular-nums">
-                  <div className="min-h-[1.75rem] flex items-center justify-between">
-                    <span className="text-theme-sub font-normal">Goal Average</span>
-                    <span className="font-semibold text-theme-main">
-                      {h2h.homeGoalsAvg} vs {h2h.awayGoalsAvg}
+          if (activeH2HFilter !== 'ALL' && visibleH2HEncounters.length > 0) {
+            let hw = 0;
+            let dr = 0;
+            let aw = 0;
+            let hg = 0;
+            let ag = 0;
+            for (const enc of visibleH2HEncounters) {
+              const parts = String(enc.score || '').split(/[-:]/).map((s) => parseInt(s.trim(), 10));
+              const sHome = Number.isFinite(parts[0]) ? parts[0] : 0;
+              const sAway = Number.isFinite(parts[1]) ? parts[1] : 0;
+              const alignment = resolveFixtureAlignment(
+                fixture.homeTeam,
+                fixture.awayTeam,
+                enc.homeTeam,
+                enc.awayTeam
+              );
+              const encHomeMatchesFixtureHome = alignment.matched ? alignment.isHomeFixture : true;
+              const fixHomeGoals = encHomeMatchesFixtureHome ? sHome : sAway;
+              const fixAwayGoals = encHomeMatchesFixtureHome ? sAway : sHome;
+              hg += fixHomeGoals;
+              ag += fixAwayGoals;
+              if (fixHomeGoals > fixAwayGoals) hw += 1;
+              else if (fixAwayGoals > fixHomeGoals) aw += 1;
+              else dr += 1;
+            }
+            displayHomeWins = hw;
+            displayDraws = dr;
+            displayAwayWins = aw;
+            displayHomeAvg = Number((hg / visibleH2HEncounters.length).toFixed(2));
+            displayAwayAvg = Number((ag / visibleH2HEncounters.length).toFixed(2));
+          }
+
+          return (
+            <div className="space-y-2.5">
+              <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
+                <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
+                  <SectionHeader
+                    title="Head to Head"
+                    icon={<History className="w-3.5 h-3.5" />}
+                    size="sm"
+                    className="w-full"
+                  />
+                  {activeH2HFilter !== 'ALL' && (
+                    <span className="text-2xs font-medium text-theme-primary shrink-0 truncate max-w-[9rem]">
+                      {activeH2HFilter}
                     </span>
-                  </div>
-
-                  <div className="min-h-[1.75rem] flex items-center justify-between">
-                    <span className="text-theme-sub font-normal">H2H Factor</span>
-                    <span className="font-semibold text-theme-primary">
-                      x{h2h.h2hMultiplierHome} vs x{h2h.h2hMultiplierAway}
-                    </span>
-                  </div>
+                  )}
                 </div>
-              )}
-            </Card>
 
-            <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
-              <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1 flex items-center">
-                <SectionHeader title="Past Meetings" size="sm" className="w-full" />
-              </div>
-
-              {isLoadingH2H ? (
-                <div className="p-3 space-y-1.5">
-                  {[1, 2, 3, 4, 5].map((i) => (
-                    <div key={i} className="h-8 w-full rounded-lg bg-theme-card animate-pulse" />
-                  ))}
-                </div>
-              ) : h2h.recentH2H && h2h.recentH2H.length > 0 ? (
-                <div className="divide-y divide-[var(--border-subdued)] tabular-nums text-sm pb-1">
-                  {h2h.recentH2H.map((enc, idx) => {
-                    const winningTeam =
-                      enc.winner === 'HOME' ? enc.homeTeam : enc.winner === 'AWAY' ? enc.awayTeam : null;
-                    const winHomeScore = winningTeam ? teamMatchScore(winningTeam, fixture.homeTeam) : 0;
-                    const winAwayScore = winningTeam ? teamMatchScore(winningTeam, fixture.awayTeam) : 0;
-                    const isHomeWinner = winHomeScore > 0 && winHomeScore >= winAwayScore;
-                    const isAwayWinner = winAwayScore > 0 && winAwayScore > winHomeScore;
-
-                    return (
-                      <div
-                        key={idx}
-                        className="min-h-[2.125rem] px-3 py-1.5 flex items-center justify-between gap-2 min-w-0"
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                          <span className="text-xs font-normal text-theme-sub shrink-0">{enc.date}</span>
-                          {enc.competition && (
-                            <span className="text-xs font-normal text-theme-dim truncate hidden sm:inline">
-                              · {enc.competition}
-                            </span>
-                          )}
-                          <span className="font-medium text-theme-main truncate text-sm">
-                            {enc.homeTeam} <span className="text-theme-sub font-normal">vs</span> {enc.awayTeam}
-                          </span>
-                        </div>
-
-                        <div className="shrink-0">
-                          <span
-                            className={`min-w-[2.375rem] h-[1.3125rem] inline-flex items-center justify-center px-2 rounded-md text-xs font-bold leading-none ${
-                              isHomeWinner
-                                ? 'bg-theme-primary-subtle text-theme-primary'
-                                : isAwayWinner
-                                ? 'bg-sky-500/12 text-theme-info'
-                                : 'bg-amber-500/12 text-theme-warning'
-                            }`}
-                          >
-                            {enc.score}
-                          </span>
-                        </div>
+                {isLoadingH2H ? (
+                  <div className="px-2.5 pb-2 grid grid-cols-3 gap-1.5 text-center tabular-nums">
+                    {[0, 1, 2].map((i) => (
+                      <div key={i} className="p-2.5 rounded-xl bg-theme-card animate-pulse">
+                        <div className="h-3 w-12 mx-auto bg-theme-subtle rounded-md" />
+                        <div className="h-5 w-6 mx-auto bg-theme-subtle rounded-md mt-1.5" />
                       </div>
-                    );
-                  })}
+                    ))}
+                  </div>
+                ) : (
+                  <div className="px-2.5 pb-2 grid grid-cols-3 gap-1.5">
+                    <StatTile label={`${fixture.homeTeam}`} value={displayHomeWins} tone="accent" surface="card" />
+                    <StatTile label="Draws" value={displayDraws} tone="warning" surface="card" />
+                    <StatTile label={`${fixture.awayTeam}`} value={displayAwayWins} tone="info" surface="card" />
+                  </div>
+                )}
+
+                {!isLoadingH2H && (
+                  <div className="px-3 pb-2.5 pt-0.5 space-y-1 text-sm tabular-nums">
+                    <div className="min-h-[1.75rem] flex items-center justify-between">
+                      <span className="text-theme-sub font-normal">Goal Average</span>
+                      <span className="font-semibold text-theme-main">
+                        {displayHomeAvg} vs {displayAwayAvg}
+                      </span>
+                    </div>
+
+                    <div className="min-h-[1.75rem] flex items-center justify-between">
+                      <span className="text-theme-sub font-normal">H2H Factor</span>
+                      <span className="font-semibold text-theme-primary">
+                        x{h2h.h2hMultiplierHome} vs x{h2h.h2hMultiplierAway}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </Card>
+
+              <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
+                <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
+                  <SectionHeader title="Past Meetings" size="sm" className="w-full" />
+                  {allH2HEncounters.length > 0 && (
+                    <span className="text-2xs tabular-nums text-theme-dim shrink-0">
+                      {visibleH2HEncounters.length} matches
+                    </span>
+                  )}
                 </div>
-              ) : (
-                <div className="py-5 text-center text-sm text-theme-sub">No H2H records found</div>
-              )}
-            </Card>
-          </div>
-        )}
+
+                {!isLoadingH2H && h2hCompList.length > 1 && (
+                  <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                    <button
+                      type="button"
+                      onClick={() => setH2HLeagueFilter('ALL')}
+                      className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                        activeH2HFilter === 'ALL'
+                          ? 'bg-theme-primary text-theme-primary-text'
+                          : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
+                      }`}
+                    >
+                      All ({allH2HEncounters.length})
+                    </button>
+                    {h2hCompList.map(([compName, count]) => {
+                      const active = activeH2HFilter === compName;
+                      return (
+                        <button
+                          key={compName}
+                          type="button"
+                          onClick={() => setH2HLeagueFilter(compName)}
+                          className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                            active
+                              ? 'bg-theme-primary text-theme-primary-text'
+                              : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
+                          }`}
+                        >
+                          {compName} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {isLoadingH2H ? (
+                  <div className="p-3 space-y-1.5">
+                    {[1, 2, 3, 4, 5].map((i) => (
+                      <div key={i} className="h-8 w-full rounded-lg bg-theme-card animate-pulse" />
+                    ))}
+                  </div>
+                ) : visibleH2HEncounters.length > 0 ? (
+                  <div className="divide-y divide-[var(--border-subdued)] tabular-nums text-sm pb-1">
+                    {visibleH2HEncounters.map((enc, idx) => {
+                      const winningTeam =
+                        enc.winner === 'HOME' ? enc.homeTeam : enc.winner === 'AWAY' ? enc.awayTeam : null;
+                      const winHomeScore = winningTeam ? teamMatchScore(winningTeam, fixture.homeTeam) : 0;
+                      const winAwayScore = winningTeam ? teamMatchScore(winningTeam, fixture.awayTeam) : 0;
+                      const isHomeWinner = winHomeScore > 0 && winHomeScore >= winAwayScore;
+                      const isAwayWinner = winAwayScore > 0 && winAwayScore > winHomeScore;
+                      const compLabel = normalizeCompetitionTag(enc.competition);
+
+                      return (
+                        <div
+                          key={idx}
+                          className="min-h-[2.375rem] px-3 py-1.5 flex items-center justify-between gap-2 min-w-0"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-xs font-normal text-theme-sub shrink-0">{enc.date}</span>
+                              <span className="font-medium text-theme-main truncate text-sm">
+                                {enc.homeTeam} <span className="text-theme-sub font-normal">vs</span> {enc.awayTeam}
+                              </span>
+                            </div>
+                            {compLabel !== 'Other Competitions' && (
+                              <div className="text-[11px] text-theme-dim truncate mt-0.5">
+                                {compLabel}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="shrink-0">
+                            <span
+                              className={`min-w-[2.375rem] h-[1.3125rem] inline-flex items-center justify-center px-2 rounded-md text-xs font-bold leading-none ${
+                                isHomeWinner
+                                  ? 'bg-theme-primary-subtle text-theme-primary'
+                                  : isAwayWinner
+                                  ? 'bg-sky-500/12 text-theme-info'
+                                  : 'bg-amber-500/12 text-theme-warning'
+                              }`}
+                            >
+                              {enc.score}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="py-5 text-center text-sm text-theme-sub">No H2H records found</div>
+                )}
+              </Card>
+            </div>
+          );
+        })()}
 
         {/* TAB 3: TEAMS & FORM */}
         {activeTab === 'TEAMS' && (
-          <div className={`grid gap-2.5 ${isPanel ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'}`}>
-            {[
-              {
-                teamName: fixture.homeTeam,
-                sideLabel: 'Home Form',
-                recentForm: homeRecentFormList,
-                recentMatches: homeRecentMatchesList,
-                attackStrength: pred?.homeAttackStrength ?? 1.0,
-                defenseStrength: pred?.homeDefenseStrength ?? 1.0,
-                goalsScored: homeGoalsScored,
-                goalsConceded: homeGoalsConceded,
-                hasStats: Boolean(homeStats),
-                tone: 'accent' as const,
-                winBgClass: 'bg-theme-primary text-theme-primary-text',
-              },
-              {
-                teamName: fixture.awayTeam,
-                sideLabel: 'Away Form',
-                recentForm: awayRecentFormList,
-                recentMatches: awayRecentMatchesList,
-                attackStrength: pred?.awayAttackStrength ?? 1.0,
-                defenseStrength: pred?.awayDefenseStrength ?? 1.0,
-                goalsScored: awayGoalsScored,
-                goalsConceded: awayGoalsConceded,
-                hasStats: Boolean(awayStats),
-                tone: 'info' as const,
-                winBgClass: 'bg-[var(--status-info)] text-white',
-              },
-            ].map((side) => (
-              <Card key={side.sideLabel} surface="elevated" padding="none" radius="2xl" className="overflow-hidden min-w-0">
-                <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
-                  <span className="font-semibold text-base text-theme-main truncate block tracking-[-0.01em]">{side.teamName}</span>
-                  <span className="text-2xs text-theme-sub uppercase tracking-[0.06em] font-medium shrink-0">{side.sideLabel}</span>
+          <div className="space-y-2.5">
+            {(homeRecentMatchesList.length > 0 || awayRecentMatchesList.length > 0) && (
+              <div className="flex items-center justify-between gap-2 px-1">
+                <span className="text-xs font-medium text-theme-sub">
+                  Recent Matches View
+                </span>
+                <div className="inline-flex items-center rounded-lg bg-theme-card border border-theme-subdued p-0.5 gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setTeamMatchesViewMode('LIST')}
+                    className={`px-2.5 py-1 rounded-md text-2xs font-semibold transition-colors cursor-pointer ${
+                      teamMatchesViewMode === 'LIST'
+                        ? 'bg-theme-primary text-theme-primary-text'
+                        : 'text-theme-sub hover:text-theme-main'
+                    }`}
+                  >
+                    Recent 10
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeamMatchesViewMode('BY_LEAGUE')}
+                    className={`px-2.5 py-1 rounded-md text-2xs font-semibold transition-colors cursor-pointer ${
+                      teamMatchesViewMode === 'BY_LEAGUE'
+                        ? 'bg-theme-primary text-theme-primary-text'
+                        : 'text-theme-sub hover:text-theme-main'
+                    }`}
+                  >
+                    By League
+                  </button>
                 </div>
+              </div>
+            )}
 
-                {side.recentForm.length > 0 && (
-                  <div className="px-3 pb-2 space-y-1 min-w-0">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-theme-sub font-medium">Form Guide</span>
-                      <span className="tabular-nums font-normal text-theme-dim">
-                        Last {Math.min(10, side.recentForm.length)}
-                      </span>
+            <div className={`grid gap-2.5 ${isPanel ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'}`}>
+              {[
+                {
+                  teamName: fixture.homeTeam,
+                  sideLabel: 'Home Form',
+                  recentForm: homeRecentFormList,
+                  recentMatches: homeRecentMatchesList,
+                  attackStrength: pred?.homeAttackStrength ?? 1.0,
+                  defenseStrength: pred?.homeDefenseStrength ?? 1.0,
+                  goalsScored: homeGoalsScored,
+                  goalsConceded: homeGoalsConceded,
+                  hasStats: Boolean(homeStats),
+                  tone: 'accent' as const,
+                  winBgClass: 'bg-theme-primary text-theme-primary-text',
+                  leagueFilter: homeTeamLeagueFilter,
+                  setLeagueFilter: setHomeTeamLeagueFilter,
+                },
+                {
+                  teamName: fixture.awayTeam,
+                  sideLabel: 'Away Form',
+                  recentForm: awayRecentFormList,
+                  recentMatches: awayRecentMatchesList,
+                  attackStrength: pred?.awayAttackStrength ?? 1.0,
+                  defenseStrength: pred?.awayDefenseStrength ?? 1.0,
+                  goalsScored: awayGoalsScored,
+                  goalsConceded: awayGoalsConceded,
+                  hasStats: Boolean(awayStats),
+                  tone: 'info' as const,
+                  winBgClass: 'bg-[var(--status-info)] text-white',
+                  leagueFilter: awayTeamLeagueFilter,
+                  setLeagueFilter: setAwayTeamLeagueFilter,
+                },
+              ].map((side) => {
+                const leagueGroups = groupRecentMatchesByLeague(
+                  side.recentMatches,
+                  fixture.leagueName,
+                  fixture.league,
+                  fixture.stage
+                );
+                const activeGroup =
+                  side.leagueFilter !== 'ALL'
+                    ? leagueGroups.find((g) => g.competition === side.leagueFilter) || null
+                    : null;
+                const visibleMatches = activeGroup
+                  ? activeGroup.matches
+                  : side.recentMatches.slice(0, 10);
+                const displayedForm = activeGroup
+                  ? activeGroup.matches.slice(0, 10).map((m) => m.result)
+                  : side.recentForm.slice(0, 10);
+                const displayedScored = activeGroup
+                  ? activeGroup.goalsFor
+                  : visibleMatches.reduce((acc, m) => acc + (Number(m.goalsFor) || 0), 0);
+                const displayedConceded = activeGroup
+                  ? activeGroup.goalsAgainst
+                  : visibleMatches.reduce((acc, m) => acc + (Number(m.goalsAgainst) || 0), 0);
+
+                return (
+                  <Card key={side.sideLabel} surface="elevated" padding="none" radius="2xl" className="overflow-hidden min-w-0">
+                    <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
+                      <span className="font-semibold text-base text-theme-main truncate block tracking-[-0.01em]">{side.teamName}</span>
+                      <span className="text-2xs text-theme-sub uppercase tracking-[0.06em] font-medium shrink-0">{side.sideLabel}</span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1 tabular-nums">
-                      {side.recentForm.slice(0, 10).map((r, i) => (
-                        <span
-                          key={i}
-                          className={`w-[1.1875rem] h-[1.1875rem] rounded-full text-2xs leading-none font-bold flex items-center justify-center shrink-0 ${
-                            r === 'W'
-                              ? side.winBgClass
-                              : r === 'D'
-                              ? 'bg-amber-400 text-slate-950'
-                              : 'bg-theme-live text-white'
-                          }`}
-                        >
-                          {r}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
 
-                <div className="px-2.5 pb-2 grid grid-cols-2 gap-1.5">
-                  <StatTile label="Attack" value={side.attackStrength} tone={side.tone} surface="card" />
-                  <StatTile label="Defense" value={side.defenseStrength} tone={side.tone} surface="card" />
-                </div>
-
-                {(side.recentMatches.length > 0 || side.hasStats) && (
-                  <div className="min-h-[1.875rem] px-3 py-1 flex items-center justify-between tabular-nums text-sm">
-                    <span className="text-theme-sub font-normal">Total Goals</span>
-                    <span className="font-semibold text-theme-main">
-                      {side.goalsScored} scored · {side.goalsConceded} conceded
-                    </span>
-                  </div>
-                )}
-
-                {isLoadingH2H && side.recentMatches.length === 0 ? (
-                  <div className="p-3 space-y-1.5">
-                    {[1, 2, 3, 4, 5].map((i) => (
-                      <div key={i} className="h-7 w-full rounded-lg bg-theme-card animate-pulse" />
-                    ))}
-                  </div>
-                ) : side.recentMatches.length > 0 ? (
-                  <div className="pt-1 pb-1">
-                    <div className="min-h-[1.875rem] px-3 py-1 flex items-center justify-between">
-                      <SectionHeader title="Recent Matches" size="sm" className="w-full" />
-                    </div>
-                    <div className="divide-y divide-[var(--border-subdued)] tabular-nums text-sm">
-                      {side.recentMatches.slice(0, 10).map((m, idx) => (
-                        <div key={idx} className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                            <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
+                    {displayedForm.length > 0 && (
+                      <div className="px-3 pb-2 space-y-1 min-w-0">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-theme-sub font-medium">
+                            {activeGroup ? `${activeGroup.competition} Form` : 'Form Guide'}
+                          </span>
+                          <span className="tabular-nums font-normal text-theme-dim">
+                            Last {Math.min(10, displayedForm.length)}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1 tabular-nums">
+                          {displayedForm.map((r, i) => (
                             <span
-                              className={`w-[0.875rem] text-center text-2xs font-semibold shrink-0 ${
-                                m.isHome ? 'text-theme-main' : 'text-theme-sub'
-                              }`}
-                            >
-                              {m.isHome ? 'H' : 'A'}
-                            </span>
-                            <span className="font-medium text-theme-main truncate">vs {m.opponent}</span>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <span className="font-semibold text-theme-main">
-                              {m.goalsFor}-{m.goalsAgainst}
-                            </span>
-                            <span
-                              className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-2xs leading-none font-bold shrink-0 ${
-                                m.result === 'W'
+                              key={i}
+                              className={`w-[1.1875rem] h-[1.1875rem] rounded-full text-2xs leading-none font-bold flex items-center justify-center shrink-0 ${
+                                r === 'W'
                                   ? side.winBgClass
-                                  : m.result === 'D'
+                                  : r === 'D'
                                   ? 'bg-amber-400 text-slate-950'
                                   : 'bg-theme-live text-white'
                               }`}
                             >
-                              {m.result}
+                              {r}
                             </span>
-                          </div>
+                          ))}
                         </div>
-                      ))}
+                      </div>
+                    )}
+
+                    <div className="px-2.5 pb-2 grid grid-cols-2 gap-1.5">
+                      <StatTile label="Attack" value={side.attackStrength} tone={side.tone} surface="card" />
+                      <StatTile label="Defense" value={side.defenseStrength} tone={side.tone} surface="card" />
                     </div>
-                  </div>
-                ) : (
-                  <div className="py-5 text-center text-sm text-theme-sub">No recent matches found</div>
-                )}
-              </Card>
-            ))}
+
+                    {(side.recentMatches.length > 0 || side.hasStats) && (
+                      <div className="min-h-[1.875rem] px-3 py-1 flex items-center justify-between tabular-nums text-sm">
+                        <span className="text-theme-sub font-normal">
+                          {activeGroup ? 'League Goals' : 'Total Goals (Last 10)'}
+                        </span>
+                        <span className="font-semibold text-theme-main">
+                          {side.recentMatches.length > 0 ? displayedScored : side.goalsScored} scored · {side.recentMatches.length > 0 ? displayedConceded : side.goalsConceded} conceded
+                        </span>
+                      </div>
+                    )}
+
+                    {isLoadingH2H && side.recentMatches.length === 0 ? (
+                      <div className="p-3 space-y-1.5">
+                        {[1, 2, 3, 4, 5].map((i) => (
+                          <div key={i} className="h-7 w-full rounded-lg bg-theme-card animate-pulse" />
+                        ))}
+                      </div>
+                    ) : side.recentMatches.length > 0 ? (
+                      <div className="pt-1 pb-1">
+                        <div className="min-h-[1.875rem] px-3 py-1 flex items-center justify-between gap-2">
+                          <SectionHeader
+                            title={teamMatchesViewMode === 'BY_LEAGUE' ? 'Matches by League' : 'Recent Matches'}
+                            size="sm"
+                            className="w-full"
+                          />
+                          <span className="text-2xs tabular-nums text-theme-dim shrink-0">
+                            {teamMatchesViewMode === 'BY_LEAGUE'
+                              ? `${leagueGroups.length} ${leagueGroups.length === 1 ? 'league' : 'leagues'}`
+                              : `${visibleMatches.length} of ${side.recentMatches.length}`}
+                          </span>
+                        </div>
+
+                        {teamMatchesViewMode === 'LIST' && leagueGroups.length > 1 && (
+                          <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                            <button
+                              type="button"
+                              onClick={() => side.setLeagueFilter('ALL')}
+                              className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                                !activeGroup
+                                  ? 'bg-theme-primary text-theme-primary-text'
+                                  : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
+                              }`}
+                            >
+                              All ({Math.min(10, side.recentMatches.length)})
+                            </button>
+                            {leagueGroups.map((g) => {
+                              const isSelected = activeGroup?.competition === g.competition;
+                              return (
+                                <button
+                                  key={g.competition}
+                                  type="button"
+                                  onClick={() => side.setLeagueFilter(g.competition)}
+                                  className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                                    isSelected
+                                      ? 'bg-theme-primary text-theme-primary-text'
+                                      : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
+                                  }`}
+                                >
+                                  {g.competition} ({g.matches.length})
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {teamMatchesViewMode === 'BY_LEAGUE' ? (
+                          <div className="space-y-2 px-2.5 pb-1.5">
+                            {leagueGroups.map((group) => (
+                              <div
+                                key={group.competition}
+                                className="rounded-xl bg-theme-card border border-theme-subdued overflow-hidden"
+                              >
+                                <div className="px-2.5 py-1.5 bg-theme-subtle/50 border-b border-theme-subdued flex items-center justify-between gap-2 min-w-0">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="text-xs font-semibold text-theme-main truncate">
+                                      {group.competition}
+                                    </span>
+                                    {group.isCurrentLeague && (
+                                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-theme-primary-subtle text-theme-primary shrink-0">
+                                        Current
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-[11px] tabular-nums text-theme-sub shrink-0">
+                                    {group.wins}W-{group.draws}D-{group.losses}L · {group.goalsFor}:{group.goalsAgainst}
+                                  </span>
+                                </div>
+                                <div className="divide-y divide-[var(--border-subdued)] tabular-nums text-sm">
+                                  {group.matches.map((m, idx) => (
+                                    <div key={idx} className="min-h-[2rem] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                        <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
+                                        <span
+                                          className={`w-[0.875rem] text-center text-2xs font-semibold shrink-0 ${
+                                            m.isHome ? 'text-theme-main' : 'text-theme-sub'
+                                          }`}
+                                        >
+                                          {m.isHome ? 'H' : 'A'}
+                                        </span>
+                                        <span className="font-medium text-theme-main truncate">vs {m.opponent}</span>
+                                      </div>
+
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <span className="font-semibold text-theme-main">
+                                          {m.goalsFor}-{m.goalsAgainst}
+                                        </span>
+                                        <span
+                                          className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-2xs leading-none font-bold shrink-0 ${
+                                            m.result === 'W'
+                                              ? side.winBgClass
+                                              : m.result === 'D'
+                                              ? 'bg-amber-400 text-slate-950'
+                                              : 'bg-theme-live text-white'
+                                          }`}
+                                        >
+                                          {m.result}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-[var(--border-subdued)] tabular-nums text-sm">
+                            {visibleMatches.map((m, idx) => {
+                              const compTag = normalizeCompetitionTag(m.competition);
+                              return (
+                                <div key={idx} className="min-h-[2.25rem] px-3 py-1.5 flex items-center justify-between gap-2">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
+                                      <span
+                                        className={`w-[0.875rem] text-center text-2xs font-semibold shrink-0 ${
+                                          m.isHome ? 'text-theme-main' : 'text-theme-sub'
+                                        }`}
+                                      >
+                                        {m.isHome ? 'H' : 'A'}
+                                      </span>
+                                      <span className="font-medium text-theme-main truncate">vs {m.opponent}</span>
+                                    </div>
+                                    {compTag !== 'Other Competitions' && (
+                                      <div className="text-[11px] text-theme-dim truncate mt-0.5">
+                                        {compTag}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className="font-semibold text-theme-main">
+                                      {m.goalsFor}-{m.goalsAgainst}
+                                    </span>
+                                    <span
+                                      className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-2xs leading-none font-bold shrink-0 ${
+                                        m.result === 'W'
+                                          ? side.winBgClass
+                                          : m.result === 'D'
+                                          ? 'bg-amber-400 text-slate-950'
+                                          : 'bg-theme-live text-white'
+                                      }`}
+                                    >
+                                      {m.result}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="py-5 text-center text-sm text-theme-sub">No recent matches found</div>
+                    )}
+                  </Card>
+                );
+              })}
+            </div>
           </div>
         )}
 

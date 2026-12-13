@@ -1,10 +1,17 @@
-import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, LeagueRuleTier, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection } from './types.js';
+import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, TeamFormMatch, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, LeagueRuleTier, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection } from './types.js';
 import { getCurrentSeason, getFixtureKickoffMs, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
 import { loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
-import { extractTournamentMetadataFromFeed, FlashscoreTournamentMeta, resolveFixtureAlignment, teamMatchScore } from './feedParser.js';
-import { isExcludedLeague, isSimulationLeague } from './leagueMapper.js';
-import { getLeagueAliases } from './leagueMapper.js';
+import {
+  extractTournamentMetadataFromFeed,
+  FlashscoreTournamentMeta,
+  resolveFixtureAlignment,
+  teamMatchScore,
+  foldLatinAccents,
+  isPopulatedH2HMeasurement,
+  alignH2HMeasurementToFixture,
+} from './feedParser.js';
+import { isExcludedLeague, isSimulationLeague, getLeagueAliases, resolveDisplayCompetitionName } from './leagueMapper.js';
 import {
   sqliteDb,
   initSqliteSchema,
@@ -56,9 +63,11 @@ function parseMelbetOdds(raw: any): ScrapedMarketOdds | undefined {
 }
 
 function mapHistoricalMatchRow(r: any): HistoricalMatch {
+  const divStr = String(r.div || '');
   return {
     id: String(r.id),
-    div: String(r.div),
+    div: divStr,
+    leagueName: resolveDisplayCompetitionName(divStr),
     season: String(r.season),
     matchDate: String(r.match_date),
     homeTeam: String(r.home_team),
@@ -73,6 +82,28 @@ function mapHistoricalMatchRow(r: any): HistoricalMatch {
     hst: r.hst !== null && r.hst !== undefined ? Number(r.hst) : undefined,
     ast: r.ast !== null && r.ast !== undefined ? Number(r.ast) : undefined,
   };
+}
+
+const GENERIC_TEAM_TOKENS = new Set([
+  'fc', 'cf', 'sc', 'ac', 'fk', 'sk', 'sv', 'vfb', 'afc', 'cfc',
+  'united', 'utd', 'city', 'town', 'rovers', 'athletic', 'real', 'club',
+  'sporting', 'deportivo', 'atletico', 'women', 'woman', 'youth', 'reserves',
+  'saint', 'inter', 'dynamo', 'olympic', 'olympique', 'national',
+]);
+
+function extractTeamQueryTokens(teamName?: string): string[] {
+  if (!teamName) return [];
+  const folded = foldLatinAccents(teamName)
+    .toLowerCase()
+    .replace(/\(\s*(?:w|women|u\d{2}|b|ii)\s*\)/gi, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!folded) return [];
+  const allTokens = folded.split(' ').filter((t) => t.length >= 3);
+  const distinctive = allTokens.filter((t) => t.length >= 4 && !GENERIC_TEAM_TOKENS.has(t));
+  const selected = distinctive.length > 0 ? distinctive : allTokens;
+  return Array.from(new Set(selected)).sort((a, b) => b.length - a.length).slice(0, 3);
 }
 
 function mapScrapedMatchRow(row: any, includeJsonBlobs = true): any {
@@ -139,6 +170,9 @@ export class FootballDB {
 
       // Remove any legacy non-Melbet cached odds entries
       this.purgeNonMelbetOddsCache();
+
+      // Remove any poisoned empty H2H cache entries (matchesCount=0 with empty recent matches/H2H)
+      this.purgeEmptyPredictionMeasurements();
 
       // Evaluate pending bets against latest SQLite match results on startup
       this.evaluateBets();
@@ -820,11 +854,13 @@ export class FootballDB {
 
   getFixtureById(id: string): Fixture | null {
     if (!isSqliteEnabled() || !id) return null;
-    const cleanId = id.replace(/^fs_/, '').replace(/^hist_/, '').replace(/^scraped_/, '');
+    const cleanId = cleanFixtureId(id);
     
     try {
       // 1. Check upcoming_fixtures
-      const row = sqliteDb.prepare("SELECT * FROM upcoming_fixtures WHERE id = ? OR id = ? OR id = ?").get(id, cleanId, `fs_${cleanId}`) as any;
+      const row = sqliteDb
+        .prepare("SELECT * FROM upcoming_fixtures WHERE id IN (?, ?, ?, ?, ?) LIMIT 1")
+        .get(id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`, `scraped_${cleanId}`) as any;
       if (row) {
         if (isSimulationLeague(row.league, row.league_name, undefined, row.league_url, row.stage, row.home_team, row.away_team)) {
           return null;
@@ -1089,21 +1125,27 @@ export class FootballDB {
         ORDER BY match_date DESC LIMIT ?
       `).all(lowerName, lowerName, limit) as any[];
 
-      const coreToken = cleanName
-        .replace(/\b(FC|CF|SC|AC|FK|SK|SV|VfB)\b/gi, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const coreLower = coreToken.toLowerCase();
-      const likePattern = coreLower.length >= 3 ? `%${coreLower}%` : `%${lowerName}%`;
+      const queryTokens = extractTeamQueryTokens(cleanName);
+      const tokenPatterns = queryTokens.length > 0 ? queryTokens.map((t) => `%${t}%`) : [`%${lowerName}%`];
+      const buildTokenWhere = (colA: string, colB: string): { clause: string; params: string[] } => {
+        const parts: string[] = [];
+        const params: string[] = [];
+        for (const pat of tokenPatterns) {
+          parts.push(`LOWER(${colA}) LIKE ?`, `LOWER(${colB}) LIKE ?`);
+          params.push(pat, pat);
+        }
+        return { clause: parts.join(' OR '), params };
+      };
 
-      // If fewer than limit matches found, use club-affix-stripped token lookup gated strictly by teamMatchScore
-      if (rows.length < limit && coreLower.length >= 3) {
-        const candidateLimit = Math.max(limit * 5, 100);
+      // If fewer than limit matches found, use distinctive token lookup gated strictly by teamMatchScore
+      if (rows.length < limit && tokenPatterns.length > 0) {
+        const candidateLimit = Math.max(limit * 6, 120);
+        const histLike = buildTokenWhere('home_team', 'away_team');
         const fuzzyRows = sqliteDb.prepare(`
           SELECT * FROM historical_matches 
-          WHERE (LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ?)
+          WHERE (${histLike.clause})
           ORDER BY match_date DESC LIMIT ?
-        `).all(likePattern, likePattern, candidateLimit) as any[];
+        `).all(...histLike.params, candidateLimit) as any[];
 
         const existingIds = new Set(rows.map((r) => String(r.id)));
         for (const fr of fuzzyRows) {
@@ -1128,23 +1170,24 @@ export class FootballDB {
       // Supplement from finished flashscore_scraped_matches when historical_matches has fewer than limit
       if (combined.length < limit) {
         try {
+          const scrapedLike = buildTokenWhere('home_name', 'away_name');
           const scrapedRows = sqliteDb.prepare(`
             SELECT match_id, stage, league_name, country, match_date, home_name, away_name, home_score, away_score
             FROM flashscore_scraped_matches
             WHERE UPPER(COALESCE(status, '')) = 'FINISHED'
               AND home_score IS NOT NULL
               AND away_score IS NOT NULL
-              AND (LOWER(home_name) = ? OR LOWER(away_name) = ? OR LOWER(home_name) LIKE ? OR LOWER(away_name) LIKE ?)
+              AND (LOWER(home_name) = ? OR LOWER(away_name) = ? OR ${scrapedLike.clause})
             ORDER BY match_date DESC
             LIMIT ?
-          `).all(lowerName, lowerName, likePattern, likePattern, Math.max(limit * 4, 80)) as any[];
+          `).all(lowerName, lowerName, ...scrapedLike.params, Math.max(limit * 6, 120)) as any[];
 
           for (const sr of scrapedRows) {
             const hName = String(sr.home_name || '').trim();
             const aName = String(sr.away_name || '').trim();
             if (!hName || !aName) continue;
             if (teamMatchScore(cleanName, hName) <= 0 && teamMatchScore(cleanName, aName) <= 0) continue;
-            const leagueLabel = String(sr.league_name || sr.stage || 'FLASHSCORE').trim();
+            const leagueLabel = resolveDisplayCompetitionName(sr.stage, sr.league_name);
             if (isSimulationLeague(undefined, leagueLabel, sr.country, undefined, sr.stage, hName, aName)) continue;
 
             const mDate = normalizeDateStr(String(sr.match_date || '').slice(0, 10));
@@ -1176,16 +1219,17 @@ export class FootballDB {
       // Supplement from completed predictions when still below limit
       if (combined.length < limit) {
         try {
+          const predLike = buildTokenWhere('home_team', 'away_team');
           const predRows = sqliteDb.prepare(`
             SELECT fixture_id, league, league_name, match_date, home_team, away_team, home_score, away_score
             FROM predictions
-            WHERE UPPER(COALESCE(status, '')) = 'FINISHED'
+            WHERE (UPPER(COALESCE(status, '')) = 'FINISHED' OR match_state = 'completed')
               AND home_score IS NOT NULL
               AND away_score IS NOT NULL
-              AND (LOWER(home_team) = ? OR LOWER(away_team) = ? OR LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ?)
+              AND (LOWER(home_team) = ? OR LOWER(away_team) = ? OR ${predLike.clause})
             ORDER BY match_date DESC
             LIMIT ?
-          `).all(lowerName, lowerName, likePattern, likePattern, Math.max(limit * 3, 60)) as any[];
+          `).all(lowerName, lowerName, ...predLike.params, Math.max(limit * 4, 80)) as any[];
 
           for (const pr of predRows) {
             const hName = String(pr.home_team || '').trim();
@@ -1193,7 +1237,7 @@ export class FootballDB {
             if (!hName || !aName) continue;
             if (teamMatchScore(cleanName, hName) <= 0 && teamMatchScore(cleanName, aName) <= 0) continue;
             const leagueCode = String(pr.league || pr.league_name || 'FLASHSCORE').trim();
-            const leagueName = String(pr.league_name || pr.league || 'FLASHSCORE').trim();
+            const leagueName = resolveDisplayCompetitionName(pr.league, pr.league_name);
             if (isSimulationLeague(leagueCode, leagueName, undefined, undefined, undefined, hName, aName)) continue;
 
             const mDate = normalizeDateStr(String(pr.match_date || '').slice(0, 10));
@@ -1206,8 +1250,8 @@ export class FootballDB {
             if (!Number.isFinite(fthg) || !Number.isFinite(ftag)) continue;
             combined.push({
               id: `pred_hist_${String(pr.fixture_id || key)}`,
-              div: leagueName || leagueCode,
-              leagueName: leagueName || leagueCode,
+              div: leagueCode,
+              leagueName,
               season: getCurrentSeason(),
               matchDate: mDate,
               homeTeam: hName,
@@ -1798,9 +1842,190 @@ export class FootballDB {
     }
   }
 
+  purgeEmptyPredictionMeasurements(): number {
+    if (!isSqliteEnabled()) return 0;
+    try {
+      const rows = sqliteDb
+        .prepare("SELECT fixture_id, h2h_json FROM prediction_measurements_cache")
+        .all() as Array<{ fixture_id: string; h2h_json: string }>;
+      const toDelete: string[] = [];
+      for (const r of rows) {
+        const parsed = safeJsonParse<HeadToHeadMeasurement | null>(r.h2h_json, null);
+        if (!parsed || (parsed.parserVersion ?? 0) < 2 || !isPopulatedH2HMeasurement(parsed)) {
+          toDelete.push(String(r.fixture_id));
+        }
+      }
+      if (toDelete.length > 0) {
+        const delStmt = sqliteDb.prepare("DELETE FROM prediction_measurements_cache WHERE fixture_id = ?");
+        const tx = sqliteDb.transaction(() => {
+          for (const id of toDelete) delStmt.run(id);
+        });
+        tx();
+        notifyDbMutation();
+      }
+      return toDelete.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Resolves a canonical Flashscore alphanumeric match ID (e.g. "hKo3V1Ia") from local SQLite tables
+   * by matching both team names via category-safe resolveFixtureAlignment().
+   */
+  findFlashscoreMatchIdByTeams(homeTeam?: string, awayTeam?: string): string | null {
+    if (!isSqliteEnabled() || !homeTeam || !awayTeam) return null;
+    try {
+      let bestId: string | null = null;
+      let bestRank = -1;
+
+      const evaluateCandidate = (rawId: string, candHome: string, candAway: string, status?: string, baseBonus = 0) => {
+        const cleaned = cleanFixtureId(rawId);
+        if (!cleaned || /^mb_/i.test(rawId)) return;
+        // Must look like a Flashscore alphanumeric ID (contains letters or verified from flashscore_scraped_matches)
+        const hasLetter = /[A-Za-z]/.test(cleaned);
+        if (!hasLetter && baseBonus < 100) return;
+
+        const align = resolveFixtureAlignment(homeTeam, awayTeam, candHome, candAway);
+        if (!align.matched) return;
+
+        const pairScore = align.isHomeFixture
+          ? teamMatchScore(homeTeam, candHome) + teamMatchScore(awayTeam, candAway)
+          : teamMatchScore(homeTeam, candAway) + teamMatchScore(awayTeam, candHome);
+        const stUpper = String(status || '').toUpperCase();
+        const liveBonus = stUpper === 'LIVE' ? 30 : (stUpper === 'SCHEDULED' || stUpper === 'TIMED' ? 20 : 0);
+        const rank = baseBonus + pairScore + liveBonus + (align.isHomeFixture ? 5 : 0);
+        if (rank > bestRank) {
+          bestRank = rank;
+          bestId = cleaned;
+        }
+      };
+
+      const scrapedRows = sqliteDb
+        .prepare("SELECT match_id, home_name, away_name, status FROM flashscore_scraped_matches")
+        .all() as Array<{ match_id: string; home_name: string; away_name: string; status: string }>;
+      for (const sr of scrapedRows) {
+        evaluateCandidate(String(sr.match_id || ''), String(sr.home_name || ''), String(sr.away_name || ''), sr.status, 150);
+      }
+
+      const fsUpcomingRows = sqliteDb
+        .prepare("SELECT id, home_team, away_team, status FROM upcoming_fixtures WHERE UPPER(provider_id) = 'FLASHSCORE' OR id LIKE 'fs_%'")
+        .all() as Array<{ id: string; home_team: string; away_team: string; status: string }>;
+      for (const ur of fsUpcomingRows) {
+        evaluateCandidate(String(ur.id || ''), String(ur.home_team || ''), String(ur.away_team || ''), ur.status, 100);
+      }
+
+      return bestId;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Collects all paired fixture IDs (across Melbet mb_* and Flashscore fs_*) for the same real-world match.
+   */
+  findPairedFixtureIds(fixtureId: string, homeTeam?: string, awayTeam?: string): string[] {
+    if (!isSqliteEnabled()) return [];
+    const ids = new Set<string>();
+    const pushVariant = (raw?: string | null) => {
+      const v = String(raw || '').trim();
+      if (!v) return;
+      const c = cleanFixtureId(v);
+      ids.add(v);
+      if (c) {
+        ids.add(c);
+        ids.add(`fs_${c}`);
+        ids.add(`mb_${c}`);
+      }
+    };
+
+    pushVariant(fixtureId);
+    if (!homeTeam || !awayTeam) {
+      const direct = this.getFixtureById(fixtureId);
+      if (direct) {
+        homeTeam = homeTeam || direct.homeTeam;
+        awayTeam = awayTeam || direct.awayTeam;
+      }
+    }
+
+    if (homeTeam && awayTeam) {
+      try {
+        const fsId = this.findFlashscoreMatchIdByTeams(homeTeam, awayTeam);
+        if (fsId) pushVariant(fsId);
+
+        const tokens = extractTeamQueryTokens(homeTeam);
+        const pat = tokens.length > 0 ? `%${tokens[0]}%` : `%${homeTeam.toLowerCase()}%`;
+        const upRows = sqliteDb
+          .prepare("SELECT id, home_team, away_team FROM upcoming_fixtures WHERE LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ? LIMIT 120")
+          .all(pat, pat) as Array<{ id: string; home_team: string; away_team: string }>;
+        for (const r of upRows) {
+          if (resolveFixtureAlignment(homeTeam, awayTeam, r.home_team, r.away_team).matched) {
+            pushVariant(r.id);
+          }
+        }
+
+        const predRows = sqliteDb
+          .prepare("SELECT fixture_id, home_team, away_team FROM predictions WHERE LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ? LIMIT 120")
+          .all(pat, pat) as Array<{ fixture_id: string; home_team: string; away_team: string }>;
+        for (const r of predRows) {
+          if (resolveFixtureAlignment(homeTeam, awayTeam, r.home_team, r.away_team).matched) {
+            pushVariant(r.fixture_id);
+          }
+        }
+      } catch {}
+    }
+
+    return Array.from(ids);
+  }
+
+  /**
+   * Recovers cached TeamFormMatch[] entries for a specific club from prediction_measurements_cache
+   * when no fixture-specific row exists in SQLite.
+   */
+  getTeamRecentMatchesFromCache(teamName: string, limit = 20): TeamFormMatch[] {
+    if (!isSqliteEnabled() || !teamName) return [];
+    try {
+      const tokens = extractTeamQueryTokens(teamName);
+      const pattern = tokens.length > 0 ? `%${tokens[0]}%` : `%${teamName.trim().toLowerCase()}%`;
+      const rows = sqliteDb
+        .prepare("SELECT h2h_json FROM prediction_measurements_cache WHERE LOWER(h2h_json) LIKE ? ORDER BY calculated_at DESC LIMIT 80")
+        .all(pattern) as Array<{ h2h_json: string }>;
+
+      const collected: TeamFormMatch[] = [];
+      const seen = new Set<string>();
+      for (const r of rows) {
+        const parsed = safeJsonParse<HeadToHeadMeasurement | null>(r.h2h_json, null);
+        if (!parsed || (parsed.parserVersion ?? 0) < 2) continue;
+        const homeScore = parsed.homeClub ? teamMatchScore(teamName, parsed.homeClub) : 0;
+        const awayScore = parsed.awayClub ? teamMatchScore(teamName, parsed.awayClub) : 0;
+        const list =
+          homeScore >= 80 && homeScore >= awayScore
+            ? parsed.homeRecentMatches
+            : awayScore >= 80
+            ? parsed.awayRecentMatches
+            : undefined;
+        if (!Array.isArray(list) || list.length === 0) continue;
+        for (const item of list) {
+          if (!item?.opponent) continue;
+          const d = normalizeDateStr(item.date || '');
+          const k = `${d}::${item.isHome ? 'H' : 'A'}::${item.goalsFor}-${item.goalsAgainst}::${item.opponent.toLowerCase()}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          collected.push({ ...item, date: d || item.date });
+        }
+      }
+      return collected
+        .sort((a, b) => normalizeDateStr(b.date || '').localeCompare(normalizeDateStr(a.date || '')))
+        .slice(0, limit);
+    } catch {
+      return [];
+    }
+  }
+
   savePredictionMeasurement(fixtureId: string, h2h: HeadToHeadMeasurement): void {
-    if (!isSqliteEnabled() || !fixtureId) return;
-    const cleanId = fixtureId.replace(/^fs_/, '').trim();
+    if (!isSqliteEnabled() || !fixtureId || !isPopulatedH2HMeasurement(h2h)) return;
+    const cleanId = cleanFixtureId(fixtureId);
+    if (!cleanId) return;
     const versioned: HeadToHeadMeasurement = {
       ...h2h,
       parserVersion: h2h.parserVersion ?? 2,
@@ -1833,7 +2058,8 @@ export class FootballDB {
       const now = new Date().toISOString();
       const saveTx = sqliteDb.transaction((entries: typeof items) => {
         for (const item of entries) {
-          const cleanId = item.fixtureId.replace(/^fs_/, '').trim();
+          if (!item?.fixtureId || !isPopulatedH2HMeasurement(item.h2h)) continue;
+          const cleanId = cleanFixtureId(item.fixtureId);
           if (!cleanId) continue;
           const versioned: HeadToHeadMeasurement = {
             ...item.h2h,
@@ -1848,30 +2074,116 @@ export class FootballDB {
     }
   }
 
-  getPredictionMeasurement(fixtureId: string): HeadToHeadMeasurement | null {
+  getPredictionMeasurement(
+    fixtureId: string,
+    homeTeam?: string,
+    awayTeam?: string
+  ): HeadToHeadMeasurement | null {
     if (!isSqliteEnabled() || !fixtureId) return null;
-    const cleanId = fixtureId.replace(/^fs_/, '').replace(/^hist_/, '').trim();
+    const cleanId = cleanFixtureId(fixtureId);
+
+    const parseAndAlign = (rawJson?: string | null): HeadToHeadMeasurement | null => {
+      if (!rawJson) return null;
+      const parsed = safeJsonParse<HeadToHeadMeasurement | null>(rawJson, null);
+      if (!parsed || (parsed.parserVersion ?? 0) < 2 || !isPopulatedH2HMeasurement(parsed)) {
+        return null;
+      }
+      return alignH2HMeasurementToFixture(parsed, homeTeam, awayTeam);
+    };
 
     try {
-      const row = sqliteDb.prepare(
-        "SELECT h2h_json FROM prediction_measurements_cache WHERE fixture_id = ? OR fixture_id = ?"
-      ).get(cleanId, fixtureId) as any;
-      if (row && row.h2h_json) {
-        const parsed = JSON.parse(row.h2h_json) as HeadToHeadMeasurement;
-        // Invalidate legacy cached entries parsed before KU/KT & KA÷ subtab fixes
-        if (!parsed || (parsed.parserVersion ?? 0) < 2) {
-          return null;
+      // 1. Direct ID lookup in prediction_measurements_cache
+      const directIds = Array.from(
+        new Set([cleanId, fixtureId.trim(), `fs_${cleanId}`, `mb_${cleanId}`].filter(Boolean))
+      );
+      const directPlaceholders = directIds.map(() => '?').join(', ');
+      const directRows = sqliteDb
+        .prepare(`SELECT fixture_id, h2h_json FROM prediction_measurements_cache WHERE fixture_id IN (${directPlaceholders})`)
+        .all(...directIds) as Array<{ fixture_id: string; h2h_json: string }>;
+
+      let bestMatch: HeadToHeadMeasurement | null = null;
+      const considerCandidate = (cand: HeadToHeadMeasurement | null) => {
+        if (!cand) return;
+        if (!bestMatch) {
+          bestMatch = cand;
+          return;
         }
-        // Only return if it contains actual populated data
-        if (
-          parsed.matchesCount > 0 ||
-          (parsed.homeRecentMatches && parsed.homeRecentMatches.length > 0) ||
-          (parsed.awayRecentMatches && parsed.awayRecentMatches.length > 0) ||
-          (parsed.recentH2H && parsed.recentH2H.length > 0)
-        ) {
-          return parsed;
+        const candScore =
+          (cand.homeRecentMatches?.length ?? 0) +
+          (cand.awayRecentMatches?.length ?? 0) +
+          (cand.recentH2H?.length ?? 0) * 2;
+        const bestScore =
+          (bestMatch.homeRecentMatches?.length ?? 0) +
+          (bestMatch.awayRecentMatches?.length ?? 0) +
+          (bestMatch.recentH2H?.length ?? 0) * 2;
+        if (candScore > bestScore) {
+          bestMatch = cand;
+        }
+      };
+
+      for (const r of directRows) {
+        considerCandidate(parseAndAlign(r.h2h_json));
+      }
+      if (
+        bestMatch &&
+        (bestMatch.homeRecentMatches?.length ?? 0) >= 10 &&
+        (bestMatch.awayRecentMatches?.length ?? 0) >= 10 &&
+        (bestMatch.recentH2H?.length ?? 0) > 0
+      ) {
+        return bestMatch;
+      }
+
+      // 2. Paired cross-provider ID lookup (mb_* <-> fs_*)
+      const pairedIds = this.findPairedFixtureIds(fixtureId, homeTeam, awayTeam).filter(
+        (id) => !directIds.includes(id)
+      );
+      if (pairedIds.length > 0) {
+        const pairedPlaceholders = pairedIds.map(() => '?').join(', ');
+        const pairedRows = sqliteDb
+          .prepare(`SELECT fixture_id, h2h_json FROM prediction_measurements_cache WHERE fixture_id IN (${pairedPlaceholders})`)
+          .all(...pairedIds) as Array<{ fixture_id: string; h2h_json: string }>;
+        for (const r of pairedRows) {
+          considerCandidate(parseAndAlign(r.h2h_json));
         }
       }
+
+      // 3. Team-pair lookup across prediction_measurements_cache
+      if (!bestMatch && homeTeam && awayTeam) {
+        const hTokens = extractTeamQueryTokens(homeTeam);
+        const aTokens = extractTeamQueryTokens(awayTeam);
+        if (hTokens.length > 0 && aTokens.length > 0) {
+          const teamRows = sqliteDb
+            .prepare(
+              `SELECT h2h_json FROM prediction_measurements_cache
+               WHERE LOWER(h2h_json) LIKE ? AND LOWER(h2h_json) LIKE ?
+               ORDER BY calculated_at DESC LIMIT 20`
+            )
+            .all(`%${hTokens[0]}%`, `%${aTokens[0]}%`) as Array<{ h2h_json: string }>;
+          for (const r of teamRows) {
+            considerCandidate(parseAndAlign(r.h2h_json));
+          }
+        }
+      }
+
+      // 4. Fallback to upcoming_fixtures.measurements_json / predictions.full_fixture_json across all candidate IDs
+      const allCandidateIds = Array.from(new Set([...directIds, ...pairedIds]));
+      if (!bestMatch && allCandidateIds.length > 0) {
+        const allPlaceholders = allCandidateIds.map(() => '?').join(', ');
+        const upRows = sqliteDb
+          .prepare(
+            `SELECT measurements_json FROM upcoming_fixtures
+             WHERE id IN (${allPlaceholders}) AND measurements_json IS NOT NULL LIMIT 5`
+          )
+          .all(...allCandidateIds) as Array<{ measurements_json: string }>;
+        for (const ur of upRows) {
+          const wrapped = safeJsonParse<{ h2h?: HeadToHeadMeasurement } | null>(ur.measurements_json, null);
+          if (wrapped?.h2h) {
+            considerCandidate(parseAndAlign(JSON.stringify(wrapped.h2h)));
+          }
+        }
+      }
+
+      return bestMatch;
     } catch (err: any) {
       console.error('[FootballDB] Error getting prediction measurement:', err?.message);
     }
@@ -1888,8 +2200,13 @@ export class FootballDB {
       for (const row of rows) {
         try {
           const parsed = JSON.parse(row.h2h_json) as HeadToHeadMeasurement;
-          if (parsed && (parsed.parserVersion ?? 0) >= 2) {
-            measurements.set(row.fixture_id, parsed);
+          if (parsed && (parsed.parserVersion ?? 0) >= 2 && isPopulatedH2HMeasurement(parsed)) {
+            const rawId = String(row.fixture_id);
+            const cId = cleanFixtureId(rawId);
+            measurements.set(rawId, parsed);
+            if (cId && !measurements.has(cId)) {
+              measurements.set(cId, parsed);
+            }
           }
         } catch {}
       }
@@ -2208,15 +2525,40 @@ export class FootballDB {
     return this.saveRawFeedData(fixtureId, feedPath, rawText);
   }
 
-  getRawFeed(fixtureId: string, directOnly = false): { rawText: string } | null {
+  getRawFeed(fixtureId: string, directOnly = false, extraCandidateIds?: string[]): { rawText: string } | null {
     if (!isSqliteEnabled() || !fixtureId) return null;
-    const cleanId = fixtureId.replace(/^fs_/, '').replace(/^hist_/, '').replace(/^scraped_/, '').trim();
+    const cleanId = cleanFixtureId(fixtureId);
 
     try {
-      // Check direct feed_path match
-      const directRow = sqliteDb.prepare("SELECT compressed_data FROM raw_feed_data WHERE feed_path = ? OR feed_path = ?").get(cleanId, `df_hh_1_${cleanId}`) as any;
-      if (directRow && directRow.compressed_data) {
-        return { rawText: decompressBuffer(directRow.compressed_data) };
+      // Check direct feed_path match across primary + paired Flashscore candidate IDs
+      const candidatePaths = new Set<string>();
+      const addPathVariants = (raw?: string | null) => {
+        const val = String(raw || '').trim();
+        if (!val) return;
+        const c = cleanFixtureId(val);
+        candidatePaths.add(val);
+        if (c) {
+          candidatePaths.add(c);
+          candidatePaths.add(`df_hh_1_${c}`);
+        }
+      };
+      addPathVariants(fixtureId);
+      addPathVariants(cleanId);
+      if (Array.isArray(extraCandidateIds)) {
+        for (const extra of extraCandidateIds) {
+          addPathVariants(extra);
+        }
+      }
+
+      const pathList = Array.from(candidatePaths);
+      if (pathList.length > 0) {
+        const placeholders = pathList.map(() => '?').join(', ');
+        const directRow = sqliteDb
+          .prepare(`SELECT compressed_data FROM raw_feed_data WHERE feed_path IN (${placeholders}) LIMIT 1`)
+          .get(...pathList) as any;
+        if (directRow && directRow.compressed_data) {
+          return { rawText: decompressBuffer(directRow.compressed_data) };
+        }
       }
 
       if (directOnly) {
@@ -2252,8 +2594,8 @@ export class FootballDB {
     return paths;
   }
 
-  async getRawFeedAsync(fixtureId: string): Promise<{ rawText: string } | null> {
-    return this.getRawFeed(fixtureId);
+  async getRawFeedAsync(fixtureId: string, extraCandidateIds?: string[]): Promise<{ rawText: string } | null> {
+    return this.getRawFeed(fixtureId, false, extraCandidateIds);
   }
 
   getRawFeedsCount(): number {

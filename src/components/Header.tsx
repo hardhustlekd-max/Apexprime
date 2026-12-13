@@ -290,31 +290,30 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
   // Scroll highlighted option into view on keyboard navigation
   useEffect(() => {
-    if (highlightedIndex >= 0 && optionRefs.current[highlightedIndex]) {
+    if (isOpen && highlightedIndex >= 0 && optionRefs.current[highlightedIndex]) {
       optionRefs.current[highlightedIndex]?.scrollIntoView({ block: 'nearest' });
     }
-  }, [highlightedIndex]);
+  }, [isOpen, highlightedIndex]);
 
   // Dismiss dropdown on outside click/tap or when preview window blurs/hides
   useEffect(() => {
+    if (!isOpen) return;
+
     const handlePointerDown = (e: PointerEvent) => {
-      if (isOpen && containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
     };
     const handleWindowBlur = () => {
       setIsOpen(false);
-      inputRef.current?.blur();
     };
     const handleVisibilityChange = () => {
       if (document.hidden) {
         setIsOpen(false);
-        inputRef.current?.blur();
       }
     };
-    if (isOpen) {
-      document.addEventListener('pointerdown', handlePointerDown);
-    }
+
+    document.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('blur', handleWindowBlur);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {

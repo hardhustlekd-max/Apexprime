@@ -9,6 +9,7 @@ import { cleanFixtureId, HeadToHeadMeasurement } from '../core/types.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { loggerService } from '../services/loggerService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
+import { isPopulatedH2HMeasurement, mergeH2HMeasurements } from '../core/feedParser.js';
 import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
 import { getMatchDetailById } from '../services/matchDetailService.js';
 import {
@@ -521,30 +522,36 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
         h2h: null,
       });
     }
+    await db.init();
+    await predictionsDb.init();
     const fixtureId = req.params.id;
     let homeTeam = req.query.home as string | undefined;
     let awayTeam = req.query.away as string | undefined;
     const cleanId = cleanFixtureId(fixtureId);
 
-    // If home or away team not provided in query params, resolve across all DB tables
-    if ((!homeTeam || !awayTeam) && isSqliteEnabled()) {
-      await db.init();
-      await predictionsDb.init();
+    // If home or away team not provided in query params, resolve across all DB tables (including paired IDs)
+    if (!homeTeam || !awayTeam) {
+      const pairedIds = db.findPairedFixtureIds(fixtureId);
+      const predMap = predictionsDb.getPredictionsByIds([fixtureId, cleanId, ...pairedIds]);
+      const storedPred =
+        predMap.get(fixtureId) ||
+        predMap.get(cleanId) ||
+        Array.from(predMap.values()).find((p) => Boolean(p?.homeTeam && p?.awayTeam)) ||
+        null;
       const stored =
-        predictionsDb.getPredictionById(fixtureId) ||
-        predictionsDb.getPredictionById(cleanId) ||
+        storedPred ||
         db.getFixtureById(fixtureId) ||
         db.getFixtureById(cleanId);
       if (stored) {
         homeTeam = homeTeam || stored.homeTeam;
         awayTeam = awayTeam || stored.awayTeam;
       } else {
-        const scraped = db.getFlashscoreScrapedMatchById(fixtureId);
+        const scraped = db.getFlashscoreScrapedMatchById(fixtureId) || db.getFlashscoreScrapedMatchById(cleanId);
         if (scraped) {
           homeTeam = homeTeam || scraped.home?.name;
           awayTeam = awayTeam || scraped.away?.name;
         } else {
-          const hist = db.getHistoricalMatchById(fixtureId);
+          const hist = db.getHistoricalMatchById(fixtureId) || db.getHistoricalMatchById(cleanId);
           if (hist) {
             homeTeam = homeTeam || hist.homeTeam;
             awayTeam = awayTeam || hist.awayTeam;
@@ -553,32 +560,23 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
       }
     }
 
+    const dbBaseline = db.getPredictionMeasurement(fixtureId, homeTeam, awayTeam);
     let h2h: HeadToHeadMeasurement | null = null;
     try {
-      h2h = await flashscoreScraperService.getMatchHeadToHead(cleanId, homeTeam, awayTeam);
+      h2h = await flashscoreScraperService.getMatchHeadToHead(fixtureId, homeTeam, awayTeam);
     } catch {
       h2h = null;
     }
     if (
-      !h2h ||
-      (!h2h.matchesCount &&
-        !h2h.homeRecentMatches?.length &&
-        !h2h.awayRecentMatches?.length &&
-        !h2h.recentH2H?.length) ||
-      (h2h.homeRecentMatches?.length ?? 0) < 10 ||
-      (h2h.awayRecentMatches?.length ?? 0) < 10
+      !isPopulatedH2HMeasurement(h2h) ||
+      (h2h?.homeRecentMatches?.length ?? 0) < 10 ||
+      (h2h?.awayRecentMatches?.length ?? 0) < 10 ||
+      (h2h?.recentH2H?.length ?? 0) === 0
     ) {
       const onDemand = await OnDemandParser.getParsedH2H(fixtureId, homeTeam, awayTeam);
-      if (
-        onDemand &&
-        ((onDemand.homeRecentMatches?.length ?? 0) > (h2h?.homeRecentMatches?.length ?? 0) ||
-          (onDemand.awayRecentMatches?.length ?? 0) > (h2h?.awayRecentMatches?.length ?? 0) ||
-          (onDemand.recentH2H?.length ?? 0) > (h2h?.recentH2H?.length ?? 0) ||
-          !h2h)
-      ) {
-        h2h = onDemand;
-      }
+      h2h = mergeH2HMeasurements(h2h, onDemand, homeTeam, awayTeam);
     }
+    h2h = mergeH2HMeasurements(h2h, dbBaseline, homeTeam, awayTeam);
     res.json({
       success: true,
       scrapingBlocked: !isScrapingEnabled(),

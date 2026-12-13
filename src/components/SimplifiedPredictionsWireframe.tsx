@@ -774,13 +774,19 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
 
   useEffect(() => {
     setExpandedLeagues((prev) => {
+      const prevKeys = Object.keys(prev);
+      let changed = prevKeys.length !== groupedByLeague.length;
       const next: Record<string, boolean> = {};
       for (const g of groupedByLeague) {
-        next[g.headerKey] = prev[g.headerKey] ?? true;
+        const val = prev[g.headerKey] ?? true;
+        next[g.headerKey] = val;
+        if (!changed && prev[g.headerKey] !== val) {
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
-  }, [groupedByLeague]);
+  }, [groupedByLeague, setExpandedLeagues]);
 
   const toggleLeagueExpand = (headerKey: string) => {
     setExpandedLeagues((prev) => ({

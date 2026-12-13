@@ -4,10 +4,11 @@ import {
   parseHeadToHeadFeedText,
   buildFallbackH2HFromHistoricalDb,
   mergeH2HMeasurements,
+  isPopulatedH2HMeasurement,
   H2H_PARSER_VERSION,
   ScrapedRawMatch,
 } from './feedParser.js';
-import { cleanFixtureId, HeadToHeadMeasurement } from './types.js';
+import { cleanFixtureId, HeadToHeadMeasurement, TeamFormMatch } from './types.js';
 import { isSimulationLeague } from './leagueMapper.js';
 import { loggerService } from '../services/loggerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
@@ -21,7 +22,7 @@ export class OnDemandParser {
   public static async getParsedMatch(fixtureId: string): Promise<ScrapedRawMatch | null> {
     if (!isSqliteEnabled() || !fixtureId) return null;
     const cleanId = cleanFixtureId(fixtureId);
-    
+
     loggerService.addLog({
       level: 'INFO',
       category: 'DATABASE',
@@ -46,7 +47,16 @@ export class OnDemandParser {
     }
 
     // 2. Secondary lookup: Local SQLite scraped matches table (indexed single-row lookup)
-    const existingScraped = db.getFlashscoreScrapedMatchById(fixtureId);
+    let existingScraped = db.getFlashscoreScrapedMatchById(fixtureId);
+    if (!existingScraped) {
+      const fixtureForPairing = db.getFixtureById(fixtureId) || db.getFixtureById(cleanId);
+      if (fixtureForPairing) {
+        const fsId = db.findFlashscoreMatchIdByTeams(fixtureForPairing.homeTeam, fixtureForPairing.awayTeam);
+        if (fsId) {
+          existingScraped = db.getFlashscoreScrapedMatchById(fsId);
+        }
+      }
+    }
 
     if (
       existingScraped &&
@@ -104,6 +114,7 @@ export class OnDemandParser {
 
   /**
    * Parses raw Head-to-Head (H2H) and recent team form on-demand from 100% local SQLite database
+   * (with optional live Flashscore top-up when scraping is enabled).
    */
   public static async getParsedH2H(
     fixtureId: string,
@@ -113,6 +124,21 @@ export class OnDemandParser {
     if (!isSqliteEnabled() || !fixtureId) return null;
     const cleanId = cleanFixtureId(fixtureId);
 
+    // Resolve homeTeam / awayTeam early so team-pair SQLite lookups work even when caller only passed an ID
+    let homeTeam = fixtureHomeTeam || '';
+    let awayTeam = fixtureAwayTeam || '';
+    if (!homeTeam || !awayTeam) {
+      const f =
+        db.getFixtureById(fixtureId) ||
+        db.getFixtureById(cleanId) ||
+        db.getFlashscoreScrapedMatchById(fixtureId) ||
+        db.getFlashscoreScrapedMatchById(cleanId);
+      if (f) {
+        homeTeam = homeTeam || (f as any).homeTeam || (f as any).home?.name || '';
+        awayTeam = awayTeam || (f as any).awayTeam || (f as any).away?.name || '';
+      }
+    }
+
     const hasTenEach = (m?: HeadToHeadMeasurement | null): boolean =>
       Boolean(
         m &&
@@ -120,54 +146,57 @@ export class OnDemandParser {
           (m.awayRecentMatches?.length ?? 0) >= 10
       );
 
-    // 1. Check if complete measurement is already saved in local SQLite cache
-    const storedMeasurement = db.getPredictionMeasurement(cleanId) || db.getPredictionMeasurement(fixtureId);
+    // 1. Check if complete measurement is already saved in local SQLite cache (supports paired IDs + team pairs)
+    const storedMeasurement =
+      db.getPredictionMeasurement(fixtureId, homeTeam, awayTeam) ||
+      db.getPredictionMeasurement(cleanId, homeTeam, awayTeam);
     if (
       storedMeasurement &&
+      isPopulatedH2HMeasurement(storedMeasurement) &&
       (storedMeasurement.parserVersion || 0) >= H2H_PARSER_VERSION &&
-      (hasTenEach(storedMeasurement) || !isScrapingEnabled())
+      hasTenEach(storedMeasurement) &&
+      (storedMeasurement.recentH2H?.length ?? 0) > 0
     ) {
       return storedMeasurement;
     }
 
+    // Resolve paired Flashscore match ID so raw feed lookups work for mb_* and paired fixtures too
+    const fsId = homeTeam || awayTeam ? db.findFlashscoreMatchIdByTeams(homeTeam, awayTeam) : null;
+    const extraFeedIds = fsId ? [fsId] : undefined;
+
     // 2. Check local raw feed text in SQLite, or fetch from Flashscore when scraping is enabled
-    let rawData = await db.getRawFeedAsync(cleanId);
-    if (isScrapingEnabled() && (!rawData || !rawData.rawText || (!rawData.rawText.includes('KB÷') && !rawData.rawText.includes('KC÷')))) {
-      const scraped = await flashscoreScraperService.getMatchHeadToHead(cleanId, fixtureHomeTeam, fixtureAwayTeam);
-      if (
-        scraped &&
-        (scraped.matchesCount > 0 ||
-          scraped.homeRecentMatches?.length ||
-          scraped.awayRecentMatches?.length ||
-          scraped.recentH2H?.length)
-      ) {
+    let rawData = await db.getRawFeedAsync(cleanId, extraFeedIds);
+    if (
+      isScrapingEnabled() &&
+      (!rawData || !rawData.rawText || (!rawData.rawText.includes('KB÷') && !rawData.rawText.includes('KC÷')))
+    ) {
+      const scraped = await flashscoreScraperService.getMatchHeadToHead(fixtureId, homeTeam, awayTeam);
+      if (isPopulatedH2HMeasurement(scraped) && hasTenEach(scraped) && (scraped?.recentH2H?.length ?? 0) > 0) {
         return scraped;
       }
-      rawData = await db.getRawFeedAsync(cleanId);
+      rawData = await db.getRawFeedAsync(cleanId, extraFeedIds);
     }
 
     let parsedMeasurement: HeadToHeadMeasurement | null = null;
     if (rawData && rawData.rawText && (rawData.rawText.includes('KB÷') || rawData.rawText.includes('KC÷'))) {
-      parsedMeasurement = parseHeadToHeadFeedText(rawData.rawText, cleanId, fixtureHomeTeam, fixtureAwayTeam);
+      parsedMeasurement = parseHeadToHeadFeedText(rawData.rawText, fsId || cleanId, homeTeam, awayTeam);
     }
 
-    const baseMeasurement = parsedMeasurement || storedMeasurement || null;
-    if (baseMeasurement && hasTenEach(baseMeasurement) && (baseMeasurement.recentH2H?.length ?? 0) > 0) {
+    const baseMeasurement = mergeH2HMeasurements(parsedMeasurement, storedMeasurement, homeTeam, awayTeam);
+    if (
+      baseMeasurement &&
+      isPopulatedH2HMeasurement(baseMeasurement) &&
+      hasTenEach(baseMeasurement) &&
+      (baseMeasurement.recentH2H?.length ?? 0) > 0
+    ) {
       db.savePredictionMeasurement(cleanId, baseMeasurement);
+      if (fsId && fsId !== cleanId) {
+        db.savePredictionMeasurement(fsId, baseMeasurement);
+      }
       return baseMeasurement;
     }
 
-    // 3. Fallback / Top-up: Calculate H2H directly from local SQLite historical + scraped matches database
-    let homeTeam = fixtureHomeTeam || '';
-    let awayTeam = fixtureAwayTeam || '';
-    if (!homeTeam || !awayTeam) {
-      const f = db.getFixtureById(cleanId) || db.getFlashscoreScrapedMatchById(cleanId);
-      if (f) {
-        homeTeam = homeTeam || (f as any).homeTeam || (f as any).home?.name || '';
-        awayTeam = awayTeam || (f as any).awayTeam || (f as any).away?.name || '';
-      }
-    }
-
+    // 3. Fallback / Top-up: Calculate H2H directly from local SQLite historical, scraped, finished predictions, & team cache
     if (homeTeam || awayTeam) {
       const homeHist = homeTeam ? db.getTeamHistoricalMatches(homeTeam, 20) : [];
       const awayHist = awayTeam ? db.getTeamHistoricalMatches(awayTeam, 20) : [];
@@ -182,12 +211,51 @@ export class OnDemandParser {
         { computeSwingMultipliers: false }
       );
 
-      const merged = mergeH2HMeasurements(baseMeasurement, fallbackMeasurement, homeTeam, awayTeam) || fallbackMeasurement;
-      db.savePredictionMeasurement(cleanId, merged);
-      return merged;
+      // Supplement from cached team form entries across prediction_measurements_cache if historical DB has < 15 rows
+      let cacheSupplement: HeadToHeadMeasurement | null = null;
+      const homeCachedForm: TeamFormMatch[] =
+        homeTeam && (fallbackMeasurement.homeRecentMatches?.length ?? 0) < 15
+          ? db.getTeamRecentMatchesFromCache(homeTeam, 20)
+          : [];
+      const awayCachedForm: TeamFormMatch[] =
+        awayTeam && (fallbackMeasurement.awayRecentMatches?.length ?? 0) < 15
+          ? db.getTeamRecentMatchesFromCache(awayTeam, 20)
+          : [];
+      if (homeCachedForm.length > 0 || awayCachedForm.length > 0) {
+        cacheSupplement = {
+          matchesCount: 0,
+          homeWins: 0,
+          draws: 0,
+          awayWins: 0,
+          homeGoalsAvg: 0,
+          awayGoalsAvg: 0,
+          h2hMultiplierHome: 1.0,
+          h2hMultiplierAway: 1.0,
+          recentH2H: [],
+          homeClub: homeTeam,
+          awayClub: awayTeam,
+          homeRecentMatches: homeCachedForm,
+          awayRecentMatches: awayCachedForm,
+          parserVersion: H2H_PARSER_VERSION,
+        };
+      }
+
+      const withCache = mergeH2HMeasurements(fallbackMeasurement, cacheSupplement, homeTeam, awayTeam) || fallbackMeasurement;
+      const merged = mergeH2HMeasurements(baseMeasurement, withCache, homeTeam, awayTeam) || withCache;
+
+      if (isPopulatedH2HMeasurement(merged)) {
+        db.savePredictionMeasurement(cleanId, merged);
+        if (fixtureId !== cleanId) {
+          db.savePredictionMeasurement(fixtureId, merged);
+        }
+        if (fsId && fsId !== cleanId) {
+          db.savePredictionMeasurement(fsId, merged);
+        }
+        return merged;
+      }
     }
 
-    return baseMeasurement;
+    return isPopulatedH2HMeasurement(baseMeasurement) ? baseMeasurement : null;
   }
 }
 

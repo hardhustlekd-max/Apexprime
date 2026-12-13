@@ -61,11 +61,42 @@ function compactFixtureForStorage(fixture: Fixture | null): Fixture | null {
   if (!fixture) return null;
   try {
     // Store lightweight fixture summary only so visibility/pagehide serialization stays sub-millisecond
-    const compactPrediction = fixture.prediction
+    const p = fixture.prediction;
+    const compactPrediction: Fixture['prediction'] = p
       ? {
-          ...fixture.prediction,
+          homeXG: p.homeXG,
+          awayXG: p.awayXG,
+          homeWinProb: p.homeWinProb,
+          drawProb: p.drawProb,
+          awayWinProb: p.awayWinProb,
+          over15Prob: p.over15Prob,
+          over25Prob: p.over25Prob,
+          over35Prob: p.over35Prob,
+          bttsProb: p.bttsProb,
+          topCorrectScores: [],
+          homeAttackStrength: p.homeAttackStrength,
+          homeDefenseStrength: p.homeDefenseStrength,
+          awayAttackStrength: p.awayAttackStrength,
+          awayDefenseStrength: p.awayDefenseStrength,
+          homeFormMultiplier: p.homeFormMultiplier,
+          awayFormMultiplier: p.awayFormMultiplier,
           probabilityMatrix: [],
-          measurements: undefined,
+          ...(p.mostLikelyOutcome ? { mostLikelyOutcome: p.mostLikelyOutcome } : {}),
+        }
+      : undefined;
+
+    const mo = fixture.marketOdds;
+    const compactMarketOdds: Fixture['marketOdds'] = mo
+      ? {
+          provider: mo.provider,
+          fetchedAt: mo.fetchedAt,
+          homeOdds: mo.homeOdds,
+          drawOdds: mo.drawOdds,
+          awayOdds: mo.awayOdds,
+          over25Odds: mo.over25Odds,
+          under25Odds: mo.under25Odds,
+          bttsYesOdds: mo.bttsYesOdds,
+          bttsNoOdds: mo.bttsNoOdds,
         }
       : undefined;
 
@@ -86,7 +117,7 @@ function compactFixtureForStorage(fixture: Fixture | null): Fixture | null {
       minute: fixture.minute,
       score: fixture.score,
       mostLikelyOutcome: fixture.mostLikelyOutcome,
-      marketOdds: fixture.marketOdds,
+      ...(compactMarketOdds ? { marketOdds: compactMarketOdds } : {}),
       ...(compactPrediction ? { prediction: compactPrediction } : {}),
     };
   } catch {
@@ -142,6 +173,8 @@ function readSnapshotFromStorage(): PersistedWorkspaceSnapshot {
 
 let liveSnapshot: PersistedWorkspaceSnapshot = readSnapshotFromStorage();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let idlePersistHandle: number | null = null;
+let lastFlushedPayload = '';
 let listenersAttached = false;
 let isSnapshotDirty = false;
 
@@ -150,21 +183,8 @@ const hideListeners = new Set<() => void>();
 const showListeners = new Set<() => void>();
 
 export function releaseIframeFocus(): void {
-  if (typeof document === 'undefined') return;
-  try {
-    const active = document.activeElement;
-    if (
-      active instanceof HTMLElement &&
-      active !== document.body &&
-      active !== document.documentElement
-    ) {
-      active.blur();
-    }
-    const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
-    if (selection && selection.isCollapsed && selection.rangeCount > 0) {
-      selection.removeAllRanges();
-    }
-  } catch {}
+  // Intentionally a no-op: calling element.blur() or mutating Selection inside
+  // subframe blur/lifecycle listeners interferes with parent frame focus transfer.
 }
 
 export function wasPageDiscarded(): boolean {
@@ -210,12 +230,25 @@ function captureAllScrollPositions(): boolean {
 
 let persistenceSuppressed = false;
 
-export function flushWorkspaceSnapshot(captureScroll = true): void {
-  if (typeof window === 'undefined' || persistenceSuppressed) return;
+function cancelScheduledFlush(): void {
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
+  if (idlePersistHandle !== null && typeof window !== 'undefined') {
+    const cancelIdle = (
+      window as Window & { cancelIdleCallback?: (handle: number) => void }
+    ).cancelIdleCallback;
+    if (typeof cancelIdle === 'function') {
+      cancelIdle(idlePersistHandle);
+    }
+    idlePersistHandle = null;
+  }
+}
+
+export function flushWorkspaceSnapshot(captureScroll = true): void {
+  if (typeof window === 'undefined' || persistenceSuppressed) return;
+  cancelScheduledFlush();
   if (captureScroll) {
     captureAllScrollPositions();
   }
@@ -223,8 +256,18 @@ export function flushWorkspaceSnapshot(captureScroll = true): void {
     return;
   }
   isSnapshotDirty = false;
-  liveSnapshot.updatedAt = Date.now();
 
+  const comparablePayload = JSON.stringify({
+    root: liveSnapshot.root,
+    components: liveSnapshot.components,
+    scroll: liveSnapshot.scroll,
+  });
+  if (comparablePayload === lastFlushedPayload) {
+    return;
+  }
+  lastFlushedPayload = comparablePayload;
+
+  liveSnapshot.updatedAt = Date.now();
   const payload = JSON.stringify(liveSnapshot);
   try {
     window.sessionStorage.setItem(WORKSPACE_SESSION_KEY, payload);
@@ -250,11 +293,26 @@ export function flushWorkspaceSnapshot(captureScroll = true): void {
 
 function scheduleFlush(): void {
   if (typeof window === 'undefined' || persistenceSuppressed) return;
-  if (persistTimer) clearTimeout(persistTimer);
+  cancelScheduledFlush();
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    flushWorkspaceSnapshot(false);
-  }, 240);
+    const reqIdle = (
+      window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      }
+    ).requestIdleCallback;
+    if (typeof reqIdle === 'function') {
+      idlePersistHandle = reqIdle(
+        () => {
+          idlePersistHandle = null;
+          flushWorkspaceSnapshot(false);
+        },
+        { timeout: 1200 }
+      );
+    } else {
+      flushWorkspaceSnapshot(false);
+    }
+  }, 500);
 }
 
 export function initWorkspaceLifecycleListeners(): void {
@@ -263,13 +321,7 @@ export function initWorkspaceLifecycleListeners(): void {
   }
   listenersAttached = true;
 
-  const handleWindowBlur = () => {
-    // Release any focused input/control inside the iframe so parent chat retains clean focus/touch routing
-    releaseIframeFocus();
-  };
-
   const handleHideOrFreeze = () => {
-    releaseIframeFocus();
     flushWorkspaceSnapshot(true);
     for (const cb of hideListeners) {
       try {
@@ -290,8 +342,7 @@ export function initWorkspaceLifecycleListeners(): void {
     }
   };
 
-  // Recommended mobile-safe background persistence events (no beforeunload)
-  window.addEventListener('blur', handleWindowBlur);
+  // Recommended mobile-safe background persistence events (no beforeunload, no blur focus hijacking)
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('pagehide', handleHideOrFreeze, { capture: true });
   document.addEventListener('freeze', handleHideOrFreeze as EventListener);
@@ -311,7 +362,7 @@ export function initWorkspaceLifecycleListeners(): void {
             scheduleFlush();
           }
         } catch {}
-      }, 260);
+      }, 320);
     },
     { passive: true }
   );
@@ -338,6 +389,32 @@ export function getRootWorkspaceState<K extends keyof WorkspaceRootState>(
   return val !== undefined ? (val as WorkspaceRootState[K]) : fallback;
 }
 
+function arePlainValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    if (!Object.prototype.hasOwnProperty.call(bObj, k) || !Object.is(aObj[k], bObj[k])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function saveRootWorkspaceState(partial: Partial<WorkspaceRootState>): void {
   const nextPartial: Partial<WorkspaceRootState> = { ...partial };
   if ('selectedDetailFixture' in nextPartial) {
@@ -345,6 +422,33 @@ export function saveRootWorkspaceState(partial: Partial<WorkspaceRootState>): vo
       nextPartial.selectedDetailFixture ?? null
     );
   }
+
+  let changed = false;
+  const prevRoot = liveSnapshot.root;
+  for (const key of Object.keys(nextPartial) as Array<keyof WorkspaceRootState>) {
+    const prevVal = prevRoot[key];
+    const nextVal = nextPartial[key];
+    if (key === 'selectedDetailFixture') {
+      const pFix = prevVal as Fixture | null | undefined;
+      const nFix = nextVal as Fixture | null | undefined;
+      if (
+        (pFix?.id ?? null) !== (nFix?.id ?? null) ||
+        (pFix?.status ?? null) !== (nFix?.status ?? null) ||
+        (pFix?.minute ?? null) !== (nFix?.minute ?? null) ||
+        (pFix?.score?.home ?? null) !== (nFix?.score?.home ?? null) ||
+        (pFix?.score?.away ?? null) !== (nFix?.score?.away ?? null)
+      ) {
+        changed = true;
+        break;
+      }
+    } else if (!arePlainValuesEqual(prevVal, nextVal)) {
+      changed = true;
+      break;
+    }
+  }
+
+  if (!changed) return;
+
   liveSnapshot.root = {
     ...liveSnapshot.root,
     ...nextPartial,
@@ -359,6 +463,9 @@ export function getComponentWorkspaceState<T>(key: string, fallback: T): T {
 }
 
 export function setComponentWorkspaceState<T>(key: string, value: T): void {
+  if (arePlainValuesEqual(liveSnapshot.components[key], value)) {
+    return;
+  }
   liveSnapshot.components[key] = value;
   isSnapshotDirty = true;
   scheduleFlush();
@@ -378,10 +485,8 @@ export function clearWorkspacePersistence(suppressFutureFlushes = false): void {
   }
   liveSnapshot = createEmptySnapshot();
   isSnapshotDirty = false;
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
+  lastFlushedPayload = '';
+  cancelScheduledFlush();
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(WORKSPACE_LOCAL_KEY);
@@ -404,7 +509,13 @@ export function usePersistedState<T>(
     return getComponentWorkspaceState<T>(storageKey, fallback);
   });
 
+  const lastSyncedRef = useRef<T>(state);
+
   useEffect(() => {
+    if (Object.is(lastSyncedRef.current, state)) {
+      return;
+    }
+    lastSyncedRef.current = state;
     setComponentWorkspaceState(storageKey, state);
   }, [storageKey, state]);
 
@@ -455,9 +566,9 @@ export function useRestoredContainerScroll(
       if (!restoredForActiveRef.current) {
         restoredForActiveRef.current = true;
         const target = getSavedContainerScroll(containerKey);
-        if (target > 0) {
+        if (target > 0 && !document.hidden) {
           requestAnimationFrame(() => {
-            if (ref.current) {
+            if (ref.current && !document.hidden) {
               ref.current.scrollTop = target;
             }
           });

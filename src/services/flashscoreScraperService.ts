@@ -162,6 +162,7 @@ import {
   parseFlashscoreStandingsFeed,
   buildFallbackH2HFromHistoricalDb,
   mergeH2HMeasurements,
+  isPopulatedH2HMeasurement,
   teamMatchScore,
   H2H_PARSER_VERSION,
   ScrapedRawMatch,
@@ -229,6 +230,7 @@ export class FlashscoreScraperService {
   private CACHE_TTL_MS = 60000; // 1 minute in-memory cache
   private upcomingMultiDaySyncPromise: Promise<Fixture[]> | null = null;
   private lastMultiDaySyncAt = 0;
+  private inFlightH2HRequests = new Map<string, Promise<HeadToHeadMeasurement>>();
 
   /**
    * Fetch raw feed string from Flashscore feed endpoint
@@ -1408,35 +1410,52 @@ export class FlashscoreScraperService {
 
   private resolveFlashscoreMatchId(matchId: string, homeTeam?: string, awayTeam?: string): string | null {
     const raw = String(matchId || '').trim();
-    const cleanNum = raw.replace(/^(fs_|mb_|hist_)/i, '');
-    if (/^\d{5,12}$/.test(cleanNum)) {
-      return cleanNum;
+    const isExplicitMelbet = /^mb_/i.test(raw);
+    const isExplicitFlashscore = /^(?:fs_|fs_hist_)/i.test(raw);
+    const clean = cleanFixtureId(raw);
+
+    // Real Flashscore IDs are 6-12 char alphanumeric strings (e.g. "hKo3V1Ia", "zm5z7RZa")
+    if (isExplicitFlashscore && /^[A-Za-z0-9]{6,12}$/.test(clean)) {
+      return clean;
+    }
+    if (!isExplicitMelbet && /^(?=.*[A-Za-z])[A-Za-z0-9]{6,12}$/.test(clean)) {
+      return clean;
     }
 
-    if (isSqliteEnabled() && (homeTeam || awayTeam)) {
+    if (isSqliteEnabled()) {
       try {
-        const scrapedList = db.getFlashscoreScrapedMatches(500, { includeJsonBlobs: false });
-        const normH = String(homeTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-        const normA = String(awayTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-        for (const s of scrapedList) {
-          const sH = String(s.homeTeam || s.home?.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          const sA = String(s.awayTeam || s.away?.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          if ((sH === normH && sA === normA) || (sH.includes(normH) && sA.includes(normA)) || (normH.includes(sH) && normA.includes(sA))) {
-            const sClean = String(s.id || s.fixtureId || '').replace(/^(fs_|mb_|hist_)/i, '');
-            if (/^\d{5,12}$/.test(sClean)) {
-              return sClean;
+        let resolvedHome = homeTeam;
+        let resolvedAway = awayTeam;
+        if (!resolvedHome || !resolvedAway) {
+          const directFixture = db.getFixtureById(raw) || db.getFixtureById(clean);
+          if (directFixture) {
+            resolvedHome = resolvedHome || directFixture.homeTeam;
+            resolvedAway = resolvedAway || directFixture.awayTeam;
+          } else {
+            const scrapedDirect = db.getFlashscoreScrapedMatchById(raw);
+            if (scrapedDirect) {
+              resolvedHome = resolvedHome || scrapedDirect.home?.name;
+              resolvedAway = resolvedAway || scrapedDirect.away?.name;
             }
           }
         }
-        const upcoming = db.getUpcomingFixtures({ limit: 1000 });
-        for (const u of upcoming) {
-          const uH = String(u.homeTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          const uA = String(u.awayTeam || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          if ((uH === normH && uA === normA) || (uH.includes(normH) && uA.includes(normA)) || (normH.includes(uH) && normA.includes(uA))) {
-            const uClean = String(u.id || '').replace(/^(fs_|mb_|hist_)/i, '');
-            if (/^\d{5,12}$/.test(uClean)) {
-              return uClean;
-            }
+
+        if (resolvedHome && resolvedAway) {
+          const matchedFsId = db.findFlashscoreMatchIdByTeams(resolvedHome, resolvedAway);
+          if (matchedFsId) {
+            return matchedFsId;
+          }
+        }
+
+        // Only accept pure-digit IDs if explicitly confirmed as a Flashscore-sourced row
+        if (!isExplicitMelbet && /^\d{5,12}$/.test(clean)) {
+          const scrapedDirect = db.getFlashscoreScrapedMatchById(clean);
+          if (scrapedDirect?.matchId) {
+            return cleanFixtureId(String(scrapedDirect.matchId));
+          }
+          const fsFixture = db.getFixtureById(`fs_${clean}`);
+          if (fsFixture && fsFixture.providerId === 'FLASHSCORE') {
+            return clean;
           }
         }
       } catch {}
@@ -1449,7 +1468,44 @@ export class FlashscoreScraperService {
    * Scrapes real Head-to-Head (H2H) match history and recent matches directly from Flashscore detailed feed (df_hh_1_{id})
    */
   async getMatchHeadToHead(matchId: string, fixtureHomeTeam?: string, fixtureAwayTeam?: string): Promise<HeadToHeadMeasurement> {
-    const cleanId = matchId.replace(/^fs_/, '').replace(/^hist_/, '').trim();
+    let resolvedHome = fixtureHomeTeam;
+    let resolvedAway = fixtureAwayTeam;
+    if (isSqliteEnabled() && (!resolvedHome || !resolvedAway)) {
+      const stored = db.getFixtureById(matchId);
+      if (stored) {
+        resolvedHome = resolvedHome || stored.homeTeam;
+        resolvedAway = resolvedAway || stored.awayTeam;
+      } else {
+        const scraped = db.getFlashscoreScrapedMatchById(matchId);
+        if (scraped) {
+          resolvedHome = resolvedHome || scraped.home?.name;
+          resolvedAway = resolvedAway || scraped.away?.name;
+        }
+      }
+    }
+
+    const cleanId = cleanFixtureId(matchId);
+    const dedupKey = `${cleanId}::${(resolvedHome || '').toLowerCase()}::${(resolvedAway || '').toLowerCase()}`;
+    const existingInFlight = this.inFlightH2HRequests.get(dedupKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const runPromise = this.executeGetMatchHeadToHead(matchId, cleanId, resolvedHome, resolvedAway).finally(() => {
+      if (this.inFlightH2HRequests.get(dedupKey) === runPromise) {
+        this.inFlightH2HRequests.delete(dedupKey);
+      }
+    });
+    this.inFlightH2HRequests.set(dedupKey, runPromise);
+    return runPromise;
+  }
+
+  private async executeGetMatchHeadToHead(
+    matchId: string,
+    cleanId: string,
+    fixtureHomeTeam?: string,
+    fixtureAwayTeam?: string
+  ): Promise<HeadToHeadMeasurement> {
     const emptyZeroH2H: HeadToHeadMeasurement = {
       parserVersion: H2H_PARSER_VERSION,
       matchesCount: 0,
@@ -1486,7 +1542,7 @@ export class FlashscoreScraperService {
           ? db.getDirectH2HHistoricalMatches(fixtureHomeTeam, fixtureAwayTeam, 15)
           : [];
 
-      const fallbackMeasurement = buildFallbackH2HFromHistoricalDb(
+      let fallbackMeasurement = buildFallbackH2HFromHistoricalDb(
         fixtureHomeTeam || '',
         fixtureAwayTeam || '',
         homeHist,
@@ -1494,29 +1550,65 @@ export class FlashscoreScraperService {
         directH2H,
         { computeSwingMultipliers: true }
       );
-      if (
-        fallbackMeasurement.matchesCount > 0 ||
-        (fallbackMeasurement.homeRecentMatches?.length ?? 0) > 0 ||
-        (fallbackMeasurement.awayRecentMatches?.length ?? 0) > 0
-      ) {
+
+      // Also supplement from any previously cached team recent matches in SQLite prediction_measurements_cache
+      const homeCachedRecent =
+        fixtureHomeTeam && (fallbackMeasurement.homeRecentMatches?.length ?? 0) < 20
+          ? db.getTeamRecentMatchesFromCache(fixtureHomeTeam, 20)
+          : [];
+      const awayCachedRecent =
+        fixtureAwayTeam && (fallbackMeasurement.awayRecentMatches?.length ?? 0) < 20
+          ? db.getTeamRecentMatchesFromCache(fixtureAwayTeam, 20)
+          : [];
+
+      if (homeCachedRecent.length > 0 || awayCachedRecent.length > 0) {
+        const cacheSupplement: HeadToHeadMeasurement = {
+          parserVersion: H2H_PARSER_VERSION,
+          matchesCount: 0,
+          homeWins: 0,
+          draws: 0,
+          awayWins: 0,
+          homeGoalsAvg: 0,
+          awayGoalsAvg: 0,
+          h2hMultiplierHome: 1.0,
+          h2hMultiplierAway: 1.0,
+          recentH2H: [],
+          homeClub: fixtureHomeTeam,
+          awayClub: fixtureAwayTeam,
+          homeRecentMatches: homeCachedRecent,
+          awayRecentMatches: awayCachedRecent,
+        };
+        fallbackMeasurement =
+          mergeH2HMeasurements(fallbackMeasurement, cacheSupplement, fixtureHomeTeam, fixtureAwayTeam) ||
+          fallbackMeasurement;
+      }
+
+      if (isPopulatedH2HMeasurement(fallbackMeasurement)) {
         return fallbackMeasurement;
       }
       return null;
     };
 
+    const fsMatchId = this.resolveFlashscoreMatchId(matchId, fixtureHomeTeam, fixtureAwayTeam);
+
     const persistH2H = (m: HeadToHeadMeasurement): void => {
-      if (!isSqliteEnabled()) return;
-      db.savePredictionMeasurement(cleanId, m);
-      if (matchId && matchId !== cleanId) {
+      if (!isSqliteEnabled() || !isPopulatedH2HMeasurement(m)) return;
+      if (cleanId) db.savePredictionMeasurement(cleanId, m);
+      if (matchId && cleanFixtureId(matchId) !== cleanId) {
         db.savePredictionMeasurement(matchId, m);
       }
-      db.saveH2HRecord(cleanId, m);
+      if (fsMatchId && fsMatchId !== cleanId) {
+        db.savePredictionMeasurement(fsMatchId, m);
+      }
     };
 
-    // Check DB first (only short-circuit immediately if both teams already have >= 10 recent matches
-    // OR the raw df_hh_1_ feed was already stored/attempted; otherwise allow live Flashscore upgrade)
-    const existing = isSqliteEnabled() ? db.getPredictionMeasurement(cleanId) : null;
-    const rawStored = isSqliteEnabled() ? db.getRawFeed(cleanId, true) : null;
+    // Check DB first (including paired cross-provider IDs and team-pair alignment)
+    const existing = isSqliteEnabled()
+      ? db.getPredictionMeasurement(matchId, fixtureHomeTeam, fixtureAwayTeam)
+      : null;
+    const rawStored = isSqliteEnabled()
+      ? db.getRawFeed(cleanId, true, fsMatchId ? [fsMatchId] : undefined)
+      : null;
     const hasRawH2HFeed = Boolean(
       rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))
     );
@@ -1529,11 +1621,12 @@ export class FlashscoreScraperService {
       if (!hasTenRecentEach(existing) || (existing.recentH2H?.length ?? 0) === 0) {
         const supplement = buildHistoricalH2HSupplement();
         const enriched = mergeH2HMeasurements(existing, supplement, fixtureHomeTeam, fixtureAwayTeam);
-        if (enriched) {
+        if (enriched && isPopulatedH2HMeasurement(enriched)) {
           persistH2H(enriched);
           return enriched;
         }
       }
+      persistH2H(existing);
       return existing;
     }
 
@@ -1544,18 +1637,17 @@ export class FlashscoreScraperService {
           level: 'INFO',
           category: 'DATABASE',
           source: 'FlashscoreScraper',
-          message: `Loaded raw H2H feed from local SQLite database for match ${cleanId}`,
+          message: `Loaded raw H2H feed from local SQLite database for match ${fsMatchId || cleanId}`,
         });
       }
 
-      const fsMatchId = this.resolveFlashscoreMatchId(cleanId, fixtureHomeTeam, fixtureAwayTeam);
       if (fsMatchId && !feedText && isScrapingEnabled()) {
         try {
           const fetched = await this.fetchFlashscoreFeed(`df_hh_1_${fsMatchId}`);
           if (fetched && (fetched.includes('KB÷') || fetched.includes('KC÷'))) {
             feedText = fetched;
             if (isSqliteEnabled()) {
-              db.saveRawFeedData(cleanId, `df_hh_1_${fsMatchId}`, feedText);
+              db.saveRawFeedData(fsMatchId, `df_hh_1_${fsMatchId}`, feedText);
             }
             loggerService.addLog({
               level: 'INFO',
@@ -1570,8 +1662,8 @@ export class FlashscoreScraperService {
       }
 
       if (feedText) {
-        const parsed = parseHeadToHeadFeedText(feedText, cleanId, fixtureHomeTeam, fixtureAwayTeam);
-        if (parsed) {
+        const parsed = parseHeadToHeadFeedText(feedText, fsMatchId || cleanId, fixtureHomeTeam, fixtureAwayTeam);
+        if (parsed && isPopulatedH2HMeasurement(parsed)) {
           let measurement = parsed;
           if (!hasTenRecentEach(parsed) || (parsed.recentH2H?.length ?? 0) === 0) {
             const supplement = buildHistoricalH2HSupplement();
@@ -1589,7 +1681,7 @@ export class FlashscoreScraperService {
           return measurement;
         }
       }
-    } catch (err: any) {
+    } catch {
       loggerService.addLog({
         level: 'WARN',
         category: 'SCRAPER',
@@ -1598,7 +1690,7 @@ export class FlashscoreScraperService {
       });
     }
 
-    // Fallback: Merge existing partial cache (if any) with DB historical/scraped matches
+    // Fallback: Merge existing partial cache (if any) with DB historical/scraped/cache matches
     const fallbackMeasurement = buildHistoricalH2HSupplement();
     const mergedFallback = mergeH2HMeasurements(
       existing,
@@ -1607,18 +1699,12 @@ export class FlashscoreScraperService {
       fixtureAwayTeam
     );
 
-    if (
-      mergedFallback &&
-      (mergedFallback.matchesCount > 0 ||
-        (mergedFallback.homeRecentMatches?.length ?? 0) > 0 ||
-        (mergedFallback.awayRecentMatches?.length ?? 0) > 0 ||
-        (mergedFallback.recentH2H?.length ?? 0) > 0)
-    ) {
+    if (mergedFallback && isPopulatedH2HMeasurement(mergedFallback)) {
       persistH2H(mergedFallback);
       return mergedFallback;
     }
 
-    // Zero encounters between teams in real records directly from Flashscore feed
+    // Zero encounters between teams in real records directly from Flashscore feed (never persist empty cache)
     return emptyZeroH2H;
   }
 
@@ -1636,6 +1722,7 @@ export class FlashscoreScraperService {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
     const existingH2H = db.getAllPredictionMeasurements();
+    const seenResolvedFsIds = new Set<string>();
     const candidates = upcoming
       .filter((f) => {
         if (!f?.id) return false;
@@ -1643,9 +1730,18 @@ export class FlashscoreScraperService {
         const cleanId = cleanFixtureId(f.id);
         if (!cleanId) return false;
         const cached = existingH2H.get(cleanId) || existingH2H.get(f.id);
-        if (cached && (cached.parserVersion ?? 0) >= H2H_PARSER_VERSION) {
+        if (cached && (cached.parserVersion ?? 0) >= H2H_PARSER_VERSION && isPopulatedH2HMeasurement(cached)) {
           return false;
         }
+        const resolvedFsId = this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam);
+        if (!resolvedFsId) return false;
+        const cachedByFs = existingH2H.get(resolvedFsId);
+        if (cachedByFs && (cachedByFs.parserVersion ?? 0) >= H2H_PARSER_VERSION && isPopulatedH2HMeasurement(cachedByFs)) {
+          db.savePredictionMeasurement(cleanId, cachedByFs);
+          return false;
+        }
+        if (seenResolvedFsIds.has(resolvedFsId)) return false;
+        seenResolvedFsIds.add(resolvedFsId);
         return true;
       })
       .sort((a, b) => {
@@ -1666,9 +1762,7 @@ export class FlashscoreScraperService {
       const settled = await Promise.allSettled(
         slice.map(async (f) => {
           if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return false;
-          const cleanId = cleanFixtureId(f.id);
-          if (!cleanId) return false;
-          await this.getMatchHeadToHead(cleanId, f.homeTeam, f.awayTeam);
+          await this.getMatchHeadToHead(f.id, f.homeTeam, f.awayTeam);
           return true;
         })
       );
@@ -1706,8 +1800,7 @@ export class FlashscoreScraperService {
         if (hasTacticalMetadata(f.information)) return false;
         const dt = getFixtureSortableDateTime(f);
         if (Number.isFinite(dt) && dt > horizonMs) return false;
-        const cid = cleanFixtureId(f.id);
-        return Boolean(cid) && !/^mb_/i.test(cid);
+        return Boolean(this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam));
       })
       .sort((a, b) => {
         const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);

@@ -7,7 +7,11 @@ import { getRelativeDateStr, normalizeDateStr } from '../core/dateUtils.js';
 import { convertHistoricalMatchToFixture, flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
-import { mergeH2HMeasurements } from '../core/feedParser.js';
+import {
+  isPopulatedH2HMeasurement,
+  mergeH2HMeasurements,
+  H2H_PARSER_VERSION,
+} from '../core/feedParser.js';
 import { ApexEngine } from '../core/poisson.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
@@ -168,21 +172,69 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
   }
 
   if (!stored.prediction) {
+    const pairedIds = db.findPairedFixtureIds(fixtureId, stored.homeTeam, stored.awayTeam);
+    const predMap = predictionsDb.getPredictionsByIds([fixtureId, cleanId, ...pairedIds]);
     const predStored =
-      predictionsDb.getPredictionById(fixtureId) || predictionsDb.getPredictionById(cleanId);
+      predMap.get(fixtureId) ||
+      predMap.get(cleanId) ||
+      Array.from(predMap.values()).find((p) => Boolean(p?.prediction)) ||
+      null;
     if (predStored && predStored.prediction) {
       stored.prediction = predStored.prediction;
-      stored.markets = predStored.markets;
-      stored.homeStats = predStored.homeStats;
-      stored.awayStats = predStored.awayStats;
-      stored.measurements = predStored.measurements;
+      stored.markets = stored.markets?.length ? stored.markets : predStored.markets;
+      stored.homeStats = stored.homeStats || predStored.homeStats;
+      stored.awayStats = stored.awayStats || predStored.awayStats;
+      stored.measurements = stored.measurements || predStored.measurements;
+      stored.h2hMatches = stored.h2hMatches?.length ? stored.h2hMatches : predStored.h2hMatches;
     }
   }
 
-  // Prepare parallel enrichment tasks (H2H + Team Form, Melbet Odds, Tactical Summary)
-  const existingH2H = stored.measurements?.h2h || stored.prediction?.measurements?.h2h;
+  // Hydrate initial H2H from stored prediction/fixture + SQLite measurements cache + team stats/h2hMatches
+  const dbCachedH2H = db.getPredictionMeasurement(fixtureId, stored.homeTeam, stored.awayTeam);
+  const statsFormH2H: HeadToHeadMeasurement | null =
+    stored.homeStats?.recentMatches?.length ||
+    stored.awayStats?.recentMatches?.length ||
+    stored.h2hMatches?.length
+      ? {
+          matchesCount: stored.h2hMatches?.length || 0,
+          homeWins: 0,
+          draws: 0,
+          awayWins: 0,
+          homeGoalsAvg: 0,
+          awayGoalsAvg: 0,
+          h2hMultiplierHome: 1.0,
+          h2hMultiplierAway: 1.0,
+          recentH2H: stored.h2hMatches || [],
+          homeClub: stored.homeTeam,
+          awayClub: stored.awayTeam,
+          homeRecentMatches: stored.homeStats?.recentMatches || [],
+          awayRecentMatches: stored.awayStats?.recentMatches || [],
+          parserVersion: H2H_PARSER_VERSION,
+        }
+      : null;
+
+  const storedH2HCandidate = mergeH2HMeasurements(
+    stored.measurements?.h2h,
+    stored.prediction?.measurements?.h2h,
+    stored.homeTeam,
+    stored.awayTeam
+  );
+  const withDbCache = mergeH2HMeasurements(
+    dbCachedH2H,
+    storedH2HCandidate,
+    stored.homeTeam,
+    stored.awayTeam
+  );
+  const existingH2H = mergeH2HMeasurements(
+    withDbCache,
+    statsFormH2H,
+    stored.homeTeam,
+    stored.awayTeam
+  );
+
   const hasFullTeamForm = Boolean(
     existingH2H &&
+      isPopulatedH2HMeasurement(existingH2H) &&
       (existingH2H.homeRecentMatches?.length ?? 0) >= 10 &&
       (existingH2H.awayRecentMatches?.length ?? 0) >= 10 &&
       (existingH2H.recentH2H?.length ?? 0) > 0
@@ -211,7 +263,7 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
           let h2hData: HeadToHeadMeasurement | null = null;
           try {
             h2hData = await flashscoreScraperService.getMatchHeadToHead(
-              cleanId,
+              fixtureId,
               stored!.homeTeam,
               stored!.awayTeam
             );
@@ -219,23 +271,17 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
             h2hData = null;
           }
           if (
-            !h2hData ||
-            (!h2hData.matchesCount &&
-              !h2hData.homeRecentMatches?.length &&
-              !h2hData.awayRecentMatches?.length &&
-              !h2hData.recentH2H?.length) ||
-            (h2hData.homeRecentMatches?.length ?? 0) < 10 ||
-            (h2hData.awayRecentMatches?.length ?? 0) < 10
+            !isPopulatedH2HMeasurement(h2hData) ||
+            (h2hData?.homeRecentMatches?.length ?? 0) < 10 ||
+            (h2hData?.awayRecentMatches?.length ?? 0) < 10 ||
+            (h2hData?.recentH2H?.length ?? 0) === 0
           ) {
-            const onDemand = await OnDemandParser.getParsedH2H(cleanId, stored!.homeTeam, stored!.awayTeam);
-            if (
-              onDemand &&
-              ((onDemand.homeRecentMatches?.length ?? 0) > (h2hData?.homeRecentMatches?.length ?? 0) ||
-                (onDemand.awayRecentMatches?.length ?? 0) > (h2hData?.awayRecentMatches?.length ?? 0) ||
-                !h2hData)
-            ) {
-              h2hData = onDemand;
-            }
+            const onDemand = await OnDemandParser.getParsedH2H(
+              fixtureId,
+              stored!.homeTeam,
+              stored!.awayTeam
+            );
+            h2hData = mergeH2HMeasurements(h2hData, onDemand, stored!.homeTeam, stored!.awayTeam);
           }
           return mergeH2HMeasurements(h2hData, existingH2H, stored!.homeTeam, stored!.awayTeam);
         })(),
@@ -266,7 +312,7 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
   const tacticalPromise = needsTacticalTask
     ? withTimeoutFallback(
         flashscoreScraperService
-          .getMatchTacticalSummary(cleanId, stored.homeTeam, stored.awayTeam)
+          .getMatchTacticalSummary(fixtureId, stored.homeTeam, stored.awayTeam)
           .catch(() => null),
         5500,
         null
@@ -279,27 +325,24 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
     tacticalPromise,
   ]);
 
-  if (
-    resolvedH2H &&
-    (resolvedH2H.matchesCount > 0 ||
-      resolvedH2H.homeRecentMatches?.length ||
-      resolvedH2H.awayRecentMatches?.length ||
-      resolvedH2H.recentH2H?.length)
-  ) {
+  if (isPopulatedH2HMeasurement(resolvedH2H)) {
     stored.measurements = {
       ...(stored.measurements || {}),
-      h2h: resolvedH2H,
+      h2h: resolvedH2H!,
     };
     if (stored.prediction) {
       stored.prediction = {
         ...stored.prediction,
         measurements: {
           ...(stored.prediction.measurements || {}),
-          h2h: resolvedH2H,
+          h2h: resolvedH2H!,
         },
       };
     }
-    stored.h2hMatches = resolvedH2H.recentH2H || stored.h2hMatches || [];
+    stored.h2hMatches =
+      resolvedH2H!.recentH2H && resolvedH2H!.recentH2H.length > 0
+        ? resolvedH2H!.recentH2H
+        : stored.h2hMatches || [];
   }
 
   if (fetchedOdds) {
@@ -354,7 +397,7 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
       );
     } else if (
       !stored.homeStats.recentMatches?.length ||
-      stored.measurements.h2h.homeRecentMatches.length > stored.homeStats.recentMatches.length
+      stored.measurements.h2h.homeRecentMatches.length >= stored.homeStats.recentMatches.length
     ) {
       stored.homeStats = {
         ...stored.homeStats,
@@ -371,7 +414,7 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
       );
     } else if (
       !stored.awayStats.recentMatches?.length ||
-      stored.measurements.h2h.awayRecentMatches.length > stored.awayStats.recentMatches.length
+      stored.measurements.h2h.awayRecentMatches.length >= stored.awayStats.recentMatches.length
     ) {
       stored.awayStats = {
         ...stored.awayStats,

@@ -10,10 +10,20 @@ function suppressHmrClientErrorsPlugin(): Plugin {
     enforce: 'post',
     transform(code: string, id: string) {
       if (id.includes('@vite/client') || id.includes('vite/dist/client/client.mjs')) {
+        let next = code
+          .replace(/reject\(new Error\("WebSocket closed without opened\."\)\);/g, 'resolve();')
+          .replace(/throw e;/g, 'return;');
+        if (process.env.DISABLE_HMR === 'true') {
+          next = next
+            .replace(
+              'async connect({ onMessage, onDisconnection }) {',
+              'async connect() { return;'
+            )
+            .replace('ws.send(JSON.stringify(data));', 'ws?.send(JSON.stringify(data));')
+            .replace('const socket = new WebSocket(socketUrl, "vite-ping");', 'return false;');
+        }
         return {
-          code: code
-            .replace(/reject\(new Error\("WebSocket closed without opened\."\)\);/g, 'resolve();')
-            .replace(/throw e;/g, 'return;'),
+          code: next,
           map: null,
         };
       }

@@ -25,14 +25,7 @@ import {
 } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import { loggerService, TerminalLogEntry } from './loggerService.js';
-import { ClientCache } from '../core/clientCache.js';
-import {
-  BrowserSqliteMetadata,
-  getBrowserSqliteMetadata,
-  getBrowserSqliteRecord,
-  saveBrowserSqliteRecord,
-  wipeAllBrowserIndexedDbs,
-} from '../core/browserSqliteStore.js';
+import { ClientCache, wipeAllBrowserIndexedDbs } from '../core/clientCache.js';
 import { buildFavoriteFilterTokens, getFavoriteLeagues } from '../core/favoriteLeagues.js';
 import { buildClientAuthHeaders, clearInMemoryAuthToken } from '../lib/authClient.js';
 
@@ -150,6 +143,8 @@ export class EngineService {
   private static inFlightCalibrationPromise: Promise<any> | null = null;
   private static cachedCalibrationData: any = null;
   private static cachedCalibrationTime = 0;
+  private static inFlightLeaguesCatalogPromise: Promise<LeagueOptionDTO[]> | null = null;
+  private static inFlightMatchDetailPromises = new Map<string, Promise<Fixture | null>>();
 
   private static async safeJsonFetch(url: string, options?: RequestInit): Promise<any> {
     const isGet = !options?.method || options.method.toUpperCase() === 'GET';
@@ -676,37 +671,54 @@ export class EngineService {
       return [];
     }
 
-    const cached = forceRefresh ? null : await ClientCache.getCachedLeagues();
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (cached?.etag && !forceRefresh) {
-      headers['If-None-Match'] = cached.etag;
+    if (!forceRefresh && this.inFlightLeaguesCatalogPromise) {
+      return this.inFlightLeaguesCatalogPromise;
     }
 
-    try {
-      const res = await fetch('/api/fixtures/leagues', {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(headers),
-        cache: 'no-cache',
-      });
-      if (res.status === 304 && cached?.data) {
-        return cached.data;
+    const requestPromise = (async () => {
+      const cached = forceRefresh ? null : await ClientCache.getCachedLeagues();
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (cached?.etag && !forceRefresh) {
+        headers['If-None-Match'] = cached.etag;
       }
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.sqliteBlocked) {
-          void ClientCache.clearDynamicData();
-          return [];
-        }
-        if (data && data.success && Array.isArray(data.leagues)) {
-          const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setCachedLeagues(data.leagues, etag);
-          return data.leagues;
-        }
-      }
-    } catch {}
 
-    return cached?.data || [];
+      try {
+        const res = await fetch('/api/fixtures/leagues', {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders(headers),
+          cache: 'no-cache',
+        });
+        if (res.status === 304 && cached?.data) {
+          return cached.data;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.sqliteBlocked) {
+            void ClientCache.clearDynamicData();
+            return [];
+          }
+          if (data && data.success && Array.isArray(data.leagues)) {
+            const etag = res.headers.get('ETag') || undefined;
+            void ClientCache.setCachedLeagues(data.leagues, etag);
+            return data.leagues;
+          }
+        }
+      } catch {}
+
+      return cached?.data || [];
+    })();
+
+    if (!forceRefresh) {
+      this.inFlightLeaguesCatalogPromise = requestPromise.finally(() => {
+        if (this.inFlightLeaguesCatalogPromise === requestPromise) {
+          this.inFlightLeaguesCatalogPromise = null;
+        }
+      });
+      return this.inFlightLeaguesCatalogPromise;
+    }
+
+    return requestPromise;
   }
 
   public static async getStandingsCatalog(): Promise<{ syncedCount: number; leagues: StandingsCatalogItem[] }> {
@@ -1335,16 +1347,30 @@ export class EngineService {
     if (this.isClientLoadDataBlocked()) {
       return null;
     }
-    const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`, {
-      cache: 'no-store',
-    });
-    if (serverData?.sqliteBlocked) {
+    const existing = this.inFlightMatchDetailPromises.get(fixtureId);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async () => {
+      const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`, {
+        cache: 'no-store',
+      });
+      if (serverData?.sqliteBlocked) {
+        return null;
+      }
+      if (serverData && serverData.success && serverData.fixture) {
+        return serverData.fixture;
+      }
       return null;
-    }
-    if (serverData && serverData.success && serverData.fixture) {
-      return serverData.fixture;
-    }
-    return null;
+    })().finally(() => {
+      if (this.inFlightMatchDetailPromises.get(fixtureId) === promise) {
+        this.inFlightMatchDetailPromises.delete(fixtureId);
+      }
+    });
+
+    this.inFlightMatchDetailPromises.set(fixtureId, promise);
+    return promise;
   }
 
   public static async getMatchHeadToHead(
@@ -1378,12 +1404,9 @@ export class EngineService {
       return h2h;
     }
 
-    const detailData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`, {
-      cache: 'no-store',
-    });
+    const detailFixture = await this.getMatchDetail(fixtureId);
     const detailH2H =
-      detailData?.success &&
-      (detailData.fixture?.measurements?.h2h || detailData.fixture?.prediction?.measurements?.h2h);
+      detailFixture?.measurements?.h2h || detailFixture?.prediction?.measurements?.h2h;
     if (detailH2H) {
       return detailH2H;
     }
@@ -2345,87 +2368,6 @@ export class EngineService {
     return res || { success: false, verified: false, error: 'Failed to verify code.' };
   }
 
-  public static async getBrowserDatabaseMetadata(): Promise<BrowserSqliteMetadata | null> {
-    return getBrowserSqliteMetadata();
-  }
-
-  public static async saveDatabaseToBrowser(options?: { quiet?: boolean }): Promise<{
-    success: boolean;
-    metadata?: BrowserSqliteMetadata;
-    error?: string;
-  }> {
-    try {
-      const res = await fetch('/api/settings/browser-db-export', {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(),
-        cache: 'no-store',
-      });
-      if (!res.ok) {
-        return { success: false, error: `Export failed (HTTP ${res.status})` };
-      }
-      const buffer = await res.arrayBuffer();
-      if (!buffer || buffer.byteLength < 100) {
-        return { success: false, error: 'Exported SQLite snapshot is empty.' };
-      }
-      let tableCounts: Record<string, number> = {};
-      try {
-        const rawCounts = res.headers.get('x-table-counts');
-        if (rawCounts) tableCounts = JSON.parse(rawCounts);
-      } catch {}
-      const metadata: BrowserSqliteMetadata = {
-        sizeBytes: buffer.byteLength,
-        sizeMB: (buffer.byteLength / (1024 * 1024)).toFixed(2),
-        updatedAt: res.headers.get('x-updated-at') || new Date().toISOString(),
-        predictionsCount: Number(tableCounts.predictions || 0),
-        upcomingCount: Number(tableCounts.upcoming_fixtures || 0),
-        historicalCount: Number(tableCounts.historical_matches || 0),
-        tableCounts,
-      };
-      const ok = await saveBrowserSqliteRecord(buffer, metadata);
-      if (!ok) {
-        return { success: false, error: 'Browser IndexedDB storage unavailable.' };
-      }
-      if (!options?.quiet && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('browser-db-synced', { detail: metadata }));
-      }
-      return { success: true, metadata };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to save database to browser.' };
-    }
-  }
-
-  public static async restoreDatabaseFromBrowser(): Promise<{
-    success: boolean;
-    metadata?: BrowserSqliteMetadata;
-    error?: string;
-  }> {
-    try {
-      const rec = await getBrowserSqliteRecord();
-      if (!rec) {
-        return { success: false, error: 'No database snapshot found in browser storage.' };
-      }
-      const res = await fetch('/api/settings/browser-db-restore', {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildClientAuthHeaders({ 'Content-Type': 'application/octet-stream' }),
-        body: rec.buffer,
-      });
-      const json = await res.json().catch(() => null);
-      if (!res.ok || !json?.success) {
-        return { success: false, error: json?.error || `Restore failed (HTTP ${res.status})` };
-      }
-      await ClientCache.invalidateLeaguesCache().catch(() => {});
-      await ClientCache.invalidateFixturesCaches().catch(() => {});
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('browser-db-restored', { detail: rec.metadata }));
-      }
-      return { success: true, metadata: rec.metadata };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to restore database from browser.' };
-    }
-  }
-
   public static async downloadDatabaseFile(): Promise<void> {
     const res = await fetch('/api/settings/browser-db-export?download=1', {
       method: 'GET',
@@ -2464,69 +2406,12 @@ export class EngineService {
       if (!res.ok || !json?.success) {
         return { success: false, error: json?.error || `Import failed (HTTP ${res.status})` };
       }
-      const counts = json?.stats?.tableCounts || {};
-      const metadata: BrowserSqliteMetadata = {
-        sizeBytes: buffer.byteLength,
-        sizeMB: (buffer.byteLength / (1024 * 1024)).toFixed(2),
-        updatedAt: new Date().toISOString(),
-        predictionsCount: Number(counts.predictions || 0),
-        upcomingCount: Number(counts.upcoming_fixtures || 0),
-        historicalCount: Number(counts.historical_matches || 0),
-        tableCounts: counts,
-      };
-      await saveBrowserSqliteRecord(buffer, metadata);
       await ClientCache.invalidateLeaguesCache().catch(() => {});
       await ClientCache.invalidateFixturesCaches().catch(() => {});
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('browser-db-synced', { detail: metadata }));
-      }
       return { success: true, message: json.message || 'SQLite database imported successfully.' };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to import database file.' };
     }
-  }
-
-  public static async autoSyncDatabase(options?: {
-    onRestored?: (message: string) => void;
-    onSaved?: () => void;
-  }): Promise<{ action: 'RESTORED' | 'SAVED' | 'NONE'; message?: string }> {
-    try {
-      const status = await this.safeJsonFetch('/api/settings/browser-db-status', { cache: 'no-store' });
-      if (!status?.success) {
-        return { action: 'NONE' };
-      }
-      const browserMeta = await getBrowserSqliteMetadata();
-      const browserHasData = Boolean(
-        browserMeta &&
-          (browserMeta.predictionsCount > 0 ||
-            browserMeta.upcomingCount > 0 ||
-            browserMeta.historicalCount > 0)
-      );
-      const serverHasData = Boolean(
-        Number(status.predictionsCount || 0) > 0 ||
-          Number(status.upcomingCount || 0) > 0 ||
-          Number(status.historicalCount || 0) > 0
-      );
-
-      // Server SQLite is primary; restore from browser IndexedDB only when server DB is missing or empty
-      if (status.needsBrowserRestore && browserHasData) {
-        const restored = await this.restoreDatabaseFromBrowser();
-        if (restored.success) {
-          const msg = `Restored ${browserMeta?.predictionsCount || 0} predictions from browser fallback backup.`;
-          options?.onRestored?.(msg);
-          return { action: 'RESTORED', message: msg };
-        }
-      }
-
-      if (serverHasData && (!browserHasData || Number(status.predictionsCount || 0) > Number(browserMeta?.predictionsCount || 0))) {
-        const saved = await this.saveDatabaseToBrowser({ quiet: true });
-        if (saved.success) {
-          options?.onSaved?.();
-          return { action: 'SAVED' };
-        }
-      }
-    } catch {}
-    return { action: 'NONE' };
   }
 
   public static async clearAllVolumeData(): Promise<{ success: boolean; message?: string; error?: string }> {
