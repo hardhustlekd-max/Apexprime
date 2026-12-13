@@ -18,6 +18,7 @@ import {
   Search,
   ShieldAlert,
   User as UserIcon,
+  Trash2,
 } from 'lucide-react';
 import {
   EngineSettings,
@@ -28,6 +29,7 @@ import {
 } from '../core/types.js';
 import { KNOWN_VOLATILE_LEAGUES } from '../core/volatileLeagues.js';
 import { EngineService } from '../services/engineService.js';
+import { ClientCache } from '../core/clientCache.js';
 import type { BrowserSqliteMetadata } from '../core/browserSqliteStore.js';
 import { COLOR_THEMES, applyColorTheme, getActiveColorThemeId } from '../core/themeEngine.js';
 import { usePersistedState, useRestoredContainerScroll } from '../core/workspacePersistence.js';
@@ -195,6 +197,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [isSavingToBrowser, setIsSavingToBrowser] = useState<boolean>(false);
   const [isRestoringFromBrowser, setIsRestoringFromBrowser] = useState<boolean>(false);
   const [isUploadingDb, setIsUploadingDb] = useState<boolean>(false);
+  const [isWipingAll, setIsWipingAll] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const fetchBrowserDbMeta = async () => {
@@ -281,6 +284,29 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     } finally {
       setIsUploadingDb(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleClearAllVolumeAndCache = async () => {
+    if (!window.confirm('DANGER: This will permanently wipe all data on the Railway storage volume and clear all browser caches. Are you sure you want to proceed?')) {
+      return;
+    }
+    setIsWipingAll(true);
+    try {
+      const res = await EngineService.clearAllVolumeData();
+      await ClientCache.clearAll();
+      try {
+        localStorage.clear();
+        sessionStorage.clear();
+      } catch {}
+      onShowToast?.(res.message || 'Successfully wiped Railway volume and browser cache.', 'success');
+      setTimeout(() => {
+        window.location.reload();
+      }, 1500);
+    } catch (err: any) {
+      onShowToast?.(err?.message || 'Failed to clear all data', 'danger');
+    } finally {
+      setIsWipingAll(false);
     }
   };
 
@@ -824,6 +850,33 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 )}
               </div>
             </Card>
+
+            {/* Wipe Railway Volume & Browser Cache Card (Admin Only) */}
+            {isAdmin && (
+              <Card surface="elevated" padding="sm" radius="2xl" className="sm:p-3.5 space-y-2.5 border border-amber-500/30">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <SectionHeader
+                    title="Wipe Railway Volume & Browser Cache"
+                    size="sm"
+                    icon={<AlertTriangle className="w-3.5 h-3.5 text-theme-warning" />}
+                  />
+                  <Badge variant="warning" size="xs">DANGER ZONE</Badge>
+                </div>
+                <p className="text-xs text-theme-sub">
+                  Permanently deletes all server database files on the Railway volume and clears all browser-side cache and local state.
+                </p>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  fullWidth
+                  onClick={handleClearAllVolumeAndCache}
+                  disabled={isOperating}
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Clear All Railway &amp; Browser Data</span>
+                </Button>
+              </Card>
+            )}
 
             {/* Full Data Sync Card (Admin Only) */}
             {isAdmin && (

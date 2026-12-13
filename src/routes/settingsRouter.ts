@@ -12,6 +12,7 @@ import { scraperCircuitBreaker } from '../services/flashscoreScraperService.js';
 import {
   DATA_DIR,
   DB_PATH,
+  closeSqliteDb,
   createConsistentSqliteSnapshot,
   disableLoadDataManually,
   enableLoadDataManually,
@@ -584,5 +585,36 @@ settingsRouter.post('/volatility/calibrate', requireAdmin, async (_req, res) => 
       success: false,
       error: err?.message || 'Failed to calibrate league volatility coefficients',
     });
+  }
+});
+
+settingsRouter.post('/clear-all-data', requireAdmin, async (_req, res) => {
+  try {
+    closeSqliteDb();
+    const storageInfo = getPersistentStorageInfo();
+    for (const dbPath of [storageInfo.footballDbPath, storageInfo.authDbPath]) {
+      for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+        try {
+          if (fs.existsSync(target)) {
+            fs.unlinkSync(target);
+          }
+        } catch {}
+      }
+    }
+    const gatePath = path.join(storageInfo.dataDir, '.load_data_gate.json');
+    try {
+      if (fs.existsSync(gatePath)) fs.unlinkSync(gatePath);
+    } catch {}
+
+    flashscoreScraperService.clearCaches();
+    fixturesWorkerService.clearLiveCache();
+    fixturesWorkerService.invalidate();
+
+    return res.json({
+      success: true,
+      message: 'Successfully wiped all Railway volume database files and server caches.',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to clear Railway volume data' });
   }
 });

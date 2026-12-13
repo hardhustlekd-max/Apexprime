@@ -2536,4 +2536,12 @@ export class EngineService {
     } catch {}
     return { action: 'NONE' };
   }
+
+  public static async clearAllVolumeData(): Promise<{ success: boolean; message?: string }> {
+    const res = await this.safeJsonFetch('/api/settings/clear-all-data', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    return res || { success: false, error: 'Failed to clear Railway volume data' };
+  }
 }
