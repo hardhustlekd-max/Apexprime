@@ -31,6 +31,7 @@ import {
   getBrowserSqliteMetadata,
   getBrowserSqliteRecord,
   saveBrowserSqliteRecord,
+  wipeAllBrowserIndexedDbs,
 } from '../core/browserSqliteStore.js';
 import { buildFavoriteFilterTokens, getFavoriteLeagues } from '../core/favoriteLeagues.js';
 import { buildClientAuthHeaders, clearInMemoryAuthToken } from '../lib/authClient.js';
@@ -1172,17 +1173,8 @@ export class EngineService {
   public static async clearClientStorage(options?: { includeSqliteBackup?: boolean }): Promise<void> {
     await ClientCache.clearDynamicData().catch(() => {});
 
-    if (options?.includeSqliteBackup && typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
-      try {
-        const dbs = await indexedDB.databases();
-        for (const dbInfo of dbs) {
-          if (dbInfo.name && !dbInfo.name.startsWith('workbox-')) {
-            indexedDB.deleteDatabase(dbInfo.name);
-          }
-        }
-      } catch {
-        // Fallback
-      }
+    if (options?.includeSqliteBackup) {
+      await wipeAllBrowserIndexedDbs().catch(() => {});
     }
 
     if (typeof window !== 'undefined' && 'caches' in window && typeof window.caches?.keys === 'function') {
@@ -2537,11 +2529,14 @@ export class EngineService {
     return { action: 'NONE' };
   }
 
-  public static async clearAllVolumeData(): Promise<{ success: boolean; message?: string }> {
+  public static async clearAllVolumeData(): Promise<{ success: boolean; message?: string; error?: string }> {
     const res = await this.safeJsonFetch('/api/settings/clear-all-data', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     });
-    return res || { success: false, error: 'Failed to clear Railway volume data' };
+    if (!res) {
+      return { success: false, error: 'Failed to clear Railway volume data' };
+    }
+    return res;
   }
 }

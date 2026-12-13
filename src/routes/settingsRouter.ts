@@ -3,7 +3,8 @@ import path from 'path';
 import zlib from 'zlib';
 import { Router } from 'express';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../core/auth.js';
-import { pruneAndCheckpointAuthDb, saveUserPreferences } from '../core/authDb.js';
+import { pruneAndCheckpointAuthDb, resetAuthDbToDefaults, saveUserPreferences } from '../core/authDb.js';
+import { setActiveCalibrationProfile } from '../core/calibration.js';
 import { db } from '../core/db.js';
 import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { predictionsDb } from '../core/predictionsDb.js';
@@ -12,10 +13,10 @@ import { scraperCircuitBreaker } from '../services/flashscoreScraperService.js';
 import {
   DATA_DIR,
   DB_PATH,
-  closeSqliteDb,
   createConsistentSqliteSnapshot,
   disableLoadDataManually,
   enableLoadDataManually,
+  factoryResetSqliteDb,
   getLoadDataGateState,
   getSqliteDbStats,
   getSqliteGateState,
@@ -28,6 +29,7 @@ import { getPersistentStorageInfo, getPersistentVolumeUsage } from '../core/data
 import { getRuntimeMemoryStats } from '../core/runtimeProfile.js';
 import { getScrapingGateState } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
+import { melbetOddsService } from '../services/melbetOddsService.js';
 import { syncJobService } from '../services/syncJobService.js';
 import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
 import { loggerService } from '../services/loggerService.js';
@@ -590,29 +592,30 @@ settingsRouter.post('/volatility/calibrate', requireAdmin, async (_req, res) => 
 
 settingsRouter.post('/clear-all-data', requireAdmin, async (_req, res) => {
   try {
-    closeSqliteDb();
-    const storageInfo = getPersistentStorageInfo();
-    for (const dbPath of [storageInfo.footballDbPath, storageInfo.authDbPath]) {
-      for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
-        try {
-          if (fs.existsSync(target)) {
-            fs.unlinkSync(target);
-          }
-        } catch {}
-      }
-    }
-    const gatePath = path.join(storageInfo.dataDir, '.load_data_gate.json');
-    try {
-      if (fs.existsSync(gatePath)) fs.unlinkSync(gatePath);
-    } catch {}
+    syncJobService.cancelAllActiveJobs();
+    predictionsDb.stopAutoReconciliationScheduler();
 
+    setActiveCalibrationProfile(null);
     flashscoreScraperService.clearCaches();
+    melbetOddsService.trimIdleCaches();
     fixturesWorkerService.clearLiveCache();
     fixturesWorkerService.invalidate();
+    invalidatePublicPerformanceCache();
+
+    resetAuthDbToDefaults();
+    const resetResult = factoryResetSqliteDb();
+
+    await db.init();
+    await predictionsDb.init().catch(() => {});
+    fixturesWorkerService.invalidate();
+    loggerService.clearLogs();
 
     return res.json({
       success: true,
-      message: 'Successfully wiped all Railway volume database files and server caches.',
+      deletedFiles: resetResult.deletedFiles,
+      stats: resetResult.stats,
+      gate: getLoadDataGateState(),
+      message: 'Factory reset complete: Railway volume database reset to defaults and all server caches cleared.',
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to clear Railway volume data' });

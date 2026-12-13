@@ -415,11 +415,22 @@ export function pruneAndCheckpointAuthDb(): void {
   } catch {}
 }
 
+export function resetAuthDbToDefaults(): void {
+  try {
+    authDb.exec(`
+      DELETE FROM user_preferences;
+      DELETE FROM public_performance_snapshot;
+      DELETE FROM email_verification_codes;
+    `);
+    authDb.pragma('wal_checkpoint(TRUNCATE)');
+  } catch (err: any) {
+    console.warn('[AuthDB] Notice resetting authDb to factory defaults:', err?.message);
+  }
+}
+
 export function closeAuthDb(): void {
   try {
     pruneAndCheckpointAuthDb();
     authDb.close();
   } catch {}
 }
-
-

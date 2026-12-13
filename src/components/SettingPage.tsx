@@ -32,7 +32,11 @@ import { EngineService } from '../services/engineService.js';
 import { ClientCache } from '../core/clientCache.js';
 import type { BrowserSqliteMetadata } from '../core/browserSqliteStore.js';
 import { COLOR_THEMES, applyColorTheme, getActiveColorThemeId } from '../core/themeEngine.js';
-import { usePersistedState, useRestoredContainerScroll } from '../core/workspacePersistence.js';
+import {
+  clearWorkspacePersistence,
+  usePersistedState,
+  useRestoredContainerScroll,
+} from '../core/workspacePersistence.js';
 import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from '../core/accessConfig.js';
 import { PWAInstallButton } from './PWAInstallButton.js';
 import {
@@ -198,6 +202,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [isRestoringFromBrowser, setIsRestoringFromBrowser] = useState<boolean>(false);
   const [isUploadingDb, setIsUploadingDb] = useState<boolean>(false);
   const [isWipingAll, setIsWipingAll] = useState<boolean>(false);
+  const [isConfirmingWipeAll, setIsConfirmingWipeAll] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const fetchBrowserDbMeta = async () => {
@@ -288,23 +293,30 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   };
 
   const handleClearAllVolumeAndCache = async () => {
-    if (!window.confirm('DANGER: This will permanently wipe all data on the Railway storage volume and clear all browser caches. Are you sure you want to proceed?')) {
-      return;
-    }
     setIsWipingAll(true);
+    setIsConfirmingWipeAll(false);
     try {
       const res = await EngineService.clearAllVolumeData();
+      if (!res?.success) {
+        throw new Error(res?.error || 'Failed to reset Railway volume database.');
+      }
+      clearWorkspacePersistence(true);
+      await EngineService.clearClientStorage({ includeSqliteBackup: true });
       await ClientCache.clearAll();
+      setBrowserDbMeta(null);
       try {
         localStorage.clear();
         sessionStorage.clear();
       } catch {}
-      onShowToast?.(res.message || 'Successfully wiped Railway volume and browser cache.', 'success');
+      onShowToast?.(
+        res.message || 'Factory reset complete: Railway SQLite DB, IndexedDB, and browser caches wiped.',
+        'success'
+      );
       setTimeout(() => {
         window.location.reload();
-      }, 1500);
+      }, 1200);
     } catch (err: any) {
-      onShowToast?.(err?.message || 'Failed to clear all data', 'danger');
+      onShowToast?.(err?.message || 'Failed to complete factory reset', 'danger');
     } finally {
       setIsWipingAll(false);
     }
@@ -423,6 +435,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       setResetFullSyncData(false);
       setIsConfirmingCalc(false);
       setResetCalcData(false);
+      setIsConfirmingWipeAll(false);
       return;
     }
 
@@ -856,25 +869,54 @@ export const SettingPage: React.FC<SettingPageProps> = ({
               <Card surface="elevated" padding="sm" radius="2xl" className="sm:p-3.5 space-y-2.5 border border-amber-500/30">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <SectionHeader
-                    title="Wipe Railway Volume & Browser Cache"
+                    title="Factory Reset (Railway Volume, IndexedDB & Cache)"
                     size="sm"
                     icon={<AlertTriangle className="w-3.5 h-3.5 text-theme-warning" />}
                   />
                   <Badge variant="warning" size="xs">DANGER ZONE</Badge>
                 </div>
                 <p className="text-xs text-theme-sub">
-                  Permanently deletes all server database files on the Railway volume and clears all browser-side cache and local state.
+                  Resets the Railway SQLite database and volume to factory defaults, deletes Browser IndexedDB backups, and clears all browser caches and saved state.
                 </p>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  fullWidth
-                  onClick={handleClearAllVolumeAndCache}
-                  disabled={isOperating}
-                >
-                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Clear All Railway &amp; Browser Data</span>
-                </Button>
+                {!isConfirmingWipeAll ? (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    fullWidth
+                    onClick={() => setIsConfirmingWipeAll(true)}
+                    disabled={isOperating || isWipingAll}
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{isWipingAll ? 'Resetting to Factory Defaults...' : 'Factory Reset All Railway & Browser Data'}</span>
+                  </Button>
+                ) : (
+                  <div className="pt-1 space-y-2">
+                    <p className="text-xs font-semibold text-theme-warning flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Confirm factory reset? All SQLite data, IndexedDB backups, and browser caches will be permanently erased.</span>
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        className="flex-1"
+                        onClick={handleClearAllVolumeAndCache}
+                        disabled={isOperating || isWipingAll}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{isWipingAll ? 'Resetting...' : 'Confirm Factory Reset'}</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setIsConfirmingWipeAll(false)}
+                        disabled={isWipingAll}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </Card>
             )}
 

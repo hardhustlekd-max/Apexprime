@@ -1588,8 +1588,99 @@ export async function replaceSqliteDbFromFile(
   }
 }
 
+export function factoryResetSqliteDb(): {
+  deletedFiles: string[];
+  stats: ReturnType<typeof getSqliteDbStats>;
+} {
+  closeSqliteDb();
+  isSchemaInitialized = false;
+  const deletedFiles: string[] = [];
+
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+
+  const primaryTargets = [
+    DB_PATH,
+    `${DB_PATH}-wal`,
+    `${DB_PATH}-shm`,
+    `${DB_PATH}-journal`,
+    GATE_STATE_PATH,
+  ];
+  for (const target of primaryTargets) {
+    try {
+      if (fs.existsSync(target)) {
+        fs.unlinkSync(target);
+        deletedFiles.push(path.basename(target));
+      }
+    } catch {}
+  }
+
+  try {
+    const entries = fs.readdirSync(DATA_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+      const name = entry.name;
+      if (
+        entry.isFile() &&
+        (name.startsWith('football_engine.db') ||
+          name.startsWith('.browser_export_') ||
+          name.startsWith('.browser_restore_') ||
+          name.includes('.corrupt.') ||
+          name.includes('.pre_restore.') ||
+          name.includes('.repaired.') ||
+          name === 'sqlite_debug.log')
+      ) {
+        try {
+          fs.unlinkSync(path.join(DATA_DIR, name));
+          deletedFiles.push(name);
+        } catch {}
+      }
+    }
+  } catch {}
+
+  try {
+    const cwdDebugLog = path.join(process.cwd(), 'sqlite_debug.log');
+    if (fs.existsSync(cwdDebugLog)) {
+      fs.unlinkSync(cwdDebugLog);
+      deletedFiles.push('sqlite_debug.log');
+    }
+  } catch {}
+
+  // Directly instantiate a fresh factory-default DB at DB_PATH without calling seedPersistentVolumeIfNeeded
+  const freshDb = new Database(DB_PATH, { timeout: 20000 });
+  freshDb.pragma('busy_timeout = 20000');
+  freshDb.pragma('journal_mode = WAL');
+  freshDb.pragma('synchronous = NORMAL');
+  freshDb.pragma('wal_autocheckpoint = 1000');
+  freshDb.pragma(runtimeConstraints.isLowMemoryMode ? 'temp_store = FILE' : 'temp_store = MEMORY');
+  freshDb.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
+  freshDb.pragma('mmap_size = 0');
+  freshDb.pragma('journal_size_limit = 8388608');
+  freshDb.pragma('foreign_keys = ON');
+
+  initSqliteSchemaInternal(freshDb);
+  freshDb
+    .prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('engine_settings', ?)")
+    .run(JSON.stringify(DEFAULT_ENGINE_SETTINGS));
+  freshDb
+    .prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('scraping_gate_enabled', 'true')")
+    .run();
+
+  rawDbInstance = freshDb;
+  sqliteManualEnabled = true;
+  enableScrapingManually();
+  isSchemaInitialized = true;
+  persistLoadDataGateFile(true, true);
+  checkpointSqliteWal('TRUNCATE');
+  notifyDbMutation();
+
+  return {
+    deletedFiles,
+    stats: getSqliteDbStats(),
+  };
+}
+
 // Flush WAL and close DB handle cleanly on process exit (signals are managed by server.ts)
 process.on('exit', () => {
   closeSqliteDb();
 });
-

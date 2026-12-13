@@ -17,6 +17,11 @@ const DB_NAME = 'football_engine_sqlite_backup';
 const DB_VERSION = 1;
 const STORE_NAME = 'sqlite_blobs';
 const PRIMARY_KEY = 'football_engine_db';
+const KNOWN_APP_INDEXED_DBS = [
+  'football_engine_sqlite_backup',
+  'football_engine_cache',
+  'keyval-store',
+];
 
 function openBackupDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !window.indexedDB) {
@@ -39,25 +44,41 @@ function openBackupDb(): Promise<IDBDatabase | null> {
   });
 }
 
+function safeCloseDb(db: IDBDatabase | null): void {
+  if (!db) return;
+  try {
+    db.close();
+  } catch {}
+}
+
 export async function getBrowserSqliteRecord(): Promise<StoredSqliteRecord | null> {
   const db = await openBackupDb();
   if (!db) return null;
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: StoredSqliteRecord | null) => {
+      if (settled) return;
+      settled = true;
+      safeCloseDb(db);
+      resolve(value);
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(PRIMARY_KEY);
+      let record: StoredSqliteRecord | null = null;
       req.onsuccess = () => {
         const val = req.result as StoredSqliteRecord | undefined;
         if (val && val.buffer instanceof ArrayBuffer && val.metadata) {
-          resolve(val);
-        } else {
-          resolve(null);
+          record = val;
         }
       };
-      req.onerror = () => resolve(null);
+      req.onerror = () => finish(null);
+      tx.oncomplete = () => finish(record);
+      tx.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -74,14 +95,22 @@ export async function saveBrowserSqliteRecord(
   const db = await openBackupDb();
   if (!db) return false;
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      safeCloseDb(db);
+      resolve(ok);
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       store.put({ buffer, metadata } satisfies StoredSqliteRecord, PRIMARY_KEY);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
+      tx.oncomplete = () => finish(true);
+      tx.onerror = () => finish(false);
+      tx.onabort = () => finish(false);
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }
@@ -90,13 +119,65 @@ export async function clearBrowserSqliteRecord(): Promise<void> {
   const db = await openBackupDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      safeCloseDb(db);
+      resolve();
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).delete(PRIMARY_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
     } catch {
-      resolve();
+      finish();
     }
   });
+}
+
+function deleteIndexedDbByName(name: string): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB || !name) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, 1500);
+    try {
+      const req = window.indexedDB.deleteDatabase(name);
+      req.onsuccess = done;
+      req.onerror = done;
+      req.onblocked = done;
+    } catch {
+      done();
+    }
+  });
+}
+
+export async function wipeAllBrowserIndexedDbs(): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+
+  await clearBrowserSqliteRecord().catch(() => {});
+
+  const names = new Set<string>(KNOWN_APP_INDEXED_DBS);
+  if (typeof window.indexedDB.databases === 'function') {
+    try {
+      const dbs = await window.indexedDB.databases();
+      for (const dbInfo of dbs) {
+        if (dbInfo.name && !dbInfo.name.startsWith('workbox-')) {
+          names.add(dbInfo.name);
+        }
+      }
+    } catch {}
+  }
+
+  await Promise.all(Array.from(names).map((name) => deleteIndexedDbByName(name)));
 }

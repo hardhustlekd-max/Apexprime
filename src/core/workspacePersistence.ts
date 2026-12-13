@@ -208,8 +208,10 @@ function captureAllScrollPositions(): boolean {
   return changed;
 }
 
+let persistenceSuppressed = false;
+
 export function flushWorkspaceSnapshot(captureScroll = true): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || persistenceSuppressed) return;
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -247,7 +249,7 @@ export function flushWorkspaceSnapshot(captureScroll = true): void {
 }
 
 function scheduleFlush(): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || persistenceSuppressed) return;
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
     persistTimer = null;
@@ -370,7 +372,10 @@ export function getSavedContainerScroll(key: string): number {
   return liveSnapshot.scroll.containers[key] || 0;
 }
 
-export function clearWorkspacePersistence(): void {
+export function clearWorkspacePersistence(suppressFutureFlushes = false): void {
+  if (suppressFutureFlushes) {
+    persistenceSuppressed = true;
+  }
   liveSnapshot = createEmptySnapshot();
   isSnapshotDirty = false;
   if (persistTimer) {

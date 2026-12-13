@@ -9,6 +9,7 @@ import {
   ValueEdgeEvaluationResponse,
 } from './types.js';
 import { LiveScore } from '../providers/types.js';
+import { wipeAllBrowserIndexedDbs } from './browserSqliteStore.js';
 
 export interface CacheEntry<T> {
   data: T;
@@ -120,5 +121,7 @@ export class ClientCache {
 
   public static async clearDynamicData(): Promise<void> {}
 
-  public static async clearAll(): Promise<void> {}
+  public static async clearAll(): Promise<void> {
+    await wipeAllBrowserIndexedDbs().catch(() => {});
+  }
 }

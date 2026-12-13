@@ -260,6 +260,19 @@ export class SyncJobService {
     return true;
   }
 
+  public cancelAllActiveJobs(): number {
+    let cancelled = 0;
+    for (const [id, job] of this.jobs.entries()) {
+      if (job.status === 'RUNNING' || job.status === 'PENDING') {
+        if (this.cancelJob(id)) cancelled++;
+      }
+    }
+    this.jobs.clear();
+    this.abortControllers.clear();
+    this.stopWatchdogIfEmpty();
+    return cancelled;
+  }
+
   public startJob(options?: { resetDatabase?: boolean; resetRawFeeds?: boolean }): SyncJobState {
     if (!isSqliteEnabled() || !isScrapingEnabled()) {
       throw new Error('Load Data is switched off. Enable Load Data manually before starting Full Data Sync.');
