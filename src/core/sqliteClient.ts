@@ -231,8 +231,8 @@ function createRawDbInstance(): Database.Database {
   ensurePersistentDataDir();
   seedPersistentVolumeIfNeeded(DATA_DIR);
 
-  const db = new Database(DB_PATH, { timeout: 15000 });
-  db.pragma('busy_timeout = 15000');
+  const db = new Database(DB_PATH, { timeout: 20000 });
+  db.pragma('busy_timeout = 20000');
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('wal_autocheckpoint = 1000');
