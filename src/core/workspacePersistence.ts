@@ -596,7 +596,7 @@ export function useVisibilityPausedInterval(
 ): void {
   const savedCallback = useRef(callback);
   savedCallback.current = callback;
-  const runOnVisible = options?.runOnVisible ?? true;
+  const runOnVisible = options?.runOnVisible ?? false;
 
   useEffect(() => {
     if (!enabled || delayMs <= 0) return;

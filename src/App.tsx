@@ -5,7 +5,7 @@ import { FixturesList } from './components/FixturesList.js';
 import { DailyFeaturedTip } from './components/DailyFeaturedTip.js';
 import { LeagueStandings } from './components/LeagueStandings.js';
 import { PredictionHistoryView } from './components/PredictionHistoryView.js';
-import { MatchDetailDrawer, MatchDetailView } from './components/MatchDetailDrawer.js';
+import { MatchDetailDrawer, MatchDetailView, clearMatchDetailMemoryCache } from './components/MatchDetailDrawer.js';
 import { SettingPage } from './components/SettingPage.js';
 import { TerminalModal } from './components/TerminalModal.js';
 import { ErrorLogModal } from './components/ErrorLogModal.js';
@@ -77,14 +77,19 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>(() =>
     getRootWorkspaceState('activeTab', 'FIXTURES')
   );
-  const [historyOpenEpoch, setHistoryOpenEpoch] = useState<number>(1);
-  const prevActiveTabForHistoryRef = useRef(activeTab);
+  const [visitedTabs, setVisitedTabs] = useState<Set<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>>(() => {
+    const initial = getRootWorkspaceState('activeTab', 'FIXTURES');
+    return new Set(['FIXTURES', initial]);
+  });
   useEffect(() => {
-    if (activeTab === 'HISTORY' && prevActiveTabForHistoryRef.current !== 'HISTORY') {
-      setHistoryOpenEpoch((n) => n + 1);
-    }
-    prevActiveTabForHistoryRef.current = activeTab;
+    setVisitedTabs((prev) => {
+      if (prev.has(activeTab)) return prev;
+      const next = new Set(prev);
+      next.add(activeTab);
+      return next;
+    });
   }, [activeTab]);
+  const [historyOpenEpoch] = useState<number>(1);
 
   const [betSelections, setBetSelections] = useState<BetSelection[]>(() =>
     getRootWorkspaceState('betSelections', [])
@@ -476,6 +481,7 @@ export default function App() {
 
   const clearAllUiData = useCallback(() => {
     upcomingAbortRef.current?.abort();
+    clearMatchDetailMemoryCache();
     lastLiveScoresSigRef.current = '';
     setFixtures([]);
     setFixtureGroups([]);
@@ -1247,7 +1253,8 @@ export default function App() {
       void fetchLivePredictions();
     },
     15000,
-    isAuthenticated && activeScope === 'LIVE' && isDataInteractive
+    isAuthenticated && activeScope === 'LIVE' && isDataInteractive,
+    { runOnVisible: false }
   );
 
   // Poll live scores only while authenticated, Load Data is ON, idle, and tab is visible
@@ -1265,7 +1272,8 @@ export default function App() {
       void fetchLiveScores();
     },
     activeScope === 'LIVE' ? 15000 : 30000,
-    isAuthenticated && isDataInteractive
+    isAuthenticated && isDataInteractive,
+    { runOnVisible: false }
   );
 
   // Refresh leagues catalog only while authenticated, Load Data is ON and idle
@@ -1524,6 +1532,8 @@ export default function App() {
       return;
     }
 
+    clearMatchDetailMemoryCache();
+
     await Promise.all([
       fetchFixtures({ forceRefresh: true }),
       EngineService.getLeaguesCatalog(true).then((catalog) => {
@@ -1579,6 +1589,7 @@ export default function App() {
         showNotification(res.message || 'Load Data switched ON.', 'success');
       } else {
         EngineService.setClientLoadDataEnabled(false, true);
+        clearMatchDetailMemoryCache();
         lastLiveScoresSigRef.current = '';
         setFixtures([]);
         setFixtureGroups([]);
@@ -1883,8 +1894,8 @@ export default function App() {
                 }}
               />
 
-              {activeTab === 'FIXTURES' && (
-                <div key={`fixtures-tab-${uiReloadEpoch}`} className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+              {visitedTabs.has('FIXTURES') && (
+                <div key={`fixtures-tab-${uiReloadEpoch}`} className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'FIXTURES' ? '' : 'hidden'}`}>
                   {/* Master Feed Column */}
                   <div className="col-span-12 lg:col-span-7 xl:col-span-7 min-w-0">
                     <FixturesList
@@ -1939,8 +1950,8 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'ACCAS' && (
-                <div key={`accas-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+              {visitedTabs.has('ACCAS') && (
+                <div key={`accas-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'ACCAS' ? '' : 'hidden'}`}>
                   <DailyFeaturedTip
                     onSelectDetail={handleSelectFixture}
                     onAddSelection={handleToggleSelection}
@@ -1952,8 +1963,8 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'STANDINGS' && (
-                <div key={`standings-tab-${uiReloadEpoch}`} className={`max-w-6xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+              {visitedTabs.has('STANDINGS') && (
+                <div key={`standings-tab-${uiReloadEpoch}`} className={`max-w-6xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'STANDINGS' ? '' : 'hidden'}`}>
                   <LeagueStandings
                     selectedLeague={selectedLeague}
                     onSelectLeague={setSelectedLeague}
@@ -1964,8 +1975,8 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'HISTORY' && (
-                <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+              {visitedTabs.has('HISTORY') && (
+                <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'HISTORY' ? '' : 'hidden'}`}>
                   <PredictionHistoryView
                     isProcessingActive={isProcessingActive}
                     onTriggerFullSync={handleResetAndSyncData}
@@ -1979,8 +1990,8 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'BETS' && (
-                <div key={`bets-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+              {visitedTabs.has('BETS') && (
+                <div key={`bets-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'BETS' ? '' : 'hidden'}`}>
                   <BetsView refreshKey={dataRefreshVersion} isLoadDataEnabled={isDataInteractive} />
                 </div>
               )}

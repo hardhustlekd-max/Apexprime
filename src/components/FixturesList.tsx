@@ -406,7 +406,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       setUpcomingTimeBucket(Math.floor(Date.now() / 30_000));
     },
     30_000,
-    activeScope === 'UPCOMING' && isLoadDataEnabled
+    activeScope === 'UPCOMING' && isLoadDataEnabled,
+    { runOnVisible: false }
   );
 
   const { liveScoresMap, liveScoresByPair, liveTeamPairSet } = useMemo(() => {

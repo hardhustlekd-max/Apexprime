@@ -9,16 +9,8 @@ import './index.css';
 if (import.meta.env.PROD) {
   const updateSW = registerSW({
     immediate: true,
-    onRegisteredSW(_swUrl, registration) {
-      if (!registration) return;
-      // Periodically check for updated shell only when page returns to foreground
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') {
-            void registration.update().catch(() => {});
-          }
-        });
-      }
+    onRegisteredSW(_swUrl, _registration) {
+      // Background SW registered; do not trigger SW updates on focus/visibility switch
     },
     onNeedRefresh() {
       // autoUpdate applies cleanly on next reload/navigation; keep current workspace intact

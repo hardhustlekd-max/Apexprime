@@ -120,7 +120,8 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
       void loadBets(true);
     },
     10000,
-    isLoadDataEnabled
+    isLoadDataEnabled,
+    { runOnVisible: false }
   );
 
   const stats = {

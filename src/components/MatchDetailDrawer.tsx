@@ -48,6 +48,141 @@ export interface MatchDetailViewProps {
   isLoadDataEnabled?: boolean;
 }
 
+interface CachedMatchDetailEntry {
+  detail: Fixture;
+  h2h: HeadToHeadMeasurement | null;
+  detailFetched?: boolean;
+  h2hFetched?: boolean;
+}
+
+const matchDetailMemoryCache = new Map<string, CachedMatchDetailEntry>();
+const matchStandingsMemoryCache = new Map<string, LeagueStandingTable>();
+
+export function clearMatchDetailMemoryCache(): void {
+  matchDetailMemoryCache.clear();
+  matchStandingsMemoryCache.clear();
+}
+
+function hasTeamFormData(h?: HeadToHeadMeasurement | null): boolean {
+  return !!(
+    h &&
+    h.homeRecentMatches &&
+    h.homeRecentMatches.length > 0 &&
+    h.awayRecentMatches &&
+    h.awayRecentMatches.length > 0
+  );
+}
+
+function hasCompleteTeamFormData(h?: HeadToHeadMeasurement | null): boolean {
+  return !!(
+    h &&
+    (h.homeRecentMatches?.length ?? 0) >= 10 &&
+    (h.awayRecentMatches?.length ?? 0) >= 10 &&
+    (h.recentH2H?.length ?? 0) > 0
+  );
+}
+
+function hasAnyH2HData(h?: HeadToHeadMeasurement | null): boolean {
+  return !!(
+    h &&
+    (h.matchesCount > 0 ||
+      (h.homeRecentMatches && h.homeRecentMatches.length > 0) ||
+      (h.awayRecentMatches && h.awayRecentMatches.length > 0) ||
+      (h.recentH2H && h.recentH2H.length > 0))
+  );
+}
+
+function pickRicherH2H(
+  primary?: HeadToHeadMeasurement | null,
+  secondary?: HeadToHeadMeasurement | null
+): HeadToHeadMeasurement | null {
+  if (!hasAnyH2HData(primary)) return hasAnyH2HData(secondary) ? secondary! : null;
+  if (!hasAnyH2HData(secondary)) return primary!;
+  const p = primary!;
+  const s = secondary!;
+  const homeRecentMatches =
+    (p.homeRecentMatches?.length ?? 0) >= (s.homeRecentMatches?.length ?? 0)
+      ? p.homeRecentMatches
+      : s.homeRecentMatches;
+  const awayRecentMatches =
+    (p.awayRecentMatches?.length ?? 0) >= (s.awayRecentMatches?.length ?? 0)
+      ? p.awayRecentMatches
+      : s.awayRecentMatches;
+  const recentH2H =
+    (p.recentH2H?.length ?? 0) >= (s.recentH2H?.length ?? 0) ? p.recentH2H : s.recentH2H;
+  const useSecondaryStats = (p.matchesCount || 0) < (s.matchesCount || 0);
+  return {
+    ...(useSecondaryStats ? s : p),
+    homeClub: p.homeClub || s.homeClub,
+    awayClub: p.awayClub || s.awayClub,
+    recentH2H,
+    homeRecentMatches,
+    awayRecentMatches,
+  };
+}
+
+function mergeRichFixture(
+  base: Fixture,
+  enriched?: Fixture | null,
+  h2hOverride?: HeadToHeadMeasurement | null
+): Fixture {
+  const useEnriched = enriched && enriched.id === base.id ? enriched : null;
+  const baseH2H = base.measurements?.h2h || base.prediction?.measurements?.h2h || null;
+  const enrichedH2H = useEnriched?.measurements?.h2h || useEnriched?.prediction?.measurements?.h2h || null;
+  const mergedH2H = pickRicherH2H(h2hOverride, pickRicherH2H(enrichedH2H, baseH2H));
+
+  return {
+    ...base,
+    ...(useEnriched || {}),
+    status: base.status || useEnriched?.status || 'SCHEDULED',
+    minute: base.minute !== undefined ? base.minute : useEnriched?.minute,
+    score: base.score || useEnriched?.score,
+    statistics: base.statistics?.length ? base.statistics : useEnriched?.statistics,
+    information: base.information?.length ? base.information : useEnriched?.information,
+    markets:
+      (useEnriched?.markets?.length ?? 0) >= (base.markets?.length ?? 0)
+        ? useEnriched?.markets || base.markets
+        : base.markets,
+    marketOdds:
+      base.marketOdds?.provider === 'MELBET'
+        ? base.marketOdds
+        : useEnriched?.marketOdds?.provider === 'MELBET'
+          ? useEnriched.marketOdds
+          : base.marketOdds || useEnriched?.marketOdds,
+    prediction:
+      useEnriched?.prediction &&
+      (!base.prediction ||
+        (useEnriched.prediction.topCorrectScores?.length ?? 0) >=
+          (base.prediction.topCorrectScores?.length ?? 0))
+        ? useEnriched.prediction
+        : base.prediction || useEnriched?.prediction,
+    homeStats: useEnriched?.homeStats || base.homeStats,
+    awayStats: useEnriched?.awayStats || base.awayStats,
+    h2hMatches:
+      (mergedH2H?.recentH2H?.length ? mergedH2H.recentH2H : undefined) ||
+      (useEnriched?.h2hMatches?.length ? useEnriched.h2hMatches : undefined) ||
+      base.h2hMatches,
+    measurements: mergedH2H
+      ? {
+          ...(base.measurements || {}),
+          ...(useEnriched?.measurements || {}),
+          h2h: mergedH2H,
+        }
+      : useEnriched?.measurements || base.measurements,
+  };
+}
+
+function buildStandingsCacheKey(f: Fixture): string {
+  const targetLeague = f.league || f.leagueName || 'ALL';
+  return [
+    targetLeague,
+    f.leagueUrl || '',
+    f.leagueName || '',
+    f.homeTeam || '',
+    f.awayTeam || '',
+  ].join('|');
+}
+
 type DetailTab = 'PREDICTIONS' | 'OVERVIEW' | 'H2H' | 'STATS' | 'TEAMS' | 'STANDINGS' | 'TACTICS';
 type MarketCategoryFilter =
   | 'ALL'
@@ -524,7 +659,12 @@ const MatchDetailDrawerContent: React.FC<{
     true
   );
 
-  const [enrichedFixture, setEnrichedFixture] = useState<Fixture>(fixture);
+  const cachedEntry = fixture.id ? matchDetailMemoryCache.get(fixture.id) : undefined;
+  const initialMergedFixture = mergeRichFixture(fixture, cachedEntry?.detail, cachedEntry?.h2h);
+  const initialStandingsKey = buildStandingsCacheKey(initialMergedFixture);
+  const initialCachedStandings = matchStandingsMemoryCache.get(initialStandingsKey) || null;
+
+  const [enrichedFixture, setEnrichedFixture] = useState<Fixture>(initialMergedFixture);
   const [, setIsParsing] = useState<boolean>(false);
 
   const getOddsForMarket = useCallback(
@@ -571,75 +711,24 @@ const MatchDetailDrawerContent: React.FC<{
     [enrichedFixture.marketOdds]
   );
 
-  const hasTeamFormData = (h?: HeadToHeadMeasurement | null): boolean =>
-    !!(
-      h &&
-      h.homeRecentMatches &&
-      h.homeRecentMatches.length > 0 &&
-      h.awayRecentMatches &&
-      h.awayRecentMatches.length > 0
-    );
-
-  const hasCompleteTeamFormData = (h?: HeadToHeadMeasurement | null): boolean =>
-    !!(
-      h &&
-      (h.homeRecentMatches?.length ?? 0) >= 10 &&
-      (h.awayRecentMatches?.length ?? 0) >= 10 &&
-      (h.recentH2H?.length ?? 0) > 0
-    );
-
-  const hasAnyH2HData = (h?: HeadToHeadMeasurement | null): boolean =>
-    !!(
-      h &&
-      (h.matchesCount > 0 ||
-        (h.homeRecentMatches && h.homeRecentMatches.length > 0) ||
-        (h.awayRecentMatches && h.awayRecentMatches.length > 0) ||
-        (h.recentH2H && h.recentH2H.length > 0))
-    );
-
-  const pickRicherH2H = (
-    primary?: HeadToHeadMeasurement | null,
-    secondary?: HeadToHeadMeasurement | null
-  ): HeadToHeadMeasurement | null => {
-    if (!hasAnyH2HData(primary)) return hasAnyH2HData(secondary) ? secondary! : null;
-    if (!hasAnyH2HData(secondary)) return primary!;
-    const p = primary!;
-    const s = secondary!;
-    const homeRecentMatches =
-      (p.homeRecentMatches?.length ?? 0) >= (s.homeRecentMatches?.length ?? 0)
-        ? p.homeRecentMatches
-        : s.homeRecentMatches;
-    const awayRecentMatches =
-      (p.awayRecentMatches?.length ?? 0) >= (s.awayRecentMatches?.length ?? 0)
-        ? p.awayRecentMatches
-        : s.awayRecentMatches;
-    const recentH2H =
-      (p.recentH2H?.length ?? 0) >= (s.recentH2H?.length ?? 0) ? p.recentH2H : s.recentH2H;
-    const useSecondaryStats = (p.matchesCount || 0) < (s.matchesCount || 0);
-    return {
-      ...(useSecondaryStats ? s : p),
-      homeClub: p.homeClub || s.homeClub,
-      awayClub: p.awayClub || s.awayClub,
-      recentH2H,
-      homeRecentMatches,
-      awayRecentMatches,
-    };
-  };
-
-  const initialH2H =
-    fixture.measurements?.h2h ||
-    fixture.prediction?.measurements?.h2h ||
-    null;
+  const initialH2H = pickRicherH2H(
+    cachedEntry?.h2h,
+    initialMergedFixture.measurements?.h2h || initialMergedFixture.prediction?.measurements?.h2h || null
+  );
 
   const hasInitialAnyH2H = hasAnyH2HData(initialH2H);
   const hasInitialTeamForm = hasTeamFormData(initialH2H);
 
   const [scrapedH2H, setScrapedH2H] = useState<HeadToHeadMeasurement | null>(hasInitialAnyH2H ? initialH2H : null);
-  const [isLoadingH2H, setIsLoadingH2H] = useState<boolean>(isLoadDataEnabled && !hasInitialTeamForm);
-  const [standingsTable, setStandingsTable] = useState<LeagueStandingTable | null>(null);
-  const [isLoadingStandings, setIsLoadingStandings] = useState<boolean>(true);
+  const [isLoadingH2H, setIsLoadingH2H] = useState<boolean>(isLoadDataEnabled && !hasInitialTeamForm && !cachedEntry?.h2hFetched);
+  const [standingsTable, setStandingsTable] = useState<LeagueStandingTable | null>(initialCachedStandings);
+  const [isLoadingStandings, setIsLoadingStandings] = useState<boolean>(isLoadDataEnabled && !initialCachedStandings);
   const [copiedKey, setCopiedKey] = useState<'HOME' | 'AWAY' | 'MATCHUP' | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const enrichedFixtureRef = useRef<Fixture>(enrichedFixture);
+  enrichedFixtureRef.current = enrichedFixture;
+  const scrapedH2HRef = useRef<HeadToHeadMeasurement | null>(scrapedH2H);
+  scrapedH2HRef.current = scrapedH2H;
 
   const prevFixtureIdRef = useRef<string>(fixture.id);
   useEffect(() => {
@@ -699,18 +788,29 @@ const MatchDetailDrawerContent: React.FC<{
   useEffect(() => {
     let isCancelled = false;
 
-    const currentH2H =
-      fixture.measurements?.h2h ||
-      fixture.prediction?.measurements?.h2h ||
-      null;
+    const cached = fixture.id ? matchDetailMemoryCache.get(fixture.id) : undefined;
+    const activeSameIdDetail =
+      enrichedFixtureRef.current?.id === fixture.id ? enrichedFixtureRef.current : null;
+    const activeSameIdH2H =
+      enrichedFixtureRef.current?.id === fixture.id ? scrapedH2HRef.current : null;
 
-    const hasAnyInitial = hasAnyH2HData(currentH2H);
-    const hasTeamForm = hasTeamFormData(currentH2H);
-    const hasCompleteForm = hasCompleteTeamFormData(currentH2H);
+    const baseline = mergeRichFixture(
+      fixture,
+      cached?.detail || activeSameIdDetail,
+      pickRicherH2H(cached?.h2h, activeSameIdH2H)
+    );
+    const baselineH2H = pickRicherH2H(
+      pickRicherH2H(cached?.h2h, activeSameIdH2H),
+      baseline.measurements?.h2h || baseline.prediction?.measurements?.h2h || null
+    );
 
-    setEnrichedFixture(fixture);
-    setScrapedH2H(hasAnyInitial ? currentH2H : null);
-    setIsLoadingH2H(isLoadDataEnabled && !hasTeamForm);
+    const hasAnyInitial = hasAnyH2HData(baselineH2H);
+    const hasTeamForm = hasTeamFormData(baselineH2H);
+    const hasCompleteForm = hasCompleteTeamFormData(baselineH2H);
+
+    setEnrichedFixture(baseline);
+    setScrapedH2H(hasAnyInitial ? baselineH2H : null);
+    setIsLoadingH2H(isLoadDataEnabled && !hasTeamForm && !cached?.h2hFetched);
 
     if (!isLoadDataEnabled || !fixture.id) {
       setIsParsing(false);
@@ -719,15 +819,28 @@ const MatchDetailDrawerContent: React.FC<{
     }
 
     const needsDetailFetch =
-      !fixture.statistics?.length ||
-      !fixture.information?.length ||
-      !fixture.prediction ||
-      !fixture.markets?.length ||
-      !fixture.prediction?.topCorrectScores?.length ||
-      !fixture.marketOdds ||
-      fixture.marketOdds.provider !== 'MELBET';
+      !cached?.detailFetched &&
+      (!baseline.statistics?.length ||
+        !baseline.information?.length ||
+        !baseline.prediction ||
+        !baseline.markets?.length ||
+        !baseline.prediction?.topCorrectScores?.length ||
+        !baseline.marketOdds ||
+        baseline.marketOdds.provider !== 'MELBET');
 
-    const needsH2HFetch = !hasCompleteForm;
+    const needsH2HFetch = !hasCompleteForm && !cached?.h2hFetched;
+
+    if (!needsDetailFetch && !needsH2HFetch) {
+      setIsParsing(false);
+      setIsLoadingH2H(false);
+      matchDetailMemoryCache.set(fixture.id, {
+        detail: baseline,
+        h2h: baselineH2H,
+        detailFetched: cached?.detailFetched ?? true,
+        h2hFetched: cached?.h2hFetched ?? true,
+      });
+      return;
+    }
 
     async function loadDetailsAndH2H() {
       const detailTask = needsDetailFetch
@@ -735,36 +848,36 @@ const MatchDetailDrawerContent: React.FC<{
             setIsParsing(true);
             try {
               const detail = await EngineService.getMatchDetail(fixture.id);
-              if (detail && !isCancelled) {
-                const detailH2H = detail.measurements?.h2h || detail.prediction?.measurements?.h2h;
-                setEnrichedFixture((prev) => {
-                  const prevH2H = prev.measurements?.h2h || prev.prediction?.measurements?.h2h;
-                  const mergedH2H = pickRicherH2H(detailH2H, prevH2H);
-                  return {
-                    ...prev,
-                    ...detail,
-                    statistics: detail.statistics?.length ? detail.statistics : prev.statistics,
-                    information: detail.information?.length ? detail.information : prev.information,
-                    score: detail.score || prev.score,
-                    marketOdds: detail.marketOdds || prev.marketOdds,
-                    homeStats: detail.homeStats || prev.homeStats,
-                    awayStats: detail.awayStats || prev.awayStats,
-                    h2hMatches:
-                      (mergedH2H?.recentH2H?.length ? mergedH2H.recentH2H : undefined) ||
-                      (detail.h2hMatches?.length ? detail.h2hMatches : undefined) ||
-                      prev.h2hMatches,
-                    measurements: {
-                      ...prev.measurements,
-                      ...(detail.measurements || {}),
-                      ...(mergedH2H ? { h2h: mergedH2H } : {}),
-                    },
-                  };
-                });
-                if (hasAnyH2HData(detailH2H)) {
-                  setScrapedH2H((prev) => pickRicherH2H(prev, detailH2H));
-                  if (hasTeamFormData(detailH2H)) {
-                    setIsLoadingH2H(false);
+              if (!isCancelled) {
+                const existing = matchDetailMemoryCache.get(fixture.id);
+                if (detail) {
+                  const detailH2H = detail.measurements?.h2h || detail.prediction?.measurements?.h2h;
+                  const nextMerged = mergeRichFixture(
+                    enrichedFixtureRef.current?.id === fixture.id ? enrichedFixtureRef.current : baseline,
+                    detail,
+                    detailH2H
+                  );
+                  const nextH2H = pickRicherH2H(detailH2H, existing?.h2h || scrapedH2HRef.current);
+                  matchDetailMemoryCache.set(fixture.id, {
+                    detail: nextMerged,
+                    h2h: nextH2H,
+                    detailFetched: true,
+                    h2hFetched: existing?.h2hFetched,
+                  });
+                  setEnrichedFixture(nextMerged);
+                  if (hasAnyH2HData(nextH2H)) {
+                    setScrapedH2H((prev) => pickRicherH2H(prev, nextH2H));
+                    if (hasTeamFormData(nextH2H)) {
+                      setIsLoadingH2H(false);
+                    }
                   }
+                } else {
+                  matchDetailMemoryCache.set(fixture.id, {
+                    detail: existing?.detail || baseline,
+                    h2h: existing?.h2h || baselineH2H,
+                    detailFetched: true,
+                    h2hFetched: existing?.h2hFetched,
+                  });
                 }
               }
             } catch (err) {
@@ -783,19 +896,37 @@ const MatchDetailDrawerContent: React.FC<{
                 fixture.homeTeam,
                 fixture.awayTeam
               );
-              if (!isCancelled && hasAnyH2HData(data)) {
-                setScrapedH2H((prev) => pickRicherH2H(data, prev));
-                setEnrichedFixture((prev) => {
-                  const merged = pickRicherH2H(data, prev.measurements?.h2h);
-                  return {
-                    ...prev,
-                    measurements: {
-                      ...prev.measurements,
-                      ...(merged ? { h2h: merged } : {}),
-                    },
-                    h2hMatches: merged?.recentH2H || prev.h2hMatches,
-                  };
-                });
+              if (!isCancelled) {
+                const existing = matchDetailMemoryCache.get(fixture.id);
+                if (hasAnyH2HData(data)) {
+                  const merged = pickRicherH2H(
+                    data,
+                    existing?.h2h ||
+                      (enrichedFixtureRef.current?.id === fixture.id
+                        ? enrichedFixtureRef.current.measurements?.h2h
+                        : baselineH2H)
+                  );
+                  const nextDetail = mergeRichFixture(
+                    enrichedFixtureRef.current?.id === fixture.id ? enrichedFixtureRef.current : baseline,
+                    existing?.detail,
+                    merged
+                  );
+                  matchDetailMemoryCache.set(fixture.id, {
+                    detail: nextDetail,
+                    h2h: merged,
+                    detailFetched: existing?.detailFetched,
+                    h2hFetched: true,
+                  });
+                  setScrapedH2H((prev) => pickRicherH2H(data, prev));
+                  setEnrichedFixture(nextDetail);
+                } else {
+                  matchDetailMemoryCache.set(fixture.id, {
+                    detail: existing?.detail || baseline,
+                    h2h: existing?.h2h || baselineH2H,
+                    detailFetched: existing?.detailFetched,
+                    h2hFetched: true,
+                  });
+                }
               }
             } catch (err) {
               console.warn('Unable to load live H2H:', err);
@@ -833,12 +964,19 @@ const MatchDetailDrawerContent: React.FC<{
         return prev;
       }
 
-      return {
+      const next = {
         ...prev,
         status: fixture.status || prev.status,
         minute: fixture.minute !== undefined ? fixture.minute : prev.minute,
         score: fixture.score || prev.score,
       };
+      if (next.id) {
+        const existing = matchDetailMemoryCache.get(next.id);
+        if (existing) {
+          matchDetailMemoryCache.set(next.id, { ...existing, detail: next });
+        }
+      }
+      return next;
     });
   }, [fixture.status, fixture.minute, fixture.score?.home, fixture.score?.away]);
 
@@ -853,14 +991,16 @@ const MatchDetailDrawerContent: React.FC<{
     }
 
     const targetLeague = enrichedFixture.league || enrichedFixture.leagueName || 'ALL';
-    const reqKey = [
-      fixture.id,
-      targetLeague,
-      enrichedFixture.leagueUrl || '',
-      enrichedFixture.leagueName || '',
-      enrichedFixture.homeTeam || '',
-      enrichedFixture.awayTeam || '',
-    ].join('|');
+    const standingsCacheKey = buildStandingsCacheKey(enrichedFixture);
+    const reqKey = `${fixture.id}|${standingsCacheKey}`;
+
+    const cachedStandings = matchStandingsMemoryCache.get(standingsCacheKey);
+    if (cachedStandings) {
+      lastStandingsReqKeyRef.current = reqKey;
+      setStandingsTable(cachedStandings);
+      setIsLoadingStandings(false);
+      return;
+    }
 
     if (lastStandingsReqKeyRef.current === reqKey) {
       return;
@@ -879,7 +1019,11 @@ const MatchDetailDrawerContent: React.FC<{
           awayTeam: enrichedFixture.awayTeam,
         });
         if (!isCancelled) {
-          setStandingsTable(data && Array.isArray(data.table) && data.table.length > 0 ? data : null);
+          const validData = data && Array.isArray(data.table) && data.table.length > 0 ? data : null;
+          if (validData) {
+            matchStandingsMemoryCache.set(standingsCacheKey, validData);
+          }
+          setStandingsTable(validData);
         }
       } catch {
         if (!isCancelled) {
