@@ -84,6 +84,7 @@ import {
 } from './ui/index.js';
 import { FeaturedTipsEvaluationSection } from './FeaturedTipsEvaluationSection.js';
 import { ValueBetsEvaluationSection } from './ValueBetsEvaluationSection.js';
+import { MarketProbabilityCalibrationSection } from './MarketProbabilityCalibrationSection.js';
 
 interface PredictionHistoryViewProps {
   isProcessingActive?: boolean;
@@ -858,7 +859,9 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   const [importedEvaluation, setImportedEvaluation] = useState<ImportedEvaluationData | null>(
     () => ClientCache.getCachedImportedEvaluationSync<ImportedEvaluationData>()?.data || null
   );
-  const [evalSection, setEvalSection] = usePersistedState<'ALL_MATCHES' | 'FEATURED_TIPS' | 'VALUE_BETS'>(
+  const [evalSection, setEvalSection] = usePersistedState<
+    'ALL_MATCHES' | 'MARKET_CALIBRATION' | 'FEATURED_TIPS' | 'VALUE_BETS'
+  >(
     'history.evalSection',
     'ALL_MATCHES'
   );
@@ -2145,10 +2148,23 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       </div>
 
       {/* Top-Level Evaluation Section Switcher */}
-      {!importedEvaluation && (
-        <SegmentedTabs<'ALL_MATCHES' | 'FEATURED_TIPS' | 'VALUE_BETS'>
+      {importedEvaluation ? (
+        <SegmentedTabs<'ALL_MATCHES' | 'MARKET_CALIBRATION'>
+          items={[
+            { id: 'ALL_MATCHES', label: 'Imported Matches', count: importedEvaluation.evaluated.length },
+            { id: 'MARKET_CALIBRATION', label: 'Market Accuracy by % Range' },
+          ]}
+          value={evalSection === 'MARKET_CALIBRATION' ? 'MARKET_CALIBRATION' : 'ALL_MATCHES'}
+          onChange={(val) => setEvalSection(val)}
+          variant="card"
+          size="md"
+          ariaLabel="Switch Imported Prediction Evaluation section"
+        />
+      ) : (
+        <SegmentedTabs<'ALL_MATCHES' | 'MARKET_CALIBRATION' | 'FEATURED_TIPS' | 'VALUE_BETS'>
           items={[
             { id: 'ALL_MATCHES', label: 'All Match Predictions', count: history.length },
+            { id: 'MARKET_CALIBRATION', label: 'Market Accuracy by % Range' },
             { id: 'FEATURED_TIPS', label: 'Featured Tips & Accumulators' },
             { id: 'VALUE_BETS', label: 'Melbet Value Edge' },
           ]}
@@ -2160,7 +2176,15 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         />
       )}
 
-      {!importedEvaluation && evalSection === 'FEATURED_TIPS' ? (
+      {evalSection === 'MARKET_CALIBRATION' ? (
+        <MarketProbabilityCalibrationSection
+          fixtures={history}
+          importedEvaluation={importedEvaluation}
+          onSelectDetail={onSelectDetail}
+          isLoadDataEnabled={isLoadDataEnabled}
+          isLoadDataBlocked={isLoadDataBlocked}
+        />
+      ) : !importedEvaluation && evalSection === 'FEATURED_TIPS' ? (
         <FeaturedTipsEvaluationSection
           onSelectDetail={onSelectDetail}
           refreshKey={refreshKey}
