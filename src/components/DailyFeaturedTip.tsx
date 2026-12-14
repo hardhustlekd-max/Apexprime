@@ -77,11 +77,27 @@ const COMBO_SUBFILTER_META: Array<{ id: ComboSubFilter; label: string }> = [
   { id: 'BTTS_COMBOS', label: 'BTTS Combos' },
 ];
 
+const CORE_TIERS: AccumulatorTier[] = ['LOW', 'MEDIUM', 'MEGA'];
+const MEGA_HIGH_ODDS_TIERS: AccumulatorTier[] = [
+  'MEGA_50_200',
+  'MEGA_200_400',
+  'MEGA_400_800',
+  'MEGA_800_2000',
+];
+
 const TIER_SHORT_LABELS: Record<AccumulatorTier, { title: string; band: string }> = {
   LOW: { title: 'Low Risk', band: '1.80x – 3.50x' },
   MEDIUM: { title: 'Medium Target', band: '3.50x – 8.00x' },
-  MEGA: { title: 'Mega Value', band: '8.00x+' },
+  MEGA: { title: 'Mega Value', band: '8.00x – 50.00x' },
+  MEGA_50_200: { title: 'Mega 50–200x', band: '50.00x – 200.00x' },
+  MEGA_200_400: { title: 'Mega 200–400x', band: '200.00x – 400.00x' },
+  MEGA_400_800: { title: 'Mega 400–800x', band: '400.00x – 800.00x' },
+  MEGA_800_2000: { title: 'Mega 800–2000x', band: '800.00x – 2000.00x' },
 };
+
+function getTierMeta(tier: AccumulatorTier, fallbackLabel?: string): { title: string; band: string } {
+  return TIER_SHORT_LABELS[tier] || { title: fallbackLabel || tier, band: '' };
+}
 
 function getMarketCategory(key: MarketOption['key']): Exclude<FeaturedMarketCategory, 'ALL'> {
   if (key === 'HOME_WIN' || key === 'DRAW' || key === 'AWAY_WIN') return '1X2';
@@ -162,6 +178,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         const res = await EngineService.getFeaturedTips(isRefreshBump);
         if (!isCancelled) {
           const sanitizedTips = (res.tips || []).filter((tip) => {
+            if (!tip.isTopWinningLeague) return false;
             const key = String(tip.market?.key || '').toUpperCase();
             if (isDisallowedMarketKey(key)) return false;
             if (tip.convictionTier === 'SKIP') return false;
@@ -423,24 +440,187 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             size="md"
           />
           <span className="text-xs font-medium text-theme-sub">
-            ≥60.0% Model Prob · All Leagues Excl. Volatile · Melbet Odds
+            ≥60.0% Model Prob · Top Winning Leagues Only · Melbet Odds
           </span>
         </div>
         <div className="py-8 px-4 text-center space-y-1.5">
           <p className="text-sm font-medium text-theme-main">
-            No upcoming non-volatile fixtures currently clear the strict 60.0%+ model probability filter.
+            No upcoming Top Winning league fixtures currently clear the strict 60.0%+ model probability filter.
           </p>
           <p className="text-xs text-theme-sub">
-            Weak or coin-flip picks are never padded into accumulators. Sync upcoming odds or run predictions to scan new fixtures.
+            Weak, coin-flip, or non-Top-Winning league picks are never padded into accumulators. Sync upcoming odds or run predictions to scan new fixtures.
           </p>
         </div>
       </Card>
     );
   }
 
+  const renderAccumulatorCard = (acc: FeaturedAccumulatorGroupDTO) => {
+    const meta = getTierMeta(acc.tier, acc.label);
+    const isTierFiltering = activeTierFilter === acc.tier;
+    const allTierLegsInSlip =
+      acc.available &&
+      acc.legs.length > 0 &&
+      acc.legs.every((leg) =>
+        selectedSelections.some(
+          (s) => s.fixtureId === leg.fixtureId && s.marketKey === leg.marketKey
+        )
+      );
+    const avgTierProbPct =
+      acc.legs.length > 0
+        ? (acc.legs.reduce((sum, l) => sum + l.modelProb, 0) / acc.legs.length) * 100
+        : 0;
+
+    return (
+      <div
+        key={acc.id}
+        className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 transition-colors duration-150 ${
+          !acc.available
+            ? 'bg-theme-subtle border-theme-subdued'
+            : isTierFiltering
+            ? 'bg-theme-card-elevated border-theme-primary'
+            : 'bg-theme-card border-theme-subdued hover:bg-theme-card-elevated'
+        }`}
+      >
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <ShieldCheck
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  acc.available ? 'text-theme-primary' : 'text-theme-dim'
+                }`}
+              />
+              <span className="text-xs font-semibold text-theme-main truncate">
+                {meta.title}
+              </span>
+            </div>
+            {meta.band && (
+              <span className="text-2xs font-medium text-theme-sub tabular-nums shrink-0">
+                {meta.band}
+              </span>
+            )}
+          </div>
+
+          {acc.available ? (
+            <>
+              <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                <span className="text-xl font-bold text-theme-primary leading-none tracking-[-0.02em]">
+                  {acc.totalOdds.toFixed(2)}x
+                </span>
+                <span className="text-2xs font-medium text-theme-sub">
+                  {acc.legCount} {acc.legCount === 1 ? 'leg' : 'legs'} ·{' '}
+                  {(acc.combinedProb * 100).toFixed(1)}% slip prob
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 text-2xs text-theme-sub tabular-nums flex-wrap">
+                <span className="font-semibold text-theme-success">
+                  Avg {avgTierProbPct.toFixed(1)}% Model
+                </span>
+                <span aria-hidden="true" className="text-theme-dim">·</span>
+                <span>
+                  {acc.recommendedStakeFraction > 0
+                    ? `Stake ${(acc.recommendedStakeFraction * 100).toFixed(1)}% Kelly`
+                    : `Avg @${Math.pow(acc.totalOdds, 1 / Math.max(1, acc.legCount)).toFixed(2)}`}
+                </span>
+              </div>
+
+              <div className="pt-1 space-y-0.5 text-2xs text-theme-sub">
+                {acc.legs.slice(0, 3).map((leg) => (
+                  <div
+                    key={leg.legId}
+                    className="flex items-center justify-between gap-2 truncate tabular-nums"
+                  >
+                    <span className="truncate text-theme-main">
+                      {leg.homeTeam} vs {leg.awayTeam}
+                    </span>
+                    <span className="shrink-0 font-semibold text-theme-primary">
+                      @{leg.melbetOdds.toFixed(2)}
+                    </span>
+                  </div>
+                ))}
+                {acc.legs.length > 3 && (
+                  <div className="text-2xs text-theme-dim">
+                    +{acc.legs.length - 3} more high-confidence{' '}
+                    {acc.legs.length - 3 === 1 ? 'leg' : 'legs'}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="py-1 space-y-1">
+              <div className="text-sm font-semibold text-theme-dim">
+                Unavailable on this slate
+              </div>
+              <p className="text-2xs text-theme-sub leading-relaxed">
+                {acc.unavailableReason || 'Insufficient 60%+ legs to hit target odds.'}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {acc.available && (
+          <div className="flex items-center gap-1.5 pt-1 border-t border-theme-subdued">
+            <button
+              type="button"
+              onClick={() =>
+                setActiveTierFilter((prev) => (prev === acc.tier ? 'ALL' : acc.tier))
+              }
+              className={`h-[1.75rem] px-2.5 rounded-lg text-2xs font-semibold transition-colors duration-150 cursor-pointer flex-1 truncate ${
+                isTierFiltering
+                  ? 'bg-theme-primary/15 text-theme-primary'
+                  : 'bg-theme-subtle text-theme-sub hover:text-theme-main'
+              }`}
+            >
+              {isTierFiltering ? 'Showing Legs' : `Filter (${acc.legCount})`}
+            </button>
+
+            {onAddCombo && (
+              <button
+                type="button"
+                onClick={() =>
+                  onAddCombo(
+                    acc.legs.map((leg) => ({
+                      fixtureId: leg.fixtureId,
+                      homeTeam: leg.homeTeam,
+                      awayTeam: leg.awayTeam,
+                      leagueName: leg.leagueName,
+                      marketKey: String(leg.marketKey),
+                      marketName: leg.marketName,
+                      odds: Number(leg.melbetOdds.toFixed(2)),
+                      matchDate: leg.matchDate,
+                      kickOffTime: leg.kickOffTime,
+                      timestamp: leg.timestamp,
+                    }))
+                  )
+                }
+                className={`h-[1.75rem] px-2.5 rounded-lg text-2xs font-semibold inline-flex items-center justify-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap ${
+                  allTierLegsInSlip
+                    ? 'bg-theme-primary text-theme-primary-text'
+                    : 'bg-theme-primary/15 text-theme-primary hover:bg-theme-primary hover:text-theme-primary-text'
+                }`}
+              >
+                {allTierLegsInSlip && <Check className="w-3 h-3" />}
+                <span>{allTierLegsInSlip ? 'In Slip' : 'Add Slip'}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const accByTier = new Map(accumulators.map((acc) => [acc.tier, acc]));
+  const coreAccumulators = CORE_TIERS.map((tier) => accByTier.get(tier)).filter(
+    (acc): acc is FeaturedAccumulatorGroupDTO => Boolean(acc)
+  );
+  const megaHighOddsAccumulators = MEGA_HIGH_ODDS_TIERS.map((tier) => accByTier.get(tier)).filter(
+    (acc): acc is FeaturedAccumulatorGroupDTO => Boolean(acc)
+  );
+
   return (
     <div className="space-y-3">
-      {/* 3-Tier Accumulator Builder */}
+      {/* Multi-Tier Accumulator Builder */}
       {accumulators.length > 0 && (
         <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
           <div className="min-h-[2.5rem] px-3.5 py-2 bg-theme-card-elevated border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
@@ -451,7 +631,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 size="md"
               />
               <span className="text-xs text-theme-sub tabular-nums">
-                ≥60.0% Model Prob · All Non-Volatile Leagues
+                ≥60.0% Model Prob · Top Winning Leagues Only
                 {batchDate ? ` · ${batchDate}` : ''}
               </span>
             </div>
@@ -466,159 +646,34 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             )}
           </div>
 
-          <div className="p-3 grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            {accumulators.map((acc) => {
-              const meta = TIER_SHORT_LABELS[acc.tier];
-              const isTierFiltering = activeTierFilter === acc.tier;
-              const allTierLegsInSlip =
-                acc.available &&
-                acc.legs.length > 0 &&
-                acc.legs.every((leg) =>
-                  selectedSelections.some(
-                    (s) => s.fixtureId === leg.fixtureId && s.marketKey === leg.marketKey
-                  )
-                );
-              const avgTierProbPct =
-                acc.legs.length > 0
-                  ? (acc.legs.reduce((sum, l) => sum + l.modelProb, 0) / acc.legs.length) * 100
-                  : 0;
+          <div className="p-3">
+            {coreAccumulators.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                {coreAccumulators.map(renderAccumulatorCard)}
+              </div>
+            )}
 
-              return (
-                <div
-                  key={acc.id}
-                  className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 transition-colors duration-150 ${
-                    !acc.available
-                      ? 'bg-theme-subtle border-theme-subdued'
-                      : isTierFiltering
-                      ? 'bg-theme-card-elevated border-theme-primary'
-                      : 'bg-theme-card border-theme-subdued hover:bg-theme-card-elevated'
-                  }`}
-                >
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <ShieldCheck
-                          className={`w-3.5 h-3.5 shrink-0 ${
-                            acc.available ? 'text-theme-primary' : 'text-theme-dim'
-                          }`}
-                        />
-                        <span className="text-xs font-semibold text-theme-main truncate">
-                          {meta.title}
-                        </span>
-                      </div>
-                      <span className="text-2xs font-medium text-theme-sub tabular-nums shrink-0">
-                        {meta.band}
-                      </span>
-                    </div>
-
-                    {acc.available ? (
-                      <>
-                        <div className="flex items-baseline justify-between gap-2 tabular-nums">
-                          <span className="text-xl font-bold text-theme-primary leading-none tracking-[-0.02em]">
-                            {acc.totalOdds.toFixed(2)}x
-                          </span>
-                          <span className="text-2xs font-medium text-theme-sub">
-                            {acc.legCount} {acc.legCount === 1 ? 'leg' : 'legs'} ·{' '}
-                            {(acc.combinedProb * 100).toFixed(1)}% slip prob
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 text-2xs text-theme-sub tabular-nums flex-wrap">
-                          <span className="font-semibold text-theme-success">
-                            Avg {avgTierProbPct.toFixed(1)}% Model
-                          </span>
-                          <span aria-hidden="true" className="text-theme-dim">·</span>
-                          <span>
-                            {acc.recommendedStakeFraction > 0
-                              ? `Stake ${(acc.recommendedStakeFraction * 100).toFixed(1)}% Kelly`
-                              : `Avg @${Math.pow(acc.totalOdds, 1 / Math.max(1, acc.legCount)).toFixed(2)}`}
-                          </span>
-                        </div>
-
-                        <div className="pt-1 space-y-0.5 text-2xs text-theme-sub">
-                          {acc.legs.slice(0, 3).map((leg) => (
-                            <div
-                              key={leg.legId}
-                              className="flex items-center justify-between gap-2 truncate tabular-nums"
-                            >
-                              <span className="truncate text-theme-main">
-                                {leg.homeTeam} vs {leg.awayTeam}
-                              </span>
-                              <span className="shrink-0 font-semibold text-theme-primary">
-                                @{leg.melbetOdds.toFixed(2)}
-                              </span>
-                            </div>
-                          ))}
-                          {acc.legs.length > 3 && (
-                            <div className="text-2xs text-theme-dim">
-                              +{acc.legs.length - 3} more high-confidence{' '}
-                              {acc.legs.length - 3 === 1 ? 'leg' : 'legs'}
-                            </div>
-                          )}
-                        </div>
-                      </>
-                    ) : (
-                      <div className="py-1 space-y-1">
-                        <div className="text-sm font-semibold text-theme-dim">
-                          Unavailable on this slate
-                        </div>
-                        <p className="text-2xs text-theme-sub leading-relaxed">
-                          {acc.unavailableReason || 'Insufficient 60%+ legs to hit target odds.'}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-
-                  {acc.available && (
-                    <div className="flex items-center gap-1.5 pt-1 border-t border-theme-subdued">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActiveTierFilter((prev) => (prev === acc.tier ? 'ALL' : acc.tier))
-                        }
-                        className={`h-[1.75rem] px-2.5 rounded-lg text-2xs font-semibold transition-colors duration-150 cursor-pointer flex-1 truncate ${
-                          isTierFiltering
-                            ? 'bg-theme-primary/15 text-theme-primary'
-                            : 'bg-theme-subtle text-theme-sub hover:text-theme-main'
-                        }`}
-                      >
-                        {isTierFiltering ? 'Showing Legs' : `Filter (${acc.legCount})`}
-                      </button>
-
-                      {onAddCombo && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onAddCombo(
-                              acc.legs.map((leg) => ({
-                                fixtureId: leg.fixtureId,
-                                homeTeam: leg.homeTeam,
-                                awayTeam: leg.awayTeam,
-                                leagueName: leg.leagueName,
-                                marketKey: String(leg.marketKey),
-                                marketName: leg.marketName,
-                                odds: Number(leg.melbetOdds.toFixed(2)),
-                                matchDate: leg.matchDate,
-                                kickOffTime: leg.kickOffTime,
-                                timestamp: leg.timestamp,
-                              }))
-                            )
-                          }
-                          className={`h-[1.75rem] px-2.5 rounded-lg text-2xs font-semibold inline-flex items-center justify-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap ${
-                            allTierLegsInSlip
-                              ? 'bg-theme-primary text-theme-primary-text'
-                              : 'bg-theme-primary/15 text-theme-primary hover:bg-theme-primary hover:text-theme-primary-text'
-                          }`}
-                        >
-                          {allTierLegsInSlip && <Check className="w-3 h-3" />}
-                          <span>{allTierLegsInSlip ? 'In Slip' : 'Add Slip'}</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+            {megaHighOddsAccumulators.length > 0 && (
+              <div
+                className={
+                  coreAccumulators.length > 0
+                    ? 'mt-2.5 pt-2.5 border-t border-theme-subdued space-y-2'
+                    : 'space-y-2'
+                }
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-theme-main">
+                    Mega High-Odds Options (50x – 2000x)
+                  </span>
+                  <span className="text-2xs text-theme-sub">
+                    Top Winning Leagues · ≥60.0% Model Prob
+                  </span>
                 </div>
-              );
-            })}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  {megaHighOddsAccumulators.map(renderAccumulatorCard)}
+                </div>
+              </div>
+            )}
           </div>
         </Card>
       )}
@@ -724,7 +779,11 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               title={
                 activeTierFilter === 'ALL'
                   ? 'Qualified 60%+ Featured Legs'
-                  : `${TIER_SHORT_LABELS[activeTierFilter].title} Legs (${TIER_SHORT_LABELS[activeTierFilter].band})`
+                  : `${getTierMeta(activeTierFilter).title} Legs${
+                      getTierMeta(activeTierFilter).band
+                        ? ` (${getTierMeta(activeTierFilter).band})`
+                        : ''
+                    }`
               }
               icon={<Award className="w-4 h-4" />}
               size="md"
@@ -808,7 +867,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               const { fixture, market, odds } = tipItem;
               const tipKey = `${fixture.id}_${market.key}`;
               const accordionId = `tip-combos-${tipKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-              const { timeStr } = formatMatchDateTime(
+              const { dateStr, timeStr } = formatMatchDateTime(
                 fixture.matchDate,
                 fixture.kickOffTime,
                 fixture.timestamp
@@ -891,7 +950,9 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                             </>
                           )}
                           <span aria-hidden="true">·</span>
-                          <span className="tabular-nums shrink-0 font-normal">{timeStr}</span>
+                          <span className="tabular-nums shrink-0 font-normal">
+                            {dateStr ? `${dateStr} · ${timeStr}` : timeStr}
+                          </span>
                           {tipItem.leagueAccuracy !== undefined && (
                             <>
                               <span aria-hidden="true">·</span>

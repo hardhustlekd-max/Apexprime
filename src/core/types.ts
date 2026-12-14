@@ -709,7 +709,25 @@ export interface FeaturedTipComboOptionDTO {
   kellyStakeFraction?: number;
 }
 
-export type AccumulatorTier = 'LOW' | 'MEDIUM' | 'MEGA';
+export type AccumulatorTier =
+  | 'LOW'
+  | 'MEDIUM'
+  | 'MEGA'
+  | 'MEGA_50_200'
+  | 'MEGA_200_400'
+  | 'MEGA_400_800'
+  | 'MEGA_800_2000';
+
+export const ALL_ACCUMULATOR_TIERS: AccumulatorTier[] = [
+  'LOW',
+  'MEDIUM',
+  'MEGA',
+  'MEGA_50_200',
+  'MEGA_200_400',
+  'MEGA_400_800',
+  'MEGA_800_2000',
+];
+
 export type FeaturedTipStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID';
 
 export interface FeaturedTipDTO {

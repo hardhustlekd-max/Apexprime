@@ -8,12 +8,10 @@ import { getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from 
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 import {
-  AccumulatorTier,
   cleanFixtureId,
   DEFAULT_ENGINE_SETTINGS,
   FavoriteLeagueEntry,
   FeaturedAccumulatorGroupDTO,
-  FeaturedAccumulatorLegItem,
   FeaturedSlateDiagnostics,
   FeaturedTipComboOptionDTO,
   FeaturedTipDTO,
@@ -26,6 +24,11 @@ import {
   ScrapedMarketOdds,
   StandingsCatalogItem,
 } from '../core/types.js';
+import {
+  buildFeaturedAccumulators,
+  FeaturedCandidateFixture,
+  QualifiedMarketPick,
+} from '../core/featuredAccumulatorBuilder.js';
 import { ApexEngine } from '../core/poisson.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
@@ -1601,8 +1604,8 @@ class FixturesWorkerService {
 
   /**
    * Computes high-confidence (>= 60.0% calibrated model probability) featured tips backed by real Melbet odds
-   * across all competitions except simulation and well-known volatile leagues (no EV+ gate),
-   * selects 1 uncorrelated best leg per fixture, builds 3 tiered accumulators (Low 1.8-3.5x, Medium 3.5-8.0x, Mega 8.0x+),
+   * strictly across Top Winning leagues only (excluding volatile/simulation/non-winning leagues),
+   * builds tiered accumulators (Low 1.8-3.5x, Medium 3.5-8.0x, Mega 8-50x, and Mega 50-200x, 200-400x, 400-800x, 800-2000x),
    * persists a pre-kickoff snapshot to SQLite, and provides thin-slate diagnostics without lowering quality thresholds.
    */
   public async getFeaturedHighConfidenceTips(forceRefresh = false): Promise<{ jsonPayload: string; etag: string }> {
@@ -1733,6 +1736,8 @@ class FixturesWorkerService {
       return undefined;
     };
 
+    const topWinningLeaguesCount = persistedLeaguePerf.filter((p) => p.isTopWinning).length;
+
     interface CandidateTipEntry {
       record: WorkerIndexedRecord;
       market: MarketOption;
@@ -1745,6 +1750,7 @@ class FixturesWorkerService {
       kellyScale: number;
       compositeScore: number;
       steamDelta?: number;
+      qualifiedPicks: QualifiedMarketPick[];
       leagueAccuracy?: number;
       leagueSettledMatches?: number;
       leagueWonMatches?: number;
@@ -1770,11 +1776,15 @@ class FixturesWorkerService {
         if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
           continue;
         }
-        // Cover all leagues except well-known volatile leagues
+        // Cover strictly Top Winning leagues only (and never volatile leagues)
         if (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName)) continue;
         if (rec.isLiveInDb || isMatchStarted(f)) continue;
         if (!matchesResolvedDateFilter(f, dateFilter)) continue;
         if (!rec.marketOdds || rec.marketOdds.provider !== 'MELBET') continue;
+
+        const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
+        const isTopWinningLeague = Boolean(perfStat?.isTopWinning);
+        if (!isTopWinningLeague) continue;
 
         totalUpcomingWithMelbetOdds++;
 
@@ -1790,7 +1800,6 @@ class FixturesWorkerService {
         const minEvRequired = Number((minEvBase * vL).toFixed(4));
         const kellyScale = Number((kellyBase / vL).toFixed(4));
         const accStat = lookupLeagueAccuracy(f.league, f.leagueName);
-        const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
         const leagueAccuracy =
           accStat && accStat.settled > 0
             ? accStat.accuracy
@@ -1809,14 +1818,13 @@ class FixturesWorkerService {
             : perfStat && perfStat.settledCount > 0
             ? perfStat.totalWon
             : undefined;
-        const isTopWinningLeague = Boolean(perfStat?.isTopWinning);
         const topWinningRank = perfStat?.topWinningRank;
         const isMostLosingLeague = Boolean(perfStat?.isMostLosing);
         const mostLosingRank = perfStat?.mostLosingRank;
         const leagueWinRate = perfStat && perfStat.settledCount > 0 ? perfStat.winRate : undefined;
         const leagueLossRate = perfStat && perfStat.settledCount > 0 ? perfStat.lossRate : undefined;
 
-        let bestForFixture: CandidateTipEntry | null = null;
+        const fixtureQualifiedPicks: QualifiedMarketPick[] = [];
 
         for (const market of rec.fullMarkets) {
           if (isDisallowedMarketKey(market.key) || WORKER_TRIVIAL_EXTREME_KEYS.has(market.key)) continue;
@@ -1844,9 +1852,7 @@ class FixturesWorkerService {
             leagueAccuracy !== undefined && (leagueSettledMatches ?? 0) >= 5
               ? (leagueAccuracy - 65) * 0.35
               : 0;
-          const topWinningBonus = isTopWinningLeague
-            ? 8 + Math.max(0, (16 - (topWinningRank ?? 15)) * 0.3)
-            : 0;
+          const topWinningBonus = 8 + Math.max(0, (16 - (topWinningRank ?? 15)) * 0.3);
           const mostLosingPenalty = isMostLosingLeague
             ? -(10 + Math.max(0, (16 - (mostLosingRank ?? 15)) * 0.25))
             : 0;
@@ -1875,18 +1881,40 @@ class FixturesWorkerService {
             kellyStakeFraction,
           };
 
-          const candidate: CandidateTipEntry = {
-            record: rec,
+          fixtureQualifiedPicks.push({
             market: enrichedMarket,
             odds: melbetOdd,
             evEdge,
             fairOdds,
             impliedProb,
             kellyStakeFraction,
-            minEvRequired,
-            kellyScale,
             compositeScore,
             steamDelta,
+          });
+        }
+
+        if (fixtureQualifiedPicks.length > 0) {
+          fixtureQualifiedPicks.sort((a, b) => {
+            const compDiff = b.compositeScore - a.compositeScore;
+            if (Math.abs(compDiff) > 0.01) return compDiff;
+            const probDiff = b.market.probability - a.market.probability;
+            if (Math.abs(probDiff) > 0.001) return probDiff;
+            return b.odds - a.odds;
+          });
+          const bestPick = fixtureQualifiedPicks[0];
+          entries.push({
+            record: rec,
+            market: bestPick.market,
+            odds: bestPick.odds,
+            evEdge: bestPick.evEdge,
+            fairOdds: bestPick.fairOdds,
+            impliedProb: bestPick.impliedProb,
+            kellyStakeFraction: bestPick.kellyStakeFraction,
+            minEvRequired,
+            kellyScale,
+            compositeScore: bestPick.compositeScore,
+            steamDelta: bestPick.steamDelta,
+            qualifiedPicks: fixtureQualifiedPicks,
             leagueAccuracy,
             leagueSettledMatches,
             leagueWonMatches,
@@ -1896,34 +1924,19 @@ class FixturesWorkerService {
             mostLosingRank,
             leagueWinRate,
             leagueLossRate,
-          };
-
-          if (
-            !bestForFixture ||
-            candidate.compositeScore > bestForFixture.compositeScore ||
-            (Math.abs(candidate.compositeScore - bestForFixture.compositeScore) <= 0.01 &&
-              (candidate.market.probability > bestForFixture.market.probability ||
-                (Math.abs(candidate.market.probability - bestForFixture.market.probability) <= 0.001 &&
-                  candidate.odds > bestForFixture.odds)))
-          ) {
-            bestForFixture = candidate;
-          }
-        }
-
-        if (bestForFixture) {
-          entries.push(bestForFixture);
+          });
         }
       }
 
       return { entries, totalUpcomingWithMelbetOdds };
     };
 
-    // Prioritize TODAY if it yields strict 60%+ candidates; otherwise find nearest upcoming matchday
+    // Prioritize TODAY if it yields strict 60%+ Top Winning League candidates; otherwise find nearest upcoming matchday
     const todayResolved = resolveDateFilter('TODAY');
     let batchDate = todayStr;
-    let { entries: qualifyingEntries, totalUpcomingWithMelbetOdds } = collectStrictCandidates(todayResolved);
+    let { entries: primaryEntries, totalUpcomingWithMelbetOdds } = collectStrictCandidates(todayResolved);
 
-    if (qualifyingEntries.length === 0) {
+    if (primaryEntries.length === 0 && topWinningLeaguesCount > 0) {
       const availableDates = Array.from(
         new Set(
           this.records
@@ -1937,7 +1950,8 @@ class FixturesWorkerService {
                 !isMatchStarted(r.slimFixture) &&
                 r.slimFixture.status !== 'FINISHED' &&
                 r.slimFixture.status !== 'CANCELLED' &&
-                r.slimFixture.status !== 'POSTPONED'
+                r.slimFixture.status !== 'POSTPONED' &&
+                Boolean(lookupLeaguePerformance(r.slimFixture.league, r.slimFixture.leagueName)?.isTopWinning)
             )
             .map((r) => normalizeDateStr(r.slimFixture.matchDate))
             .filter(Boolean)
@@ -1947,13 +1961,68 @@ class FixturesWorkerService {
       for (const dateStr of availableDates) {
         const nextScan = collectStrictCandidates(resolveDateFilter(dateStr));
         if (nextScan.entries.length > 0) {
-          qualifyingEntries = nextScan.entries;
+          primaryEntries = nextScan.entries;
           totalUpcomingWithMelbetOdds = nextScan.totalUpcomingWithMelbetOdds;
           batchDate = dateStr;
           break;
         }
       }
     }
+
+    // Collect full upcoming Top Winning league pool so high-odds Mega tiers (50-200x .. 800-2000x)
+    // can draw across all scheduled upcoming Top Winning fixtures when today's slate alone is too small.
+    const allUpcomingScan =
+      topWinningLeaguesCount > 0
+        ? collectStrictCandidates(resolveDateFilter('ALL'))
+        : { entries: [] as CandidateTipEntry[], totalUpcomingWithMelbetOdds: 0 };
+    const sortEntriesByQuality = (list: CandidateTipEntry[]) =>
+      list.slice().sort((a, b) => {
+        const compDiff = b.compositeScore - a.compositeScore;
+        if (Math.abs(compDiff) > 0.01) return compDiff;
+        const probDiff = b.market.probability - a.market.probability;
+        if (Math.abs(probDiff) > 0.0005) return probDiff;
+        return b.evEdge - a.evEdge;
+      });
+
+    const sortedPrimaryEntries = sortEntriesByQuality(primaryEntries);
+    const sortedFullEntries = sortEntriesByQuality(allUpcomingScan.entries);
+
+    const toCandidateFixture = (entry: CandidateTipEntry): FeaturedCandidateFixture => ({
+      fixture: entry.record.slimFixture,
+      primaryPick: {
+        market: entry.market,
+        odds: entry.odds,
+        evEdge: entry.evEdge,
+        fairOdds: entry.fairOdds,
+        impliedProb: entry.impliedProb,
+        kellyStakeFraction: entry.kellyStakeFraction,
+        compositeScore: entry.compositeScore,
+        steamDelta: entry.steamDelta,
+      },
+      qualifiedPicks: entry.qualifiedPicks,
+      leagueAccuracy: entry.leagueAccuracy,
+      leagueSettledMatches: entry.leagueSettledMatches,
+      leagueWonMatches: entry.leagueWonMatches,
+      isTopWinningLeague: true,
+      topWinningRank: entry.topWinningRank,
+      isMostLosingLeague: entry.isMostLosingLeague,
+      mostLosingRank: entry.mostLosingRank,
+      leagueWinRate: entry.leagueWinRate,
+      leagueLossRate: entry.leagueLossRate,
+    });
+
+    const primaryPool = sortedPrimaryEntries.map(toCandidateFixture);
+    const fullPool = sortedFullEntries.map(toCandidateFixture);
+
+    const { accumulators, extraUsedCandidates } = buildFeaturedAccumulators({
+      batchDate,
+      primaryPool,
+      fullPool,
+    });
+
+    const extraFixtureIds = new Set(extraUsedCandidates.map((c) => c.fixture.id));
+    const extraEntries = sortedFullEntries.filter((e) => extraFixtureIds.has(e.record.slimFixture.id));
+    const qualifyingEntries: CandidateTipEntry[] = [...sortedPrimaryEntries, ...extraEntries];
 
     let maxLeagueAccuracy = 0;
     for (const entry of qualifyingEntries) {
@@ -1992,15 +2061,6 @@ class FixturesWorkerService {
         tiers: [],
         ...(entry.steamDelta !== undefined ? { steamDelta: entry.steamDelta } : {}),
       };
-    });
-
-    // Rank strictly by composite engine quality (60%+ prob + capped EV+ + conviction + league accuracy)
-    tips.sort((a, b) => {
-      const compDiff = (b.compositeScore ?? 0) - (a.compositeScore ?? 0);
-      if (Math.abs(compDiff) > 0.01) return compDiff;
-      const probDiff = b.market.probability - a.market.probability;
-      if (Math.abs(probDiff) > 0.0005) return probDiff;
-      return b.evEdge - a.evEdge;
     });
 
     // Populate strict 60%+ combo options per qualifying fixture (no EV+ restriction)
@@ -2054,180 +2114,10 @@ class FixturesWorkerService {
         ? 1.0
         : Number(
             tips
-              .slice(0, 15)
+              .slice(0, 40)
               .reduce((acc, tip) => acc * tip.odds, 1.0)
               .toFixed(2)
           );
-
-    const toAccumulatorLegItem = (tip: FeaturedTipDTO): FeaturedAccumulatorLegItem => ({
-      legId: `${batchDate}_${cleanFixtureId(tip.fixture.id)}`,
-      fixtureId: tip.fixture.id,
-      homeTeam: tip.fixture.homeTeam,
-      awayTeam: tip.fixture.awayTeam,
-      league: tip.fixture.league,
-      leagueName: tip.fixture.leagueName || tip.fixture.league,
-      matchDate: normalizeDateStr(tip.fixture.matchDate),
-      kickOffTime: tip.fixture.kickOffTime || 'TBD',
-      timestamp: tip.fixture.timestamp,
-      marketKey: tip.market.key,
-      marketName: tip.market.name,
-      modelProb: Number(tip.market.probability.toFixed(4)),
-      melbetOdds: Number(tip.odds.toFixed(2)),
-      fairOdds: Number(tip.fairOdds.toFixed(2)),
-      evEdge: Number(tip.evEdge.toFixed(4)),
-      kellyFraction: Number(tip.kellyStakeFraction.toFixed(4)),
-      compositeScore: Number((tip.compositeScore ?? 50).toFixed(2)),
-      convictionTier: tip.convictionTier,
-      leagueAccuracy: tip.leagueAccuracy,
-      steamDelta: tip.steamDelta,
-      status: 'PENDING',
-      homeScore: null,
-      awayScore: null,
-    });
-
-    interface TierSpec {
-      tier: AccumulatorTier;
-      label: string;
-      targetMinOdds: number;
-      targetMaxOdds?: number;
-      maxLegs: number;
-      kellyMultiplier: number;
-    }
-
-    const TIER_SPECS: TierSpec[] = [
-      {
-        tier: 'LOW',
-        label: 'Low Risk (1.80x – 3.50x)',
-        targetMinOdds: 1.80,
-        targetMaxOdds: 3.50,
-        maxLegs: 6,
-        kellyMultiplier: 0.35,
-      },
-      {
-        tier: 'MEDIUM',
-        label: 'Medium Target (3.50x – 8.00x)',
-        targetMinOdds: 3.50,
-        targetMaxOdds: 8.00,
-        maxLegs: 10,
-        kellyMultiplier: 0.22,
-      },
-      {
-        tier: 'MEGA',
-        label: 'Mega Value (8.00x+)',
-        targetMinOdds: 8.00,
-        targetMaxOdds: undefined,
-        maxLegs: 15,
-        kellyMultiplier: 0.12,
-      },
-    ];
-
-    const buildTierAccumulator = (spec: TierSpec): FeaturedAccumulatorGroupDTO => {
-      const selected: FeaturedTipDTO[] = [];
-      const usedFixtureIds = new Set<string>();
-      let runningOdds = 1.0;
-
-      if (tips.length > 0) {
-        while (selected.length < spec.maxLegs) {
-          const remaining = tips.filter((t) => !usedFixtureIds.has(t.fixture.id));
-          if (remaining.length === 0) break;
-
-          let chosen: FeaturedTipDTO | undefined;
-          if (spec.targetMaxOdds !== undefined) {
-            // 1. Prefer highest compositeScore leg that keeps running odds within or up to targetMaxOdds
-            chosen = remaining.find((t) => {
-              const next = runningOdds * t.odds;
-              return next <= spec.targetMaxOdds! * 1.25;
-            });
-            if (!chosen) {
-              chosen = remaining[0];
-            }
-          } else {
-            chosen = remaining[0];
-          }
-
-          if (!chosen) break;
-          usedFixtureIds.add(chosen.fixture.id);
-          selected.push(chosen);
-          runningOdds = runningOdds * chosen.odds;
-
-          // Stop if we have reached the minimum target odds
-          if (runningOdds >= spec.targetMinOdds) {
-            if (spec.targetMaxOdds === undefined || runningOdds <= spec.targetMaxOdds * 1.25) {
-              break;
-            }
-          }
-        }
-      }
-
-      const finalOdds = Number(runningOdds.toFixed(2));
-      const isMet =
-        selected.length > 0 &&
-        finalOdds >= spec.targetMinOdds &&
-        (spec.targetMaxOdds === undefined || finalOdds <= spec.targetMaxOdds * 1.50);
-
-      if (!isMet) {
-        const unavailableReason =
-          tips.length === 0
-            ? `No upcoming non-volatile fixtures meet strict >= 60.0% model probability with Melbet odds.`
-            : `Available 60%+ leg odds cannot land inside ${spec.targetMinOdds.toFixed(2)}x–${spec.targetMaxOdds?.toFixed(2) ?? '8.00x+'} target range on current slate.`;
-
-        return {
-          id: `${batchDate}_${spec.tier}`,
-          batchDate,
-          tier: spec.tier,
-          label: spec.label,
-          targetMinOdds: spec.targetMinOdds,
-          targetMaxOdds: spec.targetMaxOdds,
-          available: false,
-          unavailableReason,
-          legCount: 0,
-          totalOdds: 1.0,
-          combinedProb: 0,
-          avgEvEdge: 0,
-          recommendedStakeFraction: 0,
-          legs: [],
-          status: 'PENDING',
-          wonLegs: 0,
-          lostLegs: 0,
-          voidLegs: 0,
-        };
-      }
-
-      const legItems = selected.map(toAccumulatorLegItem);
-      const combinedProb = Number(
-        selected.reduce((acc, t) => acc * t.market.probability, 1.0).toFixed(4)
-      );
-      const avgEvEdge = Number(
-        (selected.reduce((acc, t) => acc + t.evEdge, 0) / selected.length).toFixed(4)
-      );
-      const avgKelly =
-        selected.reduce((acc, t) => acc + t.kellyStakeFraction, 0) / selected.length;
-      const recommendedStakeFraction = Number(
-        Math.min(0.10, Math.max(0.0025, avgKelly * spec.kellyMultiplier)).toFixed(4)
-      );
-
-      return {
-        id: `${batchDate}_${spec.tier}`,
-        batchDate,
-        tier: spec.tier,
-        label: spec.label,
-        targetMinOdds: spec.targetMinOdds,
-        targetMaxOdds: spec.targetMaxOdds,
-        available: true,
-        legCount: legItems.length,
-        totalOdds: finalOdds,
-        combinedProb,
-        avgEvEdge,
-        recommendedStakeFraction,
-        legs: legItems,
-        status: 'PENDING',
-        wonLegs: 0,
-        lostLegs: 0,
-        voidLegs: 0,
-      };
-    };
-
-    const accumulators: FeaturedAccumulatorGroupDTO[] = TIER_SPECS.map(buildTierAccumulator);
 
     // Annotate each qualifying FeaturedTipDTO with which available accumulator tiers include it
     for (const acc of accumulators) {
@@ -2243,19 +2133,22 @@ class FixturesWorkerService {
     const availableTiersCount = accumulators.filter((a) => a.available).length;
     const isThinSlate = tips.length === 0 || availableTiersCount < 3 || maxAchievableCombinedOdds < 1.80;
     let thinSlateMessage: string | undefined;
-    if (tips.length === 0) {
+    if (topWinningLeaguesCount === 0) {
+      thinSlateMessage =
+        'No Top Winning leagues are calibrated yet from settled prediction history. Settle or import match results to unlock Featured Tips.';
+    } else if (tips.length === 0) {
       thinSlateMessage =
         totalUpcomingWithMelbetOdds > 0
-          ? `Thin slate: ${totalUpcomingWithMelbetOdds} Melbet-priced fixtures across non-volatile leagues scanned, 0 met strict 60.0%+ model probability. No tips padded.`
-          : 'No upcoming Melbet-priced fixtures in non-volatile leagues currently clear the strict 60.0%+ probability threshold.';
+          ? `Thin slate: ${totalUpcomingWithMelbetOdds} Melbet-priced fixtures across Top Winning leagues scanned, 0 met strict 60.0%+ model probability. No tips padded.`
+          : 'No upcoming Melbet-priced fixtures in Top Winning leagues currently clear the strict 60.0%+ probability threshold.';
     } else if (availableTiersCount === 0) {
-      thinSlateMessage = `Thin slate: ${tips.length} strict 60%+ fixture${tips.length === 1 ? '' : 's'} qualified, yielding ${maxAchievableCombinedOdds.toFixed(2)}x max combined odds (below 1.80x minimum).`;
-    } else if (availableTiersCount < 3) {
+      thinSlateMessage = `Thin slate: ${tips.length} Top Winning league 60%+ fixture${tips.length === 1 ? '' : 's'} qualified, yielding ${maxAchievableCombinedOdds.toFixed(2)}x max combined odds (below 1.80x minimum).`;
+    } else if (availableTiersCount < accumulators.length) {
       const missingLabels = accumulators
         .filter((a) => !a.available)
         .map((a) => a.tier)
         .join(', ');
-      thinSlateMessage = `Partial slate: ${tips.length} strict 60%+ fixtures qualified (max ${maxAchievableCombinedOdds.toFixed(2)}x). Unavailable tiers (${missingLabels}) withheld rather than lowering the 60% threshold.`;
+      thinSlateMessage = `Partial slate: ${tips.length} Top Winning league 60%+ fixtures qualified (max ${maxAchievableCombinedOdds.toFixed(2)}x). Unavailable tiers (${missingLabels}) withheld rather than lowering the 60% threshold.`;
     }
 
     const slateDiagnostics: FeaturedSlateDiagnostics = {

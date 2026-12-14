@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   AccumulatorTier,
+  ALL_ACCUMULATOR_TIERS,
   FeaturedAccumulatorGroupDTO,
   FeaturedAccumulatorLegItem,
   FeaturedTipLegRecord,
@@ -50,8 +51,24 @@ type EvalSubView = 'SLIPS' | 'LEGS';
 const TIER_META: Record<AccumulatorTier, { title: string; band: string }> = {
   LOW: { title: 'Low Risk', band: '1.80x – 3.50x' },
   MEDIUM: { title: 'Medium Target', band: '3.50x – 8.00x' },
-  MEGA: { title: 'Mega Value', band: '8.00x+' },
+  MEGA: { title: 'Mega Value', band: '8.00x – 50.00x' },
+  MEGA_50_200: { title: 'Mega 50–200x', band: '50.00x – 200.00x' },
+  MEGA_200_400: { title: 'Mega 200–400x', band: '200.00x – 400.00x' },
+  MEGA_400_800: { title: 'Mega 400–800x', band: '400.00x – 800.00x' },
+  MEGA_800_2000: { title: 'Mega 800–2000x', band: '800.00x – 2000.00x' },
 };
+
+const CORE_TIERS: AccumulatorTier[] = ['LOW', 'MEDIUM', 'MEGA'];
+const MEGA_HIGH_ODDS_TIERS: AccumulatorTier[] = [
+  'MEGA_50_200',
+  'MEGA_200_400',
+  'MEGA_400_800',
+  'MEGA_800_2000',
+];
+
+function getTierMeta(tier: AccumulatorTier, fallbackLabel?: string): { title: string; band: string } {
+  return TIER_META[tier] || { title: fallbackLabel || tier, band: '' };
+}
 
 function statusBadgeProps(status: FeaturedTipStatus): {
   label: string;
@@ -253,7 +270,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
             size="md"
           />
           <span className="text-xs text-theme-sub">
-            Pre-kickoff snapshots · Individual legs & Low / Medium / Mega slips
+            Pre-kickoff Top Winning league snapshots · Low / Medium / Mega (8x–2000x) slips
           </span>
         </div>
 
@@ -334,64 +351,86 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       )}
 
       {/* Per-Tier Performance Strip */}
-      {summary && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-          {(['LOW', 'MEDIUM', 'MEGA'] as AccumulatorTier[]).map((tier) => {
-            const stats = summary.byTier[tier];
-            const meta = TIER_META[tier];
-            return (
-              <Card
-                key={tier}
-                surface="default"
-                padding="sm"
-                radius="xl"
-                className="flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 text-theme-primary shrink-0" />
-                    <span className="text-xs font-semibold text-theme-main">{meta.title}</span>
+      {summary && (() => {
+        const renderTierCard = (tier: AccumulatorTier) => {
+          const stats = summary.byTier[tier] || {
+            total: 0,
+            won: 0,
+            lost: 0,
+            voided: 0,
+            pending: 0,
+            settled: 0,
+            winRate: 0,
+            flatProfitUnits: 0,
+            flatRoiPct: 0,
+            avgTotalOdds: 0,
+          };
+          const meta = getTierMeta(tier);
+          return (
+            <Card
+              key={tier}
+              surface="default"
+              padding="sm"
+              radius="xl"
+              className="flex items-center justify-between gap-3"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <ShieldCheck className="w-3.5 h-3.5 text-theme-primary shrink-0" />
+                  <span className="text-xs font-semibold text-theme-main">{meta.title}</span>
+                  {meta.band && (
                     <span className="text-2xs text-theme-dim tabular-nums">{meta.band}</span>
-                  </div>
-                  <div className="mt-1 flex items-center gap-2 text-xs text-theme-sub tabular-nums flex-wrap">
-                    <span>
-                      <strong className="text-theme-main">{stats.won}</strong>W–
-                      <strong className="text-theme-main">{stats.lost}</strong>L
-                    </span>
-                    {stats.pending > 0 && (
-                      <>
-                        <span aria-hidden="true" className="text-theme-dim">·</span>
-                        <span>{stats.pending} pending</span>
-                      </>
-                    )}
-                    <span aria-hidden="true" className="text-theme-dim">·</span>
-                    <span>Avg {stats.avgTotalOdds.toFixed(2)}x</span>
-                  </div>
+                  )}
                 </div>
+                <div className="mt-1 flex items-center gap-2 text-xs text-theme-sub tabular-nums flex-wrap">
+                  <span>
+                    <strong className="text-theme-main">{stats.won}</strong>W–
+                    <strong className="text-theme-main">{stats.lost}</strong>L
+                  </span>
+                  {stats.pending > 0 && (
+                    <>
+                      <span aria-hidden="true" className="text-theme-dim">·</span>
+                      <span>{stats.pending} pending</span>
+                    </>
+                  )}
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span>Avg {stats.avgTotalOdds.toFixed(2)}x</span>
+                </div>
+              </div>
 
-                <div className="text-right shrink-0 tabular-nums">
-                  <div className="text-sm font-bold text-theme-main leading-none">
-                    {stats.settled > 0 ? `${stats.winRate.toFixed(1)}%` : '—'}
-                  </div>
-                  <div
-                    className={`text-2xs font-semibold mt-1 ${
-                      stats.settled === 0
-                        ? 'text-theme-dim'
-                        : stats.flatRoiPct >= 0
-                        ? 'text-theme-success'
-                        : 'text-theme-danger'
-                    }`}
-                  >
-                    {stats.settled > 0
-                      ? `${stats.flatRoiPct >= 0 ? '+' : ''}${stats.flatRoiPct.toFixed(1)}% ROI`
-                      : `${stats.total} tracked`}
-                  </div>
+              <div className="text-right shrink-0 tabular-nums">
+                <div className="text-sm font-bold text-theme-main leading-none">
+                  {stats.settled > 0 ? `${stats.winRate.toFixed(1)}%` : '—'}
                 </div>
-              </Card>
-            );
-          })}
-        </div>
-      )}
+                <div
+                  className={`text-2xs font-semibold mt-1 ${
+                    stats.settled === 0
+                      ? 'text-theme-dim'
+                      : stats.flatRoiPct >= 0
+                      ? 'text-theme-success'
+                      : 'text-theme-danger'
+                  }`}
+                >
+                  {stats.settled > 0
+                    ? `${stats.flatRoiPct >= 0 ? '+' : ''}${stats.flatRoiPct.toFixed(1)}% ROI`
+                    : `${stats.total} tracked`}
+                </div>
+              </div>
+            </Card>
+          );
+        };
+
+        return (
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {CORE_TIERS.map(renderTierCard)}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {MEGA_HIGH_ODDS_TIERS.map(renderTierCard)}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Sub-View Switcher & Filters */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
@@ -427,9 +466,13 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
             aria-label="Filter by accumulator tier"
             options={[
               { value: 'ALL', label: 'All Tiers' },
-              { value: 'LOW', label: 'Low (1.80–3.50x)' },
-              { value: 'MEDIUM', label: 'Medium (3.50–8.00x)' },
-              { value: 'MEGA', label: 'Mega (8.00x+)' },
+              ...ALL_ACCUMULATOR_TIERS.map((tier) => {
+                const meta = getTierMeta(tier);
+                return {
+                  value: tier,
+                  label: meta.band ? `${meta.title} (${meta.band})` : meta.title,
+                };
+              }),
             ]}
           />
 
@@ -455,7 +498,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
         <EmptyState
           icon={<Award className="w-5 h-5" />}
           title="No persisted featured tips or accumulators yet"
-          description="Open the Featured Tips tab when matches are priced by Melbet to snapshot 60%+ legs and Low, Medium, and Mega slips for automatic post-match grading."
+          description="Open the Featured Tips tab when Top Winning league matches are priced by Melbet to snapshot 60%+ legs and Low, Medium, and Mega (8x–2000x) slips for automatic post-match grading."
           minHeight="min-h-[11rem]"
         />
       ) : activeItemsCount === 0 ? (
@@ -469,7 +512,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
           <div className="divide-y divide-[var(--border-subdued)]">
             {paginatedSlips.map((slip) => {
               const badge = statusBadgeProps(slip.status);
-              const meta = TIER_META[slip.tier];
+              const meta = getTierMeta(slip.tier, slip.label);
               const isExpanded = Boolean(expandedSlipIds[slip.id]);
               const settledCount = slip.wonLegs + slip.lostLegs + slip.voidLegs;
               const returnDisplay =
@@ -494,7 +537,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
                         <span className="font-semibold text-theme-main">{slip.batchDate}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-semibold text-theme-primary">
-                          {meta.title} ({meta.band})
+                          {meta.title}{meta.band ? ` (${meta.band})` : ''}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>

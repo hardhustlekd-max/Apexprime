@@ -1,5 +1,6 @@
 import {
   AccumulatorTier,
+  ALL_ACCUMULATOR_TIERS,
   cleanFixtureId,
   FeaturedAccumulatorGroupDTO,
   FeaturedAccumulatorLegItem,
@@ -60,6 +61,10 @@ export function createEmptyFeaturedEvaluationSummary(): FeaturedTipsEvaluationSu
       LOW: createEmptyTierStats(),
       MEDIUM: createEmptyTierStats(),
       MEGA: createEmptyTierStats(),
+      MEGA_50_200: createEmptyTierStats(),
+      MEGA_200_400: createEmptyTierStats(),
+      MEGA_400_800: createEmptyTierStats(),
+      MEGA_800_2000: createEmptyTierStats(),
     },
   };
 }
@@ -710,7 +715,16 @@ class FeaturedTipsDatabase {
         .prepare(
           `SELECT * FROM featured_accumulators
            ORDER BY batch_date DESC,
-             CASE tier WHEN 'LOW' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'MEGA' THEN 3 ELSE 4 END ASC`
+             CASE tier
+               WHEN 'LOW' THEN 1
+               WHEN 'MEDIUM' THEN 2
+               WHEN 'MEGA' THEN 3
+               WHEN 'MEGA_50_200' THEN 4
+               WHEN 'MEGA_200_400' THEN 5
+               WHEN 'MEGA_400_800' THEN 6
+               WHEN 'MEGA_800_2000' THEN 7
+               ELSE 8
+             END ASC`
         )
         .all() as any[];
 
@@ -755,11 +769,28 @@ class FeaturedTipsDatabase {
 
       summary.totalSlips = accumulators.length;
       let totalSlipProfitUnits = 0;
-      const tierProfitUnits: Record<AccumulatorTier, number> = { LOW: 0, MEDIUM: 0, MEGA: 0 };
-      const tierOddsSum: Record<AccumulatorTier, number> = { LOW: 0, MEDIUM: 0, MEGA: 0 };
+      const tierProfitUnits: Record<AccumulatorTier, number> = {
+        LOW: 0,
+        MEDIUM: 0,
+        MEGA: 0,
+        MEGA_50_200: 0,
+        MEGA_200_400: 0,
+        MEGA_400_800: 0,
+        MEGA_800_2000: 0,
+      };
+      const tierOddsSum: Record<AccumulatorTier, number> = {
+        LOW: 0,
+        MEDIUM: 0,
+        MEGA: 0,
+        MEGA_50_200: 0,
+        MEGA_200_400: 0,
+        MEGA_400_800: 0,
+        MEGA_800_2000: 0,
+      };
 
       for (const acc of accumulators) {
         const tierBucket = summary.byTier[acc.tier];
+        if (!tierBucket) continue;
         tierBucket.total++;
         tierOddsSum[acc.tier] += acc.totalOdds;
 
@@ -796,7 +827,7 @@ class FeaturedTipsDatabase {
           ? Number(((totalSlipProfitUnits / summary.settledSlips) * 100).toFixed(1))
           : 0;
 
-      for (const tier of ['LOW', 'MEDIUM', 'MEGA'] as AccumulatorTier[]) {
+      for (const tier of ALL_ACCUMULATOR_TIERS) {
         const bucket = summary.byTier[tier];
         bucket.settled = bucket.won + bucket.lost;
         bucket.winRate =
