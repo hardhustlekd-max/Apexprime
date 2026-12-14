@@ -786,15 +786,17 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
             onChange={(e) => setSpecificMarket(e.target.value)}
             disabled={marketCategory === 'ALL'}
             aria-label="Filter by specific bet option"
-            options={[
-              { value: 'AUTO', label: marketCategory === 'ALL' ? 'All Specific Markets' : `All in ${CATEGORY_NAMES[marketCategory]}` },
-              ...(marketCategory !== 'ALL' && SPECIFIC_MARKET_OPTIONS_BY_CATEGORY[marketCategory]
-                ? SPECIFIC_MARKET_OPTIONS_BY_CATEGORY[marketCategory].map((m) => ({
-                    value: m.key,
-                    label: m.label,
-                  }))
-                : []),
-            ]}
+            options={
+              marketCategory === 'ALL'
+                ? [{ value: 'AUTO', label: 'All Specific Markets' }]
+                : [
+                    { value: 'AUTO', label: `All in ${CATEGORY_NAMES[marketCategory] || marketCategory}` },
+                    ...(SPECIFIC_MARKET_OPTIONS_BY_CATEGORY[marketCategory as Exclude<HistoryMarketCategory, 'ALL'>] || []).map((m) => ({
+                      value: m.key,
+                      label: m.label,
+                    })),
+                  ]
+            }
           />
 
           <Select
