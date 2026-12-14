@@ -2012,7 +2012,7 @@ class FixturesWorkerService {
     });
 
     const primaryPool = sortedPrimaryEntries.map(toCandidateFixture);
-    const fullPool = sortedFullEntries.map(toCandidateFixture);
+    const fullPool: FeaturedCandidateFixture[] = [];
 
     const { accumulators, extraUsedCandidates } = buildFeaturedAccumulators({
       batchDate,

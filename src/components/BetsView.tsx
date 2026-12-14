@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react';
-import { SlipBet } from '../core/types.js';
+import { Fixture, SlipBet } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { formatBirr } from '../core/formatters.js';
@@ -17,11 +17,13 @@ import {
 } from 'lucide-react';
 
 interface BetsViewProps {
+  onSelectDetail?: (fixture: Fixture) => void;
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
 }
 
 export const BetsView: React.FC<BetsViewProps> = React.memo(({
+  onSelectDetail,
   refreshKey = 0,
   isLoadDataEnabled = true,
 }) => {
@@ -383,10 +385,46 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                           sel.timestamp
                         );
 
+                        const handleOpenMatchDetail = () => {
+                          if (!onSelectDetail) return;
+                          onSelectDetail({
+                            id: sel.fixtureId,
+                            providerId: 'FLASHSCORE',
+                            league: sel.leagueName || '',
+                            leagueName: sel.leagueName || 'Competition',
+                            homeTeam: sel.homeTeam,
+                            awayTeam: sel.awayTeam,
+                            matchDate: sel.matchDate || '',
+                            kickOffTime: sel.kickOffTime || 'TBD',
+                            timestamp: sel.timestamp,
+                            status: sel.matchStatus || 'SCHEDULED',
+                            minute: sel.minute,
+                            score: sel.score,
+                          });
+                        };
+
                         return (
                           <div
                             key={`${sel.fixtureId}_${sIdx}`}
+                            role={onSelectDetail ? 'button' : undefined}
+                            tabIndex={onSelectDetail ? 0 : undefined}
+                            onClick={onSelectDetail ? handleOpenMatchDetail : undefined}
+                            onKeyDown={
+                              onSelectDetail
+                                ? (e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      handleOpenMatchDetail();
+                                    }
+                                  }
+                                : undefined
+                            }
+                            title={onSelectDetail ? `View match details for ${sel.homeTeam} vs ${sel.awayTeam}` : undefined}
                             className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-sm tabular-nums transition-colors ${
+                              onSelectDetail
+                                ? 'cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent'
+                                : ''
+                            } ${
                               legStatus === 'WON'
                                 ? 'bg-emerald-500/[0.05] hover:bg-emerald-500/[0.08]'
                                 : legStatus === 'LOST'
@@ -415,7 +453,11 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                                   <span className="text-2xs font-semibold text-theme-warning uppercase">Postponed</span>
                                 )}
                               </div>
-                              <div className="font-semibold text-theme-main truncate tracking-[-0.01em] mt-0.5">
+                              <div
+                                className={`font-semibold text-theme-main truncate tracking-[-0.01em] mt-0.5 ${
+                                  onSelectDetail ? 'group-hover:text-theme-primary transition-colors' : ''
+                                }`}
+                              >
                                 {sel.homeTeam} vs {sel.awayTeam}
                               </div>
                               <div className="text-xs text-theme-primary font-medium mt-0.5 flex items-center gap-1.5">

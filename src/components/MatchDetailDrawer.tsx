@@ -566,7 +566,7 @@ export const MatchDetailDrawer: React.FC<{
   if (!displayFixture) return null;
 
   const drawerNode = (
-    <div className="fixed inset-0 z-[100] lg:hidden flex items-center justify-center sm:p-4 pointer-events-auto">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center sm:p-4 pointer-events-auto">
       <div
         className="absolute inset-0 bg-theme-overlay cursor-pointer popup-backdrop-enter"
         onClick={onClose}

@@ -77,6 +77,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>(() =>
     getRootWorkspaceState('activeTab', 'FIXTURES')
   );
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const [visitedTabs, setVisitedTabs] = useState<Set<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>>(() => {
     const initial = getRootWorkspaceState('activeTab', 'FIXTURES');
     return new Set(['FIXTURES', initial]);
@@ -128,6 +130,8 @@ export default function App() {
     getRootWorkspaceState('activeScope', 'UPCOMING')
   );
   const [fixtures, setFixtures] = useState<Fixture[]>([]);
+  const fixturesRef = useRef<Fixture[]>(fixtures);
+  fixturesRef.current = fixtures;
   const [fixtureGroups, setFixtureGroups] = useState<LeagueGroupDTO[]>([]);
   const [totalDatabaseCount, setTotalDatabaseCount] = useState<number>(0);
   const [leaguesCatalog, setLeaguesCatalog] = useState<LeagueOptionDTO[]>([]);
@@ -168,6 +172,8 @@ export default function App() {
   });
   const [liveScores, setLiveScores] = useState<LiveScore[]>([]);
   const [liveFixtures, setLiveFixtures] = useState<Fixture[]>([]);
+  const liveFixturesRef = useRef<Fixture[]>(liveFixtures);
+  liveFixturesRef.current = liveFixtures;
   const [liveGroups, setLiveGroups] = useState<LeagueGroupDTO[]>([]);
   const [isLoadingLivePredictions, setIsLoadingLivePredictions] = useState<boolean>(false);
 
@@ -394,13 +400,28 @@ export default function App() {
     showNotification(`Added ${items.length}-Fold Combo to Bet Slip`, 'success');
   }, [showNotification]);
 
-  const handleSelectFixture = useCallback((f: Fixture) => {
+  const handleSelectFixture = useCallback((f: Fixture, options?: { openModal?: boolean }) => {
     hasUserSelectedDetailRef.current = true;
-    setSelectedDetailFixture(f);
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+    const cleanId = cleanFixtureId(f.id);
+    const existingRich =
+      fixturesRef.current.find(
+        (item) => item.id === f.id || (cleanId && cleanFixtureId(item.id) === cleanId)
+      ) ||
+      liveFixturesRef.current.find(
+        (item) => item.id === f.id || (cleanId && cleanFixtureId(item.id) === cleanId)
+      );
+    const resolvedFixture = existingRich && !f.prediction && !f.markets ? existingRich : f;
+    setSelectedDetailFixture(resolvedFixture);
+    const isSmallScreen = typeof window !== 'undefined' && window.innerWidth < 1024;
+    if (isSmallScreen || activeTabRef.current !== 'FIXTURES' || options?.openModal) {
       setIsMobileDetailOpen(true);
     }
   }, []);
+
+  const handleOpenDetailModal = useCallback(
+    (f: Fixture) => handleSelectFixture(f, { openModal: true }),
+    [handleSelectFixture]
+  );
 
   // Pre-select first/best fixture and keep selectedDetailFixture in sync when SQLite predictions reload
   useEffect(() => {
@@ -1992,7 +2013,11 @@ export default function App() {
 
               {visitedTabs.has('BETS') && (
                 <div key={`bets-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'BETS' ? '' : 'hidden'}`}>
-                  <BetsView refreshKey={dataRefreshVersion} isLoadDataEnabled={isDataInteractive} />
+                  <BetsView
+                    onSelectDetail={handleSelectFixture}
+                    refreshKey={dataRefreshVersion}
+                    isLoadDataEnabled={isDataInteractive}
+                  />
                 </div>
               )}
             </main>
@@ -2000,17 +2025,15 @@ export default function App() {
         </div>
       </div>
 
-      {/* Fullscreen Match Detail Page Drawer (mobile & tablet viewports) */}
+      {/* Match Detail Drawer / Modal (mobile fullscreen & desktop modal when opened outside Fixtures or from Bet Slip) */}
       {isMobileDetailOpen && selectedDetailFixture && (
-        <div className="lg:hidden">
-          <MatchDetailDrawer
-            fixture={selectedDetailFixture}
-            onClose={handleCloseMobileDetail}
-            onAddSelection={handleToggleSelection}
-            selectedSelections={betSelections}
-            isLoadDataEnabled={isDataInteractive}
-          />
-        </div>
+        <MatchDetailDrawer
+          fixture={selectedDetailFixture}
+          onClose={handleCloseMobileDetail}
+          onAddSelection={handleToggleSelection}
+          selectedSelections={betSelections}
+          isLoadDataEnabled={isDataInteractive}
+        />
       )}
 
       {/* Floating Bet Slip Builder Tray */}
@@ -2019,6 +2042,7 @@ export default function App() {
           selections={betSelections}
           onRemoveSelection={handleRemoveSelection}
           onClearSelections={handleClearSelections}
+          onSelectDetail={handleOpenDetailModal}
           onBetPlaced={() => {
             triggerSavedOverlay('Bet Placed');
             if (isLoadDataEnabled) {

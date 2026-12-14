@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { BetSelection, SlipBet } from '../core/types.js';
+import { BetSelection, Fixture, SlipBet } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import { formatBirr } from '../core/formatters.js';
@@ -12,6 +12,7 @@ interface BetSlipDrawerProps {
   onRemoveSelection: (fixtureId: string) => void;
   onClearSelections: () => void;
   onBetPlaced: () => void;
+  onSelectDetail?: (fixture: Fixture) => void;
   showToast: (msg: string, type?: 'success' | 'info') => void;
 }
 
@@ -20,6 +21,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
   onRemoveSelection,
   onClearSelections,
   onBetPlaced,
+  onSelectDetail,
   showToast,
 }) => {
   const [isExpanded, setIsExpanded] = usePersistedState<boolean>('betslip.isExpanded', true);
@@ -306,28 +308,74 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
             </div>
 
             <div className="max-h-[13.75rem] overflow-y-auto space-y-2 pr-1 no-scrollbar divide-y divide-[var(--border-subdued)]">
-              {selections.map((sel) => (
-                <div key={sel.fixtureId} className="pt-2 first:pt-0 flex items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0 flex-1">
-                    <div className="font-semibold text-theme-main truncate">{sel.homeTeam} vs {sel.awayTeam}</div>
-                    <div className="text-theme-primary font-medium">{sel.marketName}</div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-bold text-theme-main tabular-nums">{sel.odds.toFixed(2)}</span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRemoveSelection(sel.fixtureId);
-                      }}
-                      className="text-theme-dim hover:text-theme-danger transition-colors p-1 cursor-pointer"
-                      aria-label="Remove selection"
+              {selections.map((sel) => {
+                const handleOpenMatchDetail = () => {
+                  if (!onSelectDetail) return;
+                  onSelectDetail({
+                    id: sel.fixtureId,
+                    providerId: 'FLASHSCORE',
+                    league: sel.leagueName || '',
+                    leagueName: sel.leagueName || 'Competition',
+                    homeTeam: sel.homeTeam,
+                    awayTeam: sel.awayTeam,
+                    matchDate: sel.matchDate || '',
+                    kickOffTime: sel.kickOffTime || 'TBD',
+                    timestamp: sel.timestamp,
+                    status: sel.matchStatus || 'SCHEDULED',
+                    minute: sel.minute,
+                    score: sel.score,
+                  });
+                };
+
+                return (
+                  <div key={sel.fixtureId} className="pt-2 first:pt-0 flex items-center justify-between gap-2 text-xs">
+                    <div
+                      role={onSelectDetail ? 'button' : undefined}
+                      tabIndex={onSelectDetail ? 0 : undefined}
+                      onClick={onSelectDetail ? handleOpenMatchDetail : undefined}
+                      onKeyDown={
+                        onSelectDetail
+                          ? (e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                handleOpenMatchDetail();
+                              }
+                            }
+                          : undefined
+                      }
+                      title={onSelectDetail ? `View match details for ${sel.homeTeam} vs ${sel.awayTeam}` : undefined}
+                      className={`min-w-0 flex-1 ${
+                        onSelectDetail
+                          ? 'cursor-pointer rounded-lg px-1.5 py-1 -mx-1.5 hover:bg-theme-subtle transition-colors group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent'
+                          : ''
+                      }`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                      <div
+                        className={`font-semibold text-theme-main truncate ${
+                          onSelectDetail ? 'group-hover:text-theme-primary transition-colors' : ''
+                        }`}
+                      >
+                        {sel.homeTeam} vs {sel.awayTeam}
+                      </div>
+                      <div className="text-theme-primary font-medium">{sel.marketName}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-bold text-theme-main tabular-nums">{sel.odds.toFixed(2)}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveSelection(sel.fixtureId);
+                        }}
+                        className="text-theme-dim hover:text-theme-danger transition-colors p-1 cursor-pointer"
+                        aria-label="Remove selection"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="pt-1 space-y-2.5">
