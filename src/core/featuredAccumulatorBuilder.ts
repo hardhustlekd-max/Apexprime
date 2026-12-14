@@ -165,9 +165,13 @@ function pickBestTargetOddsInRange(
 
 function solveSlotsForPool(
   pool: FeaturedCandidateFixture[],
-  spec: AccumulatorTierSpec
+  spec: AccumulatorTierSpec,
+  priorUseCounts?: Map<string, number>
 ): SelectedLegSlot[] | null {
   if (pool.length === 0) return null;
+
+  const getPriorUse = (c: FeaturedCandidateFixture): number =>
+    priorUseCounts?.get(c.fixture.id) ?? 0;
 
   const softMax =
     spec.targetMaxOdds !== undefined
@@ -184,22 +188,29 @@ function solveSlotsForPool(
 
   if (!spec.exactMaxBound) {
     while (slots.length < spec.maxLegs) {
-      const remaining = pool.filter((c) => !usedIds.has(c.fixture.id));
+      const remaining = pool
+        .filter((c) => !usedIds.has(c.fixture.id))
+        .sort((a, b) => getPriorUse(a) - getPriorUse(b));
       if (remaining.length === 0) break;
+
+      const minAvailUse = getPriorUse(remaining[0]);
+      const leastUsedRemaining = remaining.filter((c) => getPriorUse(c) === minAvailUse);
 
       let chosenCandidate: FeaturedCandidateFixture | undefined;
       let chosenPick: QualifiedMarketPick | undefined;
 
       if (softMax !== undefined) {
-        chosenCandidate = remaining.find((c) => runningOdds * c.primaryPick.odds <= softMax);
+        chosenCandidate =
+          leastUsedRemaining.find((c) => runningOdds * c.primaryPick.odds <= softMax) ||
+          remaining.find((c) => runningOdds * c.primaryPick.odds <= softMax);
         if (chosenCandidate) {
           chosenPick = chosenCandidate.primaryPick;
         } else {
-          chosenCandidate = remaining[0];
+          chosenCandidate = leastUsedRemaining[0];
           chosenPick = chosenCandidate.primaryPick;
         }
       } else {
-        chosenCandidate = remaining[0];
+        chosenCandidate = leastUsedRemaining[0];
         chosenPick = chosenCandidate.primaryPick;
       }
 
@@ -238,19 +249,32 @@ function solveSlotsForPool(
     if (runningOdds >= spec.targetMinOdds && runningOdds <= targetMax) {
       break;
     }
-    const remaining = pool.filter((c) => !usedIds.has(c.fixture.id));
+    const remaining = pool
+      .filter((c) => !usedIds.has(c.fixture.id))
+      .sort((a, b) => getPriorUse(a) - getPriorUse(b));
     if (remaining.length === 0) break;
 
+    const minAvailUse = getPriorUse(remaining[0]);
+    const leastUsedRemaining = remaining.filter((c) => getPriorUse(c) === minAvailUse);
+    const higherUseRemaining = remaining.filter((c) => getPriorUse(c) > minAvailUse);
+
     // 1. Check if any remaining fixture can land directly inside [targetMinOdds, targetMax]
+    // Always prioritize least-used fixtures first so matches are not repeated unnecessarily.
     let directWinner: { candidate: FeaturedCandidateFixture; pick: QualifiedMarketPick; score: number } | null = null;
-    for (const c of remaining.slice(0, Math.min(remaining.length, 30))) {
-      const hitPick = pickBestTargetOddsInRange(c, runningOdds, spec.targetMinOdds, targetMax);
-      if (hitPick) {
-        const hitScore = hitPick.compositeScore + (hitPick.market.key === c.primaryPick.market.key ? 8 : 0);
-        if (!directWinner || hitScore > directWinner.score) {
-          directWinner = { candidate: c, pick: hitPick, score: hitScore };
+    const directSearchOrder =
+      leastUsedRemaining.length > 0 ? [leastUsedRemaining, higherUseRemaining] : [remaining];
+    for (const bucket of directSearchOrder) {
+      if (bucket.length === 0) continue;
+      for (const c of bucket.slice(0, Math.min(bucket.length, 30))) {
+        const hitPick = pickBestTargetOddsInRange(c, runningOdds, spec.targetMinOdds, targetMax);
+        if (hitPick) {
+          const hitScore = hitPick.compositeScore + (hitPick.market.key === c.primaryPick.market.key ? 8 : 0);
+          if (!directWinner || hitScore > directWinner.score) {
+            directWinner = { candidate: c, pick: hitPick, score: hitScore };
+          }
         }
       }
+      if (directWinner) break;
     }
     if (directWinner) {
       usedIds.add(directWinner.candidate.fixture.id);
@@ -276,39 +300,43 @@ function solveSlotsForPool(
     let selectedCandidate: FeaturedCandidateFixture | undefined;
     let selectedPick: QualifiedMarketPick | undefined;
 
-    for (const c of remaining) {
-      const safePicks = c.qualifiedPicks.filter(
-        (p) => Number((runningOdds * p.odds).toFixed(2)) <= targetMax
-      );
-      if (safePicks.length === 0) continue;
+    for (const bucket of [leastUsedRemaining, higherUseRemaining]) {
+      if (bucket.length === 0) continue;
+      for (const c of bucket) {
+        const safePicks = c.qualifiedPicks.filter(
+          (p) => Number((runningOdds * p.odds).toFixed(2)) <= targetMax
+        );
+        if (safePicks.length === 0) continue;
 
-      if (!needOddsBoost) {
-        selectedCandidate = c;
-        selectedPick = safePicks[0];
-        break;
-      }
+        if (!needOddsBoost) {
+          selectedCandidate = c;
+          selectedPick = safePicks[0];
+          break;
+        }
 
-      // Prefer a pick whose odds >= neededAvgMultiplier while keeping high compositeScore
-      const pacePick =
-        safePicks.find((p) => p.odds >= neededAvgMultiplier) ||
-        safePicks.reduce((best, p) => (p.odds > best.odds ? p : best), safePicks[0]);
+        // Prefer a pick whose odds >= neededAvgMultiplier while keeping high compositeScore
+        const pacePick =
+          safePicks.find((p) => p.odds >= neededAvgMultiplier) ||
+          safePicks.reduce((best, p) => (p.odds > best.odds ? p : best), safePicks[0]);
 
-      if (!selectedCandidate || !selectedPick) {
-        selectedCandidate = c;
-        selectedPick = pacePick;
+        if (!selectedCandidate || !selectedPick) {
+          selectedCandidate = c;
+          selectedPick = pacePick;
+        }
+        // If pacePick already beats or equals neededAvgMultiplier, take the highest compositeScore candidate immediately
+        if (pacePick.odds >= neededAvgMultiplier) {
+          selectedCandidate = c;
+          selectedPick = pacePick;
+          break;
+        }
+        // Otherwise keep scanning within the same use-count bucket for the candidate with highest maxOddsPick
+        const maxPick = getMaxOddsPick(c);
+        if (maxPick.odds > selectedPick.odds && Number((runningOdds * maxPick.odds).toFixed(2)) <= targetMax) {
+          selectedCandidate = c;
+          selectedPick = maxPick;
+        }
       }
-      // If pacePick already beats or equals neededAvgMultiplier, take the highest compositeScore candidate immediately
-      if (pacePick.odds >= neededAvgMultiplier) {
-        selectedCandidate = c;
-        selectedPick = pacePick;
-        break;
-      }
-      // Otherwise keep scanning for the candidate with highest maxOddsPick
-      const maxPick = getMaxOddsPick(c);
-      if (maxPick.odds > selectedPick.odds && Number((runningOdds * maxPick.odds).toFixed(2)) <= targetMax) {
-        selectedCandidate = c;
-        selectedPick = maxPick;
-      }
+      if (selectedCandidate && selectedPick) break;
     }
 
     if (!selectedCandidate || !selectedPick) {
@@ -368,7 +396,9 @@ function solveSlotsForPool(
   // Phase 3: If still below targetMinOdds because adding any unused leg overshoots targetMax,
   // try replacing a low-odds slot with an unused higher-odds candidate or dropping 1 leg to make room.
   if (Number(runningOdds.toFixed(2)) < spec.targetMinOdds && slots.length > 0) {
-    const unused = pool.filter((c) => !usedIds.has(c.fixture.id));
+    const unused = pool
+      .filter((c) => !usedIds.has(c.fixture.id))
+      .sort((a, b) => getPriorUse(a) - getPriorUse(b));
     let fitted = false;
 
     for (let dropIdx = slots.length - 1; dropIdx >= 0 && !fitted; dropIdx--) {
@@ -412,10 +442,36 @@ export function buildFeaturedAccumulators(params: {
     ...fullPool.filter((c) => !primaryIds.has(c.fixture.id)),
   ];
 
+  // Track fixture appearances across accumulator slips so matches are never repeated
+  // across tiers when enough qualifying matches exist.
+  const globalUseCounts = new Map<string, number>();
+
   const accumulators: FeaturedAccumulatorGroupDTO[] = specs.map((spec) => {
-    let solved = solveSlotsForPool(primaryPool, spec);
-    if (!solved && prioritizedFullPool.length > primaryPool.length) {
-      solved = solveSlotsForPool(prioritizedFullPool, spec);
+    const unusedPrimaryPool = primaryPool.filter((c) => !globalUseCounts.has(c.fixture.id));
+    const unusedFullPool = prioritizedFullPool.filter((c) => !globalUseCounts.has(c.fixture.id));
+
+    // Pass 1: Strictly non-repeated matches from primary (today/nearest) slate
+    let solved = solveSlotsForPool(unusedPrimaryPool, spec);
+
+    // Pass 2: Strictly non-repeated matches across all upcoming Top Winning matches
+    if (!solved && unusedFullPool.length > unusedPrimaryPool.length) {
+      solved = solveSlotsForPool(unusedFullPool, spec);
+    }
+
+    // Pass 3: Only if unused qualifying matches alone cannot satisfy this tier's odds band,
+    // allow controlled fallback that still uses all remaining unused matches first and
+    // spreads any unavoidable repeats across the least-used fixtures.
+    if (!solved && prioritizedFullPool.length > 0 && globalUseCounts.size > 0) {
+      const leastRepeatedFullPool = prioritizedFullPool.slice().sort((a, b) => {
+        const useDiff =
+          (globalUseCounts.get(a.fixture.id) ?? 0) - (globalUseCounts.get(b.fixture.id) ?? 0);
+        if (useDiff !== 0) return useDiff;
+        const aPrimary = primaryIds.has(a.fixture.id) ? 0 : 1;
+        const bPrimary = primaryIds.has(b.fixture.id) ? 0 : 1;
+        if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+        return 0;
+      });
+      solved = solveSlotsForPool(leastRepeatedFullPool, spec, globalUseCounts);
     }
 
     if (!solved || solved.length === 0) {
@@ -447,8 +503,10 @@ export function buildFeaturedAccumulators(params: {
     }
 
     for (const slot of solved) {
-      if (!primaryIds.has(slot.candidate.fixture.id)) {
-        extraUsedMap.set(slot.candidate.fixture.id, slot.candidate);
+      const fid = slot.candidate.fixture.id;
+      globalUseCounts.set(fid, (globalUseCounts.get(fid) ?? 0) + 1);
+      if (!primaryIds.has(fid)) {
+        extraUsedMap.set(fid, slot.candidate);
       }
     }
 

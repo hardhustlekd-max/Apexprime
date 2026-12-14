@@ -573,13 +573,32 @@ class FeaturedTipsDatabase {
 
           let nextItem = item;
           if (latestLeg && (latestLeg.status !== item.status || latestLeg.homeScore !== item.homeScore)) {
-            anyChanged = true;
-            nextItem = {
-              ...item,
-              status: latestLeg.status,
-              homeScore: latestLeg.homeScore,
-              awayScore: latestLeg.awayScore,
-            };
+            if (latestLeg.marketKey === item.marketKey || latestLeg.status === 'VOID') {
+              anyChanged = true;
+              nextItem = {
+                ...item,
+                status: latestLeg.status,
+                homeScore: latestLeg.homeScore,
+                awayScore: latestLeg.awayScore,
+              };
+            } else if (
+              latestLeg.homeScore !== null &&
+              latestLeg.homeScore !== undefined &&
+              latestLeg.awayScore !== null &&
+              latestLeg.awayScore !== undefined
+            ) {
+              anyChanged = true;
+              nextItem = {
+                ...item,
+                status: evaluateMarketOutcome(
+                  String(item.marketKey),
+                  latestLeg.homeScore,
+                  latestLeg.awayScore
+                ),
+                homeScore: latestLeg.homeScore,
+                awayScore: latestLeg.awayScore,
+              };
+            }
           } else if (item.status === 'PENDING') {
             const directOutcome = this.lookupMatchOutcome(
               item.fixtureId,
