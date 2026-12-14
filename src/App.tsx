@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useTransition } from 'react';
 import { Header } from './components/Header.js';
 import { DesktopSidebar } from './components/DesktopSidebar.js';
 import { FixturesList } from './components/FixturesList.js';
@@ -74,28 +74,34 @@ export default function App() {
     const saved = getSavedThemeMode();
     return saved === 'light' ? 'light' : 'dark';
   });
+  const [, startTransition] = useTransition();
   const [activeTab, setActiveTab] = useState<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>(() =>
     getRootWorkspaceState('activeTab', 'FIXTURES')
   );
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
-  const [visitedTabs, setVisitedTabs] = useState<Set<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>>(() => {
-    const initial = getRootWorkspaceState('activeTab', 'FIXTURES');
-    return new Set(['FIXTURES', initial]);
-  });
-  useEffect(() => {
-    setVisitedTabs((prev) => {
-      if (prev.has(activeTab)) return prev;
-      const next = new Set(prev);
-      next.add(activeTab);
-      return next;
-    });
-  }, [activeTab]);
   const [historyOpenEpoch] = useState<number>(1);
+
+  const handleSelectTab = useCallback(
+    (tab: 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS') => {
+      startTransition(() => {
+        setActiveTab(tab);
+      });
+    },
+    []
+  );
 
   const [betSelections, setBetSelections] = useState<BetSelection[]>(() =>
     getRootWorkspaceState('betSelections', [])
   );
+
+  const selectedMarketByFixture = useMemo<ReadonlyMap<string, string>>(() => {
+    const map = new Map<string, string>();
+    for (const s of betSelections) {
+      map.set(s.fixtureId, s.marketKey);
+    }
+    return map;
+  }, [betSelections]);
 
   const betSelectionsRef = useRef<BetSelection[]>(betSelections);
   betSelectionsRef.current = betSelections;
@@ -139,6 +145,11 @@ export default function App() {
   const [selectedLeague, setSelectedLeague] = useState<string>(() =>
     getRootWorkspaceState('selectedLeague', 'ALL')
   );
+  const handleSelectLeague = useCallback((league: string) => {
+    startTransition(() => {
+      setSelectedLeague(league);
+    });
+  }, []);
   const [dateFilter, setDateFilter] = useState<string>('TODAY');
   const [marketChoiceFilter, setMarketChoiceFilter] = useState<string>(() =>
     getRootWorkspaceState('marketChoiceFilter', 'MOST_LIKELY')
@@ -439,7 +450,16 @@ export default function App() {
         liveFixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId));
       if (updated) {
         hasValidatedInitialSelectionRef.current = true;
-        return updated;
+        const isUnchanged =
+          prev.id === updated.id &&
+          prev.status === updated.status &&
+          prev.minute === updated.minute &&
+          prev.score?.home === updated.score?.home &&
+          prev.score?.away === updated.score?.away &&
+          Boolean(prev.prediction) === Boolean(updated.prediction) &&
+          (prev.marketOdds?.fetchedAt || '') === (updated.marketOdds?.fetchedAt || '') &&
+          (prev.markets?.length ?? 0) === (updated.markets?.length ?? 0);
+        return isUnchanged ? prev : updated;
       }
       // Replace stale restored fixture from a previous day on initial startup load
       if (!hasValidatedInitialSelectionRef.current && !hasUserSelectedDetailRef.current && fixtures.length > 0) {
@@ -1145,7 +1165,7 @@ export default function App() {
       selectedLeague,
       dateFilter,
       marketChoiceFilter,
-      searchQuery,
+      searchQuery: debouncedSearchQuery,
       viewMode,
       sortBy,
       isSettingsOpen,
@@ -1162,7 +1182,7 @@ export default function App() {
     selectedLeague,
     dateFilter,
     marketChoiceFilter,
-    searchQuery,
+    debouncedSearchQuery,
     viewMode,
     sortBy,
     isSettingsOpen,
@@ -1828,9 +1848,9 @@ export default function App() {
         <DesktopSidebar
           key={`sidebar-${uiReloadEpoch}`}
           activeTab={activeTab}
-          onSelectTab={setActiveTab}
+          onSelectTab={handleSelectTab}
           selectedLeague={selectedLeague}
-          onSelectLeague={setSelectedLeague}
+          onSelectLeague={handleSelectLeague}
           onOpenTerminal={isAdmin ? handleOpenTerminal : undefined}
           onOpenLeagueModal={handleOpenLeagueModal}
           theme={theme}
@@ -1915,8 +1935,8 @@ export default function App() {
                 }}
               />
 
-              {visitedTabs.has('FIXTURES') && (
-                <div key={`fixtures-tab-${uiReloadEpoch}`} className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'FIXTURES' ? '' : 'hidden'}`}>
+              {activeTab === 'FIXTURES' && (
+                <div key={`fixtures-tab-${uiReloadEpoch}`} className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   {/* Master Feed Column */}
                   <div className="col-span-12 lg:col-span-7 xl:col-span-7 min-w-0">
                     <FixturesList
@@ -1933,7 +1953,7 @@ export default function App() {
                       isLoadingLive={isLoadingLivePredictions}
                       onSelectDetail={handleSelectFixture}
                       selectedLeague={selectedLeague}
-                      onSelectLeague={setSelectedLeague}
+                      onSelectLeague={handleSelectLeague}
                       dateFilter={dateFilter}
                       setDateFilter={setDateFilter}
                       marketChoiceFilter={marketChoiceFilter}
@@ -1952,7 +1972,7 @@ export default function App() {
                       refreshKey={dataRefreshVersion}
                       isLoadDataEnabled={isDataInteractive}
                       onAddSelection={handleToggleSelection}
-                      selectedSelections={betSelections}
+                      selectedMarketByFixture={selectedMarketByFixture}
                     />
                   </div>
 
@@ -1971,24 +1991,24 @@ export default function App() {
                 </div>
               )}
 
-              {visitedTabs.has('ACCAS') && (
-                <div key={`accas-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'ACCAS' ? '' : 'hidden'}`}>
+              {activeTab === 'ACCAS' && (
+                <div key={`accas-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <DailyFeaturedTip
                     onSelectDetail={handleSelectFixture}
                     onAddSelection={handleToggleSelection}
                     onAddCombo={handleAddComboSelections}
-                    selectedSelections={betSelections}
+                    selectedMarketByFixture={selectedMarketByFixture}
                     refreshKey={dataRefreshVersion}
                     isLoadDataEnabled={isDataInteractive}
                   />
                 </div>
               )}
 
-              {visitedTabs.has('STANDINGS') && (
-                <div key={`standings-tab-${uiReloadEpoch}`} className={`max-w-6xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'STANDINGS' ? '' : 'hidden'}`}>
+              {activeTab === 'STANDINGS' && (
+                <div key={`standings-tab-${uiReloadEpoch}`} className={`max-w-6xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <LeagueStandings
                     selectedLeague={selectedLeague}
-                    onSelectLeague={setSelectedLeague}
+                    onSelectLeague={handleSelectLeague}
                     onTriggerFullSync={handleResetAndSyncData}
                     refreshKey={dataRefreshVersion}
                     isLoadDataEnabled={isDataInteractive}
@@ -1996,8 +2016,8 @@ export default function App() {
                 </div>
               )}
 
-              {visitedTabs.has('HISTORY') && (
-                <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'HISTORY' ? '' : 'hidden'}`}>
+              {activeTab === 'HISTORY' && (
+                <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <PredictionHistoryView
                     isProcessingActive={isProcessingActive}
                     onTriggerFullSync={handleResetAndSyncData}
@@ -2011,8 +2031,8 @@ export default function App() {
                 </div>
               )}
 
-              {visitedTabs.has('BETS') && (
-                <div key={`bets-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''} ${activeTab === 'BETS' ? '' : 'hidden'}`}>
+              {activeTab === 'BETS' && (
+                <div key={`bets-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <BetsView
                     onSelectDetail={handleSelectFixture}
                     refreshKey={dataRefreshVersion}
@@ -2146,7 +2166,7 @@ export default function App() {
       {/* Floating Bottom Navigation Dock (Mobile Only) */}
       <BottomNavDock
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectTab}
       />
     </div>
   );

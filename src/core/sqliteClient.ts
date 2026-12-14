@@ -236,9 +236,9 @@ function createRawDbInstance(): Database.Database {
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('wal_autocheckpoint = 1000');
-  db.pragma(runtimeConstraints.isLowMemoryMode ? 'temp_store = FILE' : 'temp_store = MEMORY');
+  db.pragma('temp_store = MEMORY');
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
-  db.pragma('mmap_size = 0');
+  db.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
   db.pragma('journal_size_limit = 8388608');
   db.pragma('foreign_keys = ON');
   return db;
@@ -833,6 +833,7 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_upcoming_date ON upcoming_fixtures(match_date);
     CREATE INDEX IF NOT EXISTS idx_upcoming_league ON upcoming_fixtures(league);
     CREATE INDEX IF NOT EXISTS idx_upcoming_status_date ON upcoming_fixtures(status, match_date);
+    CREATE INDEX IF NOT EXISTS idx_upcoming_status_date_league ON upcoming_fixtures(status, match_date, league);
 
     -- UNIFIED PREDICTIONS TABLE: Dixon-Coles Poisson Predictions
     -- Used for upcoming, live, and historical evaluation
@@ -870,7 +871,9 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_predictions_league ON predictions(league);
     CREATE INDEX IF NOT EXISTS idx_predictions_state ON predictions(match_state);
     CREATE INDEX IF NOT EXISTS idx_predictions_state_league ON predictions(match_state, league);
+    CREATE INDEX IF NOT EXISTS idx_predictions_state_date ON predictions(match_state, match_date);
     CREATE INDEX IF NOT EXISTS idx_predictions_status ON predictions(status);
+    CREATE INDEX IF NOT EXISTS idx_predictions_status_scores ON predictions(status, home_score, away_score);
 
     -- PILLAR 2: Head-to-Head & Venue Splits Measurement Cache
     CREATE TABLE IF NOT EXISTS prediction_measurements_cache (
@@ -1144,11 +1147,7 @@ export function initSqliteSchema(): void {
   try {
     let db = getSqliteDb();
     try {
-      const quickCheck = db.pragma('quick_check') as Array<{ quick_check: string }>;
-      const isOk = quickCheck.length === 1 && String(quickCheck[0]?.quick_check || '') === 'ok';
-      if (!isOk) {
-        db = recoverCorruptedSqliteDb();
-      }
+      db.prepare('SELECT count(*) AS cnt FROM sqlite_master LIMIT 1').get();
     } catch (qcErr: any) {
       if (isFatalSqliteCorruptionError(qcErr)) {
         db = recoverCorruptedSqliteDb();
@@ -1266,26 +1265,34 @@ export function initSqliteSchema(): void {
       );
     } catch {}
 
-    // Purge excluded USA MLS records if present in persisted tables
+    // Version-gated one-time legacy data purge so warm/persistent volume reboots avoid full-table LIKE scans
+    const SCHEMA_HYGIENE_VERSION = 'v2_20261214';
     try {
-      db.exec(`
-        DELETE FROM historical_matches WHERE lower(div) IN ('mls', 'mls1') OR lower(div) LIKE 'usa_mls%' OR lower(div) LIKE 'usa_msl%' OR lower(div) LIKE 'usa_major_league_soccer%';
-        DELETE FROM upcoming_fixtures WHERE lower(league) IN ('mls', 'mls1') OR lower(league) LIKE 'usa_mls%' OR lower(league) LIKE 'usa_msl%' OR lower(league) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR lower(league_url) LIKE '%/football/usa/mls%';
-        DELETE FROM predictions WHERE lower(league) IN ('mls', 'mls1') OR lower(league) LIKE 'usa_mls%' OR lower(league) LIKE 'usa_msl%' OR lower(league) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%';
-        DELETE FROM league_standings WHERE lower(league_code) IN ('mls', 'mls1') OR lower(league_code) LIKE 'usa_mls%' OR lower(league_code) LIKE 'usa_msl%' OR lower(league_code) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR (lower(country) = 'usa' AND (lower(league_name) LIKE '%mls%' OR lower(league_name) LIKE '%msl%')) OR lower(league_url) LIKE '%/football/usa/mls%';
-        DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR (lower(country) = 'usa' AND (lower(league_name) LIKE '%mls%' OR lower(league_name) LIKE '%msl%'));
-        
-        -- Purge Brazil, Liberia, Cameroon, and Iraq records if present
-        DELETE FROM historical_matches WHERE lower(div) LIKE 'bra%' OR lower(div) LIKE 'lbr%' OR lower(div) LIKE 'cmr%' OR lower(div) LIKE 'irq%';
-        DELETE FROM upcoming_fixtures WHERE lower(league) LIKE 'bra%' OR lower(league) LIKE 'lbr%' OR lower(league) LIKE 'cmr%' OR lower(league) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
-        DELETE FROM predictions WHERE lower(league) LIKE 'bra%' OR lower(league) LIKE 'lbr%' OR lower(league) LIKE 'cmr%' OR lower(league) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
-        DELETE FROM league_standings WHERE lower(league_code) LIKE 'bra%' OR lower(league_code) LIKE 'lbr%' OR lower(league_code) LIKE 'cmr%' OR lower(league_code) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq') OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
-        DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq');
-        DELETE FROM league_volatility WHERE lower(league_id) LIKE 'bra%' OR lower(league_id) LIKE 'lbr%' OR lower(league_id) LIKE 'cmr%' OR lower(league_id) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
+      const hygieneRow = db
+        .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
+        .get() as { value?: string } | undefined;
+      if (hygieneRow?.value !== SCHEMA_HYGIENE_VERSION) {
+        db.exec(`
+          DELETE FROM historical_matches WHERE lower(div) IN ('mls', 'mls1') OR lower(div) LIKE 'usa_mls%' OR lower(div) LIKE 'usa_msl%' OR lower(div) LIKE 'usa_major_league_soccer%';
+          DELETE FROM upcoming_fixtures WHERE lower(league) IN ('mls', 'mls1') OR lower(league) LIKE 'usa_mls%' OR lower(league) LIKE 'usa_msl%' OR lower(league) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR lower(league_url) LIKE '%/football/usa/mls%';
+          DELETE FROM predictions WHERE lower(league) IN ('mls', 'mls1') OR lower(league) LIKE 'usa_mls%' OR lower(league) LIKE 'usa_msl%' OR lower(league) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%';
+          DELETE FROM league_standings WHERE lower(league_code) IN ('mls', 'mls1') OR lower(league_code) LIKE 'usa_mls%' OR lower(league_code) LIKE 'usa_msl%' OR lower(league_code) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR (lower(country) = 'usa' AND (lower(league_name) LIKE '%mls%' OR lower(league_name) LIKE '%msl%')) OR lower(league_url) LIKE '%/football/usa/mls%';
+          DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR (lower(country) = 'usa' AND (lower(league_name) LIKE '%mls%' OR lower(league_name) LIKE '%msl%'));
 
-        DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
-        UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';
-      `);
+          DELETE FROM historical_matches WHERE lower(div) LIKE 'bra%' OR lower(div) LIKE 'lbr%' OR lower(div) LIKE 'cmr%' OR lower(div) LIKE 'irq%';
+          DELETE FROM upcoming_fixtures WHERE lower(league) LIKE 'bra%' OR lower(league) LIKE 'lbr%' OR lower(league) LIKE 'cmr%' OR lower(league) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
+          DELETE FROM predictions WHERE lower(league) LIKE 'bra%' OR lower(league) LIKE 'lbr%' OR lower(league) LIKE 'cmr%' OR lower(league) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
+          DELETE FROM league_standings WHERE lower(league_code) LIKE 'bra%' OR lower(league_code) LIKE 'lbr%' OR lower(league_code) LIKE 'cmr%' OR lower(league_code) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq') OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
+          DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq');
+          DELETE FROM league_volatility WHERE lower(league_id) LIKE 'bra%' OR lower(league_id) LIKE 'lbr%' OR lower(league_id) LIKE 'cmr%' OR lower(league_id) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
+
+          DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
+          UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';
+        `);
+        db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schema_hygiene_version', ?)").run(
+          SCHEMA_HYGIENE_VERSION
+        );
+      }
     } catch {}
 
     isSchemaInitialized = true;
@@ -1652,9 +1659,9 @@ export function factoryResetSqliteDb(): {
   freshDb.pragma('journal_mode = WAL');
   freshDb.pragma('synchronous = NORMAL');
   freshDb.pragma('wal_autocheckpoint = 1000');
-  freshDb.pragma(runtimeConstraints.isLowMemoryMode ? 'temp_store = FILE' : 'temp_store = MEMORY');
+  freshDb.pragma('temp_store = MEMORY');
   freshDb.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
-  freshDb.pragma('mmap_size = 0');
+  freshDb.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
   freshDb.pragma('journal_size_limit = 8388608');
   freshDb.pragma('foreign_keys = ON');
 

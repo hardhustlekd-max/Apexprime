@@ -167,6 +167,9 @@ async function startServer() {
           await predictionsDb.init().catch((err) => {
             console.warn('[SQLite] Deferred predictionsDb.init notice:', err?.message || err);
           });
+          void fixturesWorkerService.prewarmCachesOnBoot().catch((err) => {
+            console.warn('[FixturesWorker] Boot pre-warm error:', err?.message || err);
+          });
           pruneAndCheckpointAuthDb();
           runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
           setTimeout(() => {

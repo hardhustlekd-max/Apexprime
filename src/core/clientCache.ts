@@ -64,111 +64,263 @@ export interface CacheEntry<T> {
   timestamp: number;
 }
 
+const MAX_QUERY_CACHE_ENTRIES = 24;
+const MAX_LIVE_CACHE_ENTRIES = 12;
+const MAX_GENERIC_CACHE_ENTRIES = 24;
+
+function lruGet<T>(map: Map<string, CacheEntry<T>>, key: string): CacheEntry<T> | null {
+  const entry = map.get(key);
+  if (!entry) return null;
+  // Refresh insertion order for true LRU eviction
+  map.delete(key);
+  map.set(key, entry);
+  return entry;
+}
+
+function lruSet<T>(
+  map: Map<string, CacheEntry<T>>,
+  key: string,
+  entry: CacheEntry<T>,
+  maxEntries: number
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, entry);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
 /**
- * Disabled browser localdb data loading and saving per user request ("database or disk is full" fix).
- * All methods act as no-ops or return null/empty.
+ * Strictly RAM-only bounded LRU cache (no IndexedDB or localStorage writes)
+ * enabling instant tab/filter switches and HTTP 304 ETag revalidation.
  */
 export class ClientCache {
-  public static trimMemoryCache(): void {}
+  private static queryCache = new Map<string, CacheEntry<FixturesQueryResponse>>();
+  private static liveFixturesCache = new Map<string, CacheEntry<LiveFixturesResponse>>();
+  private static genericCache = new Map<string, CacheEntry<any>>();
 
-  public static async getEntry<T>(_key: string): Promise<CacheEntry<T> | null> {
-    return null;
+  private static fullUpcomingSnapshot: CacheEntry<FixturesQueryResponse> | null = null;
+  private static featuredTipsCache: CacheEntry<FeaturedTipsResponse> | null = null;
+  private static featuredTipsEvalCache: CacheEntry<FeaturedTipsEvaluationResponse> | null = null;
+  private static valueEdgeEvalCache: CacheEntry<ValueEdgeEvaluationResponse> | null = null;
+  private static liveScoresCache: CacheEntry<LiveScore[]> | null = null;
+  private static leaguesCache: CacheEntry<LeagueOptionDTO[]> | null = null;
+  private static leagueRankingsCache: CacheEntry<LeaguePerformanceRankingsResponse> | null = null;
+  private static importedEvaluationCache: CacheEntry<any> | null = null;
+  private static settingsCache: EngineSettings | null = null;
+  private static calibrationStatsCache: CacheEntry<any> | null = null;
+
+  public static trimMemoryCache(): void {
+    while (this.queryCache.size > 6) {
+      const oldestKey = this.queryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.queryCache.delete(oldestKey);
+    }
+    while (this.liveFixturesCache.size > 3) {
+      const oldestKey = this.liveFixturesCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.liveFixturesCache.delete(oldestKey);
+    }
+    while (this.genericCache.size > 6) {
+      const oldestKey = this.genericCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.genericCache.delete(oldestKey);
+    }
+    this.fullUpcomingSnapshot = null;
   }
 
-  public static async setEntry<T>(_key: string, _data: T, _etag?: string): Promise<void> {}
-
-  public static async removeEntry(_key: string): Promise<void> {}
-
-  public static async getCachedQueryResponse(_key: string): Promise<CacheEntry<FixturesQueryResponse> | null> {
-    return null;
+  public static async getEntry<T>(key: string): Promise<CacheEntry<T> | null> {
+    return lruGet(this.genericCache, key) as CacheEntry<T> | null;
   }
 
-  public static async setCachedQueryResponse(_key: string, _data: FixturesQueryResponse, _etag?: string): Promise<void> {}
+  public static async setEntry<T>(key: string, data: T, etag?: string): Promise<void> {
+    lruSet(
+      this.genericCache,
+      key,
+      { data, etag, timestamp: Date.now() },
+      MAX_GENERIC_CACHE_ENTRIES
+    );
+  }
+
+  public static async removeEntry(key: string): Promise<void> {
+    this.genericCache.delete(key);
+  }
+
+  public static getCachedQueryResponseSync(key: string): CacheEntry<FixturesQueryResponse> | null {
+    return lruGet(this.queryCache, key);
+  }
+
+  public static async getCachedQueryResponse(key: string): Promise<CacheEntry<FixturesQueryResponse> | null> {
+    return lruGet(this.queryCache, key);
+  }
+
+  public static async setCachedQueryResponse(
+    key: string,
+    data: FixturesQueryResponse,
+    etag?: string
+  ): Promise<void> {
+    lruSet(
+      this.queryCache,
+      key,
+      { data, etag, timestamp: Date.now() },
+      MAX_QUERY_CACHE_ENTRIES
+    );
+  }
 
   public static async getCachedFullUpcomingSnapshot(): Promise<CacheEntry<FixturesQueryResponse> | null> {
-    return null;
+    return this.fullUpcomingSnapshot;
   }
 
-  public static async setCachedFullUpcomingSnapshot(_data: FixturesQueryResponse, _etag?: string): Promise<void> {}
+  public static async setCachedFullUpcomingSnapshot(
+    data: FixturesQueryResponse,
+    etag?: string
+  ): Promise<void> {
+    this.fullUpcomingSnapshot = { data, etag, timestamp: Date.now() };
+  }
+
+  public static getCachedFeaturedTipsSync(): CacheEntry<FeaturedTipsResponse> | null {
+    return this.featuredTipsCache;
+  }
 
   public static async getCachedFeaturedTips(): Promise<CacheEntry<FeaturedTipsResponse> | null> {
-    return null;
+    return this.featuredTipsCache;
   }
 
-  public static async setCachedFeaturedTips(_data: FeaturedTipsResponse, _etag?: string): Promise<void> {}
-
-  public static async getCachedLiveFixtures(_key: string): Promise<CacheEntry<LiveFixturesResponse> | null> {
-    return null;
+  public static async setCachedFeaturedTips(data: FeaturedTipsResponse, etag?: string): Promise<void> {
+    this.featuredTipsCache = { data, etag, timestamp: Date.now() };
   }
 
-  public static async setCachedLiveFixtures(_key: string, _data: LiveFixturesResponse, _etag?: string): Promise<void> {}
+  public static async getCachedLiveFixtures(key: string): Promise<CacheEntry<LiveFixturesResponse> | null> {
+    return lruGet(this.liveFixturesCache, key);
+  }
+
+  public static async setCachedLiveFixtures(
+    key: string,
+    data: LiveFixturesResponse,
+    etag?: string
+  ): Promise<void> {
+    lruSet(
+      this.liveFixturesCache,
+      key,
+      { data, etag, timestamp: Date.now() },
+      MAX_LIVE_CACHE_ENTRIES
+    );
+  }
 
   public static async getCachedLiveScores(): Promise<CacheEntry<LiveScore[]> | null> {
-    return null;
+    return this.liveScoresCache;
   }
 
-  public static async setCachedLiveScores(_data: LiveScore[], _etag?: string): Promise<void> {}
+  public static async setCachedLiveScores(data: LiveScore[], etag?: string): Promise<void> {
+    this.liveScoresCache = { data, etag, timestamp: Date.now() };
+  }
 
   public static async getCachedLeagues(): Promise<CacheEntry<LeagueOptionDTO[]> | null> {
-    return null;
+    return this.leaguesCache;
   }
 
-  public static async setCachedLeagues(_data: LeagueOptionDTO[], _etag?: string): Promise<void> {}
+  public static async setCachedLeagues(data: LeagueOptionDTO[], etag?: string): Promise<void> {
+    this.leaguesCache = { data, etag, timestamp: Date.now() };
+  }
 
   public static async getCachedLeaguePerformanceRankings(): Promise<CacheEntry<LeaguePerformanceRankingsResponse> | null> {
-    return null;
+    return this.leagueRankingsCache;
   }
 
   public static async setCachedLeaguePerformanceRankings(
-    _data: LeaguePerformanceRankingsResponse,
-    _etag?: string
-  ): Promise<void> {}
+    data: LeaguePerformanceRankingsResponse,
+    etag?: string
+  ): Promise<void> {
+    this.leagueRankingsCache = { data, etag, timestamp: Date.now() };
+  }
 
   public static async getCachedFeaturedTipsEvaluation(): Promise<CacheEntry<FeaturedTipsEvaluationResponse> | null> {
-    return null;
+    return this.featuredTipsEvalCache;
   }
 
   public static async setCachedFeaturedTipsEvaluation(
-    _data: FeaturedTipsEvaluationResponse,
-    _etag?: string
-  ): Promise<void> {}
+    data: FeaturedTipsEvaluationResponse,
+    etag?: string
+  ): Promise<void> {
+    this.featuredTipsEvalCache = { data, etag, timestamp: Date.now() };
+  }
 
   public static async getCachedValueEdgeEvaluation(): Promise<CacheEntry<ValueEdgeEvaluationResponse> | null> {
-    return null;
+    return this.valueEdgeEvalCache;
   }
 
   public static async setCachedValueEdgeEvaluation(
-    _data: ValueEdgeEvaluationResponse,
-    _etag?: string
-  ): Promise<void> {}
+    data: ValueEdgeEvaluationResponse,
+    etag?: string
+  ): Promise<void> {
+    this.valueEdgeEvalCache = { data, etag, timestamp: Date.now() };
+  }
 
   public static async getCachedImportedEvaluation<T = any>(): Promise<CacheEntry<T> | null> {
-    return null;
+    return this.importedEvaluationCache as CacheEntry<T> | null;
   }
 
-  public static async setCachedImportedEvaluation<T = any>(_data: T): Promise<void> {}
+  public static async setCachedImportedEvaluation<T = any>(data: T): Promise<void> {
+    this.importedEvaluationCache = { data, timestamp: Date.now() };
+  }
 
-  public static async clearCachedImportedEvaluation(): Promise<void> {}
+  public static async clearCachedImportedEvaluation(): Promise<void> {
+    this.importedEvaluationCache = null;
+  }
 
   public static async getCachedSettings(): Promise<EngineSettings | null> {
-    return null;
+    return this.settingsCache;
   }
 
-  public static async setCachedSettings(_settings: EngineSettings): Promise<void> {}
+  public static async setCachedSettings(settings: EngineSettings): Promise<void> {
+    this.settingsCache = settings;
+  }
 
   public static async getCachedCalibrationStats<T = any>(): Promise<CacheEntry<T> | null> {
-    return null;
+    return this.calibrationStatsCache as CacheEntry<T> | null;
   }
 
-  public static async setCachedCalibrationStats<T = any>(_data: T, _etag?: string): Promise<void> {}
+  public static async setCachedCalibrationStats<T = any>(data: T, etag?: string): Promise<void> {
+    this.calibrationStatsCache = { data, etag, timestamp: Date.now() };
+  }
 
-  public static async invalidateLeaguesCache(): Promise<void> {}
+  public static async invalidateLeaguesCache(): Promise<void> {
+    this.leaguesCache = null;
+    this.leagueRankingsCache = null;
+  }
 
-  public static async invalidateFixturesCaches(): Promise<void> {}
+  public static async invalidateFixturesCaches(): Promise<void> {
+    this.queryCache.clear();
+    this.liveFixturesCache.clear();
+    this.genericCache.clear();
+    this.fullUpcomingSnapshot = null;
+    this.featuredTipsCache = null;
+    this.featuredTipsEvalCache = null;
+    this.valueEdgeEvalCache = null;
+  }
 
-  public static async clearDynamicData(): Promise<void> {}
+  public static async clearDynamicData(): Promise<void> {
+    this.queryCache.clear();
+    this.liveFixturesCache.clear();
+    this.genericCache.clear();
+    this.fullUpcomingSnapshot = null;
+    this.featuredTipsCache = null;
+    this.featuredTipsEvalCache = null;
+    this.valueEdgeEvalCache = null;
+    this.liveScoresCache = null;
+    this.leaguesCache = null;
+    this.leagueRankingsCache = null;
+    this.calibrationStatsCache = null;
+  }
 
   public static async clearAll(): Promise<void> {
+    await this.clearDynamicData();
+    this.importedEvaluationCache = null;
+    this.settingsCache = null;
     await wipeAllBrowserIndexedDbs().catch(() => {});
   }
 }

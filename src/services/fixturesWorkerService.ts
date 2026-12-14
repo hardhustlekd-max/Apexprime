@@ -726,6 +726,7 @@ class FixturesWorkerService {
 
   private liveScoresCache: { scores: LiveScore[]; fetchedAt: number; signature: string } | null = null;
   private liveScoresPromise: Promise<LiveScore[]> | null = null;
+  private prewarmPromise: Promise<void> | null = null;
 
   private readonly INDEX_TTL_MS = 5 * 60 * 1000; // Warm 5m index, auto-invalidated on DB writes
   private readonly QUERY_CACHE_MAX = runtimeConstraints.workerQueryCacheMax;
@@ -852,9 +853,9 @@ class FixturesWorkerService {
         await db.init();
         await predictionsDb.init();
 
-        const upcomingList = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: false });
-        const predictionsList = await predictionsDb.getPredictionsAsync({ state: 'all', skipSort: true });
-        const oddsMap = db.getAllMatchOddsCache();
+        const upcomingList = db.getUpcomingFixtures({ skipSort: true, listProjection: true });
+        const predictionsList = predictionsDb.getUpcomingPredictionsForIndex();
+        const oddsMap = db.getActiveMatchOddsCache();
 
         // Run multi-day coverage sync asynchronously only when remote data scraping & SQLite are enabled
         if (isScrapingEnabled() && isSqliteEnabled()) {
@@ -1071,6 +1072,78 @@ class FixturesWorkerService {
     return activePromise;
   }
 
+  private applyLiveUpdatesInPlace(scores: LiveScore[]): void {
+    if (this.indexBuiltAt === 0 || this.records.length === 0 || !scores || scores.length === 0) {
+      this.liveQueryCache.clear();
+      this.queryCache.clear();
+      return;
+    }
+
+    const normPair = (h?: string, a?: string): string => {
+      const hk = String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const ak = String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      return hk && ak ? `${hk}__${ak}` : '';
+    };
+
+    let anyStateTransition = false;
+
+    for (const s of scores) {
+      const cleanId = cleanFixtureId(s.fixtureId);
+      const pairKey = normPair(s.homeTeam, s.awayTeam);
+      const rec =
+        this.byCleanId.get(s.fixtureId) ||
+        this.byCleanId.get(cleanId) ||
+        (pairKey ? this.byTeamPair.get(pairKey) : undefined);
+
+      if (!rec) continue;
+
+      const nextStatus: Fixture['status'] = s.status === 'FINISHED' ? 'FINISHED' : 'LIVE';
+      const nextKickOffTime = s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live';
+      const nextIsLiveInDb = nextStatus === 'LIVE';
+      if (rec.slimFixture.status !== nextStatus || rec.isLiveInDb !== nextIsLiveInDb) {
+        anyStateTransition = true;
+      }
+
+      rec.slimFixture = {
+        ...rec.slimFixture,
+        status: nextStatus,
+        minute: s.minute,
+        kickOffTime: nextKickOffTime,
+        score: { home: s.homeScore, away: s.awayScore },
+      };
+      rec.isLiveInDb = nextIsLiveInDb;
+    }
+
+    this.liveQueryCache.clear();
+    this.queryCache.clear();
+    if (anyStateTransition) {
+      this.featuredTipsCache = null;
+    }
+  }
+
+  /**
+   * Sequentially pre-warms the server fixture index, leagues catalog, and featured tips cache on boot
+   * so the first client request hits warm memory immediately.
+   */
+  public async prewarmCachesOnBoot(): Promise<void> {
+    if (!isSqliteEnabled()) return;
+    if (this.prewarmPromise) return this.prewarmPromise;
+
+    this.prewarmPromise = (async () => {
+      try {
+        await this.ensureIndexReady(false);
+        await this.getSortedLeaguesCatalog();
+        await this.getFeaturedHighConfidenceTips(false);
+      } catch (err: any) {
+        console.warn('[FixturesWorker] Boot pre-warm notice:', err?.message);
+      } finally {
+        this.prewarmPromise = null;
+      }
+    })();
+
+    return this.prewarmPromise;
+  }
+
   /**
    * Cached, deduplicated Live Scores fetcher shared across routers.
    */
@@ -1118,8 +1191,13 @@ class FixturesWorkerService {
         });
     }
 
+    const prevSignature = this.liveScoresCache?.signature;
     const scores = await this.liveScoresPromise;
-    if (isSqliteEnabled() && scores && scores.length > 0) {
+    const signature = scores
+      .map((s) => `${s.fixtureId}:${s.homeScore}-${s.awayScore}:${s.minute}:${s.status}`)
+      .join('|');
+
+    if (isSqliteEnabled() && scores && scores.length > 0 && signature !== prevSignature) {
       try {
         const updates = scores.map((s) => ({
           id: s.fixtureId,
@@ -1129,16 +1207,13 @@ class FixturesWorkerService {
           kickOffTime: s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live',
           score: { home: s.homeScore, away: s.awayScore },
         }));
-        db.updateUpcomingFixtureStatuses(updates);
+        db.updateUpcomingFixtureStatuses(updates, { skipNotify: true });
+        this.applyLiveUpdatesInPlace(scores);
         db.evaluateBets(scores);
       } catch (syncErr: any) {
         console.warn('[FixturesWorker] Notice syncing live status to SQLite:', syncErr?.message);
       }
     }
-
-    const signature = scores
-      .map((s) => `${s.fixtureId}:${s.homeScore}-${s.awayScore}:${s.minute}:${s.status}`)
-      .join('|');
 
     this.liveScoresCache = {
       scores,

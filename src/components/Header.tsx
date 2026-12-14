@@ -95,7 +95,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
   // Instant 0ms local team suggestions computed from already-loaded fixtures & live scores
   const localSuggestions = useMemo<TeamSuggestionDTO[]>(() => {
-    if (deferredNormalizedQuery.length < 1) return [];
+    if (!isOpen || deferredNormalizedQuery.length < 1) return [];
 
     const normTeam = (name?: string) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const liveMap = new Map<string, LiveScore>();
@@ -214,7 +214,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       })
       .slice(0, 8)
       .map(({ _score, _pop, ...rest }) => rest);
-  }, [deferredNormalizedQuery, fixtures, liveFixtures, liveScores]);
+  }, [isOpen, deferredNormalizedQuery, fixtures, liveFixtures, liveScores]);
 
   // Debounced server-wide auto-suggest across ALL dates, leagues, and historical teams
   useEffect(() => {

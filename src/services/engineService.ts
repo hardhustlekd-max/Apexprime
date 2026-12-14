@@ -148,6 +148,9 @@ export class EngineService {
   private static cachedCalibrationData: any = null;
   private static cachedCalibrationTime = 0;
   private static inFlightLeaguesCatalogPromise: Promise<LeagueOptionDTO[]> | null = null;
+  private static inFlightFeaturedTipsPromise: Promise<FeaturedTipsResponse> | null = null;
+  private static inFlightLiveScoresPromise: Promise<LiveScore[]> | null = null;
+  private static inFlightLiveFixturesPromises = new Map<string, Promise<LiveFixturesResponse>>();
   private static inFlightMatchDetailPromises = new Map<string, Promise<Fixture | null>>();
 
   private static async safeJsonFetch(url: string, options?: RequestInit): Promise<any> {
@@ -407,6 +410,7 @@ export class EngineService {
         method: 'GET',
         credentials: 'include',
         headers: buildClientAuthHeaders(fetchHeaders),
+        cache: options?.forceRefresh ? 'no-store' : 'no-cache',
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
@@ -461,39 +465,57 @@ export class EngineService {
       return { success: true, count: 0, totalOdds: 1.0, tips: [], accumulators: [], sqliteBlocked: true };
     }
 
-    const cached = forceRefresh ? null : await ClientCache.getCachedFeaturedTips();
-    const url = forceRefresh ? '/api/fixtures/featured-tips?force=1' : '/api/fixtures/featured-tips';
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (!forceRefresh && cached?.etag) {
-      headers['If-None-Match'] = cached.etag;
+    if (!forceRefresh && this.inFlightFeaturedTipsPromise) {
+      return this.inFlightFeaturedTipsPromise;
     }
 
-    try {
-      const res = await fetch(url, {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(headers),
+    const requestPromise = (async () => {
+      const cached = forceRefresh ? null : await ClientCache.getCachedFeaturedTips();
+      const url = forceRefresh ? '/api/fixtures/featured-tips?force=1' : '/api/fixtures/featured-tips';
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (!forceRefresh && cached?.etag) {
+        headers['If-None-Match'] = cached.etag;
+      }
+
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders(headers),
+          cache: forceRefresh ? 'no-store' : 'no-cache',
+        });
+        if (res.status === 304 && cached?.data) {
+          return cached.data;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as FeaturedTipsResponse;
+          if (data?.sqliteBlocked) {
+            void ClientCache.clearDynamicData();
+            return data;
+          }
+          if (data && data.success && Array.isArray(data.tips)) {
+            const etag = res.headers.get('ETag') || undefined;
+            void ClientCache.setCachedFeaturedTips(data, etag);
+            return data;
+          }
+        }
+      } catch (err: any) {
+        console.warn('[EngineService] Featured tips fetch notice:', err?.message);
+      }
+
+      return cached?.data || { success: false, count: 0, totalOdds: 1.0, tips: [], accumulators: [] };
+    })();
+
+    if (!forceRefresh) {
+      this.inFlightFeaturedTipsPromise = requestPromise.finally(() => {
+        if (this.inFlightFeaturedTipsPromise === requestPromise) {
+          this.inFlightFeaturedTipsPromise = null;
+        }
       });
-      if (res.status === 304 && cached?.data) {
-        return cached.data;
-      }
-      if (res.ok) {
-        const data = (await res.json()) as FeaturedTipsResponse;
-        if (data?.sqliteBlocked) {
-          void ClientCache.clearDynamicData();
-          return data;
-        }
-        if (data && data.success && Array.isArray(data.tips)) {
-          const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setCachedFeaturedTips(data, etag);
-          return data;
-        }
-      }
-    } catch (err: any) {
-      console.warn('[EngineService] Featured tips fetch notice:', err?.message);
+      return this.inFlightFeaturedTipsPromise;
     }
 
-    return cached?.data || { success: false, count: 0, totalOdds: 1.0, tips: [], accumulators: [] };
+    return requestPromise;
   }
 
   public static async getFeaturedTipsEvaluation(
@@ -1444,48 +1466,64 @@ export class EngineService {
 
     const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
     const cacheKey = `live_${league}_${favKey}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
-    const cached = await ClientCache.getCachedLiveFixtures(cacheKey);
-
-    const urlParams = new URLSearchParams();
-    if (league !== 'ALL') urlParams.set('league', league);
-    if (league === 'FAVORITES') {
-      urlParams.set('favLeagues', JSON.stringify(getFavoriteLeagues()));
-    }
-    if (search) urlParams.set('search', search);
-    if (sortBy !== 'DEFAULT') urlParams.set('sortBy', sortBy);
-    if (marketFilter !== 'MOST_LIKELY') urlParams.set('marketFilter', marketFilter);
-    if (popularKey) urlParams.set('popularMarkets', popularKey);
-    urlParams.set('limit', String(limit));
-
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (cached?.etag) {
-      headers['If-None-Match'] = cached.etag;
+    const existingInFlight = this.inFlightLiveFixturesPromises.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
     }
 
-    try {
-      const res = await fetch(`/api/fixtures/live?${urlParams.toString()}`, {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(headers),
-      });
-      if (res.status === 304 && cached?.data) {
-        return cached.data;
-      }
-      if (res.ok) {
-        const data = (await res.json()) as LiveFixturesResponse;
-        if (data?.sqliteBlocked) {
-          void ClientCache.clearDynamicData();
-          return data;
-        }
-        if (data && data.success && Array.isArray(data.fixtures)) {
-          const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setCachedLiveFixtures(cacheKey, data, etag);
-          return data;
-        }
-      }
-    } catch {}
+    const requestPromise = (async (): Promise<LiveFixturesResponse> => {
+      const cached = await ClientCache.getCachedLiveFixtures(cacheKey);
 
-    return cached?.data || { success: false, provider: 'FLASHSCORE', count: 0, fixtures: [], groups: [] };
+      const urlParams = new URLSearchParams();
+      if (league !== 'ALL') urlParams.set('league', league);
+      if (league === 'FAVORITES') {
+        urlParams.set('favLeagues', JSON.stringify(getFavoriteLeagues()));
+      }
+      if (search) urlParams.set('search', search);
+      if (sortBy !== 'DEFAULT') urlParams.set('sortBy', sortBy);
+      if (marketFilter !== 'MOST_LIKELY') urlParams.set('marketFilter', marketFilter);
+      if (popularKey) urlParams.set('popularMarkets', popularKey);
+      urlParams.set('limit', String(limit));
+
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (cached?.etag) {
+        headers['If-None-Match'] = cached.etag;
+      }
+
+      try {
+        const res = await fetch(`/api/fixtures/live?${urlParams.toString()}`, {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders(headers),
+          cache: 'no-cache',
+        });
+        if (res.status === 304 && cached?.data) {
+          return cached.data;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as LiveFixturesResponse;
+          if (data?.sqliteBlocked) {
+            void ClientCache.clearDynamicData();
+            return data;
+          }
+          if (data && data.success && Array.isArray(data.fixtures)) {
+            const etag = res.headers.get('ETag') || undefined;
+            void ClientCache.setCachedLiveFixtures(cacheKey, data, etag);
+            return data;
+          }
+        }
+      } catch {}
+
+      return cached?.data || { success: false, provider: 'FLASHSCORE', count: 0, fixtures: [], groups: [] };
+    })();
+
+    this.inFlightLiveFixturesPromises.set(cacheKey, requestPromise);
+    requestPromise.finally(() => {
+      if (this.inFlightLiveFixturesPromises.get(cacheKey) === requestPromise) {
+        this.inFlightLiveFixturesPromises.delete(cacheKey);
+      }
+    });
+    return requestPromise;
   }
 
   public static async getLiveScores(): Promise<LiveScore[]> {
@@ -1493,36 +1531,50 @@ export class EngineService {
       return [];
     }
 
-    const cached = await ClientCache.getCachedLiveScores();
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (cached?.etag) {
-      headers['If-None-Match'] = cached.etag;
+    if (this.inFlightLiveScoresPromise) {
+      return this.inFlightLiveScoresPromise;
     }
 
-    try {
-      const res = await fetch('/api/providers/live-scores', {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(headers),
-      });
-      if (res.status === 304 && cached?.data) {
-        return cached.data;
+    const requestPromise = (async (): Promise<LiveScore[]> => {
+      const cached = await ClientCache.getCachedLiveScores();
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (cached?.etag) {
+        headers['If-None-Match'] = cached.etag;
       }
-      if (res.ok) {
-        const data = await res.json();
-        const etag = res.headers.get('ETag') || undefined;
-        if (data?.scrapingBlocked) {
-          void ClientCache.setCachedLiveScores([], etag);
-          return [];
-        }
-        if (data && data.success && Array.isArray(data.scores)) {
-          void ClientCache.setCachedLiveScores(data.scores, etag);
-          return data.scores;
-        }
-      }
-    } catch {}
 
-    return cached?.data || [];
+      try {
+        const res = await fetch('/api/providers/live-scores', {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders(headers),
+          cache: 'no-cache',
+        });
+        if (res.status === 304 && cached?.data) {
+          return cached.data;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          const etag = res.headers.get('ETag') || undefined;
+          if (data?.scrapingBlocked) {
+            void ClientCache.setCachedLiveScores([], etag);
+            return [];
+          }
+          if (data && data.success && Array.isArray(data.scores)) {
+            void ClientCache.setCachedLiveScores(data.scores, etag);
+            return data.scores;
+          }
+        }
+      } catch {}
+
+      return cached?.data || [];
+    })();
+
+    this.inFlightLiveScoresPromise = requestPromise.finally(() => {
+      if (this.inFlightLiveScoresPromise === requestPromise) {
+        this.inFlightLiveScoresPromise = null;
+      }
+    });
+    return this.inFlightLiveScoresPromise;
   }
 
   public static async getCachedHistoricalEvaluationSnapshot(
@@ -1627,6 +1679,7 @@ export class EngineService {
         method: 'GET',
         credentials: 'include',
         headers: buildClientAuthHeaders(headers),
+        cache: refresh ? 'no-store' : 'no-cache',
       });
       if (res.status === 304 && cached?.data) {
         return cached.data;

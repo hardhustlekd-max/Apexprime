@@ -25,6 +25,7 @@ interface SimplifiedPredictionsWireframeProps {
   onSelectSortBy?: (s: 'DEFAULT' | 'PROB_DESC' | 'PROB_ASC' | 'HOME_DESC' | 'DRAW_DESC' | 'AWAY_DESC') => void;
   selectedFixtureId?: string | number;
   onAddSelection?: (selection: BetSelection) => void;
+  selectedMarketByFixture?: ReadonlyMap<string, string>;
   selectedSelections?: BetSelection[];
 }
 
@@ -35,6 +36,7 @@ interface FixtureRowProps {
   marketFilter: string;
   onSelectDetail: (fixture: Fixture) => void;
   onAddSelection?: (selection: BetSelection) => void;
+  selectedMarketKey?: string;
   selectedSelections?: BetSelection[];
 }
 
@@ -45,6 +47,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
   marketFilter,
   onSelectDetail,
   onAddSelection,
+  selectedMarketKey,
   selectedSelections = [],
 }) => {
   const isLive = fixture.status === 'LIVE';
@@ -67,7 +70,9 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
       fixture.status !== 'POSTPONED'
   );
   const isSel = (marketKey: string) =>
-    selectedSelections.some((s) => s.fixtureId === fixture.id && s.marketKey === marketKey);
+    selectedMarketKey !== undefined
+      ? selectedMarketKey === marketKey
+      : selectedSelections.some((s) => s.fixtureId === fixture.id && s.marketKey === marketKey);
 
   const getOddsForMarket = (marketKey: string, probability: number): number => {
     const mOdds = fixture.marketOdds;
@@ -613,6 +618,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
   onSelectSortBy,
   selectedFixtureId,
   onAddSelection,
+  selectedMarketByFixture,
   selectedSelections = [],
 }) => {
   const listTopRef = useRef<HTMLDivElement>(null);
@@ -772,26 +778,10 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
     }
   }, [marketFilter, sortBy, leagueGroupsSignature, setCurrentPage, setLeagueListPage, setLeaguePages]);
 
-  useEffect(() => {
-    setExpandedLeagues((prev) => {
-      const prevKeys = Object.keys(prev);
-      let changed = prevKeys.length !== groupedByLeague.length;
-      const next: Record<string, boolean> = {};
-      for (const g of groupedByLeague) {
-        const val = prev[g.headerKey] ?? true;
-        next[g.headerKey] = val;
-        if (!changed && prev[g.headerKey] !== val) {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [groupedByLeague, setExpandedLeagues]);
-
   const toggleLeagueExpand = (headerKey: string) => {
     setExpandedLeagues((prev) => ({
       ...prev,
-      [headerKey]: !prev[headerKey],
+      [headerKey]: !(prev[headerKey] ?? true),
     }));
   };
 
@@ -837,7 +827,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
 
   const isPercentageSortActive = sortBy && sortBy !== 'DEFAULT';
   const areAllLeaguesExpanded =
-    paginatedLeagues.length > 0 && paginatedLeagues.every((g) => !!expandedLeagues[g.headerKey]);
+    paginatedLeagues.length > 0 && paginatedLeagues.every((g) => expandedLeagues[g.headerKey] ?? true);
 
   const handleToggleAllLeagues = () => {
     setExpandedLeagues((prev) => {
@@ -942,7 +932,8 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                 marketFilter={marketFilter}
                 onSelectDetail={onSelectDetail}
                 onAddSelection={onAddSelection}
-                selectedSelections={selectedSelections}
+                selectedMarketKey={selectedMarketByFixture?.get(fixture.id)}
+                selectedSelections={selectedMarketByFixture ? undefined : selectedSelections}
               />
             ))}
           </div>
@@ -966,7 +957,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
           )}
 
           {paginatedLeagues.map((group) => {
-            const isExpanded = !!expandedLeagues[group.headerKey];
+            const isExpanded = expandedLeagues[group.headerKey] ?? true;
             const isCollapsed = !isExpanded;
             const panelId = `league-accordion-${group.headerKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
             const totalGroupMatches = group.fixtures.length;
@@ -1075,39 +1066,44 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                   className="accordion-grid bg-theme-card"
                 >
                   <div className="accordion-inner">
-                    {visibleGroupFixtures.map((fixture, idx) => (
-                      <FixtureRow
-                        key={`${fixture.id}_${idx}`}
-                        fixture={fixture}
-                        showLeagueInRow={false}
-                        isSelected={selectedFixtureId !== undefined && String(selectedFixtureId) === String(fixture.id)}
-                        marketFilter={marketFilter}
-                        onSelectDetail={onSelectDetail}
-                        onAddSelection={onAddSelection}
-                        selectedSelections={selectedSelections}
-                      />
-                    ))}
-                    {showLeaguePagination && (
-                      <PaginationBar
-                        embedded
-                        currentPage={safeGroupPage}
-                        totalPages={totalGroupPages}
-                        totalItems={totalGroupMatches}
-                        startIndex={groupStartIdx + 1}
-                        endIndex={Math.min(safeGroupPage * pageSize, totalGroupMatches)}
-                        pageSize={pageSize}
-                        onPageChange={(nextPage) =>
-                          setLeaguePages((prev) => ({
-                            ...prev,
-                            [group.headerKey]: nextPage,
-                          }))
-                        }
-                        onPageSizeChange={(size) => {
-                          setPageSize(size);
-                          setLeaguePages({});
-                          setCurrentPage(1);
-                        }}
-                      />
+                    {isExpanded && (
+                      <>
+                        {visibleGroupFixtures.map((fixture, idx) => (
+                          <FixtureRow
+                            key={`${fixture.id}_${idx}`}
+                            fixture={fixture}
+                            showLeagueInRow={false}
+                            isSelected={selectedFixtureId !== undefined && String(selectedFixtureId) === String(fixture.id)}
+                            marketFilter={marketFilter}
+                            onSelectDetail={onSelectDetail}
+                            onAddSelection={onAddSelection}
+                            selectedMarketKey={selectedMarketByFixture?.get(fixture.id)}
+                            selectedSelections={selectedMarketByFixture ? undefined : selectedSelections}
+                          />
+                        ))}
+                        {showLeaguePagination && (
+                          <PaginationBar
+                            embedded
+                            currentPage={safeGroupPage}
+                            totalPages={totalGroupPages}
+                            totalItems={totalGroupMatches}
+                            startIndex={groupStartIdx + 1}
+                            endIndex={Math.min(safeGroupPage * pageSize, totalGroupMatches)}
+                            pageSize={pageSize}
+                            onPageChange={(nextPage) =>
+                              setLeaguePages((prev) => ({
+                                ...prev,
+                                [group.headerKey]: nextPage,
+                              }))
+                            }
+                            onPageSizeChange={(size) => {
+                              setPageSize(size);
+                              setLeaguePages({});
+                              setCurrentPage(1);
+                            }}
+                          />
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

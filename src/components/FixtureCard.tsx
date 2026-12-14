@@ -9,6 +9,7 @@ interface FixtureCardProps {
   isSelected?: boolean;
   marketFilter?: string;
   onAddSelection?: (selection: BetSelection) => void;
+  selectedMarketKey?: string;
   selectedSelections?: BetSelection[];
 }
 
@@ -18,6 +19,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
   isSelected = false,
   marketFilter = 'MOST_LIKELY',
   onAddSelection,
+  selectedMarketKey,
   selectedSelections = [],
 }) => {
   const probs = fixture.probs;
@@ -29,7 +31,9 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
       fixture.status !== 'POSTPONED'
   );
   const isSel = (marketKey: string) =>
-    selectedSelections.some((s) => s.fixtureId === fixture.id && s.marketKey === marketKey);
+    selectedMarketKey !== undefined
+      ? selectedMarketKey === marketKey
+      : selectedSelections.some((s) => s.fixtureId === fixture.id && s.marketKey === marketKey);
 
   const getOddsForMarket = (marketKey: string, probability: number): number => {
     const mOdds = fixture.marketOdds;
@@ -196,7 +200,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           onSelectDetail(fixture);
         }
       }}
-      className="p-3 flex flex-col justify-between"
+      className="list-item-contain p-3 flex flex-col justify-between"
     >
       <div>
         {/* Top Metadata */}

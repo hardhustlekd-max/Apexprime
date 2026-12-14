@@ -162,17 +162,20 @@ export class FootballDB {
         setActiveCalibrationProfile(calProfile);
       }
 
-      // Remove any stale Russian/Cyrillic rows previously ingested from /46/ mirrors
-      this.purgeCyrillicFixtures();
-
-      // Unconditionally purge any simulation/virtual/esports leagues from SQLite
-      this.purgeSimulationLeagues();
-
-      // Remove any legacy non-Melbet cached odds entries
-      this.purgeNonMelbetOddsCache();
-
-      // Remove any poisoned empty H2H cache entries (matchesCount=0 with empty recent matches/H2H)
-      this.purgeEmptyPredictionMeasurements();
+      // Run full-table legacy purges only once per DB hygiene version (write paths already enforce exclusions)
+      const DB_HYGIENE_VERSION = 'v2_20261214';
+      const dbHygieneRow = sqliteDb
+        .prepare("SELECT value FROM app_settings WHERE key = 'db_hygiene_version' LIMIT 1")
+        .get() as { value?: string } | undefined;
+      if (dbHygieneRow?.value !== DB_HYGIENE_VERSION) {
+        this.purgeCyrillicFixtures();
+        this.purgeSimulationLeagues();
+        this.purgeNonMelbetOddsCache();
+        this.purgeEmptyPredictionMeasurements();
+        sqliteDb
+          .prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('db_hygiene_version', ?)")
+          .run(DB_HYGIENE_VERSION);
+      }
 
       // Evaluate pending bets against latest SQLite match results on startup
       this.evaluateBets();
@@ -586,7 +589,8 @@ export class FootballDB {
   }
 
   updateUpcomingFixtureStatuses(
-    updates: Array<{ id: string; status: string; kickOffTime?: string; score?: { home: number; away: number } }>
+    updates: Array<{ id: string; status: string; kickOffTime?: string; score?: { home: number; away: number } }>,
+    options?: { skipNotify?: boolean }
   ): void {
     if (!isSqliteEnabled() || !updates || updates.length === 0) return;
     try {
@@ -629,7 +633,9 @@ export class FootballDB {
         }
       });
       applyUpdates(updates);
-      notifyDbMutation();
+      if (!options?.skipNotify) {
+        notifyDbMutation();
+      }
     } catch (err: any) {
       console.warn('[FootballDB] Notice updating upcoming fixture statuses:', err?.message);
     }
@@ -969,6 +975,7 @@ export class FootballDB {
       limit?: number;
       skipSort?: boolean;
       skipPredictionBlobs?: boolean;
+      listProjection?: boolean;
     },
     _dateFilterLegacy?: string
   ): Fixture[] {
@@ -980,6 +987,7 @@ export class FootballDB {
       let rowLimit = 100000;
       let skipSort = false;
       let skipPredictionBlobs = false;
+      let listProjection = false;
 
       if (typeof filterOrLeague === 'object' && filterOrLeague !== null) {
         leagueFilter = filterOrLeague.league;
@@ -988,6 +996,7 @@ export class FootballDB {
         if (filterOrLeague.limit && filterOrLeague.limit > 0) rowLimit = filterOrLeague.limit;
         skipSort = Boolean(filterOrLeague.skipSort);
         skipPredictionBlobs = Boolean(filterOrLeague.skipPredictionBlobs);
+        listProjection = Boolean(filterOrLeague.listProjection);
       } else {
         leagueFilter = typeof filterOrLeague === 'string' ? filterOrLeague : undefined;
         dateFilter = _dateFilterLegacy;
@@ -999,6 +1008,10 @@ export class FootballDB {
            rest_days_home, rest_days_away, status, score_json,
            (prediction_json IS NOT NULL) AS has_prediction,
            h2h_matches_json, information_json, statistics_json, market_odds_json`
+        : listProjection
+        ? `id, provider_id, league, league_name, league_url, match_date, kick_off_time, timestamp,
+           home_team, away_team, home_badge, away_badge, stage, status,
+           score_json, prediction_json, markets_json, best_value_market_json, market_odds_json`
         : '*';
 
       let query = `SELECT ${selectCols} FROM upcoming_fixtures WHERE UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`;
@@ -1042,11 +1055,15 @@ export class FootballDB {
         if (isSimulationLeague(rowLeague, rowLeagueName, undefined, rowLeagueUrl, rowStage, rowHome, rowAway)) {
           continue;
         }
-        const hydratedMeas = skipPredictionBlobs ? undefined : (row.measurements_json ? safeJsonParse(row.measurements_json, undefined) : undefined);
+        const skipDetailBlobs = skipPredictionBlobs || listProjection;
+        const hydratedMeas = skipDetailBlobs ? undefined : (row.measurements_json ? safeJsonParse(row.measurements_json, undefined) : undefined);
         const hydratedMlo = skipPredictionBlobs ? undefined : (row.best_value_market_json ? safeJsonParse(row.best_value_market_json, undefined) : undefined);
         const hydratedOdds = row.market_odds_json ? parseMelbetOdds(row.market_odds_json) : undefined;
         const hydratedPred = skipPredictionBlobs ? undefined : safeJsonParse<any>(row.prediction_json, undefined);
         if (hydratedPred) {
+          if (listProjection && hydratedPred.measurements) {
+            hydratedPred.measurements = undefined;
+          }
           if (!hydratedPred.measurements && hydratedMeas) hydratedPred.measurements = hydratedMeas;
           if (!hydratedPred.mostLikelyOutcome && hydratedMlo) hydratedPred.mostLikelyOutcome = hydratedMlo;
           if (!hydratedPred.marketOdds && hydratedOdds) hydratedPred.marketOdds = hydratedOdds;
@@ -1072,19 +1089,19 @@ export class FootballDB {
           homeBadge: row.home_badge ? String(row.home_badge) : undefined,
           awayBadge: row.away_badge ? String(row.away_badge) : undefined,
           stage: rowStage,
-          restDaysHome: row.rest_days_home !== null && row.rest_days_home !== undefined ? Number(row.rest_days_home) : undefined,
-          restDaysAway: row.rest_days_away !== null && row.rest_days_away !== undefined ? Number(row.rest_days_away) : undefined,
+          restDaysHome: !listProjection && row.rest_days_home !== null && row.rest_days_home !== undefined ? Number(row.rest_days_home) : undefined,
+          restDaysAway: !listProjection && row.rest_days_away !== null && row.rest_days_away !== undefined ? Number(row.rest_days_away) : undefined,
           status: (row.status as any) || 'SCHEDULED',
           score: row.score_json ? safeJsonParse(row.score_json, undefined) : undefined,
           prediction: hydratedPred,
           markets: skipPredictionBlobs ? undefined : safeJsonParse(row.markets_json, undefined),
           mostLikelyOutcome: hydratedMlo,
-          homeStats: skipPredictionBlobs ? undefined : safeJsonParse(row.home_stats_json, undefined),
-          awayStats: skipPredictionBlobs ? undefined : safeJsonParse(row.away_stats_json, undefined),
+          homeStats: skipDetailBlobs ? undefined : safeJsonParse(row.home_stats_json, undefined),
+          awayStats: skipDetailBlobs ? undefined : safeJsonParse(row.away_stats_json, undefined),
           measurements: hydratedMeas,
-          h2hMatches: row.h2h_matches_json ? safeJsonParse(row.h2h_matches_json, undefined) : undefined,
-          information: row.information_json ? safeJsonParse(row.information_json, undefined) : undefined,
-          statistics: row.statistics_json ? safeJsonParse(row.statistics_json, undefined) : undefined,
+          h2hMatches: listProjection ? undefined : (row.h2h_matches_json ? safeJsonParse(row.h2h_matches_json, undefined) : undefined),
+          information: listProjection ? undefined : (row.information_json ? safeJsonParse(row.information_json, undefined) : undefined),
+          statistics: listProjection ? undefined : (row.statistics_json ? safeJsonParse(row.statistics_json, undefined) : undefined),
           marketOdds: hydratedOdds,
         };
         if (skipPredictionBlobs && row.has_prediction) {
@@ -2405,6 +2422,52 @@ export class FootballDB {
     return oddsMap;
   }
 
+  getActiveMatchOddsCache(): Map<string, ScrapedMarketOdds> {
+    const oddsMap = new Map<string, ScrapedMarketOdds>();
+    if (!isSqliteEnabled()) return oddsMap;
+    try {
+      const cacheRows = sqliteDb
+        .prepare(
+          `SELECT fixture_id, odds_json
+           FROM match_odds_cache
+           WHERE fetched_at >= datetime('now', '-7 days')
+           LIMIT 50000`
+        )
+        .all() as Array<{ fixture_id: string; odds_json: string }>;
+      for (const row of cacheRows) {
+        const parsed = parseMelbetOdds(row.odds_json);
+        if (parsed) {
+          const rawId = String(row.fixture_id || '').trim();
+          const cleanId = cleanFixtureId(rawId);
+          if (rawId) oddsMap.set(rawId, parsed);
+          if (cleanId && !oddsMap.has(cleanId)) oddsMap.set(cleanId, parsed);
+        }
+      }
+
+      const upRows = sqliteDb
+        .prepare(
+          `SELECT id, market_odds_json
+           FROM upcoming_fixtures
+           WHERE market_odds_json IS NOT NULL
+             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')
+           LIMIT 50000`
+        )
+        .all() as Array<{ id: string; market_odds_json: string }>;
+      for (const row of upRows) {
+        const parsed = parseMelbetOdds(row.market_odds_json);
+        if (parsed) {
+          const rawId = String(row.id || '').trim();
+          const cleanId = cleanFixtureId(rawId);
+          if (rawId && !oddsMap.has(rawId)) oddsMap.set(rawId, parsed);
+          if (cleanId && !oddsMap.has(cleanId)) oddsMap.set(cleanId, parsed);
+        }
+      }
+    } catch (err: any) {
+      console.error('[FootballDB] Error loading active match odds cache:', err?.message);
+    }
+    return oddsMap;
+  }
+
   getUpcomingMelbetTeamDatePool(): Array<{
     homeTeam: string;
     awayTeam: string;
@@ -3227,7 +3290,6 @@ export class FootballDB {
         bet.placedAt || new Date().toISOString(),
         bet.evaluatedAt || null
       );
-      notifyDbMutation();
     } catch (err: any) {
       console.error('[FootballDB] Error saving bet slip:', err?.message);
     }
@@ -3264,7 +3326,6 @@ export class FootballDB {
         ? sqliteDb.prepare("DELETE FROM bets WHERE id = ? AND user_id = ?").run(id, userId)
         : sqliteDb.prepare("DELETE FROM bets WHERE id = ?").run(id);
       if (info.changes > 0) {
-        notifyDbMutation();
         return true;
       }
       return false;
@@ -3776,9 +3837,6 @@ export class FootballDB {
       });
 
       evalTx(betsToCheck);
-      if (mutatedCount > 0) {
-        notifyDbMutation();
-      }
     } catch (err: any) {
       console.warn('[FootballDB] Error evaluating bets:', err?.message);
     }

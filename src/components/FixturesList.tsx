@@ -76,6 +76,7 @@ interface FixturesListProps {
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
   onAddSelection?: (selection: BetSelection) => void;
+  selectedMarketByFixture?: ReadonlyMap<string, string>;
   selectedSelections?: BetSelection[];
 }
 
@@ -110,6 +111,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   refreshKey = 0,
   isLoadDataEnabled = true,
   onAddSelection,
+  selectedMarketByFixture,
   selectedSelections = [],
 }) => {
   const [internalScope, setInternalScope] = useState<'UPCOMING' | 'LIVE' | 'HISTORY'>('UPCOMING');
@@ -164,6 +166,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const prevCatalogRefreshKeyRef = useRef<number>(refreshKey);
   const prevHistoryRefreshKeyRef = useRef<number>(refreshKey);
 
+  const hasPropLeaguesCatalog = propLeaguesCatalog !== undefined;
+
   useEffect(() => {
     if (!isLoadDataEnabled) {
       setFetchedLeaguesCatalog([]);
@@ -171,6 +175,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     }
     const isRefreshBump = refreshKey !== prevCatalogRefreshKeyRef.current && refreshKey > 0;
     prevCatalogRefreshKeyRef.current = refreshKey;
+    if (hasPropLeaguesCatalog) {
+      return;
+    }
     const fetchCatalog = (force = false) => {
       EngineService.getLeaguesCatalog(force).then((list) => {
         if (Array.isArray(list)) {
@@ -178,15 +185,13 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         }
       });
     };
-    if (propLeaguesCatalog === undefined || isRefreshBump) {
-      fetchCatalog(isRefreshBump);
-    }
+    fetchCatalog(isRefreshBump);
     const handlePerfUpdated = () => fetchCatalog(true);
     window.addEventListener('league-performance-updated', handlePerfUpdated);
     return () => {
       window.removeEventListener('league-performance-updated', handlePerfUpdated);
     };
-  }, [isLoadDataEnabled, propLeaguesCatalog, refreshKey]);
+  }, [isLoadDataEnabled, hasPropLeaguesCatalog, refreshKey]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -198,7 +203,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const toggleLeagueExpand = (headerKey: string) => {
     setExpandedLeagues((prev) => ({
       ...prev,
-      [headerKey]: !prev[headerKey],
+      [headerKey]: !(prev[headerKey] ?? true),
     }));
   };
 
@@ -608,22 +613,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     }
   }, [activeScope, selectedLeague, canonicalDateFilter, marketChoiceFilter, sortBy, cardsLeagueGroupsSignature, setCardsLeaguesPage, setCardsLeaguePages]);
 
-  useEffect(() => {
-    setExpandedLeagues((prev) => {
-      const prevKeys = Object.keys(prev);
-      let changed = prevKeys.length !== groupedByLeague.length;
-      const next: Record<string, boolean> = {};
-      for (const g of groupedByLeague) {
-        const val = prev[g.headerKey] ?? true;
-        next[g.headerKey] = val;
-        if (!changed && prev[g.headerKey] !== val) {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [groupedByLeague, setExpandedLeagues]);
-
   const totalCardsLeaguePages = Math.max(1, Math.ceil(groupedByLeague.length / cardsLeaguesPageSize));
   const safeCardsLeaguesPage = Math.min(cardsLeaguesPage, totalCardsLeaguePages);
 
@@ -959,7 +948,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                 onClick={() => {
                   const allOpen =
                     paginatedCardsLeagues.length > 0 &&
-                    paginatedCardsLeagues.every((g) => !!expandedLeagues[g.headerKey]);
+                    paginatedCardsLeagues.every((g) => expandedLeagues[g.headerKey] ?? true);
                   setExpandedLeagues((prev) => {
                     const next = { ...prev };
                     for (const g of paginatedCardsLeagues) {
@@ -972,7 +961,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
               >
                 <span>
                   {paginatedCardsLeagues.length > 0 &&
-                  paginatedCardsLeagues.every((g) => !!expandedLeagues[g.headerKey])
+                  paginatedCardsLeagues.every((g) => expandedLeagues[g.headerKey] ?? true)
                     ? 'Collapse all'
                     : 'Expand all'}
                 </span>
@@ -980,7 +969,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             </div>
           )}
           {paginatedCardsLeagues.map((group) => {
-            const isExpanded = !!expandedLeagues[group.headerKey];
+            const isExpanded = expandedLeagues[group.headerKey] ?? true;
             const isCollapsed = !isExpanded;
             const panelId = `cards-accordion-${group.headerKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
             const totalGroupMatches = group.fixtures.length;
@@ -1092,39 +1081,44 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                   className="accordion-grid bg-transparent"
                 >
                   <div className="accordion-inner">
-                    <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                      {visibleGroupFixtures.map((fixture, idx) => (
-                        <FixtureCard
-                          key={`${fixture.id}_${idx}`}
-                          fixture={fixture}
-                          onSelectDetail={onSelectDetail}
-                          isSelected={selectedFixtureId !== undefined && String(selectedFixtureId) === String(fixture.id)}
-                          marketFilter={marketChoiceFilter as any}
-                          onAddSelection={onAddSelection}
-                          selectedSelections={selectedSelections}
-                        />
-                      ))}
-                    </div>
-                    {showLeaguePagination && (
-                      <PaginationBar
-                        embedded
-                        currentPage={safeGroupPage}
-                        totalPages={totalGroupPages}
-                        totalItems={totalGroupMatches}
-                        startIndex={groupStartIdx + 1}
-                        endIndex={Math.min(safeGroupPage * cardsPageSize, totalGroupMatches)}
-                        pageSize={cardsPageSize}
-                        onPageChange={(nextPage) =>
-                          setCardsLeaguePages((prev) => ({
-                            ...prev,
-                            [group.headerKey]: nextPage,
-                          }))
-                        }
-                        onPageSizeChange={(size) => {
-                          setCardsPageSize(size);
-                          setCardsLeaguePages({});
-                        }}
-                      />
+                    {isExpanded && (
+                      <>
+                        <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {visibleGroupFixtures.map((fixture, idx) => (
+                            <FixtureCard
+                              key={`${fixture.id}_${idx}`}
+                              fixture={fixture}
+                              onSelectDetail={onSelectDetail}
+                              isSelected={selectedFixtureId !== undefined && String(selectedFixtureId) === String(fixture.id)}
+                              marketFilter={marketChoiceFilter as any}
+                              onAddSelection={onAddSelection}
+                              selectedMarketKey={selectedMarketByFixture?.get(fixture.id)}
+                              selectedSelections={selectedMarketByFixture ? undefined : selectedSelections}
+                            />
+                          ))}
+                        </div>
+                        {showLeaguePagination && (
+                          <PaginationBar
+                            embedded
+                            currentPage={safeGroupPage}
+                            totalPages={totalGroupPages}
+                            totalItems={totalGroupMatches}
+                            startIndex={groupStartIdx + 1}
+                            endIndex={Math.min(safeGroupPage * cardsPageSize, totalGroupMatches)}
+                            pageSize={cardsPageSize}
+                            onPageChange={(nextPage) =>
+                              setCardsLeaguePages((prev) => ({
+                                ...prev,
+                                [group.headerKey]: nextPage,
+                              }))
+                            }
+                            onPageSizeChange={(size) => {
+                              setCardsPageSize(size);
+                              setCardsLeaguePages({});
+                            }}
+                          />
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -1165,7 +1159,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           onSelectSortBy={onSelectSortBy}
           selectedFixtureId={selectedFixtureId}
           onAddSelection={onAddSelection}
-          selectedSelections={selectedSelections}
+          selectedMarketByFixture={selectedMarketByFixture}
+          selectedSelections={selectedMarketByFixture ? undefined : selectedSelections}
         />
       )}
 

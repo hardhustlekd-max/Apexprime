@@ -41,6 +41,7 @@ interface DailyFeaturedTipProps {
   onSelectDetail?: (fixture: Fixture) => void;
   onAddSelection?: (selection: BetSelection) => void;
   onAddCombo?: (selections: BetSelection[]) => void;
+  selectedMarketByFixture?: ReadonlyMap<string, string>;
   selectedSelections?: BetSelection[];
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
@@ -120,10 +121,393 @@ function computeClientFallbackOdds(prob: number): number {
   return Number(Math.max(1.02, Math.min(50, raw)).toFixed(2));
 }
 
+const EMPTY_COMBO_OPTIONS: FeaturedTipComboOptionDTO[] = [];
+
+interface FeaturedTipItemProps {
+  tipItem: FeaturedTipDTO;
+  tipKey: string;
+  isExpanded: boolean;
+  comboSubFilter: ComboSubFilter;
+  comboOptions: FeaturedTipComboOptionDTO[];
+  isLoadingCombos: boolean;
+  selectedMarketKey?: string;
+  isFavLeague: boolean;
+  onToggleAccordion: (tipKey: string, fixture: Fixture, existingCombos: FeaturedTipComboOptionDTO[]) => void;
+  onChangeComboSubFilter: (tipKey: string, sub: ComboSubFilter) => void;
+  onSelectDetail?: (fixture: Fixture) => void;
+  onAddSelection?: (selection: BetSelection) => void;
+}
+
+const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
+  tipItem,
+  tipKey,
+  isExpanded,
+  comboSubFilter,
+  comboOptions,
+  isLoadingCombos,
+  selectedMarketKey,
+  isFavLeague,
+  onToggleAccordion,
+  onChangeComboSubFilter,
+  onSelectDetail,
+  onAddSelection,
+}) => {
+  const { fixture, market, odds } = tipItem;
+  const accordionId = `tip-combos-${tipKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const { dateStr, timeStr } = formatMatchDateTime(
+    fixture.matchDate,
+    fixture.kickOffTime,
+    fixture.timestamp
+  );
+  const probPercent = (market.probability * 100).toFixed(1);
+  const fairOdds = tipItem.fairOdds ?? computeClientFallbackOdds(market.probability);
+  const kellyPct = (
+    (tipItem.kellyStakeFraction ?? market.kellyStakeFraction ?? 0) * 100
+  ).toFixed(1);
+  const filteredComboOptions = useMemo(
+    () =>
+      comboSubFilter === 'ALL'
+        ? comboOptions
+        : comboOptions.filter((c) => getComboSubGroup(c.market.key) === comboSubFilter),
+    [comboOptions, comboSubFilter]
+  );
+  const isTipSelected = selectedMarketKey === market.key;
+  const tierNames = (tipItem.tiers || []).join(' · ');
+
+  return (
+    <div className="list-item-contain bg-theme-card">
+      <div className="min-h-[3.625rem] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-theme-card-elevated transition-colors group">
+        <div className="flex-1 min-w-0 flex items-start gap-2">
+          <FavoriteStarButton
+            size="xs"
+            className="-ml-1 mt-0.5"
+            isFavorite={isFavLeague}
+            label={fixture.leagueName}
+            onToggle={() =>
+              toggleFavoriteLeague({
+                code: fixture.league,
+                name: fixture.leagueName,
+              })
+            }
+          />
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => onSelectDetail && onSelectDetail(fixture)}
+            onKeyDown={(e) => {
+              if ((e.key === 'Enter' || e.key === ' ') && onSelectDetail) {
+                e.preventDefault();
+                onSelectDetail(fixture);
+              }
+            }}
+            className="flex-1 min-w-0 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+          >
+            <div className="flex items-center gap-1.5 text-xs text-theme-sub flex-wrap">
+              <span className="truncate font-medium">{fixture.leagueName}</span>
+              {tipItem.isTopWinningLeague && tipItem.topWinningRank !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className="inline-flex items-center gap-0.5 font-semibold text-theme-success tabular-nums shrink-0"
+                    title={`Top Winning League #${tipItem.topWinningRank} (${tipItem.leagueWinRate ?? tipItem.leagueAccuracy ?? 0}% historical win rate)`}
+                  >
+                    <Trophy className="w-3 h-3 shrink-0" />
+                    <span>Top #{tipItem.topWinningRank}</span>
+                  </span>
+                </>
+              )}
+              {!tipItem.isTopWinningLeague && tipItem.isMostLosingLeague && tipItem.mostLosingRank !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className="inline-flex items-center gap-0.5 font-semibold text-theme-danger tabular-nums shrink-0"
+                    title={`Most Losing League #${tipItem.mostLosingRank} (${tipItem.leagueLossRate ?? 0}% historical loss rate)`}
+                  >
+                    <Ban className="w-3 h-3 shrink-0" />
+                    <span>Losing #{tipItem.mostLosingRank}</span>
+                  </span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums shrink-0 font-normal">
+                {dateStr ? `${dateStr} · ${timeStr}` : timeStr}
+              </span>
+              {tipItem.leagueAccuracy !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className="tabular-nums font-medium text-theme-sub"
+                    title={`Historical prediction model accuracy for ${fixture.leagueName}: ${tipItem.leagueAccuracy}% (${tipItem.leagueWonMatches ?? 0} won / ${tipItem.leagueSettledMatches ?? 0} settled)`}
+                  >
+                    {tipItem.leagueAccuracy.toFixed(0)}% League Acc
+                    {tipItem.leagueSettledMatches ? ` (${tipItem.leagueSettledMatches})` : ''}
+                  </span>
+                </>
+              )}
+              {(tipItem.convictionTier === 'ELITE' || tipItem.convictionTier === 'HIGH') && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`font-semibold ${
+                      tipItem.convictionTier === 'ELITE'
+                        ? 'text-theme-primary'
+                        : 'text-theme-success'
+                    }`}
+                  >
+                    {tipItem.convictionTier === 'ELITE' ? 'Elite Match' : 'High Conf.'}
+                  </span>
+                </>
+              )}
+              {tierNames && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-semibold text-theme-primary">{tierNames}</span>
+                </>
+              )}
+            </div>
+
+            <div className="text-base font-semibold text-theme-main truncate mt-0.5 tracking-[-0.01em] group-hover:text-theme-primary transition-colors">
+              {fixture.homeTeam}{' '}
+              <span className="text-theme-sub font-normal">vs</span>{' '}
+              {fixture.awayTeam}
+            </div>
+
+            <div className="flex items-center gap-1.5 mt-1 text-sm tabular-nums flex-wrap">
+              <span className="font-semibold text-theme-model-pick">{market.name}</span>
+              <span aria-hidden="true" className="text-theme-dim">·</span>
+              <span className="text-theme-primary font-semibold">
+                Melbet @{odds.toFixed(2)}
+              </span>
+              <span aria-hidden="true" className="text-theme-dim">·</span>
+              <span className="text-xs text-theme-sub font-medium">
+                Fair @{fairOdds.toFixed(2)}
+              </span>
+              {Number(kellyPct) > 0 && (
+                <>
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span className="text-xs text-theme-sub font-medium">
+                    Kelly {kellyPct}%
+                  </span>
+                </>
+              )}
+              {tipItem.steamDelta !== undefined && Math.abs(tipItem.steamDelta) >= 0.015 && (
+                <>
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span
+                    className={`text-xs font-medium ${
+                      tipItem.steamDelta > 0 ? 'text-theme-success' : 'text-theme-dim'
+                    }`}
+                    title="Melbet implied probability change since opening line"
+                  >
+                    Steam {tipItem.steamDelta > 0 ? '+' : ''}
+                    {(tipItem.steamDelta * 100).toFixed(1)}%
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 flex-wrap">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleAccordion(tipKey, fixture, comboOptions);
+              }}
+              aria-expanded={isExpanded}
+              aria-controls={accordionId}
+              className={`h-[1.875rem] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent whitespace-nowrap ${
+                isExpanded
+                  ? 'bg-theme-primary/15 text-theme-primary'
+                  : 'bg-theme-subtle text-theme-sub hover:text-theme-main hover:bg-theme-card-elevated'
+              }`}
+              title="Expand 60%+ combo bet options"
+            >
+              <span>Combos{comboOptions.length > 0 ? ` (${comboOptions.length})` : ''}</span>
+            </button>
+
+            {onAddSelection && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAddSelection({
+                    fixtureId: fixture.id,
+                    homeTeam: fixture.homeTeam,
+                    awayTeam: fixture.awayTeam,
+                    leagueName: fixture.leagueName,
+                    marketKey: market.key,
+                    marketName: market.name,
+                    odds: Number(odds.toFixed(2)),
+                    matchDate: fixture.matchDate,
+                    kickOffTime: fixture.kickOffTime,
+                    timestamp: fixture.timestamp,
+                    score: fixture.score,
+                  });
+                }}
+                className={`h-[1.875rem] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent whitespace-nowrap ${
+                  isTipSelected
+                    ? 'bg-theme-primary text-theme-primary-text'
+                    : 'bg-theme-subtle text-theme-main hover:bg-theme-primary/10 hover:text-theme-primary'
+                }`}
+                title="Add to Bet Slip"
+                aria-label="Add to Bet Slip"
+              >
+                <span>{isTipSelected ? 'Added' : '+ Slip'}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 tabular-nums">
+            <div className="text-right">
+              <div className="text-lg font-bold text-theme-success leading-none tracking-[-0.015em]">
+                {probPercent}%
+              </div>
+              <div className="text-2xs font-medium text-theme-sub mt-0.5">
+                @{odds.toFixed(2)} Melbet
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-theme-sub group-hover:text-theme-primary transition-colors duration-150" />
+          </div>
+        </div>
+      </div>
+
+      {/* Expandable 60%+ Combo Bet Options Accordion */}
+      <div
+        id={accordionId}
+        data-open={isExpanded ? 'true' : 'false'}
+        aria-hidden={!isExpanded}
+        className="accordion-grid bg-theme-subtle"
+      >
+        <div className="accordion-inner">
+          {isExpanded && (
+            <>
+              <div className="px-3.5 pt-2.5 pb-2 flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-semibold text-theme-main">
+                    60%+ Combo Options
+                  </span>
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span className="text-theme-sub tabular-nums">
+                    {comboOptions.length} qualifying markets
+                  </span>
+                </div>
+
+                {comboOptions.length > 0 && (
+                  <div className="flex items-center gap-1 overflow-x-auto no-scrollbar p-0.5 bg-theme-card rounded-lg">
+                    {COMBO_SUBFILTER_META.map((sub) => {
+                      const subCount =
+                        sub.id === 'ALL'
+                          ? comboOptions.length
+                          : comboOptions.filter((c) => getComboSubGroup(c.market.key) === sub.id).length;
+                      if (sub.id !== 'ALL' && subCount === 0) return null;
+                      const isSubActive = comboSubFilter === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => onChangeComboSubFilter(tipKey, sub.id)}
+                          className={`h-[1.5rem] px-2.5 rounded-md text-2xs font-semibold whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                            isSubActive
+                              ? 'bg-theme-primary text-theme-primary-text'
+                              : 'text-theme-sub hover:text-theme-main'
+                          }`}
+                        >
+                          {sub.label} ({subCount})
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {isLoadingCombos ? (
+                <div className="py-5 px-4 text-center text-xs text-theme-sub">
+                  Loading 60%+ combos...
+                </div>
+              ) : filteredComboOptions.length === 0 ? (
+                <div className="py-5 px-4 text-center text-xs text-theme-sub">
+                  No combo markets meet strict ≥60.0% probability for this match
+                </div>
+              ) : (
+                <div className="px-3 pb-3 pt-1 grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-[22.5rem] overflow-y-auto overscroll-contain">
+                  {filteredComboOptions.map((combo) => {
+                    const comboProbPct = (combo.market.probability * 100).toFixed(1);
+                    const isComboSelected = selectedMarketKey === combo.market.key;
+
+                    return (
+                      <div
+                        key={combo.market.key}
+                        className="list-item-contain rounded-xl bg-theme-card hover:bg-theme-card-elevated px-3 py-2 flex items-center justify-between gap-2.5 transition-colors"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className="text-xs font-semibold text-theme-main truncate"
+                            title={combo.market.name}
+                          >
+                            {combo.market.name}
+                          </div>
+                          <div className="flex items-center gap-1.5 mt-0.5 text-2xs tabular-nums flex-wrap">
+                            <span className="font-bold text-theme-success">
+                              {comboProbPct}% Model
+                            </span>
+                            <span aria-hidden="true" className="text-theme-dim">·</span>
+                            <span className="font-semibold text-theme-primary">
+                              Melbet @{combo.odds.toFixed(2)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {onAddSelection && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onAddSelection({
+                                fixtureId: fixture.id,
+                                homeTeam: fixture.homeTeam,
+                                awayTeam: fixture.awayTeam,
+                                leagueName: fixture.leagueName,
+                                marketKey: combo.market.key,
+                                marketName: combo.market.name,
+                                odds: Number(combo.odds.toFixed(2)),
+                                matchDate: fixture.matchDate,
+                                kickOffTime: fixture.kickOffTime,
+                                timestamp: fixture.timestamp,
+                                score: fixture.score,
+                              })
+                            }
+                            className={`h-[1.625rem] px-2.5 rounded-lg text-2xs font-semibold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent whitespace-nowrap ${
+                              isComboSelected
+                                ? 'bg-theme-primary text-theme-primary-text'
+                                : 'bg-theme-subtle text-theme-main hover:bg-theme-primary/15 hover:text-theme-primary'
+                            }`}
+                            aria-label={`${
+                              isComboSelected ? 'Remove' : 'Add'
+                            } ${combo.market.name} to Bet Slip`}
+                          >
+                            <span>{isComboSelected ? 'Added' : '+ Slip'}</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   onSelectDetail,
   onAddSelection,
   onAddCombo,
+  selectedMarketByFixture,
   selectedSelections = [],
   refreshKey = 0,
   isLoadDataEnabled = true,
@@ -252,13 +636,54 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     [isLoadDataEnabled, comboMarketsByFixture, loadingCombosForFixture]
   );
 
-  const toggleTipAccordion = (tipKey: string, fixture: Fixture, existingCombos: FeaturedTipComboOptionDTO[]) => {
-    const nextExpanded = !expandedTipKeys[tipKey];
-    setExpandedTipKeys((prev) => ({ ...prev, [tipKey]: nextExpanded }));
-    if (nextExpanded && existingCombos.length === 0) {
-      void loadComboOptionsFallback(fixture.id);
+  const expandedTipKeysRef = useRef(expandedTipKeys);
+  expandedTipKeysRef.current = expandedTipKeys;
+
+  const toggleTipAccordion = useCallback(
+    (tipKey: string, fixture: Fixture, existingCombos: FeaturedTipComboOptionDTO[]) => {
+      const nextExpanded = !expandedTipKeysRef.current[tipKey];
+      setExpandedTipKeys((prev) => ({ ...prev, [tipKey]: nextExpanded }));
+      if (nextExpanded && existingCombos.length === 0) {
+        void loadComboOptionsFallback(fixture.id);
+      }
+    },
+    [setExpandedTipKeys, loadComboOptionsFallback]
+  );
+
+  const handleChangeComboSubFilter = useCallback(
+    (tipKey: string, sub: ComboSubFilter) => {
+      setComboSubFilters((prev) => ({
+        ...prev,
+        [tipKey]: sub,
+      }));
+    },
+    [setComboSubFilters]
+  );
+
+  const resolvedMarketByFixture = useMemo<ReadonlyMap<string, string>>(() => {
+    if (selectedMarketByFixture) return selectedMarketByFixture;
+    const map = new Map<string, string>();
+    for (const s of selectedSelections) {
+      map.set(s.fixtureId, s.marketKey);
     }
-  };
+    return map;
+  }, [selectedMarketByFixture, selectedSelections]);
+
+  const filteredCombosByFixture = useMemo(() => {
+    const map = new Map<string, FeaturedTipComboOptionDTO[]>();
+    for (const tipItem of tips) {
+      const fid = tipItem.fixture.id;
+      if (map.has(fid)) continue;
+      const raw = tipItem.comboMarkets ?? comboMarketsByFixture[fid];
+      if (!raw || raw.length === 0) {
+        map.set(fid, EMPTY_COMBO_OPTIONS);
+      } else {
+        const filtered = raw.filter((c) => c.market.probability >= STRICT_MIN_PROBABILITY);
+        map.set(fid, filtered.length > 0 ? filtered : EMPTY_COMBO_OPTIONS);
+      }
+    }
+    return map;
+  }, [tips, comboMarketsByFixture]);
 
   const activeTierFixtureIds = useMemo(() => {
     if (activeTierFilter === 'ALL') return null;
@@ -461,11 +886,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     const allTierLegsInSlip =
       acc.available &&
       acc.legs.length > 0 &&
-      acc.legs.every((leg) =>
-        selectedSelections.some(
-          (s) => s.fixtureId === leg.fixtureId && s.marketKey === leg.marketKey
-        )
-      );
+      acc.legs.every((leg) => resolvedMarketByFixture.get(leg.fixtureId) === leg.marketKey);
     const avgTierProbPct =
       acc.legs.length > 0
         ? (acc.legs.reduce((sum, l) => sum + l.modelProb, 0) / acc.legs.length) * 100
@@ -803,7 +1224,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             </div>
             {onAddCombo && uniqueMatchComboTips.length > 0 && (() => {
               const allInSlip = uniqueMatchComboTips.every(({ fixture, market }) =>
-                selectedSelections.some((s) => s.fixtureId === fixture.id && s.marketKey === market.key)
+                resolvedMarketByFixture.get(fixture.id) === market.key
               );
               return (
                 <button
@@ -864,366 +1285,30 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             </div>
           ) : (
             filteredTips.map((tipItem) => {
-              const { fixture, market, odds } = tipItem;
+              const { fixture, market } = tipItem;
               const tipKey = `${fixture.id}_${market.key}`;
-              const accordionId = `tip-combos-${tipKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-              const { dateStr, timeStr } = formatMatchDateTime(
-                fixture.matchDate,
-                fixture.kickOffTime,
-                fixture.timestamp
-              );
-              const probPercent = (market.probability * 100).toFixed(1);
-              const fairOdds = tipItem.fairOdds ?? computeClientFallbackOdds(market.probability);
-              const kellyPct = (
-                (tipItem.kellyStakeFraction ?? market.kellyStakeFraction ?? 0) * 100
-              ).toFixed(1);
               const isExpanded = Boolean(expandedTipKeys[tipKey]);
-              const comboOptions = (
-                tipItem.comboMarkets ??
-                comboMarketsByFixture[fixture.id] ??
-                []
-              ).filter((c) => c.market.probability >= STRICT_MIN_PROBABILITY);
+              const comboOptions = filteredCombosByFixture.get(fixture.id) ?? EMPTY_COMBO_OPTIONS;
               const isLoadingCombos = Boolean(loadingCombosForFixture[fixture.id]);
               const activeComboSubFilter = comboSubFilters[tipKey] ?? 'ALL';
-              const filteredComboOptions =
-                activeComboSubFilter === 'ALL'
-                  ? comboOptions
-                  : comboOptions.filter((c) => getComboSubGroup(c.market.key) === activeComboSubFilter);
-              const isTipSelected = selectedSelections.some(
-                (s) => s.fixtureId === fixture.id && s.marketKey === market.key
-              );
               const isFavLeague = isLeagueFavorited(fixture.league, fixture.leagueName, favorites);
-              const tierNames = (tipItem.tiers || []).join(' · ');
 
               return (
-                <div key={tipKey} className="bg-theme-card">
-                  <div className="min-h-[3.625rem] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-theme-card-elevated transition-colors group">
-                    <div className="flex-1 min-w-0 flex items-start gap-2">
-                      <FavoriteStarButton
-                        size="xs"
-                        className="-ml-1 mt-0.5"
-                        isFavorite={isFavLeague}
-                        label={fixture.leagueName}
-                        onToggle={() =>
-                          toggleFavoriteLeague({
-                            code: fixture.league,
-                            name: fixture.leagueName,
-                          })
-                        }
-                      />
-                      <div
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => onSelectDetail && onSelectDetail(fixture)}
-                        onKeyDown={(e) => {
-                          if ((e.key === 'Enter' || e.key === ' ') && onSelectDetail) {
-                            e.preventDefault();
-                            onSelectDetail(fixture);
-                          }
-                        }}
-                        className="flex-1 min-w-0 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-                      >
-                        <div className="flex items-center gap-1.5 text-xs text-theme-sub flex-wrap">
-                          <span className="truncate font-medium">{fixture.leagueName}</span>
-                          {tipItem.isTopWinningLeague && tipItem.topWinningRank !== undefined && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className="inline-flex items-center gap-0.5 font-semibold text-theme-success tabular-nums shrink-0"
-                                title={`Top Winning League #${tipItem.topWinningRank} (${tipItem.leagueWinRate ?? tipItem.leagueAccuracy ?? 0}% historical win rate)`}
-                              >
-                                <Trophy className="w-3 h-3 shrink-0" />
-                                <span>Top #{tipItem.topWinningRank}</span>
-                              </span>
-                            </>
-                          )}
-                          {!tipItem.isTopWinningLeague && tipItem.isMostLosingLeague && tipItem.mostLosingRank !== undefined && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className="inline-flex items-center gap-0.5 font-semibold text-theme-danger tabular-nums shrink-0"
-                                title={`Most Losing League #${tipItem.mostLosingRank} (${tipItem.leagueLossRate ?? 0}% historical loss rate)`}
-                              >
-                                <Ban className="w-3 h-3 shrink-0" />
-                                <span>Losing #{tipItem.mostLosingRank}</span>
-                              </span>
-                            </>
-                          )}
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums shrink-0 font-normal">
-                            {dateStr ? `${dateStr} · ${timeStr}` : timeStr}
-                          </span>
-                          {tipItem.leagueAccuracy !== undefined && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className="tabular-nums font-medium text-theme-sub"
-                                title={`Historical prediction model accuracy for ${fixture.leagueName}: ${tipItem.leagueAccuracy}% (${tipItem.leagueWonMatches ?? 0} won / ${tipItem.leagueSettledMatches ?? 0} settled)`}
-                              >
-                                {tipItem.leagueAccuracy.toFixed(0)}% League Acc
-                                {tipItem.leagueSettledMatches ? ` (${tipItem.leagueSettledMatches})` : ''}
-                              </span>
-                            </>
-                          )}
-                          {(tipItem.convictionTier === 'ELITE' || tipItem.convictionTier === 'HIGH') && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className={`font-semibold ${
-                                  tipItem.convictionTier === 'ELITE'
-                                    ? 'text-theme-primary'
-                                    : 'text-theme-success'
-                                }`}
-                              >
-                                {tipItem.convictionTier === 'ELITE' ? 'Elite Match' : 'High Conf.'}
-                              </span>
-                            </>
-                          )}
-                          {tierNames && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-semibold text-theme-primary">{tierNames}</span>
-                            </>
-                          )}
-                        </div>
-
-                        <div className="text-base font-semibold text-theme-main truncate mt-0.5 tracking-[-0.01em] group-hover:text-theme-primary transition-colors">
-                          {fixture.homeTeam}{' '}
-                          <span className="text-theme-sub font-normal">vs</span>{' '}
-                          {fixture.awayTeam}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 mt-1 text-sm tabular-nums flex-wrap">
-                          <span className="font-semibold text-theme-model-pick">{market.name}</span>
-                          <span aria-hidden="true" className="text-theme-dim">·</span>
-                          <span className="text-theme-primary font-semibold">
-                            Melbet @{odds.toFixed(2)}
-                          </span>
-                          <span aria-hidden="true" className="text-theme-dim">·</span>
-                          <span className="text-xs text-theme-sub font-medium">
-                            Fair @{fairOdds.toFixed(2)}
-                          </span>
-                          {Number(kellyPct) > 0 && (
-                            <>
-                              <span aria-hidden="true" className="text-theme-dim">·</span>
-                              <span className="text-xs text-theme-sub font-medium">
-                                Kelly {kellyPct}%
-                              </span>
-                            </>
-                          )}
-                          {tipItem.steamDelta !== undefined && Math.abs(tipItem.steamDelta) >= 0.015 && (
-                            <>
-                              <span aria-hidden="true" className="text-theme-dim">·</span>
-                              <span
-                                className={`text-xs font-medium ${
-                                  tipItem.steamDelta > 0 ? 'text-theme-success' : 'text-theme-dim'
-                                }`}
-                                title="Melbet implied probability change since opening line"
-                              >
-                                Steam {tipItem.steamDelta > 0 ? '+' : ''}
-                                {(tipItem.steamDelta * 100).toFixed(1)}%
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 flex-wrap">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleTipAccordion(tipKey, fixture, comboOptions);
-                          }}
-                          aria-expanded={isExpanded}
-                          aria-controls={accordionId}
-                          className={`h-[1.875rem] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent whitespace-nowrap ${
-                            isExpanded
-                              ? 'bg-theme-primary/15 text-theme-primary'
-                              : 'bg-theme-subtle text-theme-sub hover:text-theme-main hover:bg-theme-card-elevated'
-                          }`}
-                          title="Expand 60%+ combo bet options"
-                        >
-                          <span>Combos{comboOptions.length > 0 ? ` (${comboOptions.length})` : ''}</span>
-                        </button>
-
-                        {onAddSelection && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onAddSelection({
-                                fixtureId: fixture.id,
-                                homeTeam: fixture.homeTeam,
-                                awayTeam: fixture.awayTeam,
-                                leagueName: fixture.leagueName,
-                                marketKey: market.key,
-                                marketName: market.name,
-                                odds: Number(odds.toFixed(2)),
-                                matchDate: fixture.matchDate,
-                                kickOffTime: fixture.kickOffTime,
-                                timestamp: fixture.timestamp,
-                                score: fixture.score,
-                              });
-                            }}
-                            className={`h-[1.875rem] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent whitespace-nowrap ${
-                              isTipSelected
-                                ? 'bg-theme-primary text-theme-primary-text'
-                                : 'bg-theme-subtle text-theme-main hover:bg-theme-primary/10 hover:text-theme-primary'
-                            }`}
-                            title="Add to Bet Slip"
-                            aria-label="Add to Bet Slip"
-                          >
-                            <span>{isTipSelected ? 'Added' : '+ Slip'}</span>
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0 tabular-nums">
-                        <div className="text-right">
-                          <div className="text-lg font-bold text-theme-success leading-none tracking-[-0.015em]">
-                            {probPercent}%
-                          </div>
-                          <div className="text-2xs font-medium text-theme-sub mt-0.5">
-                            @{odds.toFixed(2)} Melbet
-                          </div>
-                        </div>
-                        <ChevronRight className="w-4 h-4 text-theme-sub group-hover:text-theme-primary transition-colors duration-150" />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Expandable 60%+ Combo Bet Options Accordion */}
-                  <div
-                    id={accordionId}
-                    data-open={isExpanded ? 'true' : 'false'}
-                    aria-hidden={!isExpanded}
-                    className="accordion-grid bg-theme-subtle"
-                  >
-                    <div className="accordion-inner">
-                      <div className="px-3.5 pt-2.5 pb-2 flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-semibold text-theme-main">
-                            60%+ Combo Options
-                          </span>
-                          <span aria-hidden="true" className="text-theme-dim">·</span>
-                          <span className="text-theme-sub tabular-nums">
-                            {comboOptions.length} qualifying markets
-                          </span>
-                        </div>
-
-                        {comboOptions.length > 0 && (
-                          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar p-0.5 bg-theme-card rounded-lg">
-                            {COMBO_SUBFILTER_META.map((sub) => {
-                              const subCount =
-                                sub.id === 'ALL'
-                                  ? comboOptions.length
-                                  : comboOptions.filter((c) => getComboSubGroup(c.market.key) === sub.id).length;
-                              if (sub.id !== 'ALL' && subCount === 0) return null;
-                              const isSubActive = activeComboSubFilter === sub.id;
-                              return (
-                                <button
-                                  key={sub.id}
-                                  type="button"
-                                  onClick={() =>
-                                    setComboSubFilters((prev) => ({
-                                      ...prev,
-                                      [tipKey]: sub.id,
-                                    }))
-                                  }
-                                  className={`h-[1.5rem] px-2.5 rounded-md text-2xs font-semibold whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
-                                    isSubActive
-                                      ? 'bg-theme-primary text-theme-primary-text'
-                                      : 'text-theme-sub hover:text-theme-main'
-                                  }`}
-                                >
-                                  {sub.label} ({subCount})
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      {isLoadingCombos ? (
-                        <div className="py-5 px-4 text-center text-xs text-theme-sub">
-                          Loading 60%+ combos...
-                        </div>
-                      ) : filteredComboOptions.length === 0 ? (
-                        <div className="py-5 px-4 text-center text-xs text-theme-sub">
-                          No combo markets meet strict ≥60.0% probability for this match
-                        </div>
-                      ) : (
-                        <div className="px-3 pb-3 pt-1 grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-[22.5rem] overflow-y-auto overscroll-contain">
-                          {filteredComboOptions.map((combo) => {
-                            const comboProbPct = (combo.market.probability * 100).toFixed(1);
-                            const isComboSelected = selectedSelections.some(
-                              (s) => s.fixtureId === fixture.id && s.marketKey === combo.market.key
-                            );
-
-                            return (
-                              <div
-                                key={combo.market.key}
-                                className="rounded-xl bg-theme-card hover:bg-theme-card-elevated px-3 py-2 flex items-center justify-between gap-2.5 transition-colors"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div
-                                    className="text-xs font-semibold text-theme-main truncate"
-                                    title={combo.market.name}
-                                  >
-                                    {combo.market.name}
-                                  </div>
-                                  <div className="flex items-center gap-1.5 mt-0.5 text-2xs tabular-nums flex-wrap">
-                                    <span className="font-bold text-theme-success">
-                                      {comboProbPct}% Model
-                                    </span>
-                                    <span aria-hidden="true" className="text-theme-dim">·</span>
-                                    <span className="font-semibold text-theme-primary">
-                                      Melbet @{combo.odds.toFixed(2)}
-                                    </span>
-                                  </div>
-                                </div>
-
-                                {onAddSelection && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onAddSelection({
-                                        fixtureId: fixture.id,
-                                        homeTeam: fixture.homeTeam,
-                                        awayTeam: fixture.awayTeam,
-                                        leagueName: fixture.leagueName,
-                                        marketKey: combo.market.key,
-                                        marketName: combo.market.name,
-                                        odds: Number(combo.odds.toFixed(2)),
-                                        matchDate: fixture.matchDate,
-                                        kickOffTime: fixture.kickOffTime,
-                                        timestamp: fixture.timestamp,
-                                        score: fixture.score,
-                                      })
-                                    }
-                                    className={`h-[1.625rem] px-2.5 rounded-lg text-2xs font-semibold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent whitespace-nowrap ${
-                                      isComboSelected
-                                        ? 'bg-theme-primary text-theme-primary-text'
-                                        : 'bg-theme-subtle text-theme-main hover:bg-theme-primary/15 hover:text-theme-primary'
-                                    }`}
-                                    aria-label={`${
-                                      isComboSelected ? 'Remove' : 'Add'
-                                    } ${combo.market.name} to Bet Slip`}
-                                  >
-                                    <span>{isComboSelected ? 'Added' : '+ Slip'}</span>
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
+                <FeaturedTipItem
+                  key={tipKey}
+                  tipItem={tipItem}
+                  tipKey={tipKey}
+                  isExpanded={isExpanded}
+                  comboSubFilter={activeComboSubFilter}
+                  comboOptions={comboOptions}
+                  isLoadingCombos={isLoadingCombos}
+                  selectedMarketKey={resolvedMarketByFixture.get(fixture.id)}
+                  isFavLeague={isFavLeague}
+                  onToggleAccordion={toggleTipAccordion}
+                  onChangeComboSubFilter={handleChangeComboSubFilter}
+                  onSelectDetail={onSelectDetail}
+                  onAddSelection={onAddSelection}
+                />
               );
             })
           )}

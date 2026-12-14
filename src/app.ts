@@ -28,7 +28,7 @@ export function createApp(): Express {
     next();
   });
 
-  app.use(compression());
+  app.use(compression({ threshold: 1024 }));
 
   // Record user/API traffic (ignore health probes) so background outbound tasks pause during idle for Railway sleep
   app.use((req, _res, next) => {

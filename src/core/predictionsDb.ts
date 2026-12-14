@@ -92,6 +92,11 @@ export class PredictionsDB {
   private readonly REMOTE_SYNC_COOLDOWN_MS = 30_000;
   private autoReconcileTimer: ReturnType<typeof setInterval> | null = null;
   private unregisterCloseHook: (() => void) | null = null;
+  private cachedLeagueAccuracies: Map<string, LeagueModelAccuracyRecord> | null = null;
+
+  public invalidateLeagueAccuraciesCache(): void {
+    this.cachedLeagueAccuracies = null;
+  }
 
   private backfillPredictionsFromUpcomingAndHistoryIfNeeded(): void {
     if (!isSqliteEnabled()) return;
@@ -251,6 +256,7 @@ export class PredictionsDB {
       clearInterval(this.autoReconcileTimer);
       this.autoReconcileTimer = null;
     }
+    this.cachedLeagueAccuracies = null;
     this.isInitialized = false;
   }
 
@@ -519,6 +525,7 @@ export class PredictionsDB {
       } catch (veErr: any) {
         console.warn('[PredictionsDB] Non-fatal value edge persistence notice:', veErr?.message);
       }
+      this.cachedLeagueAccuracies = null;
       if (hasCompletedSaved) {
         this.recomputeAndPersistLeagueRankings();
       } else {
@@ -613,6 +620,50 @@ export class PredictionsDB {
     skipSort?: boolean;
   }): Promise<Fixture[]> {
     return this.getPredictions(filters);
+  }
+
+  /**
+   * Projected index-only query loading ONLY active non-completed predictions and omitting
+   * heavy detail blobs (stats, measurements, H2H) after extracting scalar prediction & markets.
+   */
+  getUpcomingPredictionsForIndex(): Fixture[] {
+    if (!isSqliteEnabled()) return [];
+    try {
+      const rows = sqliteDb
+        .prepare(
+          `SELECT full_fixture_json, status, match_state, kick_off_time, home_score, away_score
+           FROM predictions
+           WHERE (match_state IS NULL OR match_state != 'completed')
+             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`
+        )
+        .all() as any[];
+
+      const fixtures: Fixture[] = [];
+      for (const r of rows) {
+        if (!r?.full_fixture_json) continue;
+        try {
+          const f = this.hydrateFixtureFromRow(r);
+          if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+            continue;
+          }
+          // Strip heavy historical detail arrays before passing into worker index builder
+          f.homeStats = undefined;
+          f.awayStats = undefined;
+          f.measurements = undefined;
+          f.h2hMatches = undefined;
+          f.information = undefined;
+          f.statistics = undefined;
+          if (f.prediction) {
+            f.prediction.measurements = undefined;
+          }
+          fixtures.push(f);
+        } catch {}
+      }
+      return fixtures;
+    } catch (err: any) {
+      console.error('[PredictionsDB] Error getting projected upcoming predictions:', err?.message);
+      return [];
+    }
   }
 
   getPredictionById(fixtureId: string): Fixture | null {
@@ -754,6 +805,7 @@ export class PredictionsDB {
     const effectiveState = origin === 'update_predictions' && state === 'all' ? 'upcoming' : state;
 
     try {
+      this.cachedLeagueAccuracies = null;
       if (effectiveState === 'all') {
         sqliteDb.exec('DELETE FROM predictions;');
         leaguePerformanceDb.clearAllRankings();
@@ -825,6 +877,7 @@ export class PredictionsDB {
         }
       });
       deleteMany(fixtureIds);
+      this.cachedLeagueAccuracies = null;
       notifyDbMutation();
     } catch (err: any) {
       console.error('[PredictionsDB] Error removing predictions:', err?.message);
@@ -1099,9 +1152,15 @@ export class PredictionsDB {
    * Matches evaluateFixtureForMarketFilter(f, 'ALL', 'AUTO') used in Prediction History.
    */
   getLeagueModelAccuracies(): Map<string, LeagueModelAccuracyRecord> {
-    const accMap = new Map<string, LeagueModelAccuracyRecord>();
-    if (!isSqliteEnabled()) return accMap;
+    if (!isSqliteEnabled()) {
+      this.cachedLeagueAccuracies = null;
+      return new Map<string, LeagueModelAccuracyRecord>();
+    }
+    if (this.cachedLeagueAccuracies) {
+      return this.cachedLeagueAccuracies;
+    }
 
+    const accMap = new Map<string, LeagueModelAccuracyRecord>();
     const dbCleanIds = new Set<string>();
     const dbMatchSigs = new Set<string>();
 
@@ -1180,6 +1239,7 @@ export class PredictionsDB {
         entry.accuracy = entry.settled > 0 ? Number(((entry.won / entry.settled) * 100).toFixed(1)) : 0;
         accMap.set(key, entry);
       }
+      this.cachedLeagueAccuracies = accMap;
     } catch (err: any) {
       console.warn('[PredictionsDB] Error computing league model accuracies:', err?.message);
     }
@@ -1193,6 +1253,7 @@ export class PredictionsDB {
    */
   recomputeAndPersistLeagueRankings(_maxTopCount = 15): PersistedLeaguePerformanceRecord[] {
     if (!isSqliteEnabled()) return [];
+    this.cachedLeagueAccuracies = null;
     return leaguePerformanceDb.recomputeAndPersistRankings();
   }
 
@@ -1433,12 +1494,9 @@ export class PredictionsDB {
 
       if (pendingRows.length === 0) {
         featuredTipsDb.reconcileFeaturedTipsOutcomes();
-      try {
-        valueEdgeDb.reconcileValueEdgeOutcomes();
-      } catch {}
-      try {
-        valueEdgeDb.reconcileValueEdgeOutcomes();
-      } catch {}
+        try {
+          valueEdgeDb.reconcileValueEdgeOutcomes();
+        } catch {}
         return updatedCount;
       }
 
@@ -2496,6 +2554,7 @@ export class PredictionsDB {
           item.evaluationState === 'VOID'
       );
       if (hasSettledImported) {
+        this.cachedLeagueAccuracies = null;
         leagueRankings = leaguePerformanceDb.recordImportedOutcomes(evaluated);
         rankingsUpdated = true;
         try {
