@@ -45,6 +45,7 @@ interface DailyFeaturedTipProps {
   selectedSelections?: BetSelection[];
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
+  isLoadDataBlocked?: boolean;
 }
 
 type FeaturedMarketCategory =
@@ -122,6 +123,25 @@ function computeClientFallbackOdds(prob: number): number {
 }
 
 const EMPTY_COMBO_OPTIONS: FeaturedTipComboOptionDTO[] = [];
+
+function sanitizeFeaturedTips(rawTips: FeaturedTipDTO[] | undefined): FeaturedTipDTO[] {
+  if (!Array.isArray(rawTips)) return [];
+  return rawTips.filter((tip) => {
+    if (!tip.isTopWinningLeague) return false;
+    const key = String(tip.market?.key || '').toUpperCase();
+    if (isDisallowedMarketKey(key)) return false;
+    if (tip.convictionTier === 'SKIP') return false;
+    if (
+      isKnownVolatileLeague(tip.fixture?.league) ||
+      isKnownVolatileLeague(tip.fixture?.leagueName)
+    ) {
+      return false;
+    }
+    const prob = Number(tip.market?.probability ?? 0);
+    if (!Number.isFinite(prob) || prob < STRICT_MIN_PROBABILITY) return false;
+    return Boolean(tip.hasScrapedOdds && tip.odds >= 1.30);
+  });
+}
 
 interface FeaturedTipItemProps {
   tipItem: FeaturedTipDTO;
@@ -511,11 +531,30 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   selectedSelections = [],
   refreshKey = 0,
   isLoadDataEnabled = true,
+  isLoadDataBlocked = false,
 }) => {
-  const [tips, setTips] = useState<FeaturedTipDTO[]>([]);
-  const [accumulators, setAccumulators] = useState<FeaturedAccumulatorGroupDTO[]>([]);
-  const [batchDate, setBatchDate] = useState<string>('');
-  const [comboMarketsByFixture, setComboMarketsByFixture] = useState<Record<string, FeaturedTipComboOptionDTO[]>>({});
+  const initialTipsSnapRef = useRef<ReturnType<typeof EngineService.getCachedFeaturedTipsSnapshotSync> | undefined>(
+    undefined
+  );
+  if (initialTipsSnapRef.current === undefined) {
+    initialTipsSnapRef.current = EngineService.getCachedFeaturedTipsSnapshotSync();
+  }
+  const initialTipsSnap = initialTipsSnapRef.current;
+  const initialSanitizedTips = useMemo(
+    () => sanitizeFeaturedTips(initialTipsSnap?.tips),
+    [initialTipsSnap]
+  );
+
+  const [tips, setTips] = useState<FeaturedTipDTO[]>(() => initialSanitizedTips);
+  const [accumulators, setAccumulators] = useState<FeaturedAccumulatorGroupDTO[]>(
+    () => (Array.isArray(initialTipsSnap?.accumulators) ? initialTipsSnap.accumulators : [])
+  );
+  const [batchDate, setBatchDate] = useState<string>(
+    () => initialTipsSnap?.batchDate || initialTipsSnap?.slateDiagnostics?.batchDate || ''
+  );
+  const [comboMarketsByFixture, setComboMarketsByFixture] = useState<Record<string, FeaturedTipComboOptionDTO[]>>(
+    () => initialTipsSnap?.comboMarketsByFixture || {}
+  );
   const [loadingCombosForFixture, setLoadingCombosForFixture] = useState<Record<string, boolean>>({});
   const [expandedTipKeys, setExpandedTipKeys] = usePersistedState<Record<string, boolean>>(
     'featured.expandedTipKeys',
@@ -525,7 +564,9 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     'featured.comboSubFilters',
     {}
   );
-  const [isLoading, setIsLoading] = useState<boolean>(isLoadDataEnabled);
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => Boolean(isLoadDataEnabled && !initialTipsSnap)
+  );
   const [marketFilter, setMarketFilter] = usePersistedState<FeaturedMarketCategory>('featured.marketFilter', 'ALL');
   const [activeTierFilter, setActiveTierFilter] = usePersistedState<'ALL' | AccumulatorTier>(
     'featured.activeTierFilter',
@@ -535,17 +576,23 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [topWinningOnly, setTopWinningOnly] = usePersistedState<boolean>('featured.topWinningOnly', false);
   const [excludeMostLosing, setExcludeMostLosing] = usePersistedState<boolean>('featured.excludeMostLosing', false);
   const favorites = useFavoriteLeagues();
-  const hasLoadedRef = useRef<boolean>(false);
+  const hasLoadedRef = useRef<boolean>(Boolean(initialTipsSnap));
+  const tipsCountRef = useRef<number>(tips.length);
+  tipsCountRef.current = tips.length;
   const prevRefreshKeyRef = useRef<number>(refreshKey);
 
   useEffect(() => {
-    if (!isLoadDataEnabled) {
+    if (isLoadDataBlocked) {
       hasLoadedRef.current = false;
       setTips([]);
       setAccumulators([]);
       setBatchDate('');
       setComboMarketsByFixture({});
       setLoadingCombosForFixture({});
+      setIsLoading(false);
+      return;
+    }
+    if (!isLoadDataEnabled) {
       setIsLoading(false);
       return;
     }
@@ -556,27 +603,23 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     let isCancelled = false;
     async function loadFeaturedTips() {
       try {
-        if (!hasLoadedRef.current) {
+        if (!hasLoadedRef.current && tipsCountRef.current === 0) {
           setIsLoading(true);
         }
         const res = await EngineService.getFeaturedTips(isRefreshBump);
         if (!isCancelled) {
-          const sanitizedTips = (res.tips || []).filter((tip) => {
-            if (!tip.isTopWinningLeague) return false;
-            const key = String(tip.market?.key || '').toUpperCase();
-            if (isDisallowedMarketKey(key)) return false;
-            if (tip.convictionTier === 'SKIP') return false;
-            if (
-              isKnownVolatileLeague(tip.fixture?.league) ||
-              isKnownVolatileLeague(tip.fixture?.leagueName)
-            ) {
-              return false;
-            }
-            const prob = Number(tip.market?.probability ?? 0);
-            if (!Number.isFinite(prob) || prob < STRICT_MIN_PROBABILITY) return false;
-            return Boolean(tip.hasScrapedOdds && tip.odds >= 1.30);
-          });
-          setTips(sanitizedTips);
+          if (res?.sqliteBlocked) {
+            hasLoadedRef.current = false;
+            setTips([]);
+            setAccumulators([]);
+            setBatchDate('');
+            setComboMarketsByFixture({});
+            return;
+          }
+          if (!res.success && tipsCountRef.current > 0) {
+            return;
+          }
+          setTips(sanitizeFeaturedTips(res.tips));
           setAccumulators(Array.isArray(res.accumulators) ? res.accumulators : []);
           setBatchDate(res.batchDate || res.slateDiagnostics?.batchDate || '');
           if (res.comboMarketsByFixture) {
@@ -596,7 +639,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     return () => {
       isCancelled = true;
     };
-  }, [isLoadDataEnabled, refreshKey]);
+  }, [isLoadDataEnabled, isLoadDataBlocked, refreshKey]);
 
   const loadComboOptionsFallback = useCallback(
     async (fixtureId: string) => {
@@ -694,6 +737,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
 
   useEffect(() => {
     if (
+      accumulators.length > 0 &&
       activeTierFilter !== 'ALL' &&
       !accumulators.some((a) => a.tier === activeTierFilter && a.available)
     ) {
@@ -734,10 +778,10 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   }, [tips]);
 
   useEffect(() => {
-    if (marketFilter !== 'ALL' && !availableMarketTabs.some((t) => t.id === marketFilter)) {
+    if (tips.length > 0 && marketFilter !== 'ALL' && !availableMarketTabs.some((t) => t.id === marketFilter)) {
       setMarketFilter('ALL');
     }
-  }, [availableMarketTabs, marketFilter]);
+  }, [tips.length, availableMarketTabs, marketFilter]);
 
   useEffect(() => {
     if (favoritesOnly && favorites.length === 0) {
@@ -845,7 +889,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     return avg * 100;
   }, [filteredTips]);
 
-  if (isLoading) {
+  if (isLoading && tips.length === 0) {
     return (
       <LoadingState
         variant="spinner"

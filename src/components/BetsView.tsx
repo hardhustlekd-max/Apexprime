@@ -20,15 +20,25 @@ interface BetsViewProps {
   onSelectDetail?: (fixture: Fixture) => void;
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
+  isLoadDataBlocked?: boolean;
 }
 
 export const BetsView: React.FC<BetsViewProps> = React.memo(({
   onSelectDetail,
   refreshKey = 0,
   isLoadDataEnabled = true,
+  isLoadDataBlocked = false,
 }) => {
-  const [bets, setBets] = useState<SlipBet[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(isLoadDataEnabled);
+  const initialBetsRef = useRef<SlipBet[] | null | undefined>(undefined);
+  if (initialBetsRef.current === undefined) {
+    initialBetsRef.current = EngineService.getCachedBetsSnapshotSync();
+  }
+  const initialBets = initialBetsRef.current;
+
+  const [bets, setBets] = useState<SlipBet[]>(() => initialBets || []);
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => Boolean(isLoadDataEnabled && initialBets === null)
+  );
   const [isLiveSyncing, setIsLiveSyncing] = useState<boolean>(false);
   const [filterStatus, setFilterStatus] = usePersistedState<'ALL' | 'PENDING' | 'WON' | 'LOST' | 'VOID'>(
     'bets.filterStatus',
@@ -36,7 +46,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
   );
   const [expandedIdsList, setExpandedIdsList] = usePersistedState<string[]>('bets.expandedIds', []);
   const expandedIds = useMemo(() => new Set(expandedIdsList), [expandedIdsList]);
-  const hasLoadedOnceRef = useRef<boolean>(false);
+  const hasLoadedOnceRef = useRef<boolean>(Boolean(initialBets !== null));
   const isFetchingRef = useRef<boolean>(false);
 
   const loadBets = useCallback(async (isSilent = false) => {
@@ -106,16 +116,21 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
 
   // Smooth silent background polling every 10s only while Load Data is ON and tab is visible
   useEffect(() => {
-    if (!isLoadDataEnabled) {
+    if (isLoadDataBlocked) {
       hasLoadedOnceRef.current = false;
       setBets([]);
       setIsLoading(false);
       setIsLiveSyncing(false);
       return;
     }
+    if (!isLoadDataEnabled) {
+      setIsLoading(false);
+      setIsLiveSyncing(false);
+      return;
+    }
 
     void loadBets(hasLoadedOnceRef.current);
-  }, [isLoadDataEnabled, loadBets, refreshKey]);
+  }, [isLoadDataEnabled, isLoadDataBlocked, loadBets, refreshKey]);
 
   useVisibilityPausedInterval(
     () => {
@@ -226,7 +241,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
         ))}
       </div>
 
-      {isLoading ? (
+      {isLoading && bets.length === 0 ? (
         <LoadingState variant="skeleton" rows={4} />
       ) : filteredBets.length === 0 ? (
         <EmptyState

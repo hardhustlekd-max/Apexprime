@@ -135,13 +135,6 @@ export default function App() {
   const [activeScope, setActiveScope] = useState<'UPCOMING' | 'LIVE' | 'HISTORY'>(() =>
     getRootWorkspaceState('activeScope', 'UPCOMING')
   );
-  const [fixtures, setFixtures] = useState<Fixture[]>([]);
-  const fixturesRef = useRef<Fixture[]>(fixtures);
-  fixturesRef.current = fixtures;
-  const [fixtureGroups, setFixtureGroups] = useState<LeagueGroupDTO[]>([]);
-  const [totalDatabaseCount, setTotalDatabaseCount] = useState<number>(0);
-  const [leaguesCatalog, setLeaguesCatalog] = useState<LeagueOptionDTO[]>([]);
-  const [isLoadingFixtures, setIsLoadingFixtures] = useState<boolean>(true);
   const [selectedLeague, setSelectedLeague] = useState<string>(() =>
     getRootWorkspaceState('selectedLeague', 'ALL')
   );
@@ -150,7 +143,9 @@ export default function App() {
       setSelectedLeague(league);
     });
   }, []);
-  const [dateFilter, setDateFilter] = useState<string>('TODAY');
+  const [dateFilter, setDateFilter] = useState<string>(() =>
+    getRootWorkspaceState('dateFilter', 'TODAY')
+  );
   const [marketChoiceFilter, setMarketChoiceFilter] = useState<string>(() =>
     getRootWorkspaceState('marketChoiceFilter', 'MOST_LIKELY')
   );
@@ -170,6 +165,37 @@ export default function App() {
   const [sortBy, setSortBy] = useState<'DEFAULT' | 'PROB_DESC' | 'PROB_ASC' | 'HOME_DESC' | 'DRAW_DESC' | 'AWAY_DESC'>(() =>
     getRootWorkspaceState('sortBy', 'DEFAULT')
   );
+
+  const initialFixturesSnapshotRef = useRef<ReturnType<typeof EngineService.getCachedQueryFixturesSnapshotSync> | undefined>(
+    undefined
+  );
+  if (initialFixturesSnapshotRef.current === undefined) {
+    initialFixturesSnapshotRef.current = EngineService.getCachedQueryFixturesSnapshotSync({
+      league: selectedLeague,
+      dateFilter: dateFilter || 'TODAY',
+      search: debouncedSearchQuery,
+      sortBy,
+      marketFilter: marketChoiceFilter,
+      popularMarkets: marketChoiceFilter === 'POPULAR' ? popularMarkets : undefined,
+    });
+  }
+  const initialFixturesSnapshot = initialFixturesSnapshotRef.current;
+
+  const [fixtures, setFixtures] = useState<Fixture[]>(() => initialFixturesSnapshot?.fixtures || []);
+  const fixturesRef = useRef<Fixture[]>(fixtures);
+  fixturesRef.current = fixtures;
+  const [fixtureGroups, setFixtureGroups] = useState<LeagueGroupDTO[]>(
+    () => initialFixturesSnapshot?.groups || []
+  );
+  const [totalDatabaseCount, setTotalDatabaseCount] = useState<number>(
+    () => initialFixturesSnapshot?.totalDatabaseCount ?? initialFixturesSnapshot?.fixtures?.length ?? 0
+  );
+  const [leaguesCatalog, setLeaguesCatalog] = useState<LeagueOptionDTO[]>(
+    () => EngineService.getCachedLeaguesCatalogSnapshotSync() || []
+  );
+  const [isLoadingFixtures, setIsLoadingFixtures] = useState<boolean>(
+    () => !(initialFixturesSnapshot && Array.isArray(initialFixturesSnapshot.fixtures) && initialFixturesSnapshot.fixtures.length > 0)
+  );
   const favorites = useFavoriteLeagues();
   const hasHydratedSettingsFavsRef = useRef<boolean>(false);
   const lastSyncedFavKeyRef = useRef<string>('');
@@ -181,11 +207,24 @@ export default function App() {
     totalTeams: 0,
     leagues: [],
   });
-  const [liveScores, setLiveScores] = useState<LiveScore[]>([]);
-  const [liveFixtures, setLiveFixtures] = useState<Fixture[]>([]);
+  const [liveScores, setLiveScores] = useState<LiveScore[]>(
+    () => EngineService.getCachedLiveScoresSnapshotSync() || []
+  );
+  const initialLiveSnapshot = EngineService.getCachedLiveFixturesSnapshotSync({
+    league: selectedLeague,
+    search: debouncedSearchQuery,
+    sortBy,
+    marketFilter: marketChoiceFilter,
+    popularMarkets: marketChoiceFilter === 'POPULAR' ? popularMarkets : undefined,
+  });
+  const [liveFixtures, setLiveFixtures] = useState<Fixture[]>(
+    () => initialLiveSnapshot?.fixtures || []
+  );
   const liveFixturesRef = useRef<Fixture[]>(liveFixtures);
   liveFixturesRef.current = liveFixtures;
-  const [liveGroups, setLiveGroups] = useState<LeagueGroupDTO[]>([]);
+  const [liveGroups, setLiveGroups] = useState<LeagueGroupDTO[]>(
+    () => initialLiveSnapshot?.groups || []
+  );
   const [isLoadingLivePredictions, setIsLoadingLivePredictions] = useState<boolean>(false);
 
   // Modals & Detail (restored synchronously from persisted snapshot)
@@ -772,24 +811,38 @@ export default function App() {
     const params = latestQueryParamsRef.current;
     const queryDateFilter = params.dateFilter || 'TODAY';
 
+    const activePopularMarkets =
+      params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
+    const queryInput = {
+      league: params.selectedLeague,
+      dateFilter: queryDateFilter,
+      search: params.debouncedSearchQuery,
+      sortBy: params.sortBy,
+      marketFilter: params.marketChoiceFilter,
+      popularMarkets: activePopularMarkets,
+    };
+
     try {
-      if (fixturesCountRef.current === 0 || options?.forceRefresh) {
+      let hasInstantMatch = false;
+      if (!options?.forceRefresh) {
+        const cachedSnap = EngineService.getCachedQueryFixturesSnapshotSync(queryInput);
+        if (cachedSnap && cachedSnap.success && Array.isArray(cachedSnap.fixtures)) {
+          hasInstantMatch = true;
+          setFixtures(cachedSnap.fixtures);
+          setFixtureGroups(cachedSnap.groups || []);
+          setTotalDatabaseCount(cachedSnap.totalDatabaseCount ?? cachedSnap.fixtures.length);
+          setIsLoadingFixtures(false);
+        }
+      }
+
+      // Only show full loading state when there are genuinely no fixtures displayed yet
+      if (fixturesCountRef.current === 0 && !hasInstantMatch) {
         setIsLoadingFixtures(true);
       }
 
-      const activePopularMarkets =
-        params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
-
       // Primary source: Server SQLite DB
       const res = await EngineService.queryFixtures(
-        {
-          league: params.selectedLeague,
-          dateFilter: queryDateFilter,
-          search: params.debouncedSearchQuery,
-          sortBy: params.sortBy,
-          marketFilter: params.marketChoiceFilter,
-          popularMarkets: activePopularMarkets,
-        },
+        queryInput,
         { forceRefresh: options?.forceRefresh, signal: controller.signal }
       );
 
@@ -947,32 +1000,47 @@ export default function App() {
 
   const fetchLivePredictions = useCallback(async () => {
     if (!isAuthenticated || !isLoadDataEnabled) {
-      setLiveFixtures([]);
-      setLiveGroups([]);
+      if (!isAuthenticated || isLoadDataBlocked) {
+        setLiveFixtures([]);
+        setLiveGroups([]);
+      }
       setIsLoadingLivePredictions(false);
       return;
     }
     const params = latestQueryParamsRef.current;
+    const queryInput = {
+      league: params.selectedLeague,
+      search: params.debouncedSearchQuery,
+      sortBy: params.sortBy,
+      marketFilter: params.marketChoiceFilter,
+      popularMarkets: params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined,
+      limit: 200,
+    };
     try {
-      if (liveFixturesCountRef.current === 0) {
+      const cachedLive = EngineService.getCachedLiveFixturesSnapshotSync(queryInput);
+      if (cachedLive && cachedLive.success && Array.isArray(cachedLive.fixtures)) {
+        setLiveFixtures(cachedLive.fixtures);
+        setLiveGroups(cachedLive.groups || []);
+        setIsLoadingLivePredictions(false);
+      } else if (liveFixturesCountRef.current === 0) {
         setIsLoadingLivePredictions(true);
       }
-      const res = await EngineService.queryLiveFixtures({
-        league: params.selectedLeague,
-        search: params.debouncedSearchQuery,
-        sortBy: params.sortBy,
-        marketFilter: params.marketChoiceFilter,
-        popularMarkets: params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined,
-        limit: 200,
-      });
-      setLiveFixtures(res.fixtures || []);
-      setLiveGroups(res.groups || []);
+      const res = await EngineService.queryLiveFixtures(queryInput);
+      if (res?.sqliteBlocked) {
+        setLiveFixtures([]);
+        setLiveGroups([]);
+        return;
+      }
+      if (res?.success && Array.isArray(res.fixtures)) {
+        setLiveFixtures(res.fixtures);
+        setLiveGroups(res.groups || []);
+      }
     } catch (err) {
       console.error('Failed to load live fixtures from worker:', err);
     } finally {
       setIsLoadingLivePredictions(false);
     }
-  }, [isAuthenticated, isLoadDataEnabled]);
+  }, [isAuthenticated, isLoadDataEnabled, isLoadDataBlocked]);
 
   const prevLoadDataEnabledRef = useRef<boolean>(isLoadDataEnabled);
   useEffect(() => {
@@ -1064,7 +1132,6 @@ export default function App() {
       skipLiveRefreshVersionRef.current = next;
       return next;
     });
-    setUiReloadEpoch((v) => v + 1);
   }, [activeScope, fetchSettingsAndProviders]);
 
   const popularMarketsKey = marketChoiceFilter === 'POPULAR' ? popularMarkets.join(',') : '';
@@ -1112,11 +1179,17 @@ export default function App() {
   // Execute server-side fixtures query on mount (once authenticated & Load Data gate resolves ON)
   useEffect(() => {
     if (!isAuthenticated) {
-      upcomingAbortRef.current?.abort();
-      setFixtures([]);
-      setFixtureGroups([]);
-      setTotalDatabaseCount(0);
-      setIsLoadingFixtures(false);
+      if (!isAuthPending) {
+        upcomingAbortRef.current?.abort();
+        setFixtures([]);
+        setFixtureGroups([]);
+        setTotalDatabaseCount(0);
+        setIsLoadingFixtures(false);
+      }
+      return;
+    }
+    if (!hasResolvedLoadDataGate) {
+      // Gate still resolving on boot: keep loading indicator (or cached fixtures) without flashing empty
       return;
     }
     if (!isLoadDataEnabled) {
@@ -1137,6 +1210,7 @@ export default function App() {
     forceNextFixturesRefreshRef.current = false;
     void fetchFixtures(shouldForceRefresh ? { forceRefresh: true } : undefined);
   }, [
+    isAuthPending,
     isAuthenticated,
     isLoadDataEnabled,
     isProcessingActive,
@@ -1263,9 +1337,19 @@ export default function App() {
 
   // Query live matches only when authenticated, LIVE scope AND Load Data are active
   useEffect(() => {
-    if (!isAuthenticated || activeScope !== 'LIVE' || !isDataInteractive) {
+    if (!isAuthenticated && !isAuthPending) {
       setLiveFixtures([]);
       setLiveGroups([]);
+      setIsLoadingLivePredictions(false);
+      return;
+    }
+    if (isLoadDataBlocked) {
+      setLiveFixtures([]);
+      setLiveGroups([]);
+      setIsLoadingLivePredictions(false);
+      return;
+    }
+    if (!isAuthenticated || activeScope !== 'LIVE' || !isDataInteractive) {
       setIsLoadingLivePredictions(false);
       return;
     }
@@ -1276,7 +1360,9 @@ export default function App() {
     }
     void fetchLivePredictions();
   }, [
+    isAuthPending,
     isAuthenticated,
+    isLoadDataBlocked,
     activeScope,
     isDataInteractive,
     selectedLeague,
@@ -1300,13 +1386,16 @@ export default function App() {
 
   // Poll live scores only while authenticated, Load Data is ON, idle, and tab is visible
   useEffect(() => {
-    if (!isAuthenticated || !isDataInteractive) {
+    if ((!isAuthenticated && !isAuthPending) || isLoadDataBlocked) {
       lastLiveScoresSigRef.current = '';
       setLiveScores((prev) => (prev.length === 0 ? prev : []));
       return;
     }
+    if (!isAuthenticated || !isDataInteractive) {
+      return;
+    }
     void fetchLiveScores();
-  }, [isAuthenticated, isDataInteractive, fetchLiveScores]);
+  }, [isAuthPending, isAuthenticated, isLoadDataBlocked, isDataInteractive, fetchLiveScores]);
 
   useVisibilityPausedInterval(
     () => {
@@ -1319,10 +1408,11 @@ export default function App() {
 
   // Refresh leagues catalog only while authenticated, Load Data is ON and idle
   useEffect(() => {
+    if ((!isAuthenticated && !isAuthPending) || isLoadDataBlocked) {
+      setLeaguesCatalog([]);
+      return;
+    }
     if (!isAuthenticated || !isDataInteractive) {
-      if (!isLoadDataEnabled || !isAuthenticated) {
-        setLeaguesCatalog([]);
-      }
       return;
     }
     const isRefreshBump =
@@ -1340,7 +1430,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated, isDataInteractive, isLoadDataEnabled, dataRefreshVersion]);
+  }, [isAuthPending, isAuthenticated, isLoadDataBlocked, isDataInteractive, dataRefreshVersion]);
 
   const handleLeaguePerformanceUpdated = useCallback(() => {
     if (!isAuthenticated || !isDataInteractive) return;
@@ -1971,6 +2061,7 @@ export default function App() {
                       onTriggerFullSync={handleResetAndSyncData}
                       refreshKey={dataRefreshVersion}
                       isLoadDataEnabled={isDataInteractive}
+                      isLoadDataBlocked={isLoadDataBlocked}
                       onAddSelection={handleToggleSelection}
                       selectedMarketByFixture={selectedMarketByFixture}
                     />
@@ -2000,6 +2091,7 @@ export default function App() {
                     selectedMarketByFixture={selectedMarketByFixture}
                     refreshKey={dataRefreshVersion}
                     isLoadDataEnabled={isDataInteractive}
+                    isLoadDataBlocked={isLoadDataBlocked}
                   />
                 </div>
               )}
@@ -2012,6 +2104,7 @@ export default function App() {
                     onTriggerFullSync={handleResetAndSyncData}
                     refreshKey={dataRefreshVersion}
                     isLoadDataEnabled={isDataInteractive}
+                    isLoadDataBlocked={isLoadDataBlocked}
                   />
                 </div>
               )}
@@ -2026,6 +2119,7 @@ export default function App() {
                     reopenEpoch={historyOpenEpoch}
                     onShowToast={showNotification}
                     isLoadDataEnabled={isDataInteractive}
+                    isLoadDataBlocked={isLoadDataBlocked}
                     onLeaguePerformanceUpdated={handleLeaguePerformanceUpdated}
                   />
                 </div>
@@ -2037,6 +2131,7 @@ export default function App() {
                     onSelectDetail={handleSelectFixture}
                     refreshKey={dataRefreshVersion}
                     isLoadDataEnabled={isDataInteractive}
+                    isLoadDataBlocked={isLoadDataBlocked}
                   />
                 </div>
               )}

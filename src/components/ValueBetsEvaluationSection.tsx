@@ -38,6 +38,7 @@ interface ValueBetsEvaluationSectionProps {
   refreshKey?: number;
   reopenEpoch?: number;
   isLoadDataEnabled?: boolean;
+  isLoadDataBlocked?: boolean;
 }
 
 const TIER_META: Record<ValueEdgeTier, { title: string; band: string }> = {
@@ -113,9 +114,21 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
   refreshKey = 0,
   reopenEpoch = 0,
   isLoadDataEnabled = true,
+  isLoadDataBlocked = false,
 }) => {
-  const [report, setReport] = useState<ValueEdgeEvaluationResponse | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(isLoadDataEnabled);
+  const initialSnapRef = useRef<ValueEdgeEvaluationResponse | null | undefined>(undefined);
+  if (initialSnapRef.current === undefined) {
+    initialSnapRef.current = EngineService.getCachedValueEdgeEvaluationSnapshotSync();
+  }
+  const initialSnap = initialSnapRef.current;
+
+  const [report, setReport] = useState<ValueEdgeEvaluationResponse | null>(() => initialSnap || null);
+  const reportRef = useRef<ValueEdgeEvaluationResponse | null>(report);
+  reportRef.current = report;
+
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => Boolean(isLoadDataEnabled && !initialSnap)
+  );
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [tierFilter, setTierFilter] = useState<'ALL' | ValueEdgeTier>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | ValueEdgeRecommendationStatus>('ALL');
@@ -130,8 +143,13 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
 
   const loadReport = useCallback(
     async (mode: 'mount_or_reopen' | 'reconcile' | 'force_refresh') => {
-      if (!isLoadDataEnabled) {
+      if (isLoadDataBlocked) {
         setReport(null);
+        setIsLoading(false);
+        setIsRefreshing(false);
+        return;
+      }
+      if (!isLoadDataEnabled) {
         setIsLoading(false);
         setIsRefreshing(false);
         return;
@@ -139,7 +157,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
 
       if (mode === 'reconcile' || mode === 'force_refresh') {
         setIsRefreshing(true);
-      } else if (!report) {
+      } else if (!reportRef.current) {
         setIsLoading(true);
       }
 
@@ -158,13 +176,18 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
         setIsRefreshing(false);
       }
     },
-    [isLoadDataEnabled, report]
+    [isLoadDataEnabled, isLoadDataBlocked]
   );
 
   useEffect(() => {
-    if (!isLoadDataEnabled) {
+    if (isLoadDataBlocked) {
       lastSyncedKeyRef.current = '';
       setReport(null);
+      setIsLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+    if (!isLoadDataEnabled) {
       setIsLoading(false);
       setIsRefreshing(false);
       return;
@@ -178,9 +201,14 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
     prevRefreshKeyRef.current = refreshKey;
     lastSyncedKeyRef.current = syncKey;
     void loadReport(isRefreshBump ? 'force_refresh' : 'mount_or_reopen');
-  }, [isLoadDataEnabled, refreshKey, reopenEpoch, loadReport]);
+  }, [isLoadDataEnabled, isLoadDataBlocked, refreshKey, reopenEpoch, loadReport]);
 
+  const hasMountedFilterRef = useRef<boolean>(false);
   useEffect(() => {
+    if (!hasMountedFilterRef.current) {
+      hasMountedFilterRef.current = true;
+      return;
+    }
     setCurrentPage(1);
   }, [tierFilter, statusFilter, categoryFilter, sortBy, searchQuery]);
 
@@ -230,7 +258,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
   const startIdx = (safePage - 1) * pageSize;
   const paginatedPicks = filteredPicks.slice(startIdx, startIdx + pageSize);
 
-  if (isLoading) {
+  if (isLoading && !report) {
     return (
       <LoadingState
         variant="spinner"

@@ -75,6 +75,7 @@ interface FixturesListProps {
   onTriggerFullSync?: () => void;
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
+  isLoadDataBlocked?: boolean;
   onAddSelection?: (selection: BetSelection) => void;
   selectedMarketByFixture?: ReadonlyMap<string, string>;
   selectedSelections?: BetSelection[];
@@ -110,6 +111,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   onTriggerFullSync,
   refreshKey = 0,
   isLoadDataEnabled = true,
+  isLoadDataBlocked = false,
   onAddSelection,
   selectedMarketByFixture,
   selectedSelections = [],
@@ -125,8 +127,32 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     else setInternalScope(next as 'UPCOMING' | 'LIVE' | 'HISTORY');
   };
 
-  const [historyFixtures, setHistoryFixtures] = useState<Fixture[]>([]);
-  const [historyGroups, setHistoryGroups] = useState<LeagueGroupDTO[]>([]);
+  const [popularMarkets, setPopularMarkets] = useState<PopularMarketEntry[]>(() => getTopPopularMarkets(3));
+  const initialHistorySnapshotRef = useRef<ReturnType<typeof EngineService.getCachedHistoricalEvaluationSnapshotSync> | undefined>(
+    undefined
+  );
+  if (initialHistorySnapshotRef.current === undefined) {
+    initialHistorySnapshotRef.current = EngineService.getCachedHistoricalEvaluationSnapshotSync(
+      selectedLeague,
+      200,
+      {
+        search: searchQuery,
+        sortBy,
+        marketFilter: marketChoiceFilter,
+        popularMarkets: marketChoiceFilter === 'POPULAR' ? popularMarkets.map((p) => p.key) : undefined,
+      }
+    );
+  }
+  const initialHistorySnapshot = initialHistorySnapshotRef.current;
+
+  const [historyFixtures, setHistoryFixtures] = useState<Fixture[]>(
+    () => initialHistorySnapshot?.matches || []
+  );
+  const historyCountRef = useRef<number>(historyFixtures.length);
+  historyCountRef.current = historyFixtures.length;
+  const [historyGroups, setHistoryGroups] = useState<LeagueGroupDTO[]>(
+    () => initialHistorySnapshot?.groups || []
+  );
   const [historySummary, setHistorySummary] = useState<{
     upcomingFixturesInDb: number;
     totalPredictions: number;
@@ -134,9 +160,11 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     livePredictions: number;
     completedWithScore: number;
     completedAwaitingScore: number;
-  } | null>(null);
+  } | null>(() => initialHistorySnapshot?.summary || null);
   const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(false);
-  const [fetchedLeaguesCatalog, setFetchedLeaguesCatalog] = useState<LeagueOptionDTO[]>([]);
+  const [fetchedLeaguesCatalog, setFetchedLeaguesCatalog] = useState<LeagueOptionDTO[]>(
+    () => EngineService.getCachedLeaguesCatalogSnapshotSync() || []
+  );
   const [debouncedHistorySearch, setDebouncedHistorySearch] = useState<string>(searchQuery);
   const [isFilterOpen, setIsFilterOpen] = usePersistedState<boolean>('fixtures.isFilterOpen', false);
   const cardsListTopRef = useRef<HTMLDivElement>(null);
@@ -154,7 +182,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     'fixtures.cardsLeaguesPageSize',
     10
   );
-  const [popularMarkets, setPopularMarkets] = useState<PopularMarketEntry[]>(() => getTopPopularMarkets(3));
   const favorites = useFavoriteLeagues();
 
   useEffect(() => {
@@ -169,8 +196,11 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const hasPropLeaguesCatalog = propLeaguesCatalog !== undefined;
 
   useEffect(() => {
-    if (!isLoadDataEnabled) {
+    if (isLoadDataBlocked) {
       setFetchedLeaguesCatalog([]);
+      return;
+    }
+    if (!isLoadDataEnabled) {
       return;
     }
     const isRefreshBump = refreshKey !== prevCatalogRefreshKeyRef.current && refreshKey > 0;
@@ -191,7 +221,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     return () => {
       window.removeEventListener('league-performance-updated', handlePerfUpdated);
     };
-  }, [isLoadDataEnabled, hasPropLeaguesCatalog, refreshKey]);
+  }, [isLoadDataEnabled, isLoadDataBlocked, hasPropLeaguesCatalog, refreshKey]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -343,33 +373,60 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   };
 
   useEffect(() => {
+    if (isLoadDataBlocked) {
+      setHistoryFixtures([]);
+      setHistoryGroups([]);
+      setHistorySummary(null);
+      setIsLoadingHistory(false);
+      return;
+    }
     if (activeScope !== 'HISTORY' || !isLoadDataEnabled) {
-      if (!isLoadDataEnabled) {
-        setHistoryFixtures([]);
-        setHistoryGroups([]);
-        setHistorySummary(null);
-        setIsLoadingHistory(false);
-      }
+      setIsLoadingHistory(false);
       return;
     }
     let isCancelled = false;
     const isRefreshBump = refreshKey !== prevHistoryRefreshKeyRef.current && refreshKey > 0;
     prevHistoryRefreshKeyRef.current = refreshKey;
+    const historyOptions = {
+      search: debouncedHistorySearch,
+      sortBy,
+      marketFilter: marketChoiceFilter,
+      popularMarkets: marketChoiceFilter === 'POPULAR' ? popularMarkets.map((p) => p.key) : undefined,
+    };
+
     async function fetchHistory() {
       try {
-        setIsLoadingHistory(true);
-        const { matches, groups, summary } = await EngineService.getHistoricalEvaluation(
+        let hasInstantCache = false;
+        if (!isRefreshBump) {
+          const cachedSnap = EngineService.getCachedHistoricalEvaluationSnapshotSync(
+            selectedLeague,
+            200,
+            historyOptions
+          );
+          if (cachedSnap && Array.isArray(cachedSnap.matches)) {
+            hasInstantCache = true;
+            setHistoryFixtures(cachedSnap.matches);
+            setHistoryGroups(cachedSnap.groups || []);
+            setHistorySummary(cachedSnap.summary || null);
+            setIsLoadingHistory(false);
+          }
+        }
+        if (historyCountRef.current === 0 && !hasInstantCache) {
+          setIsLoadingHistory(true);
+        }
+        const { matches, groups, summary, sqliteBlocked } = await EngineService.getHistoricalEvaluation(
           selectedLeague,
           200,
           isRefreshBump,
-          {
-            search: debouncedHistorySearch,
-            sortBy,
-            marketFilter: marketChoiceFilter,
-            popularMarkets: marketChoiceFilter === 'POPULAR' ? popularMarkets.map((p) => p.key) : undefined,
-          }
+          historyOptions
         );
         if (!isCancelled) {
+          if (sqliteBlocked) {
+            setHistoryFixtures([]);
+            setHistoryGroups([]);
+            setHistorySummary(null);
+            return;
+          }
           setHistoryFixtures(matches);
           setHistoryGroups(groups || []);
           setHistorySummary(summary);
@@ -390,6 +447,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     };
   }, [
     isLoadDataEnabled,
+    isLoadDataBlocked,
     activeScope,
     selectedLeague,
     debouncedHistorySearch,
@@ -607,7 +665,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       sig: cardsLeagueGroupsSignature || prev.sig,
     };
 
-    if (filterChanged || populatedSigChanged) {
+    if (filterChanged) {
       setCardsLeaguesPage(1);
       setCardsLeaguePages({});
     }
@@ -926,7 +984,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       </div>
 
       {/* Match List Display */}
-      {(isLoading && activeScope === 'UPCOMING') || (isLoadingHistory && activeScope === 'HISTORY') || (isLoadingLive && activeScope === 'LIVE') ? (
+      {(isLoading && activeScope === 'UPCOMING' && displayedFixtures.length === 0) ||
+      (isLoadingHistory && activeScope === 'HISTORY' && historyFixtures.length === 0) ||
+      (isLoadingLive && activeScope === 'LIVE' && displayedFixtures.length === 0) ? (
         <LoadingState />
       ) : displayedFixtures.length === 0 ? (
         <EmptyState
@@ -1171,6 +1231,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         onSelectLeague={onSelectLeague}
         leagues={resolvedLeaguesCatalog}
         isLoadDataEnabled={isLoadDataEnabled}
+        isLoadDataBlocked={isLoadDataBlocked}
       />
     </div>
   );

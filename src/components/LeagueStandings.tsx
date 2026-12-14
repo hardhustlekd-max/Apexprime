@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useDeferredValue, useRef } from 'react';
 import { Trophy, Search } from 'lucide-react';
 import { LeagueStandingGroup, LeagueStandingTable, StandingsCatalogItem } from '../core/types.js';
 import { teamMatchScore } from '../core/feedParser.js';
@@ -34,6 +34,7 @@ interface LeagueStandingsProps {
   onTriggerFullSync?: () => void;
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
+  isLoadDataBlocked?: boolean;
 }
 
 type AvailabilityFilter = 'SYNCED' | 'FAVORITES' | 'ALL';
@@ -52,6 +53,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   onTriggerFullSync,
   refreshKey = 0,
   isLoadDataEnabled = true,
+  isLoadDataBlocked = false,
 }) => {
   const favorites = useFavoriteLeagues();
   const [internalLeague, setInternalLeague] = useState<string>(
@@ -93,9 +95,22 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   };
 
   // Catalog state (only loaded in full-page mode)
-  const [catalog, setCatalog] = useState<StandingsCatalogItem[]>([]);
-  const [syncedCount, setSyncedCount] = useState<number>(0);
-  const [isLoadingCatalog, setIsLoadingCatalog] = useState<boolean>(!compact && isLoadDataEnabled);
+  const initialCatalogSnapshot = useMemo(
+    () => (compact ? null : EngineService.getCachedStandingsCatalogSnapshotSync()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const [catalog, setCatalog] = useState<StandingsCatalogItem[]>(
+    () => initialCatalogSnapshot?.leagues || []
+  );
+  const catalogLengthRef = useRef<number>(catalog.length);
+  catalogLengthRef.current = catalog.length;
+  const [syncedCount, setSyncedCount] = useState<number>(
+    () => initialCatalogSnapshot?.syncedCount || 0
+  );
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState<boolean>(
+    () => !compact && isLoadDataEnabled && !(initialCatalogSnapshot?.leagues?.length)
+  );
   const [searchQuery, setSearchQuery] = usePersistedState<string>('standings.searchQuery', '');
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [selectedCountry, setSelectedCountry] = usePersistedState<string>('standings.selectedCountry', 'ALL');
@@ -104,10 +119,27 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     'SYNCED'
   );
 
-  // Active table state
-  const [fetchedStandingsData, setFetchedStandingsData] = useState<LeagueStandingTable | null>(null);
+  // Active table state hydrated synchronously when cached
+  const initialStandingsSnap = useMemo(
+    () =>
+      preloadedStandings !== undefined
+        ? null
+        : EngineService.getCachedLeagueStandingsSnapshotSync(currentLeague, {
+            leagueUrl: leagueContext?.leagueUrl,
+            leagueName: leagueContext?.leagueName,
+            homeTeam: highlightTeams?.homeTeam,
+            awayTeam: highlightTeams?.awayTeam,
+          }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const [fetchedStandingsData, setFetchedStandingsData] = useState<LeagueStandingTable | null>(
+    () => initialStandingsSnap
+  );
+  const fetchedStandingsRef = useRef<LeagueStandingTable | null>(fetchedStandingsData);
+  fetchedStandingsRef.current = fetchedStandingsData;
   const [isFetchingStandings, setIsFetchingStandings] = useState<boolean>(
-    preloadedStandings === undefined && isLoadDataEnabled
+    () => preloadedStandings === undefined && isLoadDataEnabled && !initialStandingsSnap
   );
   const [error, setError] = useState<string | null>(null);
 
@@ -115,18 +147,26 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   const standingsData = usingPreloaded ? preloadedStandings : fetchedStandingsData;
   const isLoading = usingPreloaded ? isLoadingPreloaded : isFetchingStandings;
 
-  const fetchCatalog = useCallback(async () => {
-    if (compact || !isLoadDataEnabled) {
+  const fetchCatalog = useCallback(async (forceRefresh = false) => {
+    if (isLoadDataBlocked) {
       setCatalog([]);
       setSyncedCount(0);
       setIsLoadingCatalog(false);
       return;
     }
+    if (compact || !isLoadDataEnabled) {
+      setIsLoadingCatalog(false);
+      return;
+    }
     try {
-      setIsLoadingCatalog(true);
-      const res = await EngineService.getStandingsCatalog();
-      setCatalog(res.leagues);
-      setSyncedCount(res.syncedCount);
+      if (catalogLengthRef.current === 0) {
+        setIsLoadingCatalog(true);
+      }
+      const res = await EngineService.getStandingsCatalog(forceRefresh);
+      if (res.leagues.length > 0 || catalogLengthRef.current === 0) {
+        setCatalog(res.leagues);
+        setSyncedCount(res.syncedCount);
+      }
       if (res.syncedCount === 0 && res.leagues.length > 0) {
         setAvailabilityFilter('ALL');
       }
@@ -135,48 +175,73 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     } finally {
       setIsLoadingCatalog(false);
     }
-  }, [compact, isLoadDataEnabled]);
+  }, [compact, isLoadDataEnabled, isLoadDataBlocked]);
 
-  const fetchStandings = useCallback(async (leagueCode: string) => {
-    if (!isLoadDataEnabled) {
+  const fetchStandings = useCallback(async (leagueCode: string, forceRefresh = false) => {
+    if (isLoadDataBlocked) {
       setFetchedStandingsData(null);
       setIsFetchingStandings(false);
       setError(null);
       return;
     }
-    try {
-      setIsFetchingStandings(true);
+    if (!isLoadDataEnabled) {
+      setIsFetchingStandings(false);
+      return;
+    }
+    const cleanCode = (leagueCode || 'england_premier_league').trim();
+    const queryContext = {
+      leagueUrl: leagueContext?.leagueUrl,
+      leagueName: leagueContext?.leagueName,
+      homeTeam: highlightTeams?.homeTeam,
+      awayTeam: highlightTeams?.awayTeam,
+    };
+    const cachedSnap = !forceRefresh
+      ? EngineService.getCachedLeagueStandingsSnapshotSync(cleanCode, queryContext)
+      : null;
+    if (cachedSnap && Array.isArray(cachedSnap.table) && cachedSnap.table.length > 0) {
+      setFetchedStandingsData(cachedSnap);
       setError(null);
-      const cleanCode = (leagueCode || 'england_premier_league').trim();
+      setIsFetchingStandings(false);
+    } else if (!fetchedStandingsRef.current) {
+      setIsFetchingStandings(true);
+    }
+    try {
       const data = await EngineService.getLeagueStandings(cleanCode, {
-        leagueUrl: leagueContext?.leagueUrl,
-        leagueName: leagueContext?.leagueName,
-        homeTeam: highlightTeams?.homeTeam,
-        awayTeam: highlightTeams?.awayTeam,
+        ...queryContext,
+        forceRefresh,
       });
       if (data && Array.isArray(data.table) && data.table.length > 0) {
         setFetchedStandingsData(data);
+        setError(null);
         return;
       }
 
-      setError('No standings data found');
-      setFetchedStandingsData(data);
+      if (!fetchedStandingsRef.current) {
+        setError('No standings data found');
+        setFetchedStandingsData(data);
+      }
     } catch {
-      setError('No standings data found');
-      setFetchedStandingsData(null);
+      if (!fetchedStandingsRef.current) {
+        setError('No standings data found');
+        setFetchedStandingsData(null);
+      }
     } finally {
       setIsFetchingStandings(false);
     }
   }, [
     isLoadDataEnabled,
+    isLoadDataBlocked,
     leagueContext?.leagueUrl,
     leagueContext?.leagueName,
     highlightTeams?.homeTeam,
     highlightTeams?.awayTeam,
   ]);
 
+  const prevRefreshKeyRef = useRef<number>(refreshKey);
+
   useEffect(() => {
-    void fetchCatalog();
+    const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
+    void fetchCatalog(isRefreshBump);
   }, [fetchCatalog, refreshKey]);
 
   useEffect(() => {
@@ -191,10 +256,14 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   }, [externalSelectedLeague, favorites, compact, internalLeague]);
 
   useEffect(() => {
-    if (!isLoadDataEnabled) {
+    if (isLoadDataBlocked) {
       setFetchedStandingsData(null);
       setIsFetchingStandings(false);
       setError(null);
+      return;
+    }
+    if (!isLoadDataEnabled) {
+      setIsFetchingStandings(false);
       return;
     }
     if (usingPreloaded) {
@@ -209,6 +278,8 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
       }
       return;
     }
+    const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
+    prevRefreshKeyRef.current = refreshKey;
     const code =
       currentLeague &&
       currentLeague !== 'ALL' &&
@@ -217,8 +288,8 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
       currentLeague !== 'EXCLUDE_LOSING'
         ? currentLeague
         : 'england_premier_league';
-    void fetchStandings(code);
-  }, [isLoadDataEnabled, usingPreloaded, isLoadingPreloaded, preloadedStandings, currentLeague, fetchStandings, refreshKey]);
+    void fetchStandings(code, isRefreshBump);
+  }, [isLoadDataEnabled, isLoadDataBlocked, usingPreloaded, isLoadingPreloaded, preloadedStandings, currentLeague, fetchStandings, refreshKey]);
 
   const countryOptions = useMemo(() => {
     const countries = new Set<string>();
@@ -490,7 +561,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
           <Button
             variant="secondary"
             size="xs"
-            onClick={() => fetchStandings(currentLeague)}
+            onClick={() => void fetchStandings(currentLeague, true)}
             disabled={isLoading}
           >
             <span>{isLoading ? 'Refreshing...' : 'Refresh'}</span>
@@ -529,16 +600,16 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
         </div>
       )}
 
-      {isLoading && <LoadingState variant="skeleton" rows={8} />}
+      {isLoading && displayGroups.length === 0 && <LoadingState variant="skeleton" rows={8} />}
 
-      {!isLoading && error && (
+      {!isLoading && error && displayGroups.length === 0 && (
         <EmptyState
           icon={<Trophy className="w-5 h-5" />}
           title={error}
         />
       )}
 
-      {!isLoading && !error && displayGroups.length > 0 && (
+      {displayGroups.length > 0 && (
         <div className="space-y-2.5">
           {displayGroups.map((grp, idx) => renderGroupTable(grp, displayGroups.length > 1, idx))}
         </div>

@@ -44,6 +44,7 @@ interface FeaturedTipsEvaluationSectionProps {
   refreshKey?: number;
   reopenEpoch?: number;
   isLoadDataEnabled?: boolean;
+  isLoadDataBlocked?: boolean;
 }
 
 type EvalSubView = 'SLIPS' | 'LEGS';
@@ -143,9 +144,21 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   refreshKey = 0,
   reopenEpoch = 0,
   isLoadDataEnabled = true,
+  isLoadDataBlocked = false,
 }) => {
-  const [report, setReport] = useState<FeaturedTipsEvaluationResponse | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(isLoadDataEnabled);
+  const initialSnapRef = useRef<FeaturedTipsEvaluationResponse | null | undefined>(undefined);
+  if (initialSnapRef.current === undefined) {
+    initialSnapRef.current = EngineService.getCachedFeaturedTipsEvaluationSnapshotSync();
+  }
+  const initialSnap = initialSnapRef.current;
+
+  const [report, setReport] = useState<FeaturedTipsEvaluationResponse | null>(() => initialSnap || null);
+  const reportRef = useRef<FeaturedTipsEvaluationResponse | null>(report);
+  reportRef.current = report;
+
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => Boolean(isLoadDataEnabled && !initialSnap)
+  );
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [subView, setSubView] = useState<EvalSubView>('SLIPS');
   const [tierFilter, setTierFilter] = useState<'ALL' | AccumulatorTier>('ALL');
@@ -159,32 +172,44 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   const prevRefreshKeyRef = useRef<number>(refreshKey);
 
   const loadReport = useCallback(async (force = false) => {
-    if (!isLoadDataEnabled) {
+    if (isLoadDataBlocked) {
       setReport(null);
+      setIsLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+    if (!isLoadDataEnabled) {
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
     if (force) {
       setIsRefreshing(true);
-    } else if (!report) {
+    } else if (!reportRef.current) {
       setIsLoading(true);
     }
     try {
       const res = await EngineService.getFeaturedTipsEvaluation(force);
-      setReport(res);
+      if (res && res.summary) {
+        setReport(res);
+      }
     } catch (err) {
       console.error('Failed to load featured tips evaluation:', err);
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, [isLoadDataEnabled, report]);
+  }, [isLoadDataEnabled, isLoadDataBlocked]);
 
   useEffect(() => {
-    if (!isLoadDataEnabled) {
+    if (isLoadDataBlocked) {
       lastSyncedKeyRef.current = '';
       setReport(null);
+      setIsLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+    if (!isLoadDataEnabled) {
       setIsLoading(false);
       setIsRefreshing(false);
       return;
@@ -195,9 +220,14 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
     prevRefreshKeyRef.current = refreshKey;
     lastSyncedKeyRef.current = syncKey;
     void loadReport(isRefreshBump);
-  }, [isLoadDataEnabled, loadReport, refreshKey, reopenEpoch]);
+  }, [isLoadDataEnabled, isLoadDataBlocked, loadReport, refreshKey, reopenEpoch]);
 
+  const hasMountedFilterRef = useRef<boolean>(false);
   useEffect(() => {
+    if (!hasMountedFilterRef.current) {
+      hasMountedFilterRef.current = true;
+      return;
+    }
     setCurrentPage(1);
   }, [subView, tierFilter, statusFilter, searchQuery]);
 
@@ -249,7 +279,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
     setExpandedSlipIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  if (isLoading) {
+  if (isLoading && !report) {
     return (
       <LoadingState
         variant="spinner"

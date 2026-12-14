@@ -334,6 +334,29 @@ export class EngineService {
     ].join('_');
   }
 
+  public static getCachedQueryFixturesSnapshotSync(params?: {
+    league?: string;
+    favLeagues?: string[];
+    dateFilter?: string;
+    startDate?: string;
+    endDate?: string;
+    search?: string;
+    sortBy?: string;
+    marketFilter?: string;
+    popularMarkets?: string[];
+  }): FixturesQueryResponse | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const resolvedFavLeagues =
+      params?.league === 'FAVORITES'
+        ? (params.favLeagues ?? buildFavoriteFilterTokens())
+        : undefined;
+    const cacheKey = this.buildQueryFixturesCacheKey({
+      ...params,
+      favLeagues: resolvedFavLeagues,
+    });
+    return ClientCache.getCachedQueryResponseSync(cacheKey)?.data || null;
+  }
+
   public static async queryFixtures(
     params?: {
       league?: string;
@@ -369,7 +392,7 @@ export class EngineService {
       ...params,
       favLeagues: resolvedFavLeagues,
     });
-    const cached = options?.forceRefresh ? null : await ClientCache.getCachedQueryResponse(cacheKey);
+    const cached = await ClientCache.getCachedQueryResponse(cacheKey);
 
     const urlParams = new URLSearchParams();
     if (params?.league && params.league !== 'ALL') urlParams.set('league', params.league);
@@ -460,6 +483,11 @@ export class EngineService {
     };
   }
 
+  public static getCachedFeaturedTipsSnapshotSync(): FeaturedTipsResponse | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return ClientCache.getCachedFeaturedTipsSync()?.data || null;
+  }
+
   public static async getFeaturedTips(forceRefresh = false): Promise<FeaturedTipsResponse> {
     if (this.isClientLoadDataBlocked()) {
       return { success: true, count: 0, totalOdds: 1.0, tips: [], accumulators: [], sqliteBlocked: true };
@@ -470,7 +498,7 @@ export class EngineService {
     }
 
     const requestPromise = (async () => {
-      const cached = forceRefresh ? null : await ClientCache.getCachedFeaturedTips();
+      const cached = await ClientCache.getCachedFeaturedTips();
       const url = forceRefresh ? '/api/fixtures/featured-tips?force=1' : '/api/fixtures/featured-tips';
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (!forceRefresh && cached?.etag) {
@@ -525,7 +553,7 @@ export class EngineService {
       return this.buildBlockedFeaturedTipsEvaluation();
     }
 
-    const cached = forceRefresh ? null : await ClientCache.getCachedFeaturedTipsEvaluation();
+    const cached = await ClientCache.getCachedFeaturedTipsEvaluation();
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (!forceRefresh && cached?.etag) {
       headers['If-None-Match'] = cached.etag;
@@ -599,9 +627,19 @@ export class EngineService {
     };
   }
 
+  public static getCachedFeaturedTipsEvaluationSnapshotSync(): FeaturedTipsEvaluationResponse | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return ClientCache.getCachedFeaturedTipsEvaluationSync()?.data || null;
+  }
+
   public static async getCachedFeaturedTipsEvaluationSnapshot(): Promise<FeaturedTipsEvaluationResponse | null> {
     const cached = await ClientCache.getCachedFeaturedTipsEvaluation();
     return cached?.data || null;
+  }
+
+  public static getCachedValueEdgeEvaluationSnapshotSync(): ValueEdgeEvaluationResponse | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return ClientCache.getCachedValueEdgeEvaluationSync()?.data || null;
   }
 
   public static async getCachedValueEdgeEvaluationSnapshot(): Promise<ValueEdgeEvaluationResponse | null> {
@@ -633,7 +671,7 @@ export class EngineService {
       return this.buildBlockedValueEdgeEvaluation();
     }
 
-    const cached = forceRefresh ? null : await ClientCache.getCachedValueEdgeEvaluation();
+    const cached = await ClientCache.getCachedValueEdgeEvaluation();
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (!forceRefresh && cached?.etag) {
       headers['If-None-Match'] = cached.etag;
@@ -696,6 +734,11 @@ export class EngineService {
     return this.getValueEdgeEvaluation(true);
   }
 
+  public static getCachedLeaguesCatalogSnapshotSync(): LeagueOptionDTO[] | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return ClientCache.getCachedLeaguesSync()?.data || null;
+  }
+
   public static async getLeaguesCatalog(forceRefresh = false): Promise<LeagueOptionDTO[]> {
     if (this.isClientLoadDataBlocked()) {
       return [];
@@ -706,7 +749,7 @@ export class EngineService {
     }
 
     const requestPromise = (async () => {
-      const cached = forceRefresh ? null : await ClientCache.getCachedLeagues();
+      const cached = await ClientCache.getCachedLeagues();
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (cached?.etag && !forceRefresh) {
         headers['If-None-Match'] = cached.etag;
@@ -717,7 +760,7 @@ export class EngineService {
           method: 'GET',
           credentials: 'include',
           headers: buildClientAuthHeaders(headers),
-          cache: 'no-cache',
+          cache: forceRefresh ? 'no-store' : 'no-cache',
         });
         if (res.status === 304 && cached?.data) {
           return cached.data;
@@ -751,21 +794,63 @@ export class EngineService {
     return requestPromise;
   }
 
-  public static async getStandingsCatalog(): Promise<{ syncedCount: number; leagues: StandingsCatalogItem[] }> {
+  public static getCachedStandingsCatalogSnapshotSync(): { syncedCount: number; leagues: StandingsCatalogItem[] } | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return ClientCache.getCachedStandingsCatalogSync()?.data || null;
+  }
+
+  public static async getStandingsCatalog(forceRefresh = false): Promise<{ syncedCount: number; leagues: StandingsCatalogItem[] }> {
     if (this.isClientLoadDataBlocked()) {
       return { syncedCount: 0, leagues: [] };
     }
-    const serverData = await this.safeJsonFetch('/api/fixtures/standings/catalog');
+    const cached = ClientCache.getCachedStandingsCatalogSync();
+    const serverData = await this.safeJsonFetch('/api/fixtures/standings/catalog', forceRefresh ? { cache: 'no-store' } : undefined);
     if (serverData?.sqliteBlocked) {
       return { syncedCount: 0, leagues: [] };
     }
     if (serverData && serverData.success && Array.isArray(serverData.leagues)) {
-      return {
+      const result = {
         syncedCount: serverData.syncedCount ?? serverData.leagues.filter((l: StandingsCatalogItem) => l.hasStandings).length,
         leagues: serverData.leagues,
       };
+      ClientCache.setCachedStandingsCatalog(result);
+      return result;
     }
-    return { syncedCount: 0, leagues: [] };
+    return cached?.data || { syncedCount: 0, leagues: [] };
+  }
+
+  private static buildLeagueStandingsCacheKey(
+    leagueCode: string,
+    context?: {
+      leagueUrl?: string;
+      leagueName?: string;
+      homeTeam?: string;
+      awayTeam?: string;
+    }
+  ): string {
+    const cleanCode = (leagueCode || 'england_premier_league').trim().toLowerCase();
+    return [
+      'standings',
+      cleanCode,
+      (context?.leagueUrl || '').trim(),
+      (context?.leagueName || '').trim().toLowerCase(),
+      (context?.homeTeam || '').trim().toLowerCase(),
+      (context?.awayTeam || '').trim().toLowerCase(),
+    ].join('|');
+  }
+
+  public static getCachedLeagueStandingsSnapshotSync(
+    leagueCode: string,
+    context?: {
+      leagueUrl?: string;
+      leagueName?: string;
+      homeTeam?: string;
+      awayTeam?: string;
+    }
+  ): LeagueStandingTable | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const key = this.buildLeagueStandingsCacheKey(leagueCode, context);
+    return ClientCache.getCachedLeagueStandingsSync(key)?.data || null;
   }
 
   public static async getLeagueStandings(
@@ -775,12 +860,15 @@ export class EngineService {
       leagueName?: string;
       homeTeam?: string;
       awayTeam?: string;
+      forceRefresh?: boolean;
     }
   ): Promise<LeagueStandingTable | null> {
     if (this.isClientLoadDataBlocked()) {
       return null;
     }
     const cleanCode = (leagueCode || 'england_premier_league').trim();
+    const cacheKey = this.buildLeagueStandingsCacheKey(cleanCode, context);
+    const cached = ClientCache.getCachedLeagueStandingsSync(cacheKey);
     const params = new URLSearchParams();
     if (context?.leagueUrl) params.set('leagueUrl', context.leagueUrl);
     if (context?.leagueName) params.set('leagueName', context.leagueName);
@@ -788,14 +876,16 @@ export class EngineService {
     if (context?.awayTeam) params.set('awayTeam', context.awayTeam);
     const qs = params.toString();
     const url = `/api/fixtures/standings/${encodeURIComponent(cleanCode)}${qs ? `?${qs}` : ''}`;
-    const serverData = await this.safeJsonFetch(url);
+    const serverData = await this.safeJsonFetch(url, context?.forceRefresh ? { cache: 'no-store' } : undefined);
     if (serverData?.sqliteBlocked) {
       return null;
     }
     if (serverData && serverData.success && serverData.standings) {
-      return serverData.standings as LeagueStandingTable;
+      const table = serverData.standings as LeagueStandingTable;
+      ClientCache.setCachedLeagueStandings(cacheKey, table);
+      return table;
     }
-    return null;
+    return cached?.data || null;
   }
 
   public static async getSettings(): Promise<EngineSettings> {
@@ -1444,6 +1534,25 @@ export class EngineService {
     return h2h || null;
   }
 
+  public static getCachedLiveFixturesSnapshotSync(params?: {
+    league?: string;
+    search?: string;
+    sortBy?: string;
+    marketFilter?: string;
+    popularMarkets?: string[];
+  }): LiveFixturesResponse | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const league = params?.league || 'ALL';
+    const search = (params?.search || '').trim();
+    const sortBy = params?.sortBy || 'DEFAULT';
+    const marketFilter = params?.marketFilter || 'MOST_LIKELY';
+    const popularMarkets = params?.popularMarkets;
+    const popularKey = marketFilter === 'POPULAR' && popularMarkets?.length ? popularMarkets.slice(0, 3).join(',') : '';
+    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
+    const cacheKey = `live_${league}_${favKey}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
+    return ClientCache.getCachedLiveFixturesSync(cacheKey)?.data || null;
+  }
+
   public static async queryLiveFixtures(params?: {
     league?: string;
     search?: string;
@@ -1526,6 +1635,11 @@ export class EngineService {
     return requestPromise;
   }
 
+  public static getCachedLiveScoresSnapshotSync(): LiveScore[] | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return ClientCache.getCachedLiveScoresSync()?.data || null;
+  }
+
   public static async getLiveScores(): Promise<LiveScore[]> {
     if (this.isClientLoadDataBlocked()) {
       return [];
@@ -1577,6 +1691,41 @@ export class EngineService {
     return this.inFlightLiveScoresPromise;
   }
 
+  public static getCachedHistoricalEvaluationSnapshotSync(
+    league = 'ALL',
+    limit = 200,
+    options?: {
+      search?: string;
+      sortBy?: string;
+      marketFilter?: string;
+      popularMarkets?: string[];
+    }
+  ): {
+    matches: Fixture[];
+    groups: LeagueGroupDTO[];
+    summary: {
+      upcomingFixturesInDb: number;
+      totalPredictions: number;
+      upcomingPredictions: number;
+      livePredictions: number;
+      completedWithScore: number;
+      completedAwaitingScore: number;
+    } | null;
+  } | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const search = (options?.search || '').trim();
+    const sortBy = options?.sortBy || 'DEFAULT';
+    const marketFilter = options?.marketFilter || 'MOST_LIKELY';
+    const popularKey =
+      marketFilter === 'POPULAR' && options?.popularMarkets?.length
+        ? options.popularMarkets.slice(0, 3).join(',')
+        : '';
+    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
+    const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
+    const cached = ClientCache.getEntrySync<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
+    return cached?.data || null;
+  }
+
   public static async getCachedHistoricalEvaluationSnapshot(
     league = 'ALL',
     limit = 200,
@@ -1598,17 +1747,7 @@ export class EngineService {
       completedAwaitingScore: number;
     } | null;
   } | null> {
-    const search = (options?.search || '').trim();
-    const sortBy = options?.sortBy || 'DEFAULT';
-    const marketFilter = options?.marketFilter || 'MOST_LIKELY';
-    const popularKey =
-      marketFilter === 'POPULAR' && options?.popularMarkets?.length
-        ? options.popularMarkets.slice(0, 3).join(',')
-        : '';
-    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
-    const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
-    const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
-    return cached?.data || null;
+    return this.getCachedHistoricalEvaluationSnapshotSync(league, limit, options);
   }
 
   public static async getHistoricalEvaluation(
@@ -1653,9 +1792,7 @@ export class EngineService {
         : '';
     const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
     const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
-    const cached = refresh
-      ? null
-      : await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
+    const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
 
     const params = new URLSearchParams();
     if (league !== 'ALL') params.set('league', league);
@@ -1857,6 +1994,16 @@ export class EngineService {
     });
   }
 
+  public static getCachedBetsSnapshotSync(): SlipBet[] | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    if (this.cachedBetsList) return this.cachedBetsList;
+    const cached = ClientCache.getCachedBetsSync()?.data || null;
+    if (cached) {
+      this.cachedBetsList = cached;
+    }
+    return cached;
+  }
+
   public static async getBets(force = false): Promise<SlipBet[]> {
     if (this.isClientLoadDataBlocked()) {
       return [];
@@ -1868,15 +2015,17 @@ export class EngineService {
     if (this.inFlightBetsPromise) {
       return this.inFlightBetsPromise;
     }
+    const existingCache = this.cachedBetsList || ClientCache.getCachedBetsSync()?.data || null;
     this.inFlightBetsPromise = (async () => {
       try {
         const serverData = await this.safeJsonFetch('/api/bets', { cache: 'no-store' });
         if (serverData && serverData.success && Array.isArray(serverData.bets)) {
           this.cachedBetsList = serverData.bets;
           this.cachedBetsTime = Date.now();
+          ClientCache.setCachedBets(serverData.bets);
           return serverData.bets;
         }
-        return this.cachedBetsList || [];
+        return existingCache || [];
       } finally {
         this.inFlightBetsPromise = null;
       }
@@ -1891,6 +2040,7 @@ export class EngineService {
     // Invalidate client bets cache
     this.cachedBetsList = null;
     this.cachedBetsTime = 0;
+    ClientCache.clearCachedBets();
     const serverData = await this.safeJsonFetch('/api/bets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1909,6 +2059,7 @@ export class EngineService {
     // Invalidate client bets cache
     this.cachedBetsList = null;
     this.cachedBetsTime = 0;
+    ClientCache.clearCachedBets();
     const res = await this.safeJsonFetch(`/api/bets/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
@@ -1996,6 +2147,11 @@ export class EngineService {
     }
 
     return { success: false, teams: [] };
+  }
+
+  public static getCachedCalibrationStatsSnapshotSync(): any | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return this.cachedCalibrationData || ClientCache.getCachedCalibrationStatsSync()?.data || null;
   }
 
   public static async getCalibrationStats(force = false): Promise<{
@@ -2119,6 +2275,11 @@ export class EngineService {
     return { success: false, sqliteBlocked: Boolean(res?.sqliteBlocked), leagueRules: [] };
   }
 
+  public static getCachedLeaguePerformanceRankingsSnapshotSync(): LeaguePerformanceRankingsResponse | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    return ClientCache.getCachedLeaguePerformanceRankingsSync()?.data || null;
+  }
+
   public static async getLeaguePerformanceRankings(
     forceRefresh = false
   ): Promise<LeaguePerformanceRankingsResponse> {
@@ -2134,7 +2295,7 @@ export class EngineService {
       };
     }
 
-    const cached = forceRefresh ? null : await ClientCache.getCachedLeaguePerformanceRankings();
+    const cached = await ClientCache.getCachedLeaguePerformanceRankings();
     const url = forceRefresh
       ? '/api/stats/league-rankings?refresh=1'
       : '/api/stats/league-rankings';

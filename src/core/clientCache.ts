@@ -3,9 +3,13 @@ import {
   FixturesQueryResponse,
   FeaturedTipsResponse,
   FeaturedTipsEvaluationResponse,
+  Fixture,
+  LeagueStandingTable,
   LiveFixturesResponse,
   LeagueOptionDTO,
   LeaguePerformanceRankingsResponse,
+  SlipBet,
+  StandingsCatalogItem,
   ValueEdgeEvaluationResponse,
 } from './types.js';
 import { LiveScore } from '../providers/types.js';
@@ -15,6 +19,87 @@ const KNOWN_APP_INDEXED_DBS = [
   'football_engine_cache',
   'keyval-store',
 ];
+
+const SESSION_SLOT_KEYS = {
+  fixtures: 'apex_ui_slot_fixtures_v1',
+  featuredTips: 'apex_ui_slot_featured_tips_v1',
+  leagues: 'apex_ui_slot_leagues_v1',
+  bets: 'apex_ui_slot_bets_v1',
+  standingsCatalog: 'apex_ui_slot_standings_catalog_v1',
+  standingsTable: 'apex_ui_slot_standings_table_v1',
+  featuredTipsEval: 'apex_ui_slot_featured_eval_v1',
+  valueEdgeEval: 'apex_ui_slot_value_eval_v1',
+  leagueRankings: 'apex_ui_slot_league_rankings_v1',
+  history: 'apex_ui_slot_history_v1',
+  calibration: 'apex_ui_slot_calibration_v1',
+} as const;
+
+const sessionWriteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function readSessionSlot<T>(slotKey: string): T | null {
+  if (typeof window === 'undefined' || !window.sessionStorage) return null;
+  try {
+    const raw = window.sessionStorage.getItem(slotKey);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function scheduleSessionSlotWrite(slotKey: string, payload: unknown, maxChars = 650_000): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  const existing = sessionWriteTimers.get(slotKey);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    sessionWriteTimers.delete(slotKey);
+    try {
+      const serialized = JSON.stringify(payload);
+      if (serialized.length <= maxChars) {
+        window.sessionStorage.setItem(slotKey, serialized);
+      }
+    } catch {
+      // Ignore sessionStorage quota errors safely
+    }
+  }, 0);
+  sessionWriteTimers.set(slotKey, timer);
+}
+
+function clearAllSessionSlots(): void {
+  for (const timer of sessionWriteTimers.values()) {
+    clearTimeout(timer);
+  }
+  sessionWriteTimers.clear();
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    for (const key of Object.values(SESSION_SLOT_KEYS)) {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {}
+}
+
+function compactFixtureForSession(f: Fixture): Fixture {
+  if (!f.prediction) return f;
+  const p = f.prediction;
+  return {
+    ...f,
+    prediction: {
+      ...p,
+      probabilityMatrix: [],
+      topCorrectScores: Array.isArray(p.topCorrectScores) ? p.topCorrectScores.slice(0, 3) : [],
+    },
+  };
+}
+
+function compactFixturesResponseForSession(data: FixturesQueryResponse): FixturesQueryResponse {
+  const sliced = Array.isArray(data.fixtures)
+    ? data.fixtures.slice(0, 180).map(compactFixtureForSession)
+    : [];
+  return {
+    ...data,
+    fixtures: sliced,
+  };
+}
 
 function deleteIndexedDbByName(name: string): Promise<void> {
   if (typeof window === 'undefined' || !window.indexedDB || !name) {
@@ -67,6 +152,7 @@ export interface CacheEntry<T> {
 const MAX_QUERY_CACHE_ENTRIES = 24;
 const MAX_LIVE_CACHE_ENTRIES = 12;
 const MAX_GENERIC_CACHE_ENTRIES = 24;
+const MAX_STANDINGS_CACHE_ENTRIES = 20;
 
 function lruGet<T>(map: Map<string, CacheEntry<T>>, key: string): CacheEntry<T> | null {
   const entry = map.get(key);
@@ -95,13 +181,14 @@ function lruSet<T>(
 }
 
 /**
- * Strictly RAM-only bounded LRU cache (no IndexedDB or localStorage writes)
- * enabling instant tab/filter switches and HTTP 304 ETag revalidation.
+ * Bounded LRU RAM cache backed by lightweight non-blocking sessionStorage slots
+ * enabling instant tab/filter switches, zero-flash page refreshes, and HTTP 304 ETag revalidation.
  */
 export class ClientCache {
   private static queryCache = new Map<string, CacheEntry<FixturesQueryResponse>>();
   private static liveFixturesCache = new Map<string, CacheEntry<LiveFixturesResponse>>();
   private static genericCache = new Map<string, CacheEntry<any>>();
+  private static standingsTableCache = new Map<string, CacheEntry<LeagueStandingTable>>();
 
   private static fullUpcomingSnapshot: CacheEntry<FixturesQueryResponse> | null = null;
   private static featuredTipsCache: CacheEntry<FeaturedTipsResponse> | null = null;
@@ -110,6 +197,8 @@ export class ClientCache {
   private static liveScoresCache: CacheEntry<LiveScore[]> | null = null;
   private static leaguesCache: CacheEntry<LeagueOptionDTO[]> | null = null;
   private static leagueRankingsCache: CacheEntry<LeaguePerformanceRankingsResponse> | null = null;
+  private static standingsCatalogCache: CacheEntry<{ syncedCount: number; leagues: StandingsCatalogItem[] }> | null = null;
+  private static betsCache: CacheEntry<SlipBet[]> | null = null;
   private static importedEvaluationCache: CacheEntry<any> | null = null;
   private static settingsCache: EngineSettings | null = null;
   private static calibrationStatsCache: CacheEntry<any> | null = null;
@@ -130,20 +219,54 @@ export class ClientCache {
       if (oldestKey === undefined) break;
       this.genericCache.delete(oldestKey);
     }
+    while (this.standingsTableCache.size > 6) {
+      const oldestKey = this.standingsTableCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.standingsTableCache.delete(oldestKey);
+    }
     this.fullUpcomingSnapshot = null;
   }
 
+  public static getEntrySync<T>(key: string): CacheEntry<T> | null {
+    const hit = lruGet(this.genericCache, key) as CacheEntry<T> | null;
+    if (hit) return hit;
+    if (key.startsWith('history_v2_ALL_')) {
+      const saved = readSessionSlot<{ key: string; entry: CacheEntry<T> }>(SESSION_SLOT_KEYS.history);
+      if (saved && saved.key === key && saved.entry?.data) {
+        lruSet(this.genericCache, key, saved.entry, MAX_GENERIC_CACHE_ENTRIES);
+        return saved.entry;
+      }
+    }
+    return null;
+  }
+
   public static async getEntry<T>(key: string): Promise<CacheEntry<T> | null> {
-    return lruGet(this.genericCache, key) as CacheEntry<T> | null;
+    return this.getEntrySync<T>(key);
   }
 
   public static async setEntry<T>(key: string, data: T, etag?: string): Promise<void> {
-    lruSet(
-      this.genericCache,
-      key,
-      { data, etag, timestamp: Date.now() },
-      MAX_GENERIC_CACHE_ENTRIES
-    );
+    const entry: CacheEntry<T> = { data, etag, timestamp: Date.now() };
+    lruSet(this.genericCache, key, entry, MAX_GENERIC_CACHE_ENTRIES);
+    if (key.startsWith('history_v2_ALL_') && data && typeof data === 'object') {
+      const histData = data as { matches?: Fixture[]; groups?: any[]; summary?: any };
+      if (Array.isArray(histData.matches)) {
+        scheduleSessionSlotWrite(
+          SESSION_SLOT_KEYS.history,
+          {
+            key,
+            entry: {
+              etag,
+              timestamp: entry.timestamp,
+              data: {
+                ...histData,
+                matches: histData.matches.slice(0, 120).map(compactFixtureForSession),
+              },
+            },
+          },
+          600_000
+        );
+      }
+    }
   }
 
   public static async removeEntry(key: string): Promise<void> {
@@ -151,11 +274,20 @@ export class ClientCache {
   }
 
   public static getCachedQueryResponseSync(key: string): CacheEntry<FixturesQueryResponse> | null {
-    return lruGet(this.queryCache, key);
+    const ramHit = lruGet(this.queryCache, key);
+    if (ramHit) return ramHit;
+    const saved = readSessionSlot<{ key: string; entry: CacheEntry<FixturesQueryResponse> }>(
+      SESSION_SLOT_KEYS.fixtures
+    );
+    if (saved && saved.key === key && saved.entry?.data) {
+      lruSet(this.queryCache, key, saved.entry, MAX_QUERY_CACHE_ENTRIES);
+      return saved.entry;
+    }
+    return null;
   }
 
   public static async getCachedQueryResponse(key: string): Promise<CacheEntry<FixturesQueryResponse> | null> {
-    return lruGet(this.queryCache, key);
+    return this.getCachedQueryResponseSync(key);
   }
 
   public static async setCachedQueryResponse(
@@ -163,12 +295,26 @@ export class ClientCache {
     data: FixturesQueryResponse,
     etag?: string
   ): Promise<void> {
-    lruSet(
-      this.queryCache,
-      key,
-      { data, etag, timestamp: Date.now() },
-      MAX_QUERY_CACHE_ENTRIES
-    );
+    const entry: CacheEntry<FixturesQueryResponse> = { data, etag, timestamp: Date.now() };
+    lruSet(this.queryCache, key, entry, MAX_QUERY_CACHE_ENTRIES);
+    if (data.success && Array.isArray(data.fixtures)) {
+      scheduleSessionSlotWrite(
+        SESSION_SLOT_KEYS.fixtures,
+        {
+          key,
+          entry: {
+            etag,
+            timestamp: entry.timestamp,
+            data: compactFixturesResponseForSession(data),
+          },
+        },
+        650_000
+      );
+    }
+  }
+
+  public static getCachedFullUpcomingSnapshotSync(): CacheEntry<FixturesQueryResponse> | null {
+    return this.fullUpcomingSnapshot;
   }
 
   public static async getCachedFullUpcomingSnapshot(): Promise<CacheEntry<FixturesQueryResponse> | null> {
@@ -183,15 +329,42 @@ export class ClientCache {
   }
 
   public static getCachedFeaturedTipsSync(): CacheEntry<FeaturedTipsResponse> | null {
-    return this.featuredTipsCache;
+    if (this.featuredTipsCache) return this.featuredTipsCache;
+    const saved = readSessionSlot<CacheEntry<FeaturedTipsResponse>>(SESSION_SLOT_KEYS.featuredTips);
+    if (saved?.data) {
+      this.featuredTipsCache = saved;
+      return saved;
+    }
+    return null;
   }
 
   public static async getCachedFeaturedTips(): Promise<CacheEntry<FeaturedTipsResponse> | null> {
-    return this.featuredTipsCache;
+    return this.getCachedFeaturedTipsSync();
   }
 
   public static async setCachedFeaturedTips(data: FeaturedTipsResponse, etag?: string): Promise<void> {
-    this.featuredTipsCache = { data, etag, timestamp: Date.now() };
+    const entry: CacheEntry<FeaturedTipsResponse> = { data, etag, timestamp: Date.now() };
+    this.featuredTipsCache = entry;
+    if (data.success && Array.isArray(data.tips)) {
+      scheduleSessionSlotWrite(
+        SESSION_SLOT_KEYS.featuredTips,
+        {
+          ...entry,
+          data: {
+            ...data,
+            tips: data.tips.map((t) => ({
+              ...t,
+              fixture: compactFixtureForSession(t.fixture),
+            })),
+          },
+        },
+        550_000
+      );
+    }
+  }
+
+  public static getCachedLiveFixturesSync(key: string): CacheEntry<LiveFixturesResponse> | null {
+    return lruGet(this.liveFixturesCache, key);
   }
 
   public static async getCachedLiveFixtures(key: string): Promise<CacheEntry<LiveFixturesResponse> | null> {
@@ -211,6 +384,10 @@ export class ClientCache {
     );
   }
 
+  public static getCachedLiveScoresSync(): CacheEntry<LiveScore[]> | null {
+    return this.liveScoresCache;
+  }
+
   public static async getCachedLiveScores(): Promise<CacheEntry<LiveScore[]> | null> {
     return this.liveScoresCache;
   }
@@ -219,45 +396,167 @@ export class ClientCache {
     this.liveScoresCache = { data, etag, timestamp: Date.now() };
   }
 
+  public static getCachedLeaguesSync(): CacheEntry<LeagueOptionDTO[]> | null {
+    if (this.leaguesCache) return this.leaguesCache;
+    const saved = readSessionSlot<CacheEntry<LeagueOptionDTO[]>>(SESSION_SLOT_KEYS.leagues);
+    if (saved?.data) {
+      this.leaguesCache = saved;
+      return saved;
+    }
+    return null;
+  }
+
   public static async getCachedLeagues(): Promise<CacheEntry<LeagueOptionDTO[]> | null> {
-    return this.leaguesCache;
+    return this.getCachedLeaguesSync();
   }
 
   public static async setCachedLeagues(data: LeagueOptionDTO[], etag?: string): Promise<void> {
-    this.leaguesCache = { data, etag, timestamp: Date.now() };
+    const entry: CacheEntry<LeagueOptionDTO[]> = { data, etag, timestamp: Date.now() };
+    this.leaguesCache = entry;
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.leagues, entry, 250_000);
+  }
+
+  public static getCachedLeaguePerformanceRankingsSync(): CacheEntry<LeaguePerformanceRankingsResponse> | null {
+    if (this.leagueRankingsCache) return this.leagueRankingsCache;
+    const saved = readSessionSlot<CacheEntry<LeaguePerformanceRankingsResponse>>(SESSION_SLOT_KEYS.leagueRankings);
+    if (saved?.data) {
+      this.leagueRankingsCache = saved;
+      return saved;
+    }
+    return null;
   }
 
   public static async getCachedLeaguePerformanceRankings(): Promise<CacheEntry<LeaguePerformanceRankingsResponse> | null> {
-    return this.leagueRankingsCache;
+    return this.getCachedLeaguePerformanceRankingsSync();
   }
 
   public static async setCachedLeaguePerformanceRankings(
     data: LeaguePerformanceRankingsResponse,
     etag?: string
   ): Promise<void> {
-    this.leagueRankingsCache = { data, etag, timestamp: Date.now() };
+    const entry: CacheEntry<LeaguePerformanceRankingsResponse> = { data, etag, timestamp: Date.now() };
+    this.leagueRankingsCache = entry;
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.leagueRankings, entry, 250_000);
+  }
+
+  public static getCachedStandingsCatalogSync(): CacheEntry<{ syncedCount: number; leagues: StandingsCatalogItem[] }> | null {
+    if (this.standingsCatalogCache) return this.standingsCatalogCache;
+    const saved = readSessionSlot<CacheEntry<{ syncedCount: number; leagues: StandingsCatalogItem[] }>>(
+      SESSION_SLOT_KEYS.standingsCatalog
+    );
+    if (saved?.data) {
+      this.standingsCatalogCache = saved;
+      return saved;
+    }
+    return null;
+  }
+
+  public static setCachedStandingsCatalog(
+    data: { syncedCount: number; leagues: StandingsCatalogItem[] },
+    etag?: string
+  ): void {
+    const entry = { data, etag, timestamp: Date.now() };
+    this.standingsCatalogCache = entry;
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.standingsCatalog, entry, 250_000);
+  }
+
+  public static getCachedLeagueStandingsSync(key: string): CacheEntry<LeagueStandingTable> | null {
+    const ramHit = lruGet(this.standingsTableCache, key);
+    if (ramHit) return ramHit;
+    const saved = readSessionSlot<{ key: string; entry: CacheEntry<LeagueStandingTable> }>(
+      SESSION_SLOT_KEYS.standingsTable
+    );
+    if (saved && saved.key === key && saved.entry?.data) {
+      lruSet(this.standingsTableCache, key, saved.entry, MAX_STANDINGS_CACHE_ENTRIES);
+      return saved.entry;
+    }
+    return null;
+  }
+
+  public static setCachedLeagueStandings(key: string, data: LeagueStandingTable, etag?: string): void {
+    const entry: CacheEntry<LeagueStandingTable> = { data, etag, timestamp: Date.now() };
+    lruSet(this.standingsTableCache, key, entry, MAX_STANDINGS_CACHE_ENTRIES);
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.standingsTable, { key, entry }, 300_000);
+  }
+
+  public static getCachedBetsSync(): CacheEntry<SlipBet[]> | null {
+    if (this.betsCache) return this.betsCache;
+    const saved = readSessionSlot<CacheEntry<SlipBet[]>>(SESSION_SLOT_KEYS.bets);
+    if (saved?.data) {
+      this.betsCache = saved;
+      return saved;
+    }
+    return null;
+  }
+
+  public static setCachedBets(data: SlipBet[], etag?: string): void {
+    const entry: CacheEntry<SlipBet[]> = { data, etag, timestamp: Date.now() };
+    this.betsCache = entry;
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.bets, entry, 250_000);
+  }
+
+  public static clearCachedBets(): void {
+    this.betsCache = null;
+    const existing = sessionWriteTimers.get(SESSION_SLOT_KEYS.bets);
+    if (existing) {
+      clearTimeout(existing);
+      sessionWriteTimers.delete(SESSION_SLOT_KEYS.bets);
+    }
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      try {
+        window.sessionStorage.removeItem(SESSION_SLOT_KEYS.bets);
+      } catch {}
+    }
+  }
+
+  public static getCachedFeaturedTipsEvaluationSync(): CacheEntry<FeaturedTipsEvaluationResponse> | null {
+    if (this.featuredTipsEvalCache) return this.featuredTipsEvalCache;
+    const saved = readSessionSlot<CacheEntry<FeaturedTipsEvaluationResponse>>(SESSION_SLOT_KEYS.featuredTipsEval);
+    if (saved?.data) {
+      this.featuredTipsEvalCache = saved;
+      return saved;
+    }
+    return null;
   }
 
   public static async getCachedFeaturedTipsEvaluation(): Promise<CacheEntry<FeaturedTipsEvaluationResponse> | null> {
-    return this.featuredTipsEvalCache;
+    return this.getCachedFeaturedTipsEvaluationSync();
   }
 
   public static async setCachedFeaturedTipsEvaluation(
     data: FeaturedTipsEvaluationResponse,
     etag?: string
   ): Promise<void> {
-    this.featuredTipsEvalCache = { data, etag, timestamp: Date.now() };
+    const entry: CacheEntry<FeaturedTipsEvaluationResponse> = { data, etag, timestamp: Date.now() };
+    this.featuredTipsEvalCache = entry;
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.featuredTipsEval, entry, 400_000);
+  }
+
+  public static getCachedValueEdgeEvaluationSync(): CacheEntry<ValueEdgeEvaluationResponse> | null {
+    if (this.valueEdgeEvalCache) return this.valueEdgeEvalCache;
+    const saved = readSessionSlot<CacheEntry<ValueEdgeEvaluationResponse>>(SESSION_SLOT_KEYS.valueEdgeEval);
+    if (saved?.data) {
+      this.valueEdgeEvalCache = saved;
+      return saved;
+    }
+    return null;
   }
 
   public static async getCachedValueEdgeEvaluation(): Promise<CacheEntry<ValueEdgeEvaluationResponse> | null> {
-    return this.valueEdgeEvalCache;
+    return this.getCachedValueEdgeEvaluationSync();
   }
 
   public static async setCachedValueEdgeEvaluation(
     data: ValueEdgeEvaluationResponse,
     etag?: string
   ): Promise<void> {
-    this.valueEdgeEvalCache = { data, etag, timestamp: Date.now() };
+    const entry: CacheEntry<ValueEdgeEvaluationResponse> = { data, etag, timestamp: Date.now() };
+    this.valueEdgeEvalCache = entry;
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.valueEdgeEval, entry, 400_000);
+  }
+
+  public static getCachedImportedEvaluationSync<T = any>(): CacheEntry<T> | null {
+    return this.importedEvaluationCache as CacheEntry<T> | null;
   }
 
   public static async getCachedImportedEvaluation<T = any>(): Promise<CacheEntry<T> | null> {
@@ -272,6 +571,10 @@ export class ClientCache {
     this.importedEvaluationCache = null;
   }
 
+  public static getCachedSettingsSync(): EngineSettings | null {
+    return this.settingsCache;
+  }
+
   public static async getCachedSettings(): Promise<EngineSettings | null> {
     return this.settingsCache;
   }
@@ -280,12 +583,24 @@ export class ClientCache {
     this.settingsCache = settings;
   }
 
+  public static getCachedCalibrationStatsSync<T = any>(): CacheEntry<T> | null {
+    if (this.calibrationStatsCache) return this.calibrationStatsCache as CacheEntry<T>;
+    const saved = readSessionSlot<CacheEntry<T>>(SESSION_SLOT_KEYS.calibration);
+    if (saved?.data) {
+      this.calibrationStatsCache = saved;
+      return saved;
+    }
+    return null;
+  }
+
   public static async getCachedCalibrationStats<T = any>(): Promise<CacheEntry<T> | null> {
-    return this.calibrationStatsCache as CacheEntry<T> | null;
+    return this.getCachedCalibrationStatsSync<T>();
   }
 
   public static async setCachedCalibrationStats<T = any>(data: T, etag?: string): Promise<void> {
-    this.calibrationStatsCache = { data, etag, timestamp: Date.now() };
+    const entry: CacheEntry<T> = { data, etag, timestamp: Date.now() };
+    this.calibrationStatsCache = entry;
+    scheduleSessionSlotWrite(SESSION_SLOT_KEYS.calibration, entry, 350_000);
   }
 
   public static async invalidateLeaguesCache(): Promise<void> {
@@ -307,6 +622,7 @@ export class ClientCache {
     this.queryCache.clear();
     this.liveFixturesCache.clear();
     this.genericCache.clear();
+    this.standingsTableCache.clear();
     this.fullUpcomingSnapshot = null;
     this.featuredTipsCache = null;
     this.featuredTipsEvalCache = null;
@@ -314,7 +630,10 @@ export class ClientCache {
     this.liveScoresCache = null;
     this.leaguesCache = null;
     this.leagueRankingsCache = null;
+    this.standingsCatalogCache = null;
+    this.betsCache = null;
     this.calibrationStatsCache = null;
+    clearAllSessionSlots();
   }
 
   public static async clearAll(): Promise<void> {
