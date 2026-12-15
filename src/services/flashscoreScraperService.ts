@@ -3,7 +3,7 @@ import { LiveScore } from '../providers/types.js';
 import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
-import { isSimulationLeague } from '../core/leagueMapper.js';
+import { isExcludedLeague, isSimulationLeague } from '../core/leagueMapper.js';
 import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
 
 export function extractShotsFromStatsArray(
@@ -153,6 +153,18 @@ import { loggerService } from './loggerService.js';
 const FLASHSCORE_FEED_BASE = 'https://www.flashscore.com/x/feed';
 const FLASHSCORE_NINJA_BASE = 'https://2.flashscore.ninja/2/x/feed';
 const CYRILLIC_REGEX = /[\u0400-\u04FF]/;
+
+function isPredominantlyCyrillicFeed(text?: string | null): boolean {
+  if (!text || !CYRILLIC_REGEX.test(text)) return false;
+  const zaMatch = text.match(/ZA÷([^¬]+)/);
+  if (zaMatch && CYRILLIC_REGEX.test(zaMatch[1])) return true;
+  const zyMatch = text.match(/ZY÷([^¬]+)/);
+  if (zyMatch && CYRILLIC_REGEX.test(zyMatch[1])) return true;
+
+  const matches = text.match(/[\u0400-\u04FF]/g);
+  return (matches ? matches.length : 0) > 30;
+}
+
 const FSIGN_HEADER = 'SW9D1eZo';
 const STATIC_IMAGE_BASE = 'https://static.flashscore.com/res/image/data/';
 
@@ -280,7 +292,7 @@ export class FlashscoreScraperService {
               const text = await res.text();
               // Flashscore responses can sometimes be very short (e.g., A1÷¬~)
               if (text && text.length > 0) {
-                if (CYRILLIC_REGEX.test(text)) {
+                if (isPredominantlyCyrillicFeed(text)) {
                   lastError = new Error(`Non-English (Cyrillic) feed returned by ${url}`);
                   continue;
                 }
@@ -306,7 +318,7 @@ export class FlashscoreScraperService {
       });
     } catch (cbErr: any) {
       const localCached = isSqliteEnabled() ? db.getRawFeed(path) : null;
-      if (localCached && localCached.rawText && !CYRILLIC_REGEX.test(localCached.rawText)) {
+      if (localCached && localCached.rawText && !isPredominantlyCyrillicFeed(localCached.rawText)) {
         return localCached.rawText;
       }
 
@@ -609,7 +621,7 @@ export class FlashscoreScraperService {
           const kickOffTime = `${hours}:${minutes}`;
 
           const { code, name } = this.mapToLeagueCode(m.tournament, m.country);
-          if (isSimulationLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam)) {
+          if (isExcludedLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam)) {
             continue;
           }
 
@@ -704,6 +716,86 @@ export class FlashscoreScraperService {
       return allFixtures.filter((f) => matchesDateFilter(f, dateFilter));
     }
     return allFixtures;
+  }
+
+  /**
+   * Scrapes multi-day upcoming Flashscore fixtures (days 0..7) and saves them into flashscore_scraped_matches
+   * so that upcoming Melbet fixtures can always be aligned to Flashscore IDs for H2H and recent form hydration.
+   */
+  async syncUpcomingFlashscoreMatches(options?: { shouldStop?: () => boolean }): Promise<number> {
+    if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return 0;
+    const dayOffsets = [0, 1, 2, 3, 4, 5, 6, 7];
+    const scrapedMatchesForDb: any[] = [];
+    const seenMatchIds = new Set<string>();
+
+    for (const offset of dayOffsets) {
+      if (options?.shouldStop?.()) break;
+      const feedPath = `f_1_${offset}_0_en_1`;
+      try {
+        const feedText = await this.fetchAndPersistRawFeed(feedPath);
+        if (!feedText) continue;
+        const rawMatches = parseFeedText(feedText);
+        for (const m of rawMatches) {
+          if (['3', '4', '5', '6', '10', '11', '36', '37', '38', '47', '48', '49'].includes(m.statusCode || '')) {
+            continue;
+          }
+          if (seenMatchIds.has(m.matchId)) continue;
+          seenMatchIds.add(m.matchId);
+
+          const { code, name } = this.mapToLeagueCode(m.tournament, m.country);
+          if (isExcludedLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam)) {
+            continue;
+          }
+
+          const matchDateObj = m.timestamp ? new Date(m.timestamp * 1000) : new Date();
+          const year = matchDateObj.getUTCFullYear();
+          const month = String(matchDateObj.getUTCMonth() + 1).padStart(2, '0');
+          const day = String(matchDateObj.getUTCDate()).padStart(2, '0');
+          const dateStr = `${year}-${month}-${day}`;
+          const hours = String(matchDateObj.getUTCHours()).padStart(2, '0');
+          const minutes = String(matchDateObj.getUTCMinutes()).padStart(2, '0');
+          const kickOffTime = `${hours}:${minutes}`;
+
+          scrapedMatchesForDb.push({
+            matchId: m.matchId,
+            stage: m.tournament,
+            status: m.statusCode === '2' ? 'LIVE' : 'SCHEDULED',
+            date: `${dateStr} ${kickOffTime}`,
+            country: m.country,
+            leagueName: name,
+            home: {
+              name: m.homeTeam,
+              image: m.homeBadge ? `${STATIC_IMAGE_BASE}${m.homeBadge}` : undefined,
+            },
+            away: {
+              name: m.awayTeam,
+              image: m.awayBadge ? `${STATIC_IMAGE_BASE}${m.awayBadge}` : undefined,
+            },
+            result: {
+              home: m.homeScore !== undefined ? String(m.homeScore) : undefined,
+              away: m.awayScore !== undefined ? String(m.awayScore) : undefined,
+            },
+            information: [
+              { category: 'Source', value: 'Flashscore Scraping Feed' },
+              { category: 'Country', value: m.country },
+              { category: 'Competition', value: name },
+            ],
+            statistics: m.statistics || [],
+          });
+        }
+      } catch {}
+    }
+
+    if (scrapedMatchesForDb.length > 0) {
+      db.saveFlashscoreScrapedMatches(scrapedMatchesForDb);
+      loggerService.addLog({
+        level: 'SUCCESS',
+        category: 'SCRAPER',
+        source: 'FlashscoreScraper',
+        message: `Synchronized ${scrapedMatchesForDb.length} upcoming Flashscore matches across days 0..7 into match index`,
+      });
+    }
+    return scrapedMatchesForDb.length;
   }
 
   /**
@@ -2218,7 +2310,7 @@ export class FlashscoreScraperService {
         if (!res.ok) continue;
 
         const text = await res.text();
-        if (!text || CYRILLIC_REGEX.test(text)) continue;
+        if (!text || isPredominantlyCyrillicFeed(text)) continue;
         if (text.includes('TR÷') || text.includes('¬TR÷')) {
           return text;
         }
@@ -2269,7 +2361,7 @@ export class FlashscoreScraperService {
       const html = await res.text();
 
       const standingsMatch = html.match(/cjs\.initialFeeds\['standings'\]\s*=\s*\{\s*data:\s*[`"']([\s\S]*?)[`"']\s*\}/);
-      const initialFeed = standingsMatch?.[1] && !CYRILLIC_REGEX.test(standingsMatch[1]) ? standingsMatch[1] : undefined;
+      const initialFeed = standingsMatch?.[1] && !isPredominantlyCyrillicFeed(standingsMatch[1]) ? standingsMatch[1] : undefined;
 
       const tidMatch = html.match(/(?:["']?tournamentId["']?)\s*:\s*["']([A-Za-z0-9]+)["']/);
       const sidMatch = html.match(/(?:["']?tournamentStageId["']?)\s*:\s*["']([A-Za-z0-9]+)["']/);

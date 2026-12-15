@@ -291,7 +291,92 @@ export function matchesLeague(
 }
 
 /**
- * Checks whether a league/tournament belongs to an excluded competition (simulation/virtual/esports, USA MLS, or known volatile leagues).
+ * Detects synthetic, placeholder, or fake betting specials (e.g. "Home vs Away", "Special bets", statistics props)
+ */
+export function isSpecialOrFakeMatch(homeTeam?: string, awayTeam?: string): boolean {
+  if (!homeTeam || !awayTeam) return true;
+  const h = homeTeam.trim().toLowerCase();
+  const a = awayTeam.trim().toLowerCase();
+  if (!h || !a || h === a) return true;
+
+  const FAKE_PATTERNS = [
+    /\b(?:special\s*bets?|specials?)\b/i,
+    /\b(?:corners?|yellow\s*cards?|fouls?|shots?|offsides?|statistics|player\s*bets?)\b/i,
+    /^(?:home|away|home\s*team|away\s*team)$/i,
+    /\b(?:tbd|to\s*be\s*decided|winner\s+(?:qf|sf|match|group)|loser\s+(?:qf|sf|match))\b/i,
+    /\b(?:fantasy|cyber|esport|electronic)\b/i
+  ];
+
+  if (FAKE_PATTERNS.some((p) => p.test(h) || p.test(a))) return true;
+  if ((h === 'home' && a === 'away') || (h.startsWith('home ') && a.startsWith('away '))) return true;
+  return false;
+}
+
+const MINOR_AMATEUR_LEAGUE_PATTERNS = [
+  // Youth / Academy / Reserves
+  /\b(?:u\s*1[4-9]|u\s*2[0-3]|under\s*1[4-9]|under\s*2[0-3]|youth|junior|academy|reserve(?:s|\s+league)?|primavera|next\s*gen|development\s+league|elite\s+league\s+u20)\b/i,
+  // England lower non-league amateur
+  /\b(?:northern\s+premier|southern\s+league|isthmian|northern\s+league\s+div|essex\s+senior|hellenic\s+league|north\s+west\s+counties|western\s+league|combined\s+counties|midland\s+football\s+league|spartan\s+south\s+midlands|leinster\s+senior)\b/i,
+  // Germany amateur (Oberliga / Verbandsliga / Landesliga / Bezirksliga)
+  /\b(?:oberliga|verbandsliga|landesliga|bezirksliga)\b/i,
+  // Netherlands amateur (Tweede / Derde / Vierde Divisie / Hoofdklasse)
+  /\b(?:tweede\s+divisie|derde\s+divisie|vierde\s+divisie|hoofdklasse)\b/i,
+  // Italy amateur (Serie D and below)
+  /\b(?:serie\s+d|eccellenza|promozione)\b/i,
+  // Spain amateur (Tercera Federacion / Preferente / Autonomica)
+  /\b(?:tercera\s+federaci[oó]n|regional\s+preferente|divisi[oó]n\s+de\s+honor\s+juvenil)\b/i,
+  // France amateur (National 2 & 3 / Regional)
+  /\b(?:national\s+[23]|r[eé]gional\s+[123])\b/i,
+  // Israel lower amateur
+  /\b(?:liga\s+alef|liga\s+bet|liga\s+gimel)\b/i,
+  // Algeria interregional / lower
+  /\b(?:inter[- ]?r[eé]gions?|interregional)\b/i,
+  // Egypt lower amateur
+  /\b(?:second\s+division\s+b|third\s+division)\b/i,
+  // Novelty / Street / Barrios / Small-sided
+  /\b(?:kings?\s*(?:league|cup|world)|baller\s*league|icon\s*league|7v7|6v6|futsal|indoor|barrios?)\b/i
+];
+
+const MINOR_NON_DATA_COUNTRIES = new Set([
+  'cuba', 'gambia', 'lesotho', 'mali', 'mauritania', 'myanmar', 'rwanda',
+  'san marino', 'uganda', 'laos', 'cambodia', 'gibraltar', 'bermuda',
+  'barbados', 'bhutan', 'maldives', 'somalia', 'south sudan', 'yemen',
+  'djibouti', 'eswatini', 'burundi', 'chad', 'central african republic', 'eritrea'
+]);
+
+/**
+ * Checks whether a league belongs to an obscure, lower-tier amateur, or non-globally tracked competition.
+ */
+export function isUnsupportedMinorLeague(
+  league?: string | null,
+  leagueName?: string | null,
+  country?: string | null,
+  stage?: string | null
+): boolean {
+  const c = String(country || '').trim().toLowerCase();
+  if (c && MINOR_NON_DATA_COUNTRIES.has(c)) {
+    return true;
+  }
+
+  const combined = [league, leagueName, country, stage]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!combined) return false;
+
+  for (const countryName of MINOR_NON_DATA_COUNTRIES) {
+    if (combined.includes(countryName)) return true;
+  }
+
+  return MINOR_AMATEUR_LEAGUE_PATTERNS.some((pattern) => pattern.test(combined));
+}
+
+/**
+ * Checks whether a league/tournament belongs to an excluded competition (simulation/virtual/esports, USA MLS, known volatile leagues, amateur/youth, or fake matches).
  */
 export function isExcludedLeague(
   league?: string,
@@ -302,11 +387,19 @@ export function isExcludedLeague(
   homeTeam?: string,
   awayTeam?: string
 ): boolean {
+  if (isSpecialOrFakeMatch(homeTeam, awayTeam)) {
+    return true;
+  }
+
   if (isSimulationLeague(league, leagueName, country, leagueUrl, stage, homeTeam, awayTeam)) {
     return true;
   }
 
   if (isKnownVolatileLeague(league) || isKnownVolatileLeague(leagueName)) {
+    return true;
+  }
+
+  if (isUnsupportedMinorLeague(league, leagueName, country, stage)) {
     return true;
   }
 

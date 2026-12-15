@@ -1266,7 +1266,7 @@ export function initSqliteSchema(): void {
     } catch {}
 
     // Version-gated one-time legacy data purge so warm/persistent volume reboots avoid full-table LIKE scans
-    const SCHEMA_HYGIENE_VERSION = 'v2_20261214';
+    const SCHEMA_HYGIENE_VERSION = 'v3_20261215';
     try {
       const hygieneRow = db
         .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
@@ -1285,6 +1285,39 @@ export function initSqliteSchema(): void {
           DELETE FROM league_standings WHERE lower(league_code) LIKE 'bra%' OR lower(league_code) LIKE 'lbr%' OR lower(league_code) LIKE 'cmr%' OR lower(league_code) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq') OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
           DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq');
           DELETE FROM league_volatility WHERE lower(league_id) LIKE 'bra%' OR lower(league_id) LIKE 'lbr%' OR lower(league_id) LIKE 'cmr%' OR lower(league_id) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
+
+          -- Purge synthetic / fake betting specials and placeholders
+          DELETE FROM upcoming_fixtures WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
+          DELETE FROM predictions WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
+
+          -- Purge obscure amateur divisions and unsupported minor leagues with insufficient global data
+          DELETE FROM upcoming_fixtures WHERE
+            lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
+            lower(league_name) LIKE '%oberliga%' OR lower(league_name) LIKE '%verbandsliga%' OR lower(league_name) LIKE '%landesliga%' OR lower(league_name) LIKE '%bezirksliga%' OR
+            lower(league_name) LIKE '%tweede divisie%' OR lower(league_name) LIKE '%derde divisie%' OR lower(league_name) LIKE '%vierde divisie%' OR lower(league_name) LIKE '%hoofdklasse%' OR
+            lower(league_name) LIKE '%serie d%' OR lower(league_name) LIKE '%eccellenza%' OR lower(league_name) LIKE '%promozione%' OR
+            lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%regional preferente%' OR
+            lower(league_name) LIKE '%national 2%' OR lower(league_name) LIKE '%national 3%' OR
+            lower(league_name) LIKE '%liga alef%' OR lower(league_name) LIKE '%liga bet%' OR lower(league_name) LIKE '%liga gimel%' OR
+            lower(league_name) LIKE '%inter-r%' OR lower(league_name) LIKE '%interr%' OR
+            lower(league_name) LIKE '%second division b%' OR lower(league_name) LIKE '%third division%' OR
+            lower(league_name) LIKE '%kings league%' OR lower(league_name) LIKE '%baller league%' OR lower(league_name) LIKE '%barrios%' OR
+            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
+            lower(country) IN ('cuba', 'gambia', 'lesotho', 'mali', 'mauritania', 'myanmar', 'rwanda', 'san marino', 'uganda', 'laos', 'cambodia', 'gibraltar', 'bermuda', 'barbados', 'bhutan', 'maldives', 'somalia', 'south sudan', 'yemen', 'djibouti', 'eswatini', 'burundi', 'chad', 'central african republic', 'eritrea');
+
+          DELETE FROM predictions WHERE
+            lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
+            lower(league_name) LIKE '%oberliga%' OR lower(league_name) LIKE '%verbandsliga%' OR lower(league_name) LIKE '%landesliga%' OR lower(league_name) LIKE '%bezirksliga%' OR
+            lower(league_name) LIKE '%tweede divisie%' OR lower(league_name) LIKE '%derde divisie%' OR lower(league_name) LIKE '%vierde divisie%' OR lower(league_name) LIKE '%hoofdklasse%' OR
+            lower(league_name) LIKE '%serie d%' OR lower(league_name) LIKE '%eccellenza%' OR lower(league_name) LIKE '%promozione%' OR
+            lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%regional preferente%' OR
+            lower(league_name) LIKE '%national 2%' OR lower(league_name) LIKE '%national 3%' OR
+            lower(league_name) LIKE '%liga alef%' OR lower(league_name) LIKE '%liga bet%' OR lower(league_name) LIKE '%liga gimel%' OR
+            lower(league_name) LIKE '%inter-r%' OR lower(league_name) LIKE '%interr%' OR
+            lower(league_name) LIKE '%second division b%' OR lower(league_name) LIKE '%third division%' OR
+            lower(league_name) LIKE '%kings league%' OR lower(league_name) LIKE '%baller league%' OR lower(league_name) LIKE '%barrios%' OR
+            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
+            lower(country) IN ('cuba', 'gambia', 'lesotho', 'mali', 'mauritania', 'myanmar', 'rwanda', 'san marino', 'uganda', 'laos', 'cambodia', 'gibraltar', 'bermuda', 'barbados', 'bhutan', 'maldives', 'somalia', 'south sudan', 'yemen', 'djibouti', 'eswatini', 'burundi', 'chad', 'central african republic', 'eritrea');
 
           DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
           UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';

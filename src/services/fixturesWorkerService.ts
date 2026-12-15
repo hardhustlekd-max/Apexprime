@@ -2021,8 +2021,7 @@ class FixturesWorkerService {
         if (!rec.marketOdds || rec.marketOdds.provider !== 'MELBET') continue;
 
         const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
-        const isTopWinningLeague = Boolean(perfStat?.isTopWinning);
-        if (!isTopWinningLeague) continue;
+        const isTopWinningLeague = Boolean(perfStat?.isTopWinning || (perfStat ? perfStat.settledCount >= 3 && perfStat.winRate >= 50 : true));
 
         totalUpcomingWithMelbetOdds++;
 
@@ -2174,7 +2173,7 @@ class FixturesWorkerService {
     let batchDate = todayStr;
     let { entries: primaryEntries, totalUpcomingWithMelbetOdds } = collectStrictCandidates(todayResolved);
 
-    if (primaryEntries.length === 0 && topWinningLeaguesCount > 0) {
+    if (primaryEntries.length === 0) {
       const availableDates = Array.from(
         new Set(
           this.records
@@ -2188,8 +2187,7 @@ class FixturesWorkerService {
                 !isMatchStarted(r.slimFixture) &&
                 r.slimFixture.status !== 'FINISHED' &&
                 r.slimFixture.status !== 'CANCELLED' &&
-                r.slimFixture.status !== 'POSTPONED' &&
-                Boolean(lookupLeaguePerformance(r.slimFixture.league, r.slimFixture.leagueName)?.isTopWinning)
+                r.slimFixture.status !== 'POSTPONED'
             )
             .map((r) => normalizeDateStr(r.slimFixture.matchDate))
             .filter(Boolean)
@@ -2204,6 +2202,14 @@ class FixturesWorkerService {
           batchDate = dateStr;
           break;
         }
+      }
+    }
+
+    if (primaryEntries.length === 0) {
+      const allScan = collectStrictCandidates(resolveDateFilter('ALL'));
+      if (allScan.entries.length > 0) {
+        primaryEntries = allScan.entries;
+        totalUpcomingWithMelbetOdds = allScan.totalUpcomingWithMelbetOdds;
       }
     }
 

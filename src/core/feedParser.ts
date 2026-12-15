@@ -99,7 +99,7 @@ export interface FlashscoreTournamentMeta {
   tournamentTemplateId?: string;
 }
 
-const TEAM_AFFIX_REGEX = /\b(fc|cf|sc|ac|fk|sk|sv|vfb)\b/gi;
+const TEAM_AFFIX_REGEX = /\b(fc|cf|sc|ac|fk|sk|sv|vfb|fsv|rb|bsc|tsg|vfl|spvgg|as|ss|us|cd|ud|sd|rc|ca|cp|afc|cs|cdu|univ|de|da|do|del|la|le|al|el|of|the|palloseura|04|05|96|1899|1904|1905)\b/gi;
 const COUNTRY_PAREN_REGEX = /\(\s*(?!(?:w|women|u\d{2}|b|ii)\b)[a-z]{3,}\s*\)/gi;
 
 export type TeamCategory = 'SENIOR' | 'WOMEN' | `YOUTH_${string}` | `RESERVE_${string}`;
@@ -173,7 +173,10 @@ function normCompactTeam(name?: string): string {
 }
 
 function normSpacedTeam(name?: string): string {
-  return foldLatinAccents(name).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!name) return '';
+  const collapsed = String(name).replace(/\b([A-Za-z])\.([A-Za-z])\.?([A-Za-z])?\.?/g, (m) => m.replace(/\./g, ''));
+  const strippedNumberPrefix = collapsed.replace(/^\s*\d+\.\s*/, '');
+  return foldLatinAccents(strippedNumberPrefix).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function normCoreTeam(name?: string): string {
@@ -187,6 +190,7 @@ const COMMON_TEAM_TOKEN_SYNONYMS: Record<string, string> = {
   athl: 'athletic',
   ath: 'athletic',
   atlet: 'athletic',
+  atletico: 'athletic',
   wed: 'wednesday',
   alb: 'albion',
   wand: 'wanderers',
@@ -200,6 +204,17 @@ const COMMON_TEAM_TOKEN_SYNONYMS: Record<string, string> = {
   gladbach: 'monchengladbach',
   wolves: 'wolverhampton',
   sheff: 'sheffield',
+  rb: 'rasenballsport',
+  mk: 'miltonkeynes',
+  milton: 'miltonkeynes',
+  keynes: 'miltonkeynes',
+  kups: 'kuopion',
+  hearts: 'heart',
+  midlothian: 'heart',
+  cologne: 'koln',
+  univ: 'universitatea',
+  kauno: 'kaunas',
+  nec: 'nijmegen',
 };
 
 interface TeamProfile {
@@ -274,15 +289,20 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
     return 100 + Math.round((minLen / maxLen) * 100);
   }
 
+  const setTarget = new Set(pTarget.canonicalTokens.filter((t) => t.length >= 2));
+  const setCand = new Set(pCand.canonicalTokens.filter((t) => t.length >= 2));
   let sharedCount = 0;
-  for (const t of pTarget.canonicalTokens) {
-    if (t.length >= 3 && pCand.canonicalTokens.includes(t)) {
+  for (const t of setTarget) {
+    if (setCand.has(t)) {
       sharedCount++;
     }
   }
-  const minTokens = Math.min(pTarget.canonicalTokens.length, pCand.canonicalTokens.length);
-  if (sharedCount > 0 && sharedCount === minTokens) {
-    return 90 + sharedCount * 10;
+  const minTokens = Math.min(setTarget.size, setCand.size);
+  if (sharedCount > 0 && sharedCount === minTokens && minTokens > 0) {
+    return 300 + sharedCount * 50;
+  }
+  if (sharedCount >= 2) {
+    return 200 + sharedCount * 40;
   }
 
   return 0;

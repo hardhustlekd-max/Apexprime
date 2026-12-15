@@ -1791,7 +1791,7 @@ export class FootballDB {
         .map((row) => mapScrapedMatchRow(row, includeJsonBlobs))
         .filter(
           (m) =>
-            !isSimulationLeague(
+            !isExcludedLeague(
               undefined,
               m.leagueName || m.stage,
               m.country,
@@ -1804,6 +1804,18 @@ export class FootballDB {
     } catch (err: any) {
       console.error('[FootballDB] Error getting scraped matches:', err?.message);
       return [];
+    }
+  }
+
+  hasUpcomingFlashscoreScrapedMatches(): boolean {
+    if (!isSqliteEnabled()) return false;
+    try {
+      const row = sqliteDb
+        .prepare("SELECT 1 FROM flashscore_scraped_matches WHERE UPPER(COALESCE(status, 'SCHEDULED')) IN ('SCHEDULED', 'TIMED', 'LIVE') LIMIT 1")
+        .get();
+      return Boolean(row);
+    } catch {
+      return false;
     }
   }
 

@@ -1,7 +1,7 @@
 import { cleanFixtureId, Fixture, LeagueCode, MarketKey, ScrapedMarketOdds } from '../core/types.js';
 import { getUtcDateStr, matchesDateFilter } from '../core/dateUtils.js';
 import { foldLatinAccents, teamMatchScore } from '../core/feedParser.js';
-import { isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
+import { isExcludedLeague, isSimulationLeague, isSpecialOrFakeMatch, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
@@ -408,10 +408,11 @@ export class MelbetOddsService {
     if (!candHome || !candAway) return -1;
 
     if (
+      isSpecialOrFakeMatch(candHome, candAway) ||
       CYBER_OR_VIRTUAL_PATTERN.test(candLeague) ||
       CYBER_OR_VIRTUAL_PATTERN.test(candHome) ||
       CYBER_OR_VIRTUAL_PATTERN.test(candAway) ||
-      isSimulationLeague(candLeague, candLeague, cand.CN, undefined, undefined, candHome, candAway)
+      isExcludedLeague(candLeague, candLeague, cand.CN, undefined, undefined, candHome, candAway)
     ) {
       return -1;
     }
@@ -528,7 +529,7 @@ export class MelbetOddsService {
       if (
         NON_MATCH_CHAMPIONSHIP_PATTERN.test(title) ||
         CYBER_OR_VIRTUAL_PATTERN.test(title) ||
-        isSimulationLeague(undefined, title, country || undefined, undefined, title)
+        isExcludedLeague(undefined, title, country || undefined, undefined, title)
       ) {
         continue;
       }
@@ -604,6 +605,7 @@ export class MelbetOddsService {
         const rawLeague = String(g.LE || g.L || champContext?.LE || champContext?.L || '').trim();
         const rawCountry = String(g.CN || champContext?.CN || '').trim();
         if (
+          isSpecialOrFakeMatch(homeTeam, awayTeam) ||
           !rawLeague ||
           NON_MATCH_CHAMPIONSHIP_PATTERN.test(rawLeague) ||
           CYBER_OR_VIRTUAL_PATTERN.test(rawLeague) ||
@@ -615,7 +617,7 @@ export class MelbetOddsService {
 
         const { code, name } = mapTournamentToLeagueCode(rawLeague, rawCountry);
         if (
-          isSimulationLeague(
+          isExcludedLeague(
             code,
             name,
             rawCountry || undefined,

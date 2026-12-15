@@ -555,15 +555,22 @@ export class SyncJobService {
       });
       const upcoming = await this.runStepWithTimeout(
         jobId,
-        'Melbet upcoming fixtures scrape',
-        75_000,
-        () =>
-          melbetOddsService.scrapeUpcomingFixtures({
-            forceRefresh: true,
-            horizonDays: 7,
-            shouldStop: () => this.isTerminated(jobId),
-            signal: this.abortControllers.get(jobId)?.signal,
-          })
+        'Upcoming fixtures scrape',
+        90_000,
+        async () => {
+          const [melbetFixtures] = await Promise.all([
+            melbetOddsService.scrapeUpcomingFixtures({
+              forceRefresh: true,
+              horizonDays: 7,
+              shouldStop: () => this.isTerminated(jobId),
+              signal: this.abortControllers.get(jobId)?.signal,
+            }),
+            flashscoreScraperService.syncUpcomingFlashscoreMatches({
+              shouldStop: () => this.isTerminated(jobId),
+            }),
+          ]);
+          return melbetFixtures;
+        }
       );
 
       if (this.isTerminated(jobId)) return;
@@ -622,8 +629,8 @@ export class SyncJobService {
         () =>
           flashscoreScraperService.prefetchH2HForUpcomingFixtures(
             upcoming,
-            140,
-            6,
+            250,
+            8,
             () => this.isTerminated(jobId)
           )
       ).catch((h2hErr: any) => {
@@ -1043,14 +1050,21 @@ export class SyncJobService {
         await this.runStepWithTimeout(
           jobId,
           'Bounded H2H hydration',
-          25_000,
-          () =>
-            flashscoreScraperService.prefetchH2HForUpcomingFixtures(
+          50_000,
+          async () => {
+            const hasUpcomingFs = db.hasUpcomingFlashscoreScrapedMatches();
+            if (!hasUpcomingFs) {
+              await flashscoreScraperService.syncUpcomingFlashscoreMatches({
+                shouldStop: () => this.isTerminated(jobId),
+              }).catch(() => 0);
+            }
+            return flashscoreScraperService.prefetchH2HForUpcomingFixtures(
               upcoming,
-              60,
-              6,
+              250,
+              8,
               () => this.isTerminated(jobId)
-            )
+            );
+          }
         ).catch(() => 0);
         if (this.isTerminated(jobId)) return;
 
