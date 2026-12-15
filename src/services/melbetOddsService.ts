@@ -719,6 +719,7 @@ export class MelbetOddsService {
       }
 
       if (scrapedFixtures.length > 0) {
+        predictionsDb.syncMissingUpcomingPredictionsFromUpcomingTable();
         db.purgeUnstartedLegacyUpcomingFixtures();
         await db.saveUpcomingFixtures(scrapedFixtures);
 

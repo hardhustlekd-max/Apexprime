@@ -197,7 +197,8 @@ export function hasMatchStarted(
   kickOffTime: string,
   epochTimestamp?: number | string
 ): boolean {
-  const normTime = normalizeTimeStr(kickOffTime);
+  const rawTime = String(kickOffTime || '').trim();
+  const normTime = normalizeTimeStr(rawTime);
   const upperTime = normTime.toUpperCase();
 
   if (
@@ -216,7 +217,7 @@ export function hasMatchStarted(
   }
 
   if (!matchDate) return false;
-  if (['TBD', 'POSTPONED', 'PST', 'CANCELLED', 'CANCELED', 'CAN'].includes(upperTime)) {
+  if (!rawTime || ['TBD', 'POSTPONED', 'PST', 'CANCELLED', 'CANCELED', 'CAN'].includes(upperTime)) {
     const normDate = normalizeDateStr(matchDate);
     return normDate < getStandardDateStr();
   }

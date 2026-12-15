@@ -6,7 +6,7 @@ import { sqliteDb, notifyDbMutation, isSqliteEnabled, registerSqliteCloseHook } 
 import { isScrapingEnabled } from './scrapingGate.js';
 import { loggerService } from '../services/loggerService.js';
 import { evaluateFixtureForMarketFilter, evaluateMarketOutcome, extractMelbetOddFromScraped, normalizeMarketKey } from './marketEvaluator.js';
-import { teamMatchScore } from './feedParser.js';
+import { foldLatinAccents, teamMatchScore } from './feedParser.js';
 import { featuredTipsDb } from './featuredTipsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import { ApexEngine } from './poisson.js';
@@ -49,6 +49,7 @@ function getCleanId(id: string): string {
   return String(id || '')
     .replace(/^fs_hist_/, '')
     .replace(/^fs_/, '')
+    .replace(/^mb_/, '')
     .replace(/^hist_/, '')
     .replace(/^scraped_/, '')
     .trim();
@@ -98,30 +99,76 @@ export class PredictionsDB {
     this.cachedLeagueAccuracies = null;
   }
 
-  private backfillPredictionsFromUpcomingAndHistoryIfNeeded(): void {
-    if (!isSqliteEnabled()) return;
+  public syncMissingUpcomingPredictionsFromUpcomingTable(): number {
+    if (!isSqliteEnabled()) return 0;
     try {
-      const row = sqliteDb.prepare('SELECT COUNT(*) as cnt FROM predictions').get() as { cnt?: number } | undefined;
-      const count = Number(row?.cnt || 0);
-      if (count > 0) return;
+      const upcomingRows = sqliteDb
+        .prepare(
+          `SELECT * FROM upcoming_fixtures
+           WHERE prediction_json IS NOT NULL
+             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`
+        )
+        .all() as any[];
 
-      console.log('[PredictionsDB] Predictions table is empty. Backfilling from upcoming_fixtures and historical matches...');
-      const upcomingRows = sqliteDb.prepare("SELECT * FROM upcoming_fixtures WHERE prediction_json IS NOT NULL").all() as any[];
+      if (upcomingRows.length === 0) return 0;
+
+      const existingRows = sqliteDb
+        .prepare(
+          `SELECT fixture_id, match_date, home_team, away_team
+           FROM predictions`
+        )
+        .all() as Array<{ fixture_id: string; match_date: string; home_team: string; away_team: string }>;
+
+      const existingIds = new Set<string>();
+      const existingPairKeys = new Set<string>();
+      const normKey = (name?: string) =>
+        foldLatinAccents(String(name || ''))
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+
+      for (const er of existingRows) {
+        const fid = String(er.fixture_id || '').trim();
+        if (fid) {
+          existingIds.add(fid);
+          existingIds.add(cleanFixtureId(fid));
+        }
+        const hk = normKey(er.home_team);
+        const ak = normKey(er.away_team);
+        const dStr = normalizeDateStr(er.match_date || '');
+        if (hk && ak) {
+          existingPairKeys.add(`${dStr}__${hk}__${ak}`);
+          existingPairKeys.add(`__${hk}__${ak}`);
+        }
+      }
+
       const fixturesToSave: Fixture[] = [];
       for (const r of upcomingRows) {
         try {
           const parsedPred = r.prediction_json ? JSON.parse(r.prediction_json) : null;
           if (!parsedPred) continue;
+
+          const rowId = String(r.id || '').trim();
+          const cId = cleanFixtureId(rowId);
+          if (existingIds.has(rowId) || (cId && existingIds.has(cId))) continue;
+
+          const hk = normKey(r.home_team);
+          const ak = normKey(r.away_team);
+          const dStr = normalizeDateStr(r.match_date || '');
+          if (hk && ak && (existingPairKeys.has(`${dStr}__${hk}__${ak}`) || existingPairKeys.has(`__${hk}__${ak}`))) {
+            continue;
+          }
+
           const score = r.score_json ? JSON.parse(r.score_json) : undefined;
           const markets = r.markets_json ? JSON.parse(r.markets_json) : undefined;
           const bestMarket = r.best_value_market_json ? JSON.parse(r.best_value_market_json) : undefined;
           const f: Fixture = {
-            id: String(r.id),
-            providerId: r.provider_id || 'FLASHSCORE',
-            league: String(r.league),
-            leagueName: r.league_name || r.league,
-            matchDate: r.match_date,
-            kickOffTime: r.kick_off_time,
+            id: rowId,
+            providerId: r.provider_id || (rowId.startsWith('mb_') ? 'MELBET' : 'FLASHSCORE'),
+            league: String(r.league || 'ALL'),
+            leagueName: r.league_name || r.league || 'Unknown League',
+            leagueUrl: r.league_url || undefined,
+            matchDate: normalizeDateStr(r.match_date || ''),
+            kickOffTime: r.kick_off_time || 'TBD',
             timestamp: r.timestamp ? Number(r.timestamp) : undefined,
             homeTeam: r.home_team,
             awayTeam: r.away_team,
@@ -140,30 +187,55 @@ export class PredictionsDB {
 
       if (fixturesToSave.length > 0) {
         this.savePredictionsSync(fixturesToSave, { quiet: true });
-        console.log(`[PredictionsDB] Successfully backfilled ${fixturesToSave.length} predictions from upcoming_fixtures.`);
+        console.log(`[PredictionsDB] Synced ${fixturesToSave.length} missing upcoming prediction(s) from upcoming_fixtures.`);
       }
+      return fixturesToSave.length;
+    } catch (err: any) {
+      console.warn('[PredictionsDB] Notice syncing missing upcoming predictions:', err?.message);
+      return 0;
+    }
+  }
 
-      const histRows = sqliteDb.prepare("SELECT * FROM historical_matches LIMIT 500").all() as any[];
+  private backfillPredictionsFromUpcomingAndHistoryIfNeeded(): void {
+    if (!isSqliteEnabled()) return;
+    try {
+      this.syncMissingUpcomingPredictionsFromUpcomingTable();
+
+      const row = sqliteDb.prepare('SELECT COUNT(*) as cnt FROM predictions').get() as { cnt?: number } | undefined;
+      const count = Number(row?.cnt || 0);
+      if (count > 0) return;
+
+      console.log('[PredictionsDB] Predictions table is empty. Backfilling from historical matches...');
+      const histRows = sqliteDb.prepare('SELECT * FROM historical_matches LIMIT 500').all() as any[];
       const histFixtures: Fixture[] = [];
       for (const hr of histRows) {
         try {
-          const score = hr.score_json ? JSON.parse(hr.score_json) : { home: hr.home_score, away: hr.away_score };
+          const homeGoals = Number(hr.fthg ?? hr.home_score);
+          const awayGoals = Number(hr.ftag ?? hr.away_score);
+          if (!Number.isFinite(homeGoals) || !Number.isFinite(awayGoals)) continue;
+          const leagueCode = String(hr.div || hr.league || 'ALL');
+          const score = hr.score_json ? JSON.parse(hr.score_json) : { home: homeGoals, away: awayGoals };
           const f: Fixture = {
             id: String(hr.id),
             providerId: hr.provider_id || 'FLASHSCORE',
-            league: String(hr.league),
-            leagueName: hr.league_name || hr.league,
-            matchDate: hr.match_date,
-            kickOffTime: hr.kick_off_time || '15:00',
+            league: leagueCode,
+            leagueName: hr.league_name || leagueCode,
+            matchDate: normalizeDateStr(String(hr.match_date || '')),
+            kickOffTime: hr.kick_off_time || 'FT',
             homeTeam: hr.home_team,
             awayTeam: hr.away_team,
             status: 'FINISHED',
             score,
             prediction: {
-              homeWinProb: hr.home_score > hr.away_score ? 0.65 : hr.home_score === hr.away_score ? 0.3 : 0.1,
-              drawProb: hr.home_score === hr.away_score ? 0.4 : 0.2,
-              awayWinProb: hr.home_score < hr.away_score ? 0.65 : hr.home_score === hr.away_score ? 0.3 : 0.1,
-              mostLikelyOutcome: { marketKey: '1X2' as any, probability: 0.6, selection: hr.home_score > hr.away_score ? 'Home Win' : hr.home_score === hr.away_score ? 'Draw' : 'Away Win', commentary: 'Historical match result' },
+              homeWinProb: homeGoals > awayGoals ? 0.65 : homeGoals === awayGoals ? 0.3 : 0.1,
+              drawProb: homeGoals === awayGoals ? 0.4 : 0.2,
+              awayWinProb: homeGoals < awayGoals ? 0.65 : homeGoals === awayGoals ? 0.3 : 0.1,
+              mostLikelyOutcome: {
+                marketKey: '1X2' as any,
+                probability: 0.6,
+                selection: homeGoals > awayGoals ? 'Home Win' : homeGoals === awayGoals ? 'Draw' : 'Away Win',
+                commentary: 'Historical match result',
+              },
             } as any,
           };
           histFixtures.push(f);
@@ -297,7 +369,124 @@ export class PredictionsDB {
   }
 
   private hydrateFixtureFromRow(row: any): Fixture {
-    const fixture = JSON.parse(row.full_fixture_json) as Fixture;
+    let parsed: any = null;
+    if (row?.full_fixture_json && typeof row.full_fixture_json === 'string') {
+      try {
+        parsed = JSON.parse(row.full_fixture_json);
+      } catch {}
+    }
+
+    const fixtureId = String(parsed?.id || row?.fixture_id || '').trim();
+    const inferredProvider =
+      parsed?.providerId ||
+      (fixtureId.startsWith('mb_') ? 'MELBET' : 'FLASHSCORE');
+
+    const fixture: Fixture = parsed && typeof parsed === 'object'
+      ? parsed
+      : {
+          id: fixtureId,
+          providerId: inferredProvider,
+          league: String(row?.league || 'ALL'),
+          leagueName: String(row?.league_name || row?.league || 'Unknown League'),
+          stage: row?.stage ? String(row.stage) : undefined,
+          matchDate: normalizeDateStr(String(row?.match_date || '')),
+          kickOffTime: String(row?.kick_off_time || 'TBD'),
+          homeTeam: String(row?.home_team || ''),
+          awayTeam: String(row?.away_team || ''),
+          homeBadge: row?.home_badge ? String(row.home_badge) : undefined,
+          awayBadge: row?.away_badge ? String(row.away_badge) : undefined,
+          status: (row?.status as any) || 'SCHEDULED',
+        };
+
+    if (!fixture.id && fixtureId) fixture.id = fixtureId;
+    if (!fixture.providerId) fixture.providerId = inferredProvider;
+    if (!fixture.league && row?.league) fixture.league = String(row.league);
+    if (!fixture.leagueName && (row?.league_name || row?.league)) {
+      fixture.leagueName = String(row.league_name || row.league);
+    }
+    if (!fixture.stage && row?.stage) fixture.stage = String(row.stage);
+    if (!fixture.matchDate && row?.match_date) {
+      fixture.matchDate = normalizeDateStr(String(row.match_date));
+    } else if (fixture.matchDate) {
+      fixture.matchDate = normalizeDateStr(String(fixture.matchDate));
+    }
+    if (!fixture.kickOffTime && row?.kick_off_time) fixture.kickOffTime = String(row.kick_off_time);
+    if (!fixture.homeTeam && row?.home_team) fixture.homeTeam = String(row.home_team);
+    if (!fixture.awayTeam && row?.away_team) fixture.awayTeam = String(row.away_team);
+    if (!fixture.homeBadge && row?.home_badge) fixture.homeBadge = String(row.home_badge);
+    if (!fixture.awayBadge && row?.away_badge) fixture.awayBadge = String(row.away_badge);
+
+    // Reconstruct or enrich prediction from scalar columns whenever JSON prediction is missing or partial
+    const hasScalarProbs =
+      (row?.home_win_prob !== null && row?.home_win_prob !== undefined) ||
+      (row?.draw_prob !== null && row?.draw_prob !== undefined) ||
+      (row?.away_win_prob !== null && row?.away_win_prob !== undefined) ||
+      (row?.over25_prob !== null && row?.over25_prob !== undefined) ||
+      (row?.btts_prob !== null && row?.btts_prob !== undefined) ||
+      (row?.tip_prob !== null && row?.tip_prob !== undefined);
+
+    if (!fixture.prediction && hasScalarProbs) {
+      const hw = Number(row?.home_win_prob ?? 0);
+      const dr = Number(row?.draw_prob ?? 0);
+      const aw = Number(row?.away_win_prob ?? 0);
+      const o15 = Number(row?.over15_prob ?? 0);
+      const o25 = Number(row?.over25_prob ?? 0);
+      const o35 = Number(row?.over35_prob ?? 0);
+      const btts = Number(row?.btts_prob ?? 0);
+      const tipKey = row?.tip_key ? String(row.tip_key) : undefined;
+      const tipName = row?.tip_name ? String(row.tip_name) : undefined;
+      const tipProb = row?.tip_prob !== null && row?.tip_prob !== undefined ? Number(row.tip_prob) : undefined;
+
+      fixture.prediction = {
+        homeXG: Number(row?.home_xg ?? 0),
+        awayXG: Number(row?.away_xg ?? 0),
+        homeWinProb: hw,
+        drawProb: dr,
+        awayWinProb: aw,
+        over15Prob: o15,
+        over25Prob: o25,
+        over35Prob: o35,
+        bttsProb: btts,
+        ...(tipKey
+          ? {
+              mostLikelyOutcome: {
+                marketKey: tipKey as any,
+                selection: tipName || tipKey,
+                probability: Number.isFinite(tipProb) ? Number(tipProb) : Math.max(hw, dr, aw),
+              },
+            }
+          : {}),
+      } as any;
+    } else if (fixture.prediction) {
+      if (fixture.prediction.homeXG === undefined && row?.home_xg !== null && row?.home_xg !== undefined) {
+        fixture.prediction.homeXG = Number(row.home_xg);
+      }
+      if (fixture.prediction.awayXG === undefined && row?.away_xg !== null && row?.away_xg !== undefined) {
+        fixture.prediction.awayXG = Number(row.away_xg);
+      }
+      if (fixture.prediction.homeWinProb === undefined && row?.home_win_prob !== null && row?.home_win_prob !== undefined) {
+        fixture.prediction.homeWinProb = Number(row.home_win_prob);
+      }
+      if (fixture.prediction.drawProb === undefined && row?.draw_prob !== null && row?.draw_prob !== undefined) {
+        fixture.prediction.drawProb = Number(row.draw_prob);
+      }
+      if (fixture.prediction.awayWinProb === undefined && row?.away_win_prob !== null && row?.away_win_prob !== undefined) {
+        fixture.prediction.awayWinProb = Number(row.away_win_prob);
+      }
+      if (fixture.prediction.over15Prob === undefined && row?.over15_prob !== null && row?.over15_prob !== undefined) {
+        fixture.prediction.over15Prob = Number(row.over15_prob);
+      }
+      if (fixture.prediction.over25Prob === undefined && row?.over25_prob !== null && row?.over25_prob !== undefined) {
+        fixture.prediction.over25Prob = Number(row.over25_prob);
+      }
+      if (fixture.prediction.over35Prob === undefined && row?.over35_prob !== null && row?.over35_prob !== undefined) {
+        fixture.prediction.over35Prob = Number(row.over35_prob);
+      }
+      if (fixture.prediction.bttsProb === undefined && row?.btts_prob !== null && row?.btts_prob !== undefined) {
+        fixture.prediction.bttsProb = Number(row.btts_prob);
+      }
+    }
+
     if (fixture.marketOdds && fixture.marketOdds.provider !== 'MELBET') {
       fixture.marketOdds = undefined;
     }
@@ -318,24 +507,24 @@ export class PredictionsDB {
     if (!fixture.h2hMatches && fixture.measurements?.h2h?.recentH2H) {
       fixture.h2hMatches = fixture.measurements.h2h.recentH2H;
     }
-    if (row.status) {
+    if (row?.status) {
       fixture.status = row.status;
     }
-    if (row.kick_off_time) {
+    if (row?.kick_off_time) {
       fixture.kickOffTime = row.kick_off_time;
     }
     if (
-      row.home_score !== null &&
-      row.home_score !== undefined &&
-      row.away_score !== null &&
-      row.away_score !== undefined
+      row?.home_score !== null &&
+      row?.home_score !== undefined &&
+      row?.away_score !== null &&
+      row?.away_score !== undefined
     ) {
       fixture.score = {
         home: Number(row.home_score),
         away: Number(row.away_score),
       };
     }
-    if (row.match_state === 'completed') {
+    if (String(row?.match_state || '').toLowerCase() === 'completed') {
       (fixture as any).match_state = 'completed';
     }
     return fixture;
@@ -550,15 +739,23 @@ export class PredictionsDB {
     try {
       const stateFilter = filters?.state || 'upcoming';
       let query = `
-        SELECT full_fixture_json, status, match_state, kick_off_time, home_score, away_score
+        SELECT fixture_id, league, league_name, stage, match_date, kick_off_time,
+               home_team, away_team, home_badge, away_badge, status, match_state,
+               home_score, away_score, home_xg, away_xg,
+               home_win_prob, draw_prob, away_win_prob,
+               over15_prob, over25_prob, over35_prob, btts_prob,
+               tip_key, tip_name, tip_prob, full_fixture_json
         FROM predictions
       `;
       const params: any[] = [];
       const whereClauses: string[] = [];
 
-      if (stateFilter !== 'all') {
-        whereClauses.push('match_state = ?');
-        params.push(stateFilter);
+      if (stateFilter === 'upcoming') {
+        whereClauses.push(
+          "(match_state IS NULL OR LOWER(match_state) != 'completed') AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')"
+        );
+      } else if (stateFilter === 'completed') {
+        whereClauses.push("LOWER(COALESCE(match_state, '')) = 'completed'");
       }
 
       if (filters?.league && filters.league !== 'ALL') {
@@ -592,9 +789,18 @@ export class PredictionsDB {
       }
 
       const rows = sqliteDb.prepare(query).all(...params) as any[];
-      let fixtures: Fixture[] = rows
-        .map((r) => this.hydrateFixtureFromRow(r))
-        .filter((f) => !isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam));
+      let fixtures: Fixture[] = [];
+      for (const r of rows) {
+        try {
+          const f = this.hydrateFixtureFromRow(r);
+          if (!f.homeTeam || !f.awayTeam) continue;
+          if (!f.prediction && (!f.markets || f.markets.length === 0)) continue;
+          if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+            continue;
+          }
+          fixtures.push(f);
+        } catch {}
+      }
 
       if (filters?.unstartedOnly) {
         fixtures = fixtures.filter((f) => !isMatchStarted(f));
@@ -618,6 +824,7 @@ export class PredictionsDB {
     unstartedOnly?: boolean;
     state?: 'upcoming' | 'completed' | 'all';
     skipSort?: boolean;
+    limit?: number;
   }): Promise<Fixture[]> {
     return this.getPredictions(filters);
   }
@@ -625,24 +832,31 @@ export class PredictionsDB {
   /**
    * Projected index-only query loading ONLY active non-completed predictions and omitting
    * heavy detail blobs (stats, measurements, H2H) after extracting scalar prediction & markets.
+   * Also reconstructs predictions from scalar columns when full_fixture_json is missing.
    */
   getUpcomingPredictionsForIndex(): Fixture[] {
     if (!isSqliteEnabled()) return [];
     try {
       const rows = sqliteDb
         .prepare(
-          `SELECT full_fixture_json, status, match_state, kick_off_time, home_score, away_score
+          `SELECT fixture_id, league, league_name, stage, match_date, kick_off_time,
+                  home_team, away_team, home_badge, away_badge, status, match_state,
+                  home_score, away_score, home_xg, away_xg,
+                  home_win_prob, draw_prob, away_win_prob,
+                  over15_prob, over25_prob, over35_prob, btts_prob,
+                  tip_key, tip_name, tip_prob, full_fixture_json
            FROM predictions
-           WHERE (match_state IS NULL OR match_state != 'completed')
+           WHERE (match_state IS NULL OR LOWER(match_state) != 'completed')
              AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`
         )
         .all() as any[];
 
       const fixtures: Fixture[] = [];
       for (const r of rows) {
-        if (!r?.full_fixture_json) continue;
         try {
           const f = this.hydrateFixtureFromRow(r);
+          if (!f.homeTeam || !f.awayTeam) continue;
+          if (!f.prediction && (!f.markets || f.markets.length === 0)) continue;
           if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
             continue;
           }
@@ -688,13 +902,18 @@ export class PredictionsDB {
 
     try {
       const row = sqliteDb.prepare(`
-        SELECT full_fixture_json, status, match_state, kick_off_time, home_score, away_score
+        SELECT fixture_id, league, league_name, stage, match_date, kick_off_time,
+               home_team, away_team, home_badge, away_badge, status, match_state,
+               home_score, away_score, home_xg, away_xg,
+               home_win_prob, draw_prob, away_win_prob,
+               over15_prob, over25_prob, over35_prob, btts_prob,
+               tip_key, tip_name, tip_prob, full_fixture_json
         FROM predictions
         WHERE fixture_id IN (${placeholders})
         LIMIT 1
       `).get(...idVariants) as any;
 
-      if (row && row.full_fixture_json) {
+      if (row) {
         const hydrated = this.hydrateFixtureFromRow(row);
         if (isSimulationLeague(hydrated.league, hydrated.leagueName, undefined, hydrated.leagueUrl, hydrated.stage, hydrated.homeTeam, hydrated.awayTeam)) {
           return null;
@@ -735,15 +954,21 @@ export class PredictionsDB {
         const placeholders = chunk.map(() => '?').join(', ');
         const rows = sqliteDb
           .prepare(
-            `SELECT fixture_id, full_fixture_json, status, match_state, kick_off_time, home_score, away_score
+            `SELECT fixture_id, league, league_name, stage, match_date, kick_off_time,
+                    home_team, away_team, home_badge, away_badge, status, match_state,
+                    home_score, away_score, home_xg, away_xg,
+                    home_win_prob, draw_prob, away_win_prob,
+                    over15_prob, over25_prob, over35_prob, btts_prob,
+                    tip_key, tip_name, tip_prob, full_fixture_json
              FROM predictions
              WHERE fixture_id IN (${placeholders})`
           )
           .all(...chunk) as any[];
 
         for (const row of rows) {
-          if (!row?.full_fixture_json) continue;
           const hydrated = this.hydrateFixtureFromRow(row);
+          if (!hydrated.homeTeam || !hydrated.awayTeam) continue;
+          if (!hydrated.prediction && (!hydrated.markets || hydrated.markets.length === 0)) continue;
           if (isSimulationLeague(hydrated.league, hydrated.leagueName, undefined, hydrated.leagueUrl, hydrated.stage, hydrated.homeTeam, hydrated.awayTeam)) {
             continue;
           }
@@ -768,12 +993,13 @@ export class PredictionsDB {
     if (!isSqliteEnabled()) return 0;
     try {
       let query = 'SELECT COUNT(*) as count FROM predictions';
-      const params: any[] = [];
-      if (state !== 'all') {
-        query += ' WHERE match_state = ?';
-        params.push(state);
+      if (state === 'upcoming') {
+        query +=
+          " WHERE (match_state IS NULL OR LOWER(match_state) != 'completed') AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')";
+      } else if (state === 'completed') {
+        query += " WHERE LOWER(COALESCE(match_state, '')) = 'completed'";
       }
-      const row = sqliteDb.prepare(query).get(...params) as any;
+      const row = sqliteDb.prepare(query).get() as any;
       return row ? Number(row.count) : 0;
     } catch (err: any) {
       console.error('[PredictionsDB] Error counting predictions:', err?.message);
@@ -872,8 +1098,12 @@ export class PredictionsDB {
       const deleteMany = sqliteDb.transaction((ids: string[]) => {
         for (const id of ids) {
           stmt.run(id);
-          const cleanId = id.replace(/^fs_/, '');
-          if (cleanId !== id) stmt.run(cleanId);
+          const cleanId = getCleanId(id);
+          if (cleanId) {
+            if (cleanId !== id) stmt.run(cleanId);
+            stmt.run(`fs_${cleanId}`);
+            stmt.run(`mb_${cleanId}`);
+          }
         }
       });
       deleteMany(fixtureIds);
@@ -1369,8 +1599,8 @@ export class PredictionsDB {
         SET status = 'FINISHED',
             kick_off_time = 'FT',
             score_json = ?
-        WHERE id IN (?, ?, ?)
-      `).run(JSON.stringify({ home: homeScore, away: awayScore }), row.fixture_id, cleanId, `fs_${cleanId}`);
+        WHERE id IN (?, ?, ?, ?)
+      `).run(JSON.stringify({ home: homeScore, away: awayScore }), row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
       try {
         valueEdgeDb.reconcileValueEdgeOutcomes();
       } catch {}
@@ -1395,8 +1625,8 @@ export class PredictionsDB {
         UPDATE upcoming_fixtures
         SET status = ?,
             kick_off_time = ?
-        WHERE id IN (?, ?, ?)
-      `).run(status, status, row.fixture_id, cleanId, `fs_${cleanId}`);
+        WHERE id IN (?, ?, ?, ?)
+      `).run(status, status, row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
       try {
         valueEdgeDb.reconcileValueEdgeOutcomes();
       } catch {}
@@ -1422,12 +1652,13 @@ export class PredictionsDB {
         UPDATE upcoming_fixtures
         SET status = 'LIVE',
             score_json = COALESCE(?, score_json)
-        WHERE id IN (?, ?, ?)
+        WHERE id IN (?, ?, ?, ?)
       `).run(
         homeScore !== undefined && awayScore !== undefined ? JSON.stringify({ home: homeScore, away: awayScore }) : null,
         row.fixture_id,
         cleanId,
-        `fs_${cleanId}`
+        `fs_${cleanId}`,
+        `mb_${cleanId}`
       );
     }
   }
@@ -1528,7 +1759,7 @@ export class PredictionsDB {
       const upcomingStmt = sqliteDb.prepare(`
         SELECT status, score_json
         FROM upcoming_fixtures
-        WHERE id IN (?, ?, ?)
+        WHERE id IN (?, ?, ?, ?)
           AND UPPER(status) IN ('FINISHED', 'POSTPONED', 'CANCELLED')
         LIMIT 1
       `);
@@ -1603,7 +1834,7 @@ export class PredictionsDB {
         }
 
         // Priority 3: upcoming_fixtures if marked FINISHED/POSTPONED/CANCELLED
-        const upRow = upcomingStmt.get(row.fixture_id, cleanId, `fs_${cleanId}`) as any;
+        const upRow = upcomingStmt.get(row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`) as any;
         if (upRow) {
           const upStatus = String(upRow.status || '').toUpperCase();
           if (upStatus === 'FINISHED' && upRow.score_json) {
@@ -2126,7 +2357,7 @@ export class PredictionsDB {
       ? sqliteDb.prepare(`
           SELECT status, score_json
           FROM upcoming_fixtures
-          WHERE (id = ? OR id = ?)
+          WHERE id IN (?, ?, ?, ?)
             OR (LOWER(home_team) = LOWER(?) AND LOWER(away_team) = LOWER(?) AND match_date = ?)
           LIMIT 1
         `)
@@ -2457,7 +2688,15 @@ export class PredictionsDB {
 
       // Priority 5: Look up in upcoming_fixtures
       if (upcomingStmt && (finalHomeScore === null || finalAwayScore === null)) {
-        const upRow = upcomingStmt.get(fixtureId, cleanId, homeTeam, awayTeam, matchDate) as any;
+        const upRow = upcomingStmt.get(
+          fixtureId,
+          cleanId,
+          `fs_${cleanId}`,
+          `mb_${cleanId}`,
+          homeTeam,
+          awayTeam,
+          matchDate
+        ) as any;
         if (upRow && upRow.score_json) {
           try {
             const parsed = JSON.parse(upRow.score_json);

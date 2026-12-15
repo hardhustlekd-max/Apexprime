@@ -30,7 +30,7 @@ import {
   TeamSuggestionDTO,
   cleanFixtureId,
 } from './core/types.js';
-import { matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
+import { getUtcDateStr, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
 import { TerminalLogEntry } from './services/loggerService.js';
@@ -143,9 +143,14 @@ export default function App() {
       setSelectedLeague(league);
     });
   }, []);
-  const [dateFilter, setDateFilter] = useState<string>(() =>
-    getRootWorkspaceState('dateFilter', 'TODAY')
-  );
+  const [dateFilter, setDateFilter] = useState<string>(() => {
+    const saved = getRootWorkspaceState('dateFilter', 'TODAY');
+    const resolved = resolveDateFilter(saved);
+    if (resolved.kind === 'SINGLE' && resolved.targetDate < getUtcDateStr(0)) {
+      return 'TODAY';
+    }
+    return saved || 'TODAY';
+  });
   const [marketChoiceFilter, setMarketChoiceFilter] = useState<string>(() =>
     getRootWorkspaceState('marketChoiceFilter', 'MOST_LIKELY')
   );
