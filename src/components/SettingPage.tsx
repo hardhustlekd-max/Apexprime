@@ -1059,7 +1059,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                           {l.code}
                         </Badge>
                         <Badge variant="warning" size="xs">
-                          V_L ~ {l.typicalVl.toFixed(2)}x
+                          V_L ~ {(l.typicalVl ?? 0).toFixed(2)}x
                         </Badge>
                       </div>
                       <div className="shrink-0">
@@ -1190,22 +1190,22 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                                   </td>
                                   <td className="px-2 py-1.5 text-right text-theme-sub">{row.matches_evaluated}</td>
                                   <td className="px-2 py-1.5 text-right text-theme-sub">
-                                    {row.historical_log_loss.toFixed(3)}
+                                    {(row.historical_log_loss ?? 0).toFixed(3)}
                                   </td>
                                   <td className="px-2 py-1.5 text-right text-theme-sub">
-                                    {row.elo_spread_iqr.toFixed(0)}
+                                    {(row.elo_spread_iqr ?? 0).toFixed(0)}
                                   </td>
                                   <td className="px-3 py-1.5 text-right font-semibold">
                                     <span
                                       className={
                                         row.is_fallback
                                           ? 'text-theme-dim'
-                                          : row.volatility_coefficient > 1.05
+                                          : (row.volatility_coefficient ?? 1.0) > 1.05
                                           ? 'text-theme-warning'
                                           : 'text-theme-primary'
                                       }
                                     >
-                                      {row.volatility_coefficient.toFixed(2)}
+                                      {(row.volatility_coefficient ?? 0).toFixed(2)}
                                       {row.is_fallback ? '*' : ''}
                                     </span>
                                   </td>

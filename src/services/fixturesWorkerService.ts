@@ -762,7 +762,7 @@ class FixturesWorkerService {
   public invalidate(): void {
     this.indexBuiltAt = 0;
     this.indexVersion++;
-    if (!isSqliteEnabled() || runtimeConstraints.isLowMemoryMode) {
+    if (!isSqliteEnabled()) {
       this.records = [];
       this.byCleanId.clear();
       this.byTeamPair.clear();

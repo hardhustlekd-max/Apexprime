@@ -167,7 +167,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
           shortLabel: bestDc.sl,
           label: bestDc.label,
           probabilityPercent: bestDc.pct,
-          probabilityFormatted: `${bestDc.pct.toFixed(1)}%`,
+          probabilityFormatted: `${(bestDc.pct ?? 0).toFixed(1)}%`,
         };
       }
     }
@@ -180,7 +180,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         shortLabel: isOver ? 'O2.5' : 'U2.5',
         label: isOver ? 'Over 2.5 Goals' : 'Under 2.5 Goals',
         probabilityPercent: pct,
-        probabilityFormatted: `${pct.toFixed(1)}%`,
+        probabilityFormatted: `${(pct ?? 0).toFixed(1)}%`,
       };
     }
     if (marketFilter === 'BTTS' && bttsYes !== null && bttsNo !== null) {
@@ -192,7 +192,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         shortLabel: isYes ? 'GG' : 'NG',
         label: isYes ? 'Both Teams To Score (Yes)' : 'Both Teams To Score (No)',
         probabilityPercent: pct,
-        probabilityFormatted: `${pct.toFixed(1)}%`,
+        probabilityFormatted: `${(pct ?? 0).toFixed(1)}%`,
       };
     }
     if (marketFilter === 'MOST_LIKELY' && fixture.highestPick) {
@@ -375,7 +375,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     isPickSelected ? 'text-theme-primary-text/90' : 'text-theme-main'
                   }`}
                 >
-                  {pick.probabilityPercent.toFixed(0)}%
+                  {(pick.probabilityPercent ?? 0).toFixed(0)}%
                 </span>
               </button>
             ) : (
@@ -384,7 +384,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                   {pick.shortLabel || pick.type || '1'}
                 </span>
                 <span className="hidden sm:inline-block shrink-0 text-xs font-semibold text-theme-main tabular-nums">
-                  {pick.probabilityPercent.toFixed(0)}%
+                  {(pick.probabilityPercent ?? 0).toFixed(0)}%
                 </span>
               </div>
             )
@@ -411,7 +411,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
                   }`}
                 >
-                  {over25.toFixed(0)}
+                  {(over25 ?? 0).toFixed(0)}
                 </button>
               ) : (
                 <span
@@ -421,7 +421,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'text-theme-sub font-normal'
                   }`}
                 >
-                  {over25 !== null ? over25.toFixed(0) : '-'}
+                  {over25 !== null ? (over25 ?? 0).toFixed(0) : '-'}
                 </span>
               )}
               {canBet && under25 !== null ? (
@@ -438,7 +438,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
                   }`}
                 >
-                  {under25.toFixed(0)}
+                  {(under25 ?? 0).toFixed(0)}
                 </button>
               ) : (
                 <span
@@ -448,7 +448,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'text-theme-sub font-normal'
                   }`}
                 >
-                  {under25 !== null ? under25.toFixed(0) : '-'}
+                  {under25 !== null ? (under25 ?? 0).toFixed(0) : '-'}
                 </span>
               )}
             </>
@@ -468,7 +468,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
                   }`}
                 >
-                  {bttsYes.toFixed(0)}
+                  {(bttsYes ?? 0).toFixed(0)}
                 </button>
               ) : (
                 <span
@@ -478,7 +478,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'text-theme-sub font-normal'
                   }`}
                 >
-                  {bttsYes !== null ? bttsYes.toFixed(0) : '-'}
+                  {bttsYes !== null ? (bttsYes ?? 0).toFixed(0) : '-'}
                 </span>
               )}
               {canBet && bttsNo !== null ? (
@@ -495,7 +495,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
                   }`}
                 >
-                  {bttsNo.toFixed(0)}
+                  {(bttsNo ?? 0).toFixed(0)}
                 </button>
               ) : (
                 <span
@@ -505,7 +505,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'text-theme-sub font-normal'
                   }`}
                 >
-                  {bttsNo !== null ? bttsNo.toFixed(0) : '-'}
+                  {bttsNo !== null ? (bttsNo ?? 0).toFixed(0) : '-'}
                 </span>
               )}
             </>
@@ -527,7 +527,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'bg-theme-subtle text-theme-sub font-normal hover:bg-theme-primary/15'
                   }`}
                 >
-                  {homeProb.toFixed(0)}
+                  {(homeProb ?? 0).toFixed(0)}
                 </button>
               ) : (
                 <span
@@ -539,7 +539,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'text-theme-sub font-normal'
                   }`}
                 >
-                  {homeProb !== null ? homeProb.toFixed(0) : '-'}
+                  {homeProb !== null ? (homeProb ?? 0).toFixed(0) : '-'}
                 </span>
               )}
               {canBet && drawProb !== null ? (
@@ -556,7 +556,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'bg-theme-subtle text-theme-sub font-normal hover:bg-theme-primary/15'
                   }`}
                 >
-                  {drawProb.toFixed(0)}
+                  {(drawProb ?? 0).toFixed(0)}
                 </button>
               ) : (
                 <span
@@ -566,7 +566,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'text-theme-sub font-normal'
                   }`}
                 >
-                  {drawProb !== null ? drawProb.toFixed(0) : '-'}
+                  {drawProb !== null ? (drawProb ?? 0).toFixed(0) : '-'}
                 </span>
               )}
               {canBet && awayProb !== null ? (
@@ -585,7 +585,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'bg-theme-subtle text-theme-sub font-normal hover:bg-theme-primary/15'
                   }`}
                 >
-                  {awayProb.toFixed(0)}
+                  {(awayProb ?? 0).toFixed(0)}
                 </button>
               ) : (
                 <span
@@ -597,7 +597,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                       : 'text-theme-sub font-normal'
                   }`}
                 >
-                  {awayProb !== null ? awayProb.toFixed(0) : '-'}
+                  {awayProb !== null ? (awayProb ?? 0).toFixed(0) : '-'}
                 </span>
               )}
             </>

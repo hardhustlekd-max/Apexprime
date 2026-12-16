@@ -595,6 +595,15 @@ export function checkAndRepairSqliteIntegrity(dbInstance?: Database.Database): b
       try {
         fs.appendFileSync('sqlite_debug.log', `[${new Date().toISOString()}] Integrity check failed: ${resultStr}\n`);
       } catch {}
+
+      if (!isRecoveringDb) {
+        try {
+          recoverCorruptedSqliteDb();
+          return true;
+        } catch (recErr: any) {
+          console.warn('[SQLite] Recovery from integrity check failure failed:', recErr?.message);
+        }
+      }
       return false;
     }
     return true;
@@ -610,6 +619,12 @@ export function checkAndRepairSqliteIntegrity(dbInstance?: Database.Database): b
     try {
       fs.appendFileSync('sqlite_debug.log', `[${new Date().toISOString()}] Exception during integrity check: ${err?.message}\n`);
     } catch {}
+    if (!isRecoveringDb) {
+      try {
+        recoverCorruptedSqliteDb();
+        return true;
+      } catch {}
+    }
     return false;
   }
 }
@@ -1284,6 +1299,9 @@ export function initSqliteSchema(): void {
       if (isFatalSqliteCorruptionError(qcErr)) {
         db = recoverCorruptedSqliteDb();
       }
+    }
+    if (!checkAndRepairSqliteIntegrity(db)) {
+      db = recoverCorruptedSqliteDb();
     }
     initSqliteSchemaInternal(db);
 

@@ -447,7 +447,6 @@ export class EngineService {
         if (text) {
           const serverData = JSON.parse(text) as FixturesQueryResponse;
           if (serverData?.sqliteBlocked) {
-            void ClientCache.clearDynamicData();
             return serverData;
           }
           if (serverData && serverData.success && Array.isArray(serverData.fixtures)) {
