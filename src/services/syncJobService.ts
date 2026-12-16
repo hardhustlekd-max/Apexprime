@@ -14,6 +14,9 @@ import { isSimulationLeague } from '../core/leagueMapper.js';
 import { LiveScore } from '../providers/types.js';
 import { getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
 import { invalidatePublicPerformanceCache } from './publicMetricsService.js';
+import { completenessService } from '../core/completenessService.js';
+import { hydrationWorkerService } from './hydrationWorkerService.js';
+import { getLeaguePopularityScore } from '../core/leaguePriority.js';
 
 export async function collectEngineStatsSummary() {
   const baseStats = db.getStatsSummary();
@@ -22,6 +25,9 @@ export async function collectEngineStatsSummary() {
   const totalPredCount = await predictionsDb.countAsync('all');
   const upcomingPredCount = await predictionsDb.countAsync('upcoming');
   const histPredCount = predictionsDb.countHistoricalPredictions();
+
+  const completeness = completenessService.getCachedOrComputeSummary().report;
+  const hydration = hydrationWorkerService.getStatus();
 
   return {
     ...baseStats,
@@ -32,6 +38,8 @@ export async function collectEngineStatsSummary() {
     historicalCount: histPredCount,
     historicalPredictionsCount: histPredCount,
     totalMatches: Math.max(baseStats.totalMatches, histPredCount),
+    completeness,
+    hydration,
   };
 }
 
@@ -42,38 +50,28 @@ function attachPredictionsToLiveScores(liveScores: LiveScore[]): Fixture[] {
   );
   if (filteredScores.length === 0) return [];
   const todayStr = getRelativeDateStr(0);
-  const predMap = predictionsDb.getPredictionsByIds(filteredScores.map((s) => s.fixtureId));
-
-  const normTeam = (name?: string) =>
-    String(name || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '');
-  const predByTeamPair = new Map<string, Fixture>();
-  try {
-    const upcomingPreds = predictionsDb.getPredictions({ state: 'upcoming', skipSort: true });
-    for (const p of upcomingPreds) {
-      const h = normTeam(p.homeTeam);
-      const a = normTeam(p.awayTeam);
-      if (h && a && !predByTeamPair.has(`${h}__${a}`)) {
-        predByTeamPair.set(`${h}__${a}`, p);
-      }
-    }
-  } catch {}
+  const predMap = predictionsDb.findPredictionsForLiveMatches(
+    filteredScores.map((s) => ({
+      fixtureId: s.fixtureId,
+      homeTeam: s.homeTeam,
+      awayTeam: s.awayTeam,
+      matchDate: todayStr,
+    }))
+  );
 
   return filteredScores.map((s) => {
     const cleanId = cleanFixtureId(s.fixtureId);
-    const pairKey = `${normTeam(s.homeTeam)}__${normTeam(s.awayTeam)}`;
-    const stored = predMap.get(s.fixtureId) || predMap.get(cleanId) || predByTeamPair.get(pairKey);
+    const stored = predMap.get(s.fixtureId) || (cleanId ? predMap.get(cleanId) : undefined);
 
     const lf: Fixture = {
-      id: stored?.id || s.fixtureId,
+      id: s.fixtureId.startsWith('fs_') || s.fixtureId.startsWith('mb_') ? s.fixtureId : `fs_${s.fixtureId}`,
       providerId: stored?.providerId || 'FLASHSCORE',
       league: stored?.league || s.league || 'ALL',
       leagueName: stored?.leagueName || s.leagueName || 'Live In-Play',
       matchDate: stored?.matchDate || todayStr,
-      kickOffTime: s.status === 'FINISHED' ? 'FT' : `${s.minute}'`,
-      homeTeam: stored?.homeTeam || s.homeTeam,
-      awayTeam: stored?.awayTeam || s.awayTeam,
+      kickOffTime: s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live',
+      homeTeam: s.homeTeam || stored?.homeTeam || '',
+      awayTeam: s.awayTeam || stored?.awayTeam || '',
       status: 'LIVE' as const,
       minute: s.minute,
       score: { home: s.homeScore, away: s.awayScore },
@@ -128,6 +126,11 @@ export interface SyncJobState {
   endTime?: number;
   timedOut?: boolean;
   jobType?: 'FULL' | 'PREDICTIONS';
+  resumedAt?: number;
+  connectionLost?: boolean;
+  offline?: boolean;
+  reconnectAttempt?: number;
+  connectionStatusMessage?: string;
 }
 
 const FULL_SYNC_MAX_DURATION_MS = 20 * 60 * 1000; // 20 minutes hard cap to accommodate full multi-league global syncs
@@ -135,14 +138,164 @@ const PREDICTION_JOB_MAX_DURATION_MS = 15 * 60 * 1000; // 15 minutes hard cap fo
 const JOB_INACTIVITY_TIMEOUT_MS = 120 * 1000; // 120s without heartbeat/progress = stalled
 const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 5000;
+const DB_PERSIST_HEARTBEAT_THROTTLE_MS = 2000;
 
 export class SyncJobService {
   private jobs: Map<string, SyncJobState> = new Map();
   private abortControllers: Map<string, AbortController> = new Map();
+  private lastDbPersistAt: Map<string, number> = new Map();
+  private lastDbPersistedStep: Map<string, string> = new Map();
+  private bootRecoveryChecked = false;
   private maxStoredJobs = runtimeConstraints.isLowMemoryMode ? 8 : 15;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor() {}
+  constructor() {
+    hydrationWorkerService.setPauseCheck(() => Boolean(this.getActiveJob()));
+  }
+
+  private persistJobState(
+    job: SyncJobState,
+    force = false,
+    options?: Record<string, any>
+  ): void {
+    if (!isSqliteEnabled() || !job?.id) return;
+    const now = Date.now();
+    const isTerminal =
+      job.status === 'COMPLETED' || job.status === 'FAILED' || job.status === 'CANCELLED';
+    const lastAt = this.lastDbPersistAt.get(job.id) || 0;
+    const lastStep = this.lastDbPersistedStep.get(job.id) || '';
+    const stepKey = `${job.status}:${job.stepIndex}:${job.currentStep}`;
+
+    if (
+      !force &&
+      !isTerminal &&
+      stepKey === lastStep &&
+      now - lastAt < DB_PERSIST_HEARTBEAT_THROTTLE_MS
+    ) {
+      return;
+    }
+
+    this.lastDbPersistAt.set(job.id, now);
+    this.lastDbPersistedStep.set(job.id, stepKey);
+    db.upsertSyncJob({
+      ...job,
+      options,
+    });
+  }
+
+  public resumeInterruptedJobsOnBoot(): number {
+    if (this.bootRecoveryChecked || !isSqliteEnabled()) return 0;
+    this.bootRecoveryChecked = true;
+
+    try {
+      db.pruneOldSyncJobs(24 * 60 * 60 * 1000);
+      const interrupted = db.getInterruptedSyncJobs();
+      if (interrupted.length === 0) return 0;
+
+      const now = Date.now();
+      let resumedCount = 0;
+
+      for (const saved of interrupted) {
+        if (this.jobs.has(saved.id)) continue;
+
+        const maxDuration =
+          saved.jobType === 'PREDICTIONS'
+            ? PREDICTION_JOB_MAX_DURATION_MS
+            : FULL_SYNC_MAX_DURATION_MS;
+
+        if (now - saved.startTime > maxDuration) {
+          const failedJob: SyncJobState = {
+            ...saved,
+            status: 'FAILED',
+            timedOut: true,
+            error: 'Background job expired while server was offline.',
+            currentStep: 'Failed (Expired During Restart)',
+            endTime: now,
+            lastUpdatedAt: now,
+          };
+          db.upsertSyncJob(failedJob);
+          continue;
+        }
+
+        if (resumedCount > 0 || this.getActiveJobUnsafe()) {
+          const supersededJob: SyncJobState = {
+            ...saved,
+            status: 'FAILED',
+            error: 'Superseded by another active background job after server restart.',
+            currentStep: 'Failed (Interrupted)',
+            endTime: now,
+            lastUpdatedAt: now,
+          };
+          db.upsertSyncJob(supersededJob);
+          continue;
+        }
+
+        if (saved.jobType === 'FULL' && !isScrapingEnabled()) {
+          const pausedJob: SyncJobState = {
+            ...saved,
+            status: 'FAILED',
+            error: 'Full Data Sync was interrupted by server restart while Load Data scraping was off.',
+            currentStep: 'Failed (Interrupted by Restart)',
+            endTime: now,
+            lastUpdatedAt: now,
+          };
+          db.upsertSyncJob(pausedJob);
+          continue;
+        }
+
+        const resumedJob: SyncJobState = {
+          ...saved,
+          status: 'RUNNING',
+          resumedAt: now,
+          lastUpdatedAt: now,
+          currentStep:
+            saved.jobType === 'PREDICTIONS'
+              ? 'Server reconnected — resuming Calculate Predictions...'
+              : 'Server reconnected — resuming Full Data Sync...',
+        };
+
+        this.jobs.set(resumedJob.id, resumedJob);
+        this.abortControllers.set(resumedJob.id, new AbortController());
+        this.startWatchdog();
+        this.persistJobState(resumedJob, true);
+        resumedCount++;
+
+        loggerService.addLog({
+          level: 'INFO',
+          category: resumedJob.jobType === 'PREDICTIONS' ? 'PREDICTION' : 'DATABASE',
+          source: 'SyncJobService',
+          message: `Auto-resuming interrupted ${resumedJob.jobType === 'PREDICTIONS' ? 'Calculate Predictions' : 'Full Data Sync'} job ${resumedJob.id} after server reconnect`,
+        });
+
+        setTimeout(() => {
+          if (resumedJob.jobType === 'PREDICTIONS') {
+            this.executePredictionJob(resumedJob.id, { resetData: false }).catch((err) => {
+              console.error(`[SyncJobService] Uncaught error resuming prediction job ${resumedJob.id}:`, err);
+            });
+          } else {
+            // Never wipe already-persisted data when resuming an interrupted Full Data Sync
+            this.executeJob(resumedJob.id, { resetDatabase: false, resetRawFeeds: false }).catch((err) => {
+              console.error(`[SyncJobService] Uncaught error resuming sync job ${resumedJob.id}:`, err);
+            });
+          }
+        }, 50);
+      }
+
+      return resumedCount;
+    } catch (err: any) {
+      console.warn('[SyncJobService] Boot recovery notice:', err?.message || err);
+      return 0;
+    }
+  }
+
+  private getActiveJobUnsafe(): SyncJobState | null {
+    for (const job of this.jobs.values()) {
+      if (job.status === 'RUNNING' || job.status === 'PENDING') {
+        return job;
+      }
+    }
+    return null;
+  }
 
   private startWatchdog(): void {
     if (this.watchdogTimer) return;
@@ -179,6 +332,7 @@ export class SyncJobService {
       controller.abort(new Error(reason));
     }
     this.abortControllers.delete(job.id);
+    this.persistJobState(job, true);
 
     loggerService.addLog({
       level: 'ERROR',
@@ -215,29 +369,71 @@ export class SyncJobService {
       } else if (job.endTime && now - job.endTime > COMPLETED_JOB_RETENTION_MS) {
         this.jobs.delete(id);
         this.abortControllers.delete(id);
+        this.lastDbPersistAt.delete(id);
+        this.lastDbPersistedStep.delete(id);
       }
     }
     this.stopWatchdogIfEmpty();
   }
 
   public getJob(jobId: string): SyncJobState | null {
+    if (!this.bootRecoveryChecked && isSqliteEnabled()) {
+      this.resumeInterruptedJobsOnBoot();
+    }
     this.reapStaleJobs();
-    return this.jobs.get(jobId) || null;
-  }
+    const inMemory = this.jobs.get(jobId);
+    if (inMemory) return inMemory;
 
-  public getActiveJob(): SyncJobState | null {
-    this.reapStaleJobs();
-    for (const job of this.jobs.values()) {
-      if (job.status === 'RUNNING' || job.status === 'PENDING') {
-        return job;
+    if (isSqliteEnabled()) {
+      const persisted = db.getSyncJobById(jobId);
+      if (persisted) {
+        if (persisted.status === 'RUNNING' || persisted.status === 'PENDING') {
+          const now = Date.now();
+          const deadJob: SyncJobState = {
+            ...persisted,
+            status: 'FAILED',
+            error: 'Background job was interrupted before completion.',
+            currentStep: 'Failed (Interrupted)',
+            endTime: now,
+            lastUpdatedAt: now,
+          };
+          db.upsertSyncJob(deadJob);
+          return deadJob;
+        }
+        return persisted;
       }
     }
     return null;
   }
 
+  public getActiveJob(): SyncJobState | null {
+    if (!this.bootRecoveryChecked && isSqliteEnabled()) {
+      this.resumeInterruptedJobsOnBoot();
+    }
+    this.reapStaleJobs();
+    return this.getActiveJobUnsafe();
+  }
+
   public cancelJob(jobId: string): boolean {
     const job = this.jobs.get(jobId);
-    if (!job || (job.status !== 'RUNNING' && job.status !== 'PENDING')) return false;
+    if (!job || (job.status !== 'RUNNING' && job.status !== 'PENDING')) {
+      if (isSqliteEnabled()) {
+        const persisted = db.getSyncJobById(jobId);
+        if (persisted && (persisted.status === 'RUNNING' || persisted.status === 'PENDING')) {
+          const now = Date.now();
+          db.upsertSyncJob({
+            ...persisted,
+            status: 'CANCELLED',
+            currentStep: 'Job cancelled by user',
+            error: 'Cancelled by user',
+            endTime: now,
+            lastUpdatedAt: now,
+          });
+          return true;
+        }
+      }
+      return false;
+    }
     const now = Date.now();
     job.status = 'CANCELLED';
     job.currentStep = 'Job cancelled by user';
@@ -250,6 +446,7 @@ export class SyncJobService {
       controller.abort(new Error('Job cancelled by user'));
     }
     this.abortControllers.delete(jobId);
+    this.persistJobState(job, true);
 
     loggerService.addLog({
       level: 'WARN',
@@ -269,6 +466,9 @@ export class SyncJobService {
     }
     this.jobs.clear();
     this.abortControllers.clear();
+    this.lastDbPersistAt.clear();
+    this.lastDbPersistedStep.clear();
+    db.clearSyncJobs();
     this.stopWatchdogIfEmpty();
     return cancelled;
   }
@@ -309,6 +509,7 @@ export class SyncJobService {
     this.abortControllers.set(jobId, new AbortController());
     this.cleanOldJobs();
     this.startWatchdog();
+    this.persistJobState(job, true, opts);
 
     // Detach execution so HTTP response returns immediately (202 Accepted)
     setTimeout(() => {
@@ -359,6 +560,7 @@ export class SyncJobService {
     this.abortControllers.set(jobId, new AbortController());
     this.cleanOldJobs();
     this.startWatchdog();
+    this.persistJobState(job, true, opts);
 
     setTimeout(() => {
       this.executePredictionJob(jobId, opts).catch((err) => {
@@ -379,6 +581,8 @@ export class SyncJobService {
         if (j && j.status !== 'RUNNING' && j.status !== 'PENDING') {
           this.jobs.delete(k);
           this.abortControllers.delete(k);
+          this.lastDbPersistAt.delete(k);
+          this.lastDbPersistedStep.delete(k);
         }
       }
     }
@@ -387,13 +591,22 @@ export class SyncJobService {
   private updateProgress(jobId: string, partial: Partial<SyncJobState>): void {
     const job = this.jobs.get(jobId);
     if (!job || job.status === 'CANCELLED' || job.status === 'FAILED') return;
+    const prevProgress = job.progress;
+    const prevStatus = job.status;
+    const prevStep = job.stepIndex;
     Object.assign(job, partial, { lastUpdatedAt: Date.now() });
+    const force =
+      job.status !== prevStatus ||
+      job.stepIndex !== prevStep ||
+      Math.abs(job.progress - prevProgress) >= 3;
+    this.persistJobState(job, force);
   }
 
   private touchHeartbeat(jobId: string): void {
     const job = this.jobs.get(jobId);
     if (!job || job.status !== 'RUNNING') return;
     job.lastUpdatedAt = Date.now();
+    this.persistJobState(job, false);
   }
 
   private isTerminated(jobId: string): boolean {
@@ -556,7 +769,7 @@ export class SyncJobService {
       const upcoming = await this.runStepWithTimeout(
         jobId,
         'Upcoming fixtures scrape',
-        90_000,
+        115_000,
         async () => {
           const [melbetFixtures] = await Promise.all([
             melbetOddsService.scrapeUpcomingFixtures({
@@ -569,6 +782,70 @@ export class SyncJobService {
               shouldStop: () => this.isTerminated(jobId),
             }),
           ]);
+
+          if (isSqliteEnabled() && isScrapingEnabled() && !this.isTerminated(jobId)) {
+            flashscoreScraperService.seedAndSyncLeagueRegistry(melbetFixtures);
+            try {
+              const regByCode = new Map(
+                db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r])
+              );
+              const leagueStats = new Map<
+                string,
+                { code: string; name: string; total: number; aligned: number; pop: number }
+              >();
+              for (const f of melbetFixtures) {
+                const c = String(f.league || '').toLowerCase().trim();
+                if (!c || c === 'all') continue;
+                const hasFs = Boolean(
+                  f.flashscoreId ||
+                    flashscoreScraperService.resolveFlashscoreMatchId(
+                      f.id,
+                      f.homeTeam,
+                      f.awayTeam,
+                      f.matchDate
+                    )
+                );
+                const prev = leagueStats.get(c);
+                if (prev) {
+                  prev.total++;
+                  if (hasFs) prev.aligned++;
+                } else {
+                  leagueStats.set(c, {
+                    code: c,
+                    name: f.leagueName || c,
+                    total: 1,
+                    aligned: hasFs ? 1 : 0,
+                    pop: getLeaguePopularityScore(f.league, f.leagueName, f.stage),
+                  });
+                }
+              }
+              const lowAlignmentLeagues = Array.from(leagueStats.values())
+                .filter((l) => l.total > 0 && l.aligned / l.total < 0.3)
+                .sort((a, b) => b.pop - a.pop || b.total - a.total)
+                .slice(0, 15);
+
+              const deadlineMs = Date.now() + 25_000;
+              for (const item of lowAlignmentLeagues) {
+                if (this.isTerminated(jobId) || Date.now() >= deadlineMs) break;
+                const reg = regByCode.get(item.code);
+                let path = reg?.flashscoreUrl;
+                if (!path) {
+                  path =
+                    (await flashscoreScraperService.discoverFlashscoreTournamentPath(
+                      reg?.country,
+                      reg?.leagueName || item.name,
+                      item.code
+                    )) || undefined;
+                }
+                if (path) {
+                  await flashscoreScraperService
+                    .scrapeLeagueUpcomingFixtures(path, item.code, reg?.leagueName || item.name, reg?.country)
+                    .catch(() => ({ scrapedCount: 0, scheduledMatchIds: [] }));
+                }
+              }
+            } catch {}
+          }
+
           return melbetFixtures;
         }
       );
@@ -850,6 +1127,14 @@ export class SyncJobService {
       }
       invalidatePublicPerformanceCache();
 
+      if (isSqliteEnabled() && isScrapingEnabled() && !this.isTerminated(jobId)) {
+        try {
+          hydrationWorkerService.enqueueMissingDataForUpcoming();
+        } catch {}
+      } else {
+        completenessService.invalidateCache();
+      }
+
       const updatedStats = await collectEngineStatsSummary();
       const totalStoredPredictions = updatedStats.predictionsCount;
 
@@ -879,6 +1164,12 @@ export class SyncJobService {
         message: `Full Data Sync job ${jobId} finished in ${((now - job.startTime) / 1000).toFixed(1)}s (${upcomingTotal} upcoming, ${liveEnrichedCount} live)`,
         details: { stats: updatedStats },
       });
+
+      if (isSqliteEnabled() && isScrapingEnabled()) {
+        setTimeout(() => {
+          hydrationWorkerService.start();
+        }, 400);
+      }
     } catch (err: any) {
       if (job.status === 'CANCELLED') return;
       const errMsg = err?.message || 'Sync worker encountered an error';
@@ -898,6 +1189,7 @@ export class SyncJobService {
         currentJob.currentStep = 'Failed';
         currentJob.endTime = now;
         currentJob.lastUpdatedAt = now;
+        this.persistJobState(currentJob, true);
       }
     } finally {
       this.abortControllers.delete(jobId);
@@ -909,6 +1201,7 @@ export class SyncJobService {
         currentJob.currentStep = 'Failed';
         currentJob.endTime = now;
         currentJob.lastUpdatedAt = now;
+        this.persistJobState(currentJob, true);
       }
     }
   }
@@ -1147,6 +1440,16 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
+      if (isSqliteEnabled()) {
+        try {
+          if (isScrapingEnabled()) {
+            hydrationWorkerService.enqueueMissingDataForUpcoming();
+          } else {
+            completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
+          }
+        } catch {}
+      }
+
       const finalStats = await collectEngineStatsSummary();
       const totalPredictionsCount = finalStats.predictionsCount;
       const backfillSuffix =
@@ -1174,6 +1477,12 @@ export class SyncJobService {
         message: `Prediction update job ${jobId} completed: ${predictedCount} predicted, ${skippedCount} skipped`,
         details: { predictedCount, skippedCount, totalUpcoming: totalCount, totalPredictionsCount },
       });
+
+      if (isSqliteEnabled() && isScrapingEnabled()) {
+        setTimeout(() => {
+          hydrationWorkerService.start();
+        }, 400);
+      }
     } catch (err: any) {
       if (job.status === 'CANCELLED') return;
       const errMsg = err?.message || 'Prediction recalculation worker encountered an error';
@@ -1193,6 +1502,7 @@ export class SyncJobService {
         currentJob.currentStep = 'Failed';
         currentJob.endTime = now;
         currentJob.lastUpdatedAt = now;
+        this.persistJobState(currentJob, true);
       }
     } finally {
       this.abortControllers.delete(jobId);
@@ -1204,6 +1514,7 @@ export class SyncJobService {
         currentJob.currentStep = 'Failed';
         currentJob.endTime = now;
         currentJob.lastUpdatedAt = now;
+        this.persistJobState(currentJob, true);
       }
     }
   }

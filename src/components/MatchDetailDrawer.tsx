@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Clock, History, Target, Trophy, Copy, Check, ShieldCheck, TrendingUp } from 'lucide-react';
-import { Fixture, HeadToHeadMeasurement, LeagueStandingEntry, LeagueStandingTable, MarketOption, BetSelection, TeamFormMatch } from '../core/types.js';
+import { cleanFixtureId, Fixture, HeadToHeadMeasurement, LeagueStandingEntry, LeagueStandingTable, MarketOption, BetSelection, TeamFormMatch } from '../core/types.js';
 import { TacticalAnalysis } from './TacticalAnalysis.js';
 import { parseDynamicStatistics, StatCategoryGroup } from '../core/statisticsParser.js';
 import { EngineService } from '../services/engineService.js';
@@ -126,7 +126,19 @@ function mergeRichFixture(
   enriched?: Fixture | null,
   h2hOverride?: HeadToHeadMeasurement | null
 ): Fixture {
-  const useEnriched = enriched && enriched.id === base.id ? enriched : null;
+  const baseClean = cleanFixtureId(base.id);
+  const enrichedClean = enriched?.id ? cleanFixtureId(enriched.id) : '';
+  const isSameFixture = Boolean(
+    enriched &&
+      (enriched.id === base.id ||
+        (baseClean && enrichedClean && baseClean === enrichedClean) ||
+        (base.homeTeam &&
+          base.awayTeam &&
+          enriched.homeTeam &&
+          enriched.awayTeam &&
+          resolveFixtureAlignment(base.homeTeam, base.awayTeam, enriched.homeTeam, enriched.awayTeam).matched))
+  );
+  const useEnriched = isSameFixture ? enriched! : null;
   const baseH2H = base.measurements?.h2h || base.prediction?.measurements?.h2h || null;
   const enrichedH2H = useEnriched?.measurements?.h2h || useEnriched?.prediction?.measurements?.h2h || null;
   const mergedH2H = pickRicherH2H(h2hOverride, pickRicherH2H(enrichedH2H, baseH2H));
@@ -134,6 +146,7 @@ function mergeRichFixture(
   return {
     ...base,
     ...(useEnriched || {}),
+    id: base.id,
     status: base.status || useEnriched?.status || 'SCHEDULED',
     minute: base.minute !== undefined ? base.minute : useEnriched?.minute,
     score: base.score || useEnriched?.score,
@@ -951,7 +964,7 @@ const MatchDetailDrawerContent: React.FC<{
     };
   }, [isLoadDataEnabled, fixture.id, fixture.homeTeam, fixture.awayTeam]);
 
-  // Synchronize live status, score, and minute updates from parent fixture updates
+  // Synchronize live status, score, minute, and prediction updates from parent fixture updates
   useEffect(() => {
     setEnrichedFixture((prev) => {
       const statusChanged = fixture.status && fixture.status !== prev.status;
@@ -959,8 +972,11 @@ const MatchDetailDrawerContent: React.FC<{
       const scoreChanged =
         fixture.score &&
         (fixture.score.home !== prev.score?.home || fixture.score.away !== prev.score?.away);
+      const predArrived = Boolean(fixture.prediction && !prev.prediction);
+      const marketsArrived = Boolean((fixture.markets?.length ?? 0) > (prev.markets?.length ?? 0));
+      const oddsArrived = Boolean(fixture.marketOdds?.provider === 'MELBET' && prev.marketOdds?.provider !== 'MELBET');
 
-      if (!statusChanged && !minuteChanged && !scoreChanged) {
+      if (!statusChanged && !minuteChanged && !scoreChanged && !predArrived && !marketsArrived && !oddsArrived) {
         return prev;
       }
 
@@ -969,6 +985,10 @@ const MatchDetailDrawerContent: React.FC<{
         status: fixture.status || prev.status,
         minute: fixture.minute !== undefined ? fixture.minute : prev.minute,
         score: fixture.score || prev.score,
+        prediction: prev.prediction || fixture.prediction,
+        mostLikelyOutcome: prev.mostLikelyOutcome || fixture.mostLikelyOutcome,
+        markets: (prev.markets?.length ?? 0) >= (fixture.markets?.length ?? 0) ? prev.markets : fixture.markets,
+        marketOdds: prev.marketOdds?.provider === 'MELBET' ? prev.marketOdds : fixture.marketOdds || prev.marketOdds,
       };
       if (next.id) {
         const existing = matchDetailMemoryCache.get(next.id);
@@ -978,7 +998,7 @@ const MatchDetailDrawerContent: React.FC<{
       }
       return next;
     });
-  }, [fixture.status, fixture.minute, fixture.score?.home, fixture.score?.away]);
+  }, [fixture.status, fixture.minute, fixture.score?.home, fixture.score?.away, fixture.prediction, fixture.markets, fixture.marketOdds]);
 
   const lastStandingsReqKeyRef = useRef<string>('');
 

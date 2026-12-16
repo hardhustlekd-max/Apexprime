@@ -1,5 +1,5 @@
 import React from 'react';
-import { RefreshCw, Database, Sparkles } from 'lucide-react';
+import { RefreshCw, Database, Sparkles, WifiOff } from 'lucide-react';
 import { SyncJobState } from '../services/syncJobService.js';
 import { Button, Card, ProgressBar } from './ui/index.js';
 
@@ -30,7 +30,9 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
     >
       <div className="p-4 sm:p-5 flex flex-col items-center text-center max-w-lg mx-auto space-y-3">
         <div className="w-8 h-8 rounded-xl bg-theme-primary-subtle text-theme-primary flex items-center justify-center">
-          {isPredictionJob ? (
+          {job?.connectionLost ? (
+            <WifiOff className="w-4 h-4 animate-pulse text-theme-warning" />
+          ) : isPredictionJob ? (
             <Sparkles className="w-4 h-4 animate-pulse text-theme-primary" />
           ) : (
             <Database className="w-4 h-4 text-theme-primary" />
@@ -47,6 +49,16 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
             </p>
           )}
         </div>
+
+        {job?.connectionLost && (
+          <div className="w-full rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 flex items-center justify-center gap-2">
+            <WifiOff className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {job.connectionStatusMessage ||
+                'Data connection lost — background server job is still running, waiting to reconnect...'}
+            </span>
+          </div>
+        )}
 
         {/* Inline Progress Band */}
         <div className="w-full pt-2 space-y-2 text-left">

@@ -224,6 +224,9 @@ const RECOVERY_TABLES = [
   'featured_accumulators',
   'league_performance_rankings',
   'melbet_value_edge_recommendations',
+  'league_registry',
+  'hydration_queue',
+  'sync_jobs',
 ];
 
 function createRawDbInstance(): Database.Database {
@@ -828,6 +831,9 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       market_odds_json TEXT,
       feed_path TEXT,
       league_url TEXT,
+      flashscore_id TEXT,
+      completeness_score REAL,
+      missing_pillars_json TEXT,
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_upcoming_date ON upcoming_fixtures(match_date);
@@ -844,6 +850,7 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       stage TEXT,
       match_date TEXT NOT NULL,
       kick_off_time TEXT NOT NULL,
+      timestamp INTEGER,
       home_team TEXT NOT NULL,
       away_team TEXT NOT NULL,
       home_badge TEXT,
@@ -1129,11 +1136,136 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_value_edge_fixture ON melbet_value_edge_recommendations(fixture_id);
     CREATE INDEX IF NOT EXISTS idx_value_edge_tier_status ON melbet_value_edge_recommendations(tier, status);
 
+    CREATE TABLE IF NOT EXISTS league_registry (
+      league_key TEXT PRIMARY KEY,
+      league_code TEXT NOT NULL,
+      league_name TEXT NOT NULL,
+      country TEXT,
+      flashscore_url TEXT,
+      flashscore_tournament_id TEXT,
+      flashscore_stage_id TEXT,
+      flashscore_template_id TEXT,
+      source TEXT DEFAULT 'DISCOVERED',
+      last_archive_synced_at TEXT,
+      last_fixtures_synced_at TEXT,
+      last_standings_synced_at TEXT,
+      archive_matches_count INTEGER NOT NULL DEFAULT 0,
+      standings_teams_count INTEGER NOT NULL DEFAULT 0,
+      no_standings_until TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_league_reg_code ON league_registry(league_code);
+    CREATE INDEX IF NOT EXISTS idx_league_reg_url ON league_registry(flashscore_url);
+
+    CREATE TABLE IF NOT EXISTS hydration_queue (
+      id TEXT PRIMARY KEY,
+      fixture_id TEXT NOT NULL,
+      task_type TEXT NOT NULL,
+      target_key TEXT NOT NULL,
+      priority REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      next_retry_at TEXT,
+      payload_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(fixture_id, task_type, target_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_hq_status_prio ON hydration_queue(status, priority DESC, next_retry_at);
+    CREATE INDEX IF NOT EXISTS idx_hq_fixture ON hydration_queue(fixture_id);
+
+    CREATE TABLE IF NOT EXISTS sync_jobs (
+      id TEXT PRIMARY KEY,
+      job_type TEXT NOT NULL,
+      status TEXT NOT NULL,
+      progress REAL NOT NULL DEFAULT 0,
+      current_step TEXT NOT NULL,
+      step_index INTEGER NOT NULL DEFAULT 1,
+      total_steps INTEGER NOT NULL DEFAULT 1,
+      matches_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      upcoming_count INTEGER NOT NULL DEFAULT 0,
+      predictions_count INTEGER NOT NULL DEFAULT 0,
+      historical_predictions_count INTEGER NOT NULL DEFAULT 0,
+      live_predictions_count INTEGER NOT NULL DEFAULT 0,
+      message TEXT,
+      error TEXT,
+      options_json TEXT,
+      stats_json TEXT,
+      start_time INTEGER NOT NULL,
+      last_updated_at INTEGER NOT NULL,
+      end_time INTEGER,
+      timed_out INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_jobs_status_updated ON sync_jobs(status, last_updated_at DESC);
+
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
   `);
+
+  ensureUpcomingFixturesColumns(targetDb);
+}
+
+/**
+ * Ensures all telemetry and alignment columns and indexes exist in upcoming_fixtures table
+ */
+export function ensureUpcomingFixturesColumns(dbInstance?: Database.Database): void {
+  try {
+    const db = dbInstance || getSqliteDb();
+    const upCols = db.prepare("PRAGMA table_info(upcoming_fixtures)").all() as any[];
+    if (!upCols || upCols.length === 0) return;
+    const upColNames = upCols.map((c) => c.name);
+
+    const definitions: Array<{ name: string; type: string }> = [
+      { name: 'provider_id', type: "TEXT NOT NULL DEFAULT 'FLASHSCORE'" },
+      { name: 'home_badge', type: 'TEXT' },
+      { name: 'away_badge', type: 'TEXT' },
+      { name: 'stage', type: 'TEXT' },
+      { name: 'rest_days_home', type: 'INTEGER' },
+      { name: 'rest_days_away', type: 'INTEGER' },
+      { name: 'status', type: "TEXT NOT NULL DEFAULT 'SCHEDULED'" },
+      { name: 'score_json', type: 'TEXT' },
+      { name: 'prediction_json', type: 'TEXT' },
+      { name: 'markets_json', type: 'TEXT' },
+      { name: 'best_value_market_json', type: 'TEXT' },
+      { name: 'home_stats_json', type: 'TEXT' },
+      { name: 'away_stats_json', type: 'TEXT' },
+      { name: 'measurements_json', type: 'TEXT' },
+      { name: 'h2h_matches_json', type: 'TEXT' },
+      { name: 'information_json', type: 'TEXT' },
+      { name: 'statistics_json', type: 'TEXT' },
+      { name: 'market_odds_json', type: 'TEXT' },
+      { name: 'feed_path', type: 'TEXT' },
+      { name: 'league_url', type: 'TEXT' },
+      { name: 'flashscore_id', type: 'TEXT' },
+      { name: 'completeness_score', type: 'REAL' },
+      { name: 'missing_pillars_json', type: 'TEXT' },
+      { name: 'timestamp', type: 'INTEGER' },
+    ];
+
+    for (const def of definitions) {
+      if (!upColNames.includes(def.name)) {
+        try {
+          db.exec(`ALTER TABLE upcoming_fixtures ADD COLUMN ${def.name} ${def.type};`);
+        } catch (e: any) {
+          console.warn(`[SQLite] Migration note for upcoming_fixtures.${def.name}:`, e?.message);
+        }
+      }
+    }
+
+    try {
+      db.exec("UPDATE upcoming_fixtures SET timestamp = CAST(strftime('%s', match_date || ' ' || substr(kick_off_time, 1, 5) || ':00') AS INTEGER) WHERE timestamp IS NULL AND kick_off_time GLOB '[0-2][0-9]:[0-5][0-9]*' AND match_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]';");
+    } catch {}
+
+    try {
+      db.exec("CREATE INDEX IF NOT EXISTS idx_upcoming_fs_id ON upcoming_fixtures(flashscore_id);");
+    } catch {}
+  } catch (migErr: any) {
+    console.warn('[SQLite] Migration note for upcoming_fixtures:', migErr?.message);
+  }
 }
 
 /**
@@ -1168,28 +1300,7 @@ export function initSqliteSchema(): void {
     } catch {}
 
     // Schema Migration: Ensure new columns exist in upcoming_fixtures
-    try {
-      const upCols = db.prepare("PRAGMA table_info(upcoming_fixtures)").all() as any[];
-      const upColNames = upCols.map((c) => c.name);
-      if (!upColNames.includes('information_json')) {
-        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN information_json TEXT;");
-      }
-      if (!upColNames.includes('statistics_json')) {
-        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN statistics_json TEXT;");
-      }
-      if (!upColNames.includes('market_odds_json')) {
-        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN market_odds_json TEXT;");
-      }
-      if (!upColNames.includes('timestamp')) {
-        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN timestamp INTEGER;");
-        db.exec("UPDATE upcoming_fixtures SET timestamp = CAST(strftime('%s', match_date || ' ' || substr(kick_off_time, 1, 5) || ':00') AS INTEGER) WHERE timestamp IS NULL AND kick_off_time GLOB '[0-2][0-9]:[0-5][0-9]*' AND match_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]';");
-      }
-      if (!upColNames.includes('league_url')) {
-        db.exec("ALTER TABLE upcoming_fixtures ADD COLUMN league_url TEXT;");
-      }
-    } catch (migErr: any) {
-      console.warn('[SQLite] Migration note for upcoming_fixtures:', migErr?.message);
-    }
+    ensureUpcomingFixturesColumns(db);
 
     // Schema Migration: Ensure league_standings supports groups_json, league_url, season
     try {
@@ -1401,6 +1512,8 @@ export function getSqliteDbStats(): {
     'league_volatility',
     'league_performance_rankings',
     'melbet_value_edge_recommendations',
+    'league_registry',
+    'hydration_queue',
   ];
 
   if (sqliteManualEnabled && dbExists) {

@@ -1039,6 +1039,203 @@ export class EngineService {
     return localSettings;
   }
 
+  private static readonly ACTIVE_SYNC_JOB_STORAGE_KEY = 'apex_active_sync_job_id';
+
+  public static persistActiveJobId(jobId: string | null): void {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      if (jobId && jobId.trim()) {
+        window.localStorage.setItem(this.ACTIVE_SYNC_JOB_STORAGE_KEY, jobId.trim());
+      } else {
+        window.localStorage.removeItem(this.ACTIVE_SYNC_JOB_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota or private-browsing errors
+    }
+  }
+
+  public static getPersistedActiveJobId(): string | null {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    try {
+      const val = window.localStorage.getItem(this.ACTIVE_SYNC_JOB_STORAGE_KEY);
+      return val && val.trim() ? val.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static async fetchSyncJobEndpoint(
+    url: string,
+    callerSignal?: AbortSignal
+  ): Promise<
+    | { kind: 'OK'; job: any | null }
+    | { kind: 'NOT_FOUND' }
+    | { kind: 'AUTH_ERROR'; status: number }
+    | { kind: 'ABORTED' }
+    | { kind: 'TRANSIENT_ERROR'; status?: number; offline: boolean; error: string }
+  > {
+    if (callerSignal?.aborted) {
+      return { kind: 'ABORTED' };
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { kind: 'TRANSIENT_ERROR', offline: true, error: 'Browser is offline' };
+    }
+
+    const reqController = new AbortController();
+    const timeoutId = setTimeout(() => reqController.abort(), 12_000);
+    let onCallerAbort: (() => void) | null = null;
+    if (callerSignal) {
+      onCallerAbort = () => reqController.abort();
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    try {
+      const fetchHeaders = buildClientAuthHeaders();
+      fetchHeaders['Accept'] = 'application/json';
+
+      const res = await fetch(url, {
+        cache: 'no-store',
+        credentials: 'include',
+        headers: fetchHeaders,
+        signal: reqController.signal,
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+
+      if (
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        res.status === 520 ||
+        res.status === 521 ||
+        res.status === 522 ||
+        res.status === 524 ||
+        res.status === 429
+      ) {
+        return {
+          kind: 'TRANSIENT_ERROR',
+          status: res.status,
+          offline: false,
+          error: `Server temporarily unavailable (HTTP ${res.status})`,
+        };
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) clearInMemoryAuthToken();
+        return { kind: 'AUTH_ERROR', status: res.status };
+      }
+
+      const text = await res.text().catch(() => '');
+      const isHtml = contentType.includes('text/html') || text.trim().startsWith('<');
+
+      if (res.status === 404) {
+        if (!isHtml && text) {
+          try {
+            const parsed404 = JSON.parse(text);
+            if (parsed404 && (parsed404.notFound === true || parsed404.error === 'Sync job not found' || parsed404.success === false)) {
+              return { kind: 'NOT_FOUND' };
+            }
+          } catch {}
+        }
+        return {
+          kind: 'TRANSIENT_ERROR',
+          status: 404,
+          offline: false,
+          error: 'Endpoint temporarily unavailable while server reconnects',
+        };
+      }
+
+      if (!res.ok) {
+        return {
+          kind: 'TRANSIENT_ERROR',
+          status: res.status,
+          offline: false,
+          error: `HTTP ${res.status}`,
+        };
+      }
+
+      if (!text || text.trim() === '' || isHtml) {
+        return {
+          kind: 'TRANSIENT_ERROR',
+          status: res.status,
+          offline: false,
+          error: 'Waiting for valid JSON job response',
+        };
+      }
+
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && parsed.success) {
+          return { kind: 'OK', job: parsed.job ?? null };
+        }
+        return { kind: 'NOT_FOUND' };
+      } catch {
+        return {
+          kind: 'TRANSIENT_ERROR',
+          status: res.status,
+          offline: false,
+          error: 'Malformed JSON response while reconnecting',
+        };
+      }
+    } catch (err: any) {
+      if (callerSignal?.aborted) {
+        return { kind: 'ABORTED' };
+      }
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      return {
+        kind: 'TRANSIENT_ERROR',
+        offline: isOffline,
+        error: err?.message || (isOffline ? 'Network connection offline' : 'Connection lost'),
+      };
+    } finally {
+      clearTimeout(timeoutId);
+      if (callerSignal && onCallerAbort) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+
+  private static waitForPollOrReconnect(delayMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        if (typeof window !== 'undefined' && onOnline) {
+          window.removeEventListener('online', onOnline);
+        }
+        if (typeof document !== 'undefined' && onVisible) {
+          document.removeEventListener('visibilitychange', onVisible);
+        }
+        resolve();
+      };
+
+      const timer = setTimeout(done, delayMs);
+      const onAbort = signal ? () => done() : null;
+      if (signal && onAbort) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      const onOnline = typeof window !== 'undefined' ? () => done() : null;
+      if (typeof window !== 'undefined' && onOnline) {
+        window.addEventListener('online', onOnline, { once: true });
+      }
+      const onVisible =
+        typeof document !== 'undefined'
+          ? () => {
+              if (document.visibilityState === 'visible') done();
+            }
+          : null;
+      if (typeof document !== 'undefined' && onVisible) {
+        document.addEventListener('visibilitychange', onVisible);
+      }
+    });
+  }
+
   public static async pollBackgroundJob(
     jobId: string,
     options?: {
@@ -1047,112 +1244,213 @@ export class EngineService {
       pollIntervalMs?: number;
       inactivityTimeoutMs?: number;
       maxDurationMs?: number;
+      initialJob?: any;
     }
   ): Promise<{ success: boolean; job?: any; error?: string; cancelled?: boolean }> {
     const pollIntervalMs = options?.pollIntervalMs ?? 800;
-    const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? 135_000;
-    const maxDurationMs = options?.maxDurationMs ?? 9 * 60 * 1000;
-    const startedAt = Date.now();
-    let lastActivityAt = startedAt;
+    const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? 150_000;
+    const maxDurationMs = options?.maxDurationMs ?? 16 * 60 * 1000;
+
+    this.persistActiveJobId(jobId);
+
+    let lastKnownJob: any | null = options?.initialJob ?? null;
+    let lastActivityAt = Date.now();
+    let connectedElapsedMs = 0;
+    let lastConnectedCheckAt = Date.now();
     let lastSignature = '';
-    let consecutiveMissing = 0;
+    let consecutiveNotFound = 0;
+    let consecutiveAuthErrors = 0;
+    let reconnectAttempt = 0;
+    let nextDelayMs = pollIntervalMs;
 
     while (true) {
       if (options?.signal?.aborted) {
         return { success: false, cancelled: true, error: 'Process cancelled by user.' };
       }
 
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, pollIntervalMs);
-        if (options?.signal) {
-          const onAbort = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          if (options.signal.aborted) {
-            clearTimeout(timer);
-            resolve();
-          } else {
-            options.signal.addEventListener('abort', onAbort, { once: true });
-          }
-        }
-      });
+      await this.waitForPollOrReconnect(nextDelayMs, options?.signal);
 
       if (options?.signal?.aborted) {
         return { success: false, cancelled: true, error: 'Process cancelled by user.' };
       }
 
-      const elapsed = Date.now() - startedAt;
-      if (elapsed > maxDurationMs) {
-        await this.cancelSyncJob(jobId).catch(() => false);
-        const msg = `Background job timed out after ${Math.round(maxDurationMs / 1000)}s.`;
-        loggerService.addLog({
-          level: 'ERROR',
-          category: 'ENGINE',
-          source: 'EngineService',
-          message: msg,
-          details: { jobId, elapsedMs: elapsed },
-        });
-        return { success: false, error: msg };
+      const now = Date.now();
+      let statusRes = await this.fetchSyncJobEndpoint(
+        `/api/providers/sync/status/${encodeURIComponent(jobId)}`,
+        options?.signal
+      );
+
+      if (statusRes.kind === 'ABORTED' || options?.signal?.aborted) {
+        return { success: false, cancelled: true, error: 'Process cancelled by user.' };
       }
 
-      let job = await this.getSyncJobStatus(jobId);
-      if (!job) {
-        const activeJob = await this.getActiveSyncJob();
-        if (activeJob && activeJob.id === jobId) {
-          job = activeJob;
+      // If explicit JSON 404, verify against /active endpoint in case job state is transitioning
+      if (statusRes.kind === 'NOT_FOUND') {
+        const activeRes = await this.fetchSyncJobEndpoint('/api/providers/sync/active', options?.signal);
+        if (activeRes.kind === 'ABORTED') {
+          return { success: false, cancelled: true, error: 'Process cancelled by user.' };
+        }
+        if (activeRes.kind === 'TRANSIENT_ERROR') {
+          statusRes = activeRes;
+        } else if (activeRes.kind === 'OK' && activeRes.job && activeRes.job.id === jobId) {
+          statusRes = { kind: 'OK', job: activeRes.job };
         }
       }
 
-      if (!job) {
-        consecutiveMissing++;
-        if (consecutiveMissing >= 5) {
+      if (statusRes.kind === 'TRANSIENT_ERROR') {
+        reconnectAttempt++;
+        consecutiveAuthErrors = 0;
+        // Pause stall & elapsed duration clocks while connection is lost so recovery never kills healthy jobs
+        lastActivityAt = now;
+        lastConnectedCheckAt = now;
+        nextDelayMs = Math.min(8000, Math.round(pollIntervalMs * Math.pow(1.45, Math.min(reconnectAttempt, 6))));
+
+        if (options?.onProgress) {
+          const base = lastKnownJob || {
+            id: jobId,
+            status: 'RUNNING',
+            progress: 10,
+            stepIndex: 1,
+            totalSteps: 3,
+            matchesCount: 0,
+            upcomingCount: 0,
+            predictionsCount: 0,
+            historicalPredictionsCount: 0,
+            livePredictionsCount: 0,
+            startTime: now,
+            lastUpdatedAt: now,
+            currentStep: 'Waiting to reconnect to background server job...',
+          };
+          options.onProgress({
+            ...base,
+            connectionLost: true,
+            offline: statusRes.offline,
+            reconnectAttempt,
+            connectionStatusMessage: statusRes.offline
+              ? 'Data connection lost — waiting to reconnect to background server job...'
+              : `Connection interrupted — reconnecting to server job (attempt ${reconnectAttempt})...`,
+          });
+        }
+        continue;
+      }
+
+      if (statusRes.kind === 'AUTH_ERROR') {
+        consecutiveAuthErrors++;
+        lastActivityAt = now;
+        lastConnectedCheckAt = now;
+        nextDelayMs = Math.min(5000, pollIntervalMs * 2);
+        if (consecutiveAuthErrors >= 4) {
+          this.persistActiveJobId(null);
+          return { success: false, error: 'Session expired while monitoring background job.' };
+        }
+        continue;
+      }
+
+      consecutiveAuthErrors = 0;
+
+      if (statusRes.kind === 'NOT_FOUND') {
+        consecutiveNotFound++;
+        lastConnectedCheckAt = now;
+        nextDelayMs = Math.min(2000, pollIntervalMs * 1.5);
+        if (consecutiveNotFound >= 10) {
+          this.persistActiveJobId(null);
           const msg = 'Background job state could not be found on server (server may have restarted or job expired).';
           loggerService.addLog({
             level: 'ERROR',
             category: 'DATA_FETCH',
             source: 'EngineService',
             message: msg,
-            details: { jobId, consecutiveMissing },
+            details: { jobId, consecutiveNotFound },
           });
           return { success: false, error: msg };
         }
         continue;
       }
 
-      consecutiveMissing = 0;
+      // Reachable OK response from server
+      const wasDisconnected = reconnectAttempt > 0;
+      reconnectAttempt = 0;
+      consecutiveNotFound = 0;
+      nextDelayMs = pollIntervalMs;
 
-      const sig = `${job.status}|${job.progress}|${job.stepIndex}|${job.matchesCount}|${job.currentStep}|${job.lastUpdatedAt || ''}`;
+      const job = statusRes.job;
+      if (!job) {
+        consecutiveNotFound++;
+        continue;
+      }
+
+      const cleanJob = {
+        ...job,
+        connectionLost: false,
+        offline: false,
+        reconnectAttempt: 0,
+        connectionStatusMessage: undefined,
+      };
+      lastKnownJob = cleanJob;
+
+      if (wasDisconnected) {
+        lastActivityAt = now;
+        lastConnectedCheckAt = now;
+      } else {
+        connectedElapsedMs += Math.max(0, now - lastConnectedCheckAt);
+        lastConnectedCheckAt = now;
+      }
+
+      const sig = `${cleanJob.status}|${cleanJob.progress}|${cleanJob.stepIndex}|${cleanJob.matchesCount}|${cleanJob.currentStep}|${cleanJob.lastUpdatedAt || ''}`;
       if (sig !== lastSignature) {
         lastSignature = sig;
-        lastActivityAt = Date.now();
-      } else if (Date.now() - lastActivityAt > inactivityTimeoutMs && (job.status === 'RUNNING' || job.status === 'PENDING')) {
+        lastActivityAt = now;
+      } else if (
+        now - lastActivityAt > inactivityTimeoutMs &&
+        (cleanJob.status === 'RUNNING' || cleanJob.status === 'PENDING')
+      ) {
         await this.cancelSyncJob(jobId).catch(() => false);
+        this.persistActiveJobId(null);
         const msg = `Background job stalled with no progress update for ${Math.round(inactivityTimeoutMs / 1000)}s.`;
         loggerService.addLog({
           level: 'ERROR',
           category: 'ENGINE',
           source: 'EngineService',
           message: msg,
-          details: { jobId, lastStep: job.currentStep, progress: job.progress },
+          details: { jobId, lastStep: cleanJob.currentStep, progress: cleanJob.progress },
         });
-        return { success: false, job, error: msg };
+        return { success: false, job: cleanJob, error: msg };
+      }
+
+      if (
+        connectedElapsedMs > maxDurationMs &&
+        (cleanJob.status === 'RUNNING' || cleanJob.status === 'PENDING')
+      ) {
+        await this.cancelSyncJob(jobId).catch(() => false);
+        this.persistActiveJobId(null);
+        const msg = `Background job timed out after ${Math.round(maxDurationMs / 1000)}s.`;
+        loggerService.addLog({
+          level: 'ERROR',
+          category: 'ENGINE',
+          source: 'EngineService',
+          message: msg,
+          details: { jobId, elapsedMs: connectedElapsedMs },
+        });
+        return { success: false, job: cleanJob, error: msg };
       }
 
       if (options?.onProgress) {
-        options.onProgress(job);
+        options.onProgress(cleanJob);
       }
 
-      if (job.status === 'COMPLETED') {
-        return { success: true, job };
+      if (cleanJob.status === 'COMPLETED') {
+        this.persistActiveJobId(null);
+        return { success: true, job: cleanJob };
       }
 
-      if (job.status === 'CANCELLED') {
-        return { success: false, job, cancelled: true, error: job.error || 'Process cancelled by user.' };
+      if (cleanJob.status === 'CANCELLED') {
+        this.persistActiveJobId(null);
+        return { success: false, job: cleanJob, cancelled: true, error: cleanJob.error || 'Process cancelled by user.' };
       }
 
-      if (job.status === 'FAILED') {
-        return { success: false, job, error: job.error || 'Background process failed.' };
+      if (cleanJob.status === 'FAILED') {
+        this.persistActiveJobId(null);
+        return { success: false, job: cleanJob, error: cleanJob.error || 'Background process failed.' };
       }
     }
   }
@@ -1180,12 +1478,21 @@ export class EngineService {
     // Clear stale client query cache before starting prediction calculation (preserve auth & fallback DB backup)
     await ClientCache.clearDynamicData().catch(() => {});
 
-    const startRes = await this.safeJsonFetch('/api/settings/update-predictions', {
+    let startRes = await this.safeJsonFetch('/api/settings/update-predictions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ resetData }),
       signal,
     });
+
+    // If POST response was lost or returned 409 because job already started on server, attach to it
+    if ((!startRes || !startRes.success || !startRes.jobId) && !signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 500));
+      const activeJob = await this.getActiveSyncJob().catch(() => null);
+      if (activeJob && activeJob.id && activeJob.jobType === 'PREDICTIONS') {
+        startRes = { success: true, jobId: activeJob.id, job: activeJob };
+      }
+    }
 
     if (!startRes || !startRes.success || !startRes.jobId) {
       return {
@@ -1196,6 +1503,7 @@ export class EngineService {
     }
 
     const jobId = startRes.jobId;
+    this.persistActiveJobId(jobId);
     if (startRes.job && onProgress) {
       onProgress(startRes.job);
     }
@@ -1206,6 +1514,7 @@ export class EngineService {
       pollIntervalMs: 800,
       inactivityTimeoutMs: 150_000,
       maxDurationMs: 16 * 60 * 1000,
+      initialJob: startRes.job,
     });
 
     if (pollRes.success && pollRes.job) {
@@ -1249,26 +1558,51 @@ export class EngineService {
       signal,
     });
     if (res && res.success && res.jobId) {
+      this.persistActiveJobId(res.jobId);
       return res;
+    }
+    if (!signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 500));
+      const activeJob = await this.getActiveSyncJob().catch(() => null);
+      if (activeJob && activeJob.id && activeJob.jobType === 'FULL') {
+        this.persistActiveJobId(activeJob.id);
+        return { success: true, jobId: activeJob.id, job: activeJob };
+      }
     }
     return { success: false, error: res?.error || 'Failed to start background sync' };
   }
 
   public static async getSyncJobStatus(jobId: string): Promise<any | null> {
-    const res = await this.safeJsonFetch(`/api/providers/sync/status/${jobId}`);
-    return res && res.success ? res.job : null;
+    const res = await this.fetchSyncJobEndpoint(`/api/providers/sync/status/${encodeURIComponent(jobId)}`);
+    return res.kind === 'OK' ? res.job : null;
+  }
+
+  public static async getSyncJobStatusDetailed(jobId: string): Promise<{
+    job: any | null;
+    notFound: boolean;
+    transient: boolean;
+  }> {
+    const res = await this.fetchSyncJobEndpoint(`/api/providers/sync/status/${encodeURIComponent(jobId)}`);
+    if (res.kind === 'OK') {
+      return { job: res.job, notFound: !res.job, transient: false };
+    }
+    if (res.kind === 'NOT_FOUND') {
+      return { job: null, notFound: true, transient: false };
+    }
+    return { job: null, notFound: false, transient: true };
   }
 
   public static async getActiveSyncJob(): Promise<any | null> {
     if (this.isClientLoadDataBlocked()) {
       return null;
     }
-    const res = await this.safeJsonFetch('/api/providers/sync/active');
-    return res && res.success ? res.job : null;
+    const res = await this.fetchSyncJobEndpoint('/api/providers/sync/active');
+    return res.kind === 'OK' ? res.job : null;
   }
 
   public static async cancelSyncJob(jobId: string): Promise<boolean> {
-    const res = await this.safeJsonFetch(`/api/providers/sync/cancel/${jobId}`, { method: 'POST' });
+    this.persistActiveJobId(null);
+    const res = await this.safeJsonFetch(`/api/providers/sync/cancel/${encodeURIComponent(jobId)}`, { method: 'POST' });
     return !!(res && res.success);
   }
 
@@ -1303,6 +1637,7 @@ export class EngineService {
   }
 
   public static async clearClientStorage(options?: { includeSqliteBackup?: boolean }): Promise<void> {
+    this.persistActiveJobId(null);
     await ClientCache.clearDynamicData().catch(() => {});
 
     if (options?.includeSqliteBackup) {
@@ -1375,6 +1710,7 @@ export class EngineService {
       pollIntervalMs: 1000,
       inactivityTimeoutMs: 135_000,
       maxDurationMs: 21 * 60 * 1000,
+      initialJob: startRes.job,
     });
 
     if (pollRes.success && pollRes.job) {

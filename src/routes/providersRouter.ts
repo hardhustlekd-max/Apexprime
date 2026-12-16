@@ -9,6 +9,7 @@ import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { requireAdmin, requireAuth } from '../core/auth.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { invalidatePublicPerformanceCache } from '../services/publicMetricsService.js';
+import { hydrationWorkerService } from '../services/hydrationWorkerService.js';
 
 export const providersRouter = Router();
 providersRouter.use(requireAuth);
@@ -119,15 +120,19 @@ providersRouter.post('/sync/start', requireAdmin, (req, res) => {
 
 // Retrieves current state and progress for a specific job
 providersRouter.get('/sync/status/:jobId', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   const job = syncJobService.getJob(req.params.jobId);
   if (!job) {
-    return res.status(404).json({ success: false, error: 'Sync job not found' });
+    return res.status(404).json({ success: false, notFound: true, error: 'Sync job not found' });
   }
   res.json({ success: true, job });
 });
 
 // Retrieves any currently active (running or pending) job
 providersRouter.get('/sync/active', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   const job = syncJobService.getActiveJob();
   res.json({ success: true, job: job || null });
 });
@@ -189,5 +194,56 @@ providersRouter.post('/flashscore/sync-history', requireAdmin, async (req, res) 
       message: `Historical scraper error: ${err?.message}`,
     });
     res.status(500).json({ success: false, error: err?.message || 'Failed to sync historical data' });
+  }
+});
+
+providersRouter.post('/hydration/start', requireAdmin, (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        error: 'SQLite database is switched off. Enable SQLite DB manually before starting background hydration.',
+      });
+    }
+    if (!isScrapingEnabled()) {
+      return res.status(409).json({
+        success: false,
+        scrapingBlocked: true,
+        scrapingGate: getScrapingGateState(),
+        error: 'Data scraping is switched off. Enable Data Scraping manually before starting background hydration.',
+      });
+    }
+    const forceRequeue = Boolean(req.body?.forceRequeue);
+    const { enqueuedCount, summary } = hydrationWorkerService.enqueueMissingDataForUpcoming({ forceRequeue });
+    hydrationWorkerService.start();
+    const workerStatus = hydrationWorkerService.getStatus();
+    return res.status(202).json({
+      success: true,
+      enqueuedCount,
+      completeness: summary.report,
+      topMissingLeagues: summary.topMissingLeagues,
+      workerStatus,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to start background hydration worker',
+    });
+  }
+});
+
+providersRouter.post('/hydration/stop', requireAdmin, (_req, res) => {
+  try {
+    hydrationWorkerService.stop();
+    return res.json({
+      success: true,
+      workerStatus: hydrationWorkerService.getStatus(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to stop background hydration worker',
+    });
   }
 });

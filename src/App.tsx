@@ -31,6 +31,7 @@ import {
   cleanFixtureId,
 } from './core/types.js';
 import { getUtcDateStr, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
+import { resolveFixtureAlignment } from './core/feedParser.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
 import { TerminalLogEntry } from './services/loggerService.js';
@@ -491,7 +492,11 @@ export default function App() {
       const cleanPrevId = cleanFixtureId(prev.id);
       const updated =
         fixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId)) ||
-        liveFixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId));
+        liveFixtures.find((f) => f.id === prev.id || (cleanPrevId && cleanFixtureId(f.id) === cleanPrevId)) ||
+        liveFixtures.find((f) => {
+          const align = resolveFixtureAlignment(prev.homeTeam, prev.awayTeam, f.homeTeam, f.awayTeam);
+          return align.matched && align.isHomeFixture;
+        });
       if (updated) {
         hasValidatedInitialSelectionRef.current = true;
         const isUnchanged =
@@ -503,7 +508,7 @@ export default function App() {
           Boolean(prev.prediction) === Boolean(updated.prediction) &&
           (prev.marketOdds?.fetchedAt || '') === (updated.marketOdds?.fetchedAt || '') &&
           (prev.markets?.length ?? 0) === (updated.markets?.length ?? 0);
-        return isUnchanged ? prev : updated;
+        return isUnchanged ? prev : { ...updated, id: prev.id };
       }
       // Replace stale restored fixture from a previous day on initial startup load
       if (!hasValidatedInitialSelectionRef.current && !hasUserSelectedDetailRef.current && fixtures.length > 0) {
@@ -531,11 +536,15 @@ export default function App() {
       }
       const lsHome = ls.homeTeam.trim().toLowerCase();
       const lsAway = ls.awayTeam.trim().toLowerCase();
-      return (
+      if (
         (lsHome === selHome && lsAway === selAway) ||
         (lsHome.includes(selHome) && lsAway.includes(selAway)) ||
         (selHome.includes(lsHome) && selAway.includes(lsAway))
-      );
+      ) {
+        return true;
+      }
+      const align = resolveFixtureAlignment(selectedDetailFixture.homeTeam, selectedDetailFixture.awayTeam, ls.homeTeam, ls.awayTeam);
+      return align.matched && align.isHomeFixture;
     });
 
     if (matchedScore) {
@@ -1563,56 +1572,87 @@ export default function App() {
     { runOnVisible: false }
   );
 
-  // Attach to any in-flight background job once authenticated Admin & Load Data gate resolves ON
-  useEffect(() => {
-    if (!isAuthenticated || !isAdmin || !hasResolvedLoadDataGate || !isLoadDataEnabled || hasCheckedResumeJobRef.current) return;
-    hasCheckedResumeJobRef.current = true;
+  const checkAndResumeBackgroundJob = useCallback(async () => {
+    if (!isAuthenticated || !isAdmin || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
+    if (syncAbortControllerRef.current) return;
 
     const resumeController = new AbortController();
-    void (async () => {
-      try {
-        const runningJob = await EngineService.getActiveSyncJob();
-        if (!runningJob || resumeController.signal.aborted || syncAbortControllerRef.current) return;
-        syncAbortControllerRef.current = resumeController;
-        const isPred = runningJob.jobType === 'PREDICTIONS';
-        if (isPred) setIsCalculatingPredictions(true);
-        else setIsSyncingData(true);
-        setActiveSyncJob(runningJob);
+    syncAbortControllerRef.current = resumeController;
 
-        const pollRes = await EngineService.pollBackgroundJob(runningJob.id, {
-          onProgress: (updatedJob) => {
-            if (!resumeController.signal.aborted) {
-              setActiveSyncJob(updatedJob);
+    try {
+      let targetJob = await EngineService.getActiveSyncJob();
+
+      if (!targetJob && !resumeController.signal.aborted) {
+        const persistedJobId = EngineService.getPersistedActiveJobId();
+        if (persistedJobId) {
+          const detailed = await EngineService.getSyncJobStatusDetailed(persistedJobId);
+          if (detailed.transient || resumeController.signal.aborted) {
+            return;
+          }
+          if (detailed.notFound || !detailed.job) {
+            EngineService.persistActiveJobId(null);
+            return;
+          }
+          if (detailed.job.status === 'COMPLETED') {
+            EngineService.persistActiveJobId(null);
+            await reloadAllUiDataAfterProcess(resumeController.signal);
+            showNotification(
+              detailed.job.message || 'Background process completed while offline — data updated!',
+              'success'
+            );
+            return;
+          }
+          if (detailed.job.status === 'FAILED' || detailed.job.status === 'CANCELLED') {
+            EngineService.persistActiveJobId(null);
+            if (detailed.job.status === 'FAILED') {
+              showNotification(detailed.job.error || 'Background process failed.', 'info');
+              void checkForNewErrorLogs();
             }
-          },
-          signal: resumeController.signal,
-          pollIntervalMs: 900,
-          inactivityTimeoutMs: 135_000,
-          maxDurationMs: isPred ? 16 * 60 * 1000 : 21 * 60 * 1000,
-        });
-
-        if (pollRes.success && !resumeController.signal.aborted) {
-          await reloadAllUiDataAfterProcess(resumeController.signal);
-          showNotification(pollRes.job?.message || 'Background process completed!', 'success');
-        } else if (!pollRes.cancelled && !resumeController.signal.aborted) {
-          showNotification(pollRes.error || 'Background process failed.', 'info');
-          void checkForNewErrorLogs();
-        }
-      } catch {
-        // Non-fatal check
-      } finally {
-        if (syncAbortControllerRef.current === resumeController) {
-          syncAbortControllerRef.current = null;
-          setIsSyncingData(false);
-          setIsCalculatingPredictions(false);
-          setActiveSyncJob(null);
+            return;
+          }
+          targetJob = detailed.job;
         }
       }
-    })();
 
-    return () => {
-      resumeController.abort();
-    };
+      if (!targetJob || resumeController.signal.aborted) {
+        return;
+      }
+
+      const isPred = targetJob.jobType === 'PREDICTIONS';
+      if (isPred) setIsCalculatingPredictions(true);
+      else setIsSyncingData(true);
+      setActiveSyncJob(targetJob);
+
+      const pollRes = await EngineService.pollBackgroundJob(targetJob.id, {
+        onProgress: (updatedJob) => {
+          if (!resumeController.signal.aborted) {
+            setActiveSyncJob(updatedJob);
+          }
+        },
+        signal: resumeController.signal,
+        pollIntervalMs: 900,
+        inactivityTimeoutMs: 150_000,
+        maxDurationMs: isPred ? 16 * 60 * 1000 : 21 * 60 * 1000,
+        initialJob: targetJob,
+      });
+
+      if (pollRes.success && !resumeController.signal.aborted) {
+        await reloadAllUiDataAfterProcess(resumeController.signal);
+        showNotification(pollRes.job?.message || 'Background process completed!', 'success');
+      } else if (!pollRes.cancelled && !resumeController.signal.aborted) {
+        showNotification(pollRes.error || 'Background process failed.', 'info');
+        void checkForNewErrorLogs();
+      }
+    } catch {
+      // Non-fatal check
+    } finally {
+      if (syncAbortControllerRef.current === resumeController) {
+        syncAbortControllerRef.current = null;
+        setIsSyncingData(false);
+        setIsCalculatingPredictions(false);
+        setActiveSyncJob(null);
+      }
+    }
   }, [
     isAuthenticated,
     isAdmin,
@@ -1622,6 +1662,52 @@ export default function App() {
     checkForNewErrorLogs,
     showNotification,
   ]);
+
+  // Attach to any in-flight or offline-completed background job on startup, reconnect, or tab focus
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
+
+    if (!hasCheckedResumeJobRef.current) {
+      hasCheckedResumeJobRef.current = true;
+      void checkAndResumeBackgroundJob();
+    }
+
+    const handleOnline = () => {
+      void checkAndResumeBackgroundJob();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void checkAndResumeBackgroundJob();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [
+    isAuthenticated,
+    isAdmin,
+    hasResolvedLoadDataGate,
+    isLoadDataEnabled,
+    checkAndResumeBackgroundJob,
+  ]);
+
+  // Abort active polling loop if user logs out, Load Data switches off, or component unmounts
+  useEffect(() => {
+    if (!isAuthenticated || !isLoadDataEnabled) {
+      syncAbortControllerRef.current?.abort();
+    }
+  }, [isAuthenticated, isLoadDataEnabled]);
+
+  useEffect(() => {
+    return () => {
+      syncAbortControllerRef.current?.abort();
+    };
+  }, []);
 
   const handleSaveSettings = async (
     newSettings: Partial<EngineSettings>,
@@ -1994,13 +2080,15 @@ export default function App() {
                 <SyncLockOverlay
                   job={activeSyncJob}
                   onCancel={async (jobId) => {
+                    const targetId = jobId || EngineService.getPersistedActiveJobId() || '';
                     syncAbortControllerRef.current?.abort();
                     syncAbortControllerRef.current = null;
+                    EngineService.persistActiveJobId(null);
                     setActiveSyncJob(null);
                     setIsSyncingData(false);
                     setIsCalculatingPredictions(false);
-                    if (jobId) {
-                      await EngineService.cancelSyncJob(jobId);
+                    if (targetId) {
+                      await EngineService.cancelSyncJob(targetId);
                     }
                   }}
                 />

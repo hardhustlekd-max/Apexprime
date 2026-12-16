@@ -6,7 +6,7 @@ import { sqliteDb, notifyDbMutation, isSqliteEnabled, registerSqliteCloseHook } 
 import { isScrapingEnabled } from './scrapingGate.js';
 import { loggerService } from '../services/loggerService.js';
 import { evaluateFixtureForMarketFilter, evaluateMarketOutcome, extractMelbetOddFromScraped, normalizeMarketKey } from './marketEvaluator.js';
-import { foldLatinAccents, teamMatchScore } from './feedParser.js';
+import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from './feedParser.js';
 import { featuredTipsDb } from './featuredTipsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import { ApexEngine } from './poisson.js';
@@ -984,6 +984,212 @@ export class PredictionsDB {
       }
     } catch (err: any) {
       console.error('[PredictionsDB] Error batch-loading predictions by IDs:', err?.message);
+    }
+
+    return result;
+  }
+
+  /**
+   * Resolves a stored pre-match prediction by team pair (using Latin-accent folding and
+   * category-safe resolveFixtureAlignment) across +/- 2 UTC days or most recent predictions.
+   */
+  findPredictionByTeams(homeTeam?: string, awayTeam?: string, matchDate?: string): Fixture | null {
+    if (!isSqliteEnabled() || !homeTeam || !awayTeam) return null;
+
+    try {
+      const cols = `fixture_id, league, league_name, stage, match_date, kick_off_time,
+                    home_team, away_team, home_badge, away_badge, status, match_state,
+                    home_score, away_score, home_xg, away_xg,
+                    home_win_prob, draw_prob, away_win_prob,
+                    over15_prob, over25_prob, over35_prob, btts_prob,
+                    tip_key, tip_name, tip_prob, full_fixture_json`;
+
+      const targetDate = matchDate ? normalizeDateStr(matchDate) : '';
+      let rows: any[] = [];
+      if (targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+        const base = new Date(`${targetDate}T12:00:00Z`);
+        const windowDates = isNaN(base.getTime())
+          ? [targetDate]
+          : [
+              getUtcDateStr(-2, base),
+              getUtcDateStr(-1, base),
+              targetDate,
+              getUtcDateStr(1, base),
+              getUtcDateStr(2, base),
+            ];
+        const placeholders = windowDates.map(() => '?').join(', ');
+        rows = sqliteDb
+          .prepare(
+            `SELECT ${cols}
+             FROM predictions
+             WHERE match_date IN (${placeholders})
+               AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('CANCELLED', 'CANCELED', 'POSTPONED')
+             ORDER BY CASE WHEN LOWER(COALESCE(match_state, 'upcoming')) != 'completed' THEN 0 ELSE 1 END,
+                      predicted_at DESC`
+          )
+          .all(...windowDates) as any[];
+      }
+
+      if (rows.length === 0) {
+        rows = sqliteDb
+          .prepare(
+            `SELECT ${cols}
+             FROM predictions
+             WHERE UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('CANCELLED', 'CANCELED', 'POSTPONED')
+             ORDER BY CASE WHEN LOWER(COALESCE(match_state, 'upcoming')) != 'completed' THEN 0 ELSE 1 END,
+                      match_date DESC, predicted_at DESC
+             LIMIT 600`
+          )
+          .all() as any[];
+      }
+
+      let bestRow: any | null = null;
+      let bestRank = -1;
+
+      for (const r of rows) {
+        const align = resolveFixtureAlignment(homeTeam, awayTeam, r.home_team, r.away_team);
+        if (!align.matched || !align.isHomeFixture) continue;
+
+        const hScore = teamMatchScore(homeTeam, r.home_team);
+        const aScore = teamMatchScore(awayTeam, r.away_team);
+        if (hScore < 80 || aScore < 80) continue;
+
+        const isUpcoming = String(r.match_state || '').toLowerCase() !== 'completed';
+        const hasBlob = Boolean(r.full_fixture_json);
+        const dateBonus = targetDate && normalizeDateStr(r.match_date || '') === targetDate ? 30 : 0;
+        const rank = hScore + aScore + (isUpcoming ? 40 : 0) + (hasBlob ? 15 : 0) + dateBonus;
+        if (rank > bestRank) {
+          bestRank = rank;
+          bestRow = r;
+        }
+      }
+
+      if (!bestRow) return null;
+      const hydrated = this.hydrateFixtureFromRow(bestRow);
+      if (!hydrated.prediction && (!hydrated.markets || hydrated.markets.length === 0)) {
+        return null;
+      }
+      if (isSimulationLeague(hydrated.league, hydrated.leagueName, undefined, hydrated.leagueUrl, hydrated.stage, hydrated.homeTeam, hydrated.awayTeam)) {
+        return null;
+      }
+      return hydrated;
+    } catch (err: any) {
+      console.error('[PredictionsDB] Error finding prediction by teams:', err?.message);
+      return null;
+    }
+  }
+
+  /**
+   * Batch-resolves pre-predicted fixtures from SQLite for a list of live matches
+   * using both ID matching and fuzzy team-pair alignment across +/- 2 UTC days.
+   */
+  findPredictionsForLiveMatches(
+    matches: Array<{ fixtureId: string; homeTeam: string; awayTeam: string; matchDate?: string }>
+  ): Map<string, Fixture> {
+    const result = new Map<string, Fixture>();
+    if (!isSqliteEnabled() || !matches || matches.length === 0) return result;
+
+    try {
+      const idMatches = this.getPredictionsByIds(matches.map((m) => m.fixtureId).filter(Boolean));
+      const unmatched: typeof matches = [];
+
+      for (const m of matches) {
+        const cleanId = cleanFixtureId(m.fixtureId);
+        const direct = idMatches.get(m.fixtureId) || (cleanId ? idMatches.get(cleanId) : undefined);
+        if (direct && (direct.prediction || (direct.markets && direct.markets.length > 0))) {
+          result.set(m.fixtureId, direct);
+          if (cleanId) result.set(cleanId, direct);
+        } else {
+          unmatched.push(m);
+        }
+      }
+
+      if (unmatched.length === 0) return result;
+
+      const todayBase = new Date();
+      const windowDates = [
+        getUtcDateStr(-2, todayBase),
+        getUtcDateStr(-1, todayBase),
+        getUtcDateStr(0, todayBase),
+        getUtcDateStr(1, todayBase),
+        getUtcDateStr(2, todayBase),
+      ];
+      const placeholders = windowDates.map(() => '?').join(', ');
+      const candidateRows = sqliteDb
+        .prepare(
+          `SELECT fixture_id, league, league_name, stage, match_date, kick_off_time,
+                  home_team, away_team, home_badge, away_badge, status, match_state,
+                  home_score, away_score, home_xg, away_xg,
+                  home_win_prob, draw_prob, away_win_prob,
+                  over15_prob, over25_prob, over35_prob, btts_prob,
+                  tip_key, tip_name, tip_prob, full_fixture_json
+           FROM predictions
+           WHERE match_date IN (${placeholders})
+             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('CANCELLED', 'CANCELED', 'POSTPONED')
+           ORDER BY CASE WHEN LOWER(COALESCE(match_state, 'upcoming')) != 'completed' THEN 0 ELSE 1 END,
+                    predicted_at DESC`
+        )
+        .all(...windowDates) as any[];
+
+      if (candidateRows.length === 0) return result;
+
+      const normTeam = (name?: string) =>
+        foldLatinAccents(String(name || ''))
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+
+      const exactPairMap = new Map<string, any>();
+      for (const r of candidateRows) {
+        const hk = normTeam(r.home_team);
+        const ak = normTeam(r.away_team);
+        if (hk && ak) {
+          const pk = `${hk}__${ak}`;
+          if (!exactPairMap.has(pk)) {
+            exactPairMap.set(pk, r);
+          }
+        }
+      }
+
+      for (const m of unmatched) {
+        if (!m.homeTeam || !m.awayTeam) continue;
+        const pk = `${normTeam(m.homeTeam)}__${normTeam(m.awayTeam)}`;
+        let chosenRow: any | null = (pk ? exactPairMap.get(pk) : undefined) || null;
+
+        if (!chosenRow) {
+          let bestRank = -1;
+          const mDate = m.matchDate ? normalizeDateStr(m.matchDate) : '';
+          for (const r of candidateRows) {
+            const align = resolveFixtureAlignment(m.homeTeam, m.awayTeam, r.home_team, r.away_team);
+            if (!align.matched || !align.isHomeFixture) continue;
+            const hScore = teamMatchScore(m.homeTeam, r.home_team);
+            if (hScore < 80) continue;
+            const aScore = teamMatchScore(m.awayTeam, r.away_team);
+            if (aScore < 80) continue;
+            const isUpcoming = String(r.match_state || '').toLowerCase() !== 'completed';
+            const dateBonus = mDate && normalizeDateStr(r.match_date || '') === mDate ? 25 : 0;
+            const rank = hScore + aScore + (isUpcoming ? 30 : 0) + dateBonus;
+            if (rank > bestRank) {
+              bestRank = rank;
+              chosenRow = r;
+            }
+          }
+        }
+
+        if (chosenRow) {
+          try {
+            const hydrated = this.hydrateFixtureFromRow(chosenRow);
+            if (!hydrated.prediction && (!hydrated.markets || hydrated.markets.length === 0)) continue;
+            if (isSimulationLeague(hydrated.league, hydrated.leagueName, undefined, hydrated.leagueUrl, hydrated.stage, hydrated.homeTeam, hydrated.awayTeam)) {
+              continue;
+            }
+            const cleanId = cleanFixtureId(m.fixtureId);
+            result.set(m.fixtureId, hydrated);
+            if (cleanId) result.set(cleanId, hydrated);
+          } catch {}
+        }
+      }
+    } catch (err: any) {
+      console.error('[PredictionsDB] Error batch-resolving predictions for live matches:', err?.message);
     }
 
     return result;

@@ -11,6 +11,8 @@ import {
   runRealModelWalkForwardBacktest,
 } from '../core/backtestEngine.js';
 import { ServerEngine } from '../core/serverEngine.js';
+import { completenessService } from '../core/completenessService.js';
+import { hydrationWorkerService } from '../services/hydrationWorkerService.js';
 
 export const statsRouter = Router();
 statsRouter.use(requireAuth);
@@ -288,6 +290,44 @@ statsRouter.post('/league-rankings/clear-imported', async (_req, res) => {
     res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to clear imported league outcomes' });
+  }
+});
+
+statsRouter.get('/completeness', async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      const emptySummary = completenessService.getCachedOrComputeSummary(0);
+      return res.json({
+        success: true,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        completeness: emptySummary.report,
+        topMissingLeagues: [],
+        queueStats: db.getHydrationQueueStats(),
+        workerStatus: hydrationWorkerService.getStatus(),
+      });
+    }
+    await db.init().catch(() => {});
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const summary = forceRefresh
+      ? completenessService.evaluateFleetCompleteness({ persist: true, quiet: true })
+      : completenessService.getCachedOrComputeSummary();
+    const workerStatus = hydrationWorkerService.getStatus();
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      sqliteBlocked: false,
+      completeness: summary.report,
+      topMissingLeagues: summary.topMissingLeagues,
+      queueStats: workerStatus.queueStats,
+      workerStatus,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to evaluate data completeness',
+    });
   }
 });
 

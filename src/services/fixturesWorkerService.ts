@@ -33,7 +33,7 @@ import { ApexEngine } from '../core/poisson.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
 import { cleanStr, getLeagueAliases, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
-import { foldLatinAccents, teamMatchScore } from '../core/feedParser.js';
+import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from '../core/feedParser.js';
 import { isFavoriteLeagueMatch, matchesAnyFavoriteLeague } from '../core/favoriteLeagues.js';
 import {
   extractMostLosingRefs,
@@ -1224,6 +1224,65 @@ class FixturesWorkerService {
     return activePromise;
   }
 
+  private buildLiveDateWindowSet(): Set<string> {
+    const now = new Date();
+    return new Set([
+      getUtcDateStr(-2, now),
+      getUtcDateStr(-1, now),
+      getUtcDateStr(0, now),
+      getUtcDateStr(1, now),
+      getUtcDateStr(2, now),
+    ]);
+  }
+
+  private findRecordForLiveScore(
+    s: Pick<LiveScore, 'fixtureId' | 'homeTeam' | 'awayTeam'>,
+    dateWindow?: Set<string>
+  ): WorkerIndexedRecord | undefined {
+    const cleanId = cleanFixtureId(s.fixtureId);
+    const direct = this.byCleanId.get(s.fixtureId) || (cleanId ? this.byCleanId.get(cleanId) : undefined);
+    if (direct) return direct;
+
+    const normTeam = (val?: string) =>
+      foldLatinAccents(String(val || ''))
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+    const hk = normTeam(s.homeTeam);
+    const ak = normTeam(s.awayTeam);
+    if (hk && ak) {
+      const exactPair = this.byTeamPair.get(`${hk}__${ak}`);
+      if (exactPair) return exactPair;
+    }
+
+    if (!s.homeTeam || !s.awayTeam || this.records.length === 0) return undefined;
+    const allowedDates = dateWindow || this.buildLiveDateWindowSet();
+    let bestRec: WorkerIndexedRecord | undefined;
+    let bestRank = -1;
+
+    for (const rec of this.records) {
+      const f = rec.slimFixture;
+      const dStr = normalizeDateStr(f.matchDate || '');
+      if (dStr && !allowedDates.has(dStr)) continue;
+
+      const align = resolveFixtureAlignment(s.homeTeam, s.awayTeam, f.homeTeam, f.awayTeam);
+      if (!align.matched || !align.isHomeFixture) continue;
+
+      const hScore = teamMatchScore(s.homeTeam, f.homeTeam);
+      if (hScore < 80) continue;
+      const aScore = teamMatchScore(s.awayTeam, f.awayTeam);
+      if (aScore < 80) continue;
+
+      const predBonus = f.prediction ? 50 : 0;
+      const rank = hScore + aScore + predBonus;
+      if (rank > bestRank) {
+        bestRank = rank;
+        bestRec = rec;
+      }
+    }
+
+    return bestRec;
+  }
+
   private applyLiveUpdatesInPlace(scores: LiveScore[]): void {
     if (this.indexBuiltAt === 0 || this.records.length === 0 || !scores || scores.length === 0) {
       this.liveQueryCache.clear();
@@ -1231,22 +1290,11 @@ class FixturesWorkerService {
       return;
     }
 
-    const normPair = (h?: string, a?: string): string => {
-      const hk = foldLatinAccents(String(h || '')).toLowerCase().replace(/[^a-z0-9]/g, '');
-      const ak = foldLatinAccents(String(a || '')).toLowerCase().replace(/[^a-z0-9]/g, '');
-      return hk && ak ? `${hk}__${ak}` : '';
-    };
-
+    const dateWindow = this.buildLiveDateWindowSet();
     let anyStateTransition = false;
 
     for (const s of scores) {
-      const cleanId = cleanFixtureId(s.fixtureId);
-      const pairKey = normPair(s.homeTeam, s.awayTeam);
-      const rec =
-        this.byCleanId.get(s.fixtureId) ||
-        this.byCleanId.get(cleanId) ||
-        (pairKey ? this.byTeamPair.get(pairKey) : undefined);
-
+      const rec = this.findRecordForLiveScore(s, dateWindow);
       if (!rec) continue;
 
       const nextStatus: Fixture['status'] = s.status === 'FINISHED' ? 'FINISHED' : 'LIVE';
@@ -1733,32 +1781,109 @@ class FixturesWorkerService {
     }
 
     let rawLive: Fixture[] = [];
-
-    const normPair = (h?: string, a?: string) => {
-      const hk = String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const ak = String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      return hk && ak ? `${hk}__${ak}` : '';
-    };
+    const matchedMetaById = new Map<string, { fullMarkets?: MarketOption[]; marketOdds?: ScrapedMarketOdds }>();
 
     if (liveData.scores.length > 0) {
       const todayResolved = resolveDateFilter('TODAY');
-      const todayTargetDate = todayResolved.kind === 'SINGLE' ? todayResolved.targetDate : '';
+      const todayTargetDate = todayResolved.kind === 'SINGLE' ? todayResolved.targetDate : getUtcDateStr(0);
+      const dateWindow = this.buildLiveDateWindowSet();
+
+      const indexRecByScore = new Map<LiveScore, WorkerIndexedRecord>();
+      const missingPredInputs: Array<{ fixtureId: string; homeTeam: string; awayTeam: string; matchDate?: string }> = [];
+
+      for (const s of liveData.scores) {
+        const rec = this.findRecordForLiveScore(s, dateWindow);
+        if (rec) {
+          indexRecByScore.set(s, rec);
+        }
+        if (!rec || !rec.slimFixture.prediction) {
+          missingPredInputs.push({
+            fixtureId: s.fixtureId,
+            homeTeam: s.homeTeam,
+            awayTeam: s.awayTeam,
+            matchDate: todayTargetDate,
+          });
+        }
+      }
+
+      const dbPredMap =
+        missingPredInputs.length > 0
+          ? predictionsDb.findPredictionsForLiveMatches(missingPredInputs)
+          : new Map<string, Fixture>();
+
       rawLive = liveData.scores.map((s) => {
         const cleanId = cleanFixtureId(s.fixtureId);
-        const pairKey = normPair(s.homeTeam, s.awayTeam);
-        const existing =
-          this.byCleanId.get(s.fixtureId) ||
-          this.byCleanId.get(cleanId) ||
-          (pairKey ? this.byTeamPair.get(pairKey) : undefined);
+        const existing = indexRecByScore.get(s);
+        const dbPred = dbPredMap.get(s.fixtureId) || (cleanId ? dbPredMap.get(cleanId) : undefined);
+        const liveKickOffTime = s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live';
+        const liveStatus: Fixture['status'] = 'LIVE';
 
-        if (existing) {
-          return {
+        if (existing && existing.slimFixture.prediction) {
+          const liveFixture: Fixture = {
             ...existing.slimFixture,
-            status: 'LIVE' as const,
+            status: liveStatus,
             minute: s.minute,
             score: { home: s.homeScore, away: s.awayScore },
-            kickOffTime: s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live',
+            kickOffTime: liveKickOffTime,
           };
+          matchedMetaById.set(liveFixture.id, {
+            fullMarkets: existing.fullMarkets,
+            marketOdds: existing.marketOdds || liveFixture.marketOdds,
+          });
+          return liveFixture;
+        }
+
+        if (dbPred && (dbPred.prediction || (dbPred.markets && dbPred.markets.length > 0))) {
+          const baseId =
+            existing?.slimFixture.id ||
+            (s.fixtureId.startsWith('fs_') || s.fixtureId.startsWith('mb_') ? s.fixtureId : `fs_${s.fixtureId}`);
+          const resolvedOdds =
+            dbPred.marketOdds?.provider === 'MELBET'
+              ? dbPred.marketOdds
+              : existing?.marketOdds?.provider === 'MELBET'
+              ? existing.marketOdds
+              : dbPred.prediction?.marketOdds?.provider === 'MELBET'
+              ? dbPred.prediction.marketOdds
+              : undefined;
+          const mergedSource: Fixture = {
+            ...(existing?.slimFixture || {}),
+            ...dbPred,
+            id: baseId,
+            providerId: existing?.slimFixture.providerId || dbPred.providerId || 'FLASHSCORE',
+            league: existing?.slimFixture.league || dbPred.league || s.league || 'ALL',
+            leagueName: existing?.slimFixture.leagueName || dbPred.leagueName || s.leagueName || 'Live In-Play',
+            matchDate: existing?.slimFixture.matchDate || dbPred.matchDate || todayTargetDate,
+            kickOffTime: liveKickOffTime,
+            homeTeam: existing?.slimFixture.homeTeam || s.homeTeam || dbPred.homeTeam,
+            awayTeam: existing?.slimFixture.awayTeam || s.awayTeam || dbPred.awayTeam,
+            homeBadge: existing?.slimFixture.homeBadge || dbPred.homeBadge,
+            awayBadge: existing?.slimFixture.awayBadge || dbPred.awayBadge,
+            status: liveStatus,
+            minute: s.minute,
+            score: { home: s.homeScore, away: s.awayScore },
+            marketOdds: resolvedOdds,
+          };
+          const { slimFixture, computed } = buildSlimFixture(mergedSource, mergedSource.timestamp);
+          matchedMetaById.set(slimFixture.id, {
+            fullMarkets: computed.resolvedMarkets || dbPred.markets,
+            marketOdds: resolvedOdds,
+          });
+          return slimFixture;
+        }
+
+        if (existing) {
+          const liveFixture: Fixture = {
+            ...existing.slimFixture,
+            status: liveStatus,
+            minute: s.minute,
+            score: { home: s.homeScore, away: s.awayScore },
+            kickOffTime: liveKickOffTime,
+          };
+          matchedMetaById.set(liveFixture.id, {
+            fullMarkets: existing.fullMarkets,
+            marketOdds: existing.marketOdds || liveFixture.marketOdds,
+          });
+          return liveFixture;
         }
 
         const baseLive: Fixture = {
@@ -1767,10 +1892,10 @@ class FixturesWorkerService {
           league: s.league || 'ALL',
           leagueName: s.leagueName || 'Live In-Play',
           matchDate: todayTargetDate,
-          kickOffTime: s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live',
+          kickOffTime: liveKickOffTime,
           homeTeam: s.homeTeam,
           awayTeam: s.awayTeam,
-          status: 'LIVE' as const,
+          status: liveStatus,
           minute: s.minute,
           score: { home: s.homeScore, away: s.awayScore },
           popularityScore: getLeaguePopularityScore(s.league || 'ALL', s.leagueName || 'Live In-Play'),
@@ -1780,7 +1905,13 @@ class FixturesWorkerService {
     } else {
       rawLive = this.records
         .filter((r) => r.isLiveInDb)
-        .map((r) => r.slimFixture);
+        .map((r) => {
+          matchedMetaById.set(r.slimFixture.id, {
+            fullMarkets: r.fullMarkets,
+            marketOdds: r.marketOdds || r.slimFixture.marketOdds,
+          });
+          return r.slimFixture;
+        });
     }
 
     const filtered: Fixture[] = [];
@@ -1800,13 +1931,13 @@ class FixturesWorkerService {
         const blob = `${f.homeTeam || ''} ${f.awayTeam || ''} ${f.leagueName || ''}`.toLowerCase();
         if (!blob.includes(search)) continue;
       }
-      const cleanId = cleanFixtureId(f.id);
-      const pairKey = normPair(f.homeTeam, f.awayTeam);
-      const existingRec =
-        this.byCleanId.get(f.id) ||
-        this.byCleanId.get(cleanId) ||
-        (pairKey ? this.byTeamPair.get(pairKey) : undefined);
-      const activeMarketPick = resolveMarketPickForMarkets(existingRec?.fullMarkets, marketFilter, popularMarkets, existingRec?.marketOdds);
+      const matchedMeta = matchedMetaById.get(f.id);
+      const activeMarketPick = resolveMarketPickForMarkets(
+        matchedMeta?.fullMarkets,
+        marketFilter,
+        popularMarkets,
+        matchedMeta?.marketOdds
+      );
       if (activeMarketPick === null) continue;
       filtered.push(activeMarketPick ? { ...f, activeMarketPick } : f);
     }

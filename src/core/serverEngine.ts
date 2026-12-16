@@ -26,6 +26,7 @@ import {
   getTeamHistoricalMatches,
   teamMatchScore,
   isPopulatedH2HMeasurement,
+  projectH2HMeasurementsToHistorical,
 } from './feedParser.js';
 import { checkpointSqliteWal, isSqliteEnabled, sqliteDb } from './sqliteClient.js';
 import { runtimeConstraints } from './runtimeProfile.js';
@@ -51,7 +52,10 @@ interface StandingsLookupIndex {
 }
 
 export class ServerEngine {
-  public static getUnifiedHistoricalUniverse(scrapedMatchesOverride?: any[]): HistoricalMatch[] {
+  public static getUnifiedHistoricalUniverse(
+    scrapedMatchesOverride?: any[],
+    h2hMapOverride?: Map<string, HeadToHeadMeasurement>
+  ): HistoricalMatch[] {
     const rawHist = db.getAllHistoricalMatches();
     const scrapedMatches = scrapedMatchesOverride ?? db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
     const scrapedShotsMap = scrapedMatchesOverride ? null : db.getScrapedMatchShotsMap();
@@ -169,7 +173,13 @@ export class ServerEngine {
         ...(shotStats?.ast !== undefined ? { ast: shotStats.ast } : {}),
       });
     }
-    const universe = [...rawHist, ...scrapedAsHistorical];
+    const baseUniverse = [...rawHist, ...scrapedAsHistorical];
+    const cachedH2HMap = h2hMapOverride ?? (isSqliteEnabled() ? db.getAllPredictionMeasurements() : new Map<string, HeadToHeadMeasurement>());
+    const h2hProjected =
+      cachedH2HMap && cachedH2HMap.size > 0
+        ? projectH2HMeasurementsToHistorical(cachedH2HMap, baseUniverse)
+        : [];
+    const universe = h2hProjected.length > 0 ? [...baseUniverse, ...h2hProjected] : baseUniverse;
     const currentSeason = getCurrentSeason();
     const parts = currentSeason.split('/');
     const prevStart = parseInt(parts[0], 10) - 1;
@@ -862,8 +872,11 @@ export class ServerEngine {
       validFixtures.push(f);
     }
 
+    db.purgeNonMelbetOddsCache();
+    const cachedH2HMap = db.getAllPredictionMeasurements();
+    const cachedOddsMap = db.getAllMatchOddsCache();
     const scrapedMatches = db.getFlashscoreScrapedMatches();
-    const allMatches = this.getUnifiedHistoricalUniverse(scrapedMatches);
+    const allMatches = this.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
 
     console.log(`[ServerEngine] Recalculating ${validFixtures.length} upcoming fixtures with ${allMatches.length} historical matches in universe.`);
 
@@ -878,9 +891,6 @@ export class ServerEngine {
       }
     }
 
-    db.purgeNonMelbetOddsCache();
-    const cachedH2HMap = db.getAllPredictionMeasurements();
-    const cachedOddsMap = db.getAllMatchOddsCache();
     const rawFeedPaths = db.getRawFeedPathsSet();
     const allStandingsTables = db.getAllLeagueStandingsTables();
     const standingsLookup = this.buildStandingsLookup(allStandingsTables);

@@ -1,0 +1,378 @@
+import { db } from './db.js';
+import { isSqliteEnabled } from './sqliteClient.js';
+import { isMatchStarted } from './dateUtils.js';
+import { getTeamHistoricalMatches, isPopulatedH2HMeasurement } from './feedParser.js';
+import { isExcludedLeague } from './leagueMapper.js';
+import { getLeaguePopularityScore } from './leaguePriority.js';
+import { ServerEngine } from './serverEngine.js';
+import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
+import {
+  cleanFixtureId,
+  DataCompletenessReport,
+  Fixture,
+  HeadToHeadMeasurement,
+  LeagueStandingTable,
+} from './types.js';
+
+export interface MissingLeagueImpact {
+  leagueCode: string;
+  leagueName: string;
+  upcomingCount: number;
+  below70Count: number;
+  below90Count: number;
+  missingArchive: boolean;
+  missingStandings: boolean;
+  flashscoreUrl?: string;
+}
+
+export interface DetailedCompletenessSummary {
+  report: DataCompletenessReport;
+  topMissingLeagues: MissingLeagueImpact[];
+}
+
+function createEmptyReport(): DataCompletenessReport {
+  return {
+    evaluatedAt: new Date().toISOString(),
+    totalUpcoming: 0,
+    eligible70PlusCount: 0,
+    eligible70PlusPct: 0,
+    highData90PlusCount: 0,
+    highData90PlusPct: 0,
+    avgCompletenessPct: 0,
+    pillars: {
+      metadataPct: 0,
+      homeDepth6PlusPct: 0,
+      awayDepth6PlusPct: 0,
+      homeDepth2PlusPct: 0,
+      awayDepth2PlusPct: 0,
+      leagueBaselinePct: 0,
+      contextPct: 0,
+      melbetOddsPct: 0,
+      h2hPct: 0,
+      standingsPct: 0,
+      tacticalPct: 0,
+      shotsCoveragePct: 0,
+    },
+  };
+}
+
+function hasTacticalInfo(info?: Array<{ category: string; value: string }>): boolean {
+  if (!Array.isArray(info) || info.length === 0) return false;
+  for (const item of info) {
+    const cat = String(item?.category || '').toLowerCase();
+    if (cat === 'missing players' || cat === 'referee' || cat === 'venue') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export class CompletenessService {
+  private cachedDetailed: DetailedCompletenessSummary | null = null;
+  private cachedAtMs = 0;
+  private readonly CACHE_TTL_MS = 60_000;
+
+  public invalidateCache(): void {
+    this.cachedDetailed = null;
+    this.cachedAtMs = 0;
+  }
+
+  public getCachedOrComputeSummary(maxAgeMs = this.CACHE_TTL_MS): DetailedCompletenessSummary {
+    if (!isSqliteEnabled()) {
+      return { report: createEmptyReport(), topMissingLeagues: [] };
+    }
+    if (this.cachedDetailed && Date.now() - this.cachedAtMs < maxAgeMs) {
+      return this.cachedDetailed;
+    }
+    return this.evaluateFleetCompleteness({ persist: false, quiet: true });
+  }
+
+  public evaluateFleetCompleteness(options?: {
+    persist?: boolean;
+    quiet?: boolean;
+  }): DetailedCompletenessSummary {
+    if (!isSqliteEnabled()) {
+      return { report: createEmptyReport(), topMissingLeagues: [] };
+    }
+
+    const rawUpcoming = db.getUpcomingFixtures({
+      skipSort: true,
+      skipPredictionBlobs: true,
+      limit: 12000,
+    });
+
+    const unstarted = rawUpcoming.filter((f) => {
+      if (!f?.id) return false;
+      const statusUp = String(f.status || 'SCHEDULED').toUpperCase();
+      if (['LIVE', 'FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED'].includes(statusUp)) {
+        return false;
+      }
+      if (isMatchStarted(f)) return false;
+      if (isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (unstarted.length === 0) {
+      const emptySummary: DetailedCompletenessSummary = {
+        report: createEmptyReport(),
+        topMissingLeagues: [],
+      };
+      this.cachedDetailed = emptySummary;
+      this.cachedAtMs = Date.now();
+      return emptySummary;
+    }
+
+    const cachedH2HMap = db.getAllPredictionMeasurements();
+    const cachedOddsMap = db.getAllMatchOddsCache();
+    const scrapedMatches = db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
+    const allMatches = ServerEngine.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
+    const allStandingsTables = db.getAllLeagueStandingsTables();
+    const standingsLookup = ServerEngine.buildStandingsLookup(allStandingsTables);
+    const registryList = db.getLeagueRegistryAll();
+    const registryByCode = new Map(registryList.map((r) => [r.leagueCode.toLowerCase(), r]));
+    const histCountByLeague = db.getLeagueRegistryMatchCountMap();
+
+    const scrapedMap = new Map<string, any>();
+    for (const sm of scrapedMatches) {
+      if (sm.matchId) {
+        scrapedMap.set(sm.matchId, sm);
+        scrapedMap.set(`fs_${sm.matchId}`, sm);
+      }
+      if (sm.home?.name && sm.away?.name) {
+        scrapedMap.set(`${sm.home.name.toLowerCase()}__${sm.away.name.toLowerCase()}`, sm);
+      }
+    }
+
+    const leagueCountCache = new Map<string, number>();
+    const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
+
+    let eligible70PlusCount = 0;
+    let highData90PlusCount = 0;
+    let scoreSum = 0;
+
+    let metadataCount = 0;
+    let homeDepth6PlusCount = 0;
+    let awayDepth6PlusCount = 0;
+    let homeDepth2PlusCount = 0;
+    let awayDepth2PlusCount = 0;
+    let leagueBaselineCount = 0;
+    let contextCount = 0;
+    let melbetOddsCount = 0;
+    let h2hCount = 0;
+    let standingsCount = 0;
+    let tacticalCount = 0;
+    let shotsCoveredFixtures = 0;
+
+    const dbUpdates: Array<{
+      id: string;
+      flashscoreId?: string;
+      leagueUrl?: string;
+      completenessScore?: number;
+      missingPillars?: string[];
+    }> = [];
+
+    const leagueImpactMap = new Map<string, MissingLeagueImpact>();
+    const ninetyDaysAgoStr = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
+
+    for (const f of unstarted) {
+      const cleanId = cleanFixtureId(f.id);
+      const fsId =
+        f.flashscoreId ||
+        flashscoreScraperService.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate) ||
+        undefined;
+
+      const regEntry = f.league ? registryByCode.get(f.league.toLowerCase().trim()) : undefined;
+      const resolvedLeagueUrl = f.leagueUrl || regEntry?.flashscoreUrl;
+
+      const cachedOdds =
+        cachedOddsMap.get(cleanId) ||
+        cachedOddsMap.get(f.id) ||
+        (f.marketOdds?.provider === 'MELBET' ? f.marketOdds : undefined);
+      const cachedH2H: HeadToHeadMeasurement | null =
+        cachedH2HMap.get(cleanId) ||
+        cachedH2HMap.get(f.id) ||
+        (fsId ? cachedH2HMap.get(fsId) : undefined) ||
+        null;
+
+      const fEval: Fixture = {
+        ...f,
+        leagueUrl: resolvedLeagueUrl,
+        marketOdds: cachedOdds,
+      };
+
+      const standingsKey = `${fEval.league || ''}::${fEval.leagueUrl || ''}::${fEval.homeTeam}::${fEval.awayTeam}`;
+      let fixtureStandings = fixtureStandingsCache.get(standingsKey);
+      if (fixtureStandings === undefined) {
+        fixtureStandings = ServerEngine.resolveStandingsForFixture(fEval, standingsLookup);
+        fixtureStandingsCache.set(standingsKey, fixtureStandings);
+      }
+
+      const availability = ServerEngine.calculateDataAvailability(
+        fEval,
+        allMatches,
+        cachedH2H,
+        scrapedMap,
+        {
+          leagueCountCache,
+          standingsTable: fixtureStandings,
+          quiet: true,
+        }
+      );
+
+      const missing = new Set(availability.missingFields);
+      const hasMeta =
+        !missing.has('homeTeam_info_unavailable') &&
+        !missing.has('awayTeam_info_unavailable') &&
+        !missing.has('matchDate') &&
+        !missing.has('league');
+      if (hasMeta) metadataCount++;
+
+      const homeHistMatches = getTeamHistoricalMatches(fEval.homeTeam, allMatches);
+      const awayHistMatches = getTeamHistoricalMatches(fEval.awayTeam, allMatches);
+      const standingsHasHome = Boolean(
+        fixtureStandings?.table?.some((r) => r.played > 0 && r.teamName.toLowerCase() === fEval.homeTeam.toLowerCase())
+      );
+      const homeDepthApprox = Math.max(
+        homeHistMatches.length,
+        cachedH2H?.homeRecentMatches?.length || 0,
+        standingsHasHome ? 6 : 0
+      );
+      const awayDepthApprox = Math.max(
+        awayHistMatches.length,
+        cachedH2H?.awayRecentMatches?.length || 0,
+        fixtureStandings ? 1 : 0
+      );
+
+      if (!missing.has('home_historical_depth')) {
+        homeDepth2PlusCount++;
+        if (homeDepthApprox >= 6) homeDepth6PlusCount++;
+      }
+      if (!missing.has('away_historical_depth')) {
+        awayDepth2PlusCount++;
+        if (awayDepthApprox >= 6) awayDepth6PlusCount++;
+      }
+
+      const hasLeagueBaseline = !missing.has('league_scoring_baselines');
+      if (hasLeagueBaseline) leagueBaselineCount++;
+
+      const hasContext = !missing.has('market_or_h2h_context');
+      if (hasContext) contextCount++;
+
+      const hasMelbetOdds = Boolean(cachedOdds?.provider === 'MELBET');
+      if (hasMelbetOdds) melbetOddsCount++;
+      else missing.add('melbet_odds');
+
+      const hasH2H = Boolean(cachedH2H && isPopulatedH2HMeasurement(cachedH2H) && cachedH2H.matchesCount > 0);
+      if (hasH2H) h2hCount++;
+      else missing.add('h2h_history');
+
+      const hasStandings = Boolean(fixtureStandings && fixtureStandings.table?.some((r) => r.played > 0));
+      if (hasStandings) standingsCount++;
+      else missing.add('standings');
+
+      const hasTactical = hasTacticalInfo(fEval.information);
+      if (hasTactical) tacticalCount++;
+      else missing.add('tactical_info');
+
+      if (!fsId) missing.add('flashscore_alignment');
+
+      const hasHomeShots = homeHistMatches.some(
+        (m) => m.matchDate >= ninetyDaysAgoStr && (m.hs !== undefined || m.hst !== undefined)
+      );
+      const hasAwayShots = awayHistMatches.some(
+        (m) => m.matchDate >= ninetyDaysAgoStr && (m.hs !== undefined || m.hst !== undefined)
+      );
+      if (hasHomeShots || hasAwayShots) shotsCoveredFixtures++;
+
+      scoreSum += availability.score;
+      if (availability.isEligible) eligible70PlusCount++;
+      if (availability.score >= 0.9) highData90PlusCount++;
+
+      const missingList = Array.from(missing);
+      if (options?.persist !== false) {
+        dbUpdates.push({
+          id: f.id,
+          flashscoreId: fsId,
+          leagueUrl: resolvedLeagueUrl,
+          completenessScore: availability.score,
+          missingPillars: missingList,
+        });
+      }
+
+      const lCode = (f.league || 'unknown').toLowerCase().trim();
+      const lHistCount = histCountByLeague.get(lCode) || 0;
+      const existingImpact = leagueImpactMap.get(lCode);
+      if (existingImpact) {
+        existingImpact.upcomingCount++;
+        if (!availability.isEligible) existingImpact.below70Count++;
+        if (availability.score < 0.9) existingImpact.below90Count++;
+        if (!existingImpact.flashscoreUrl && resolvedLeagueUrl) {
+          existingImpact.flashscoreUrl = resolvedLeagueUrl;
+        }
+      } else {
+        leagueImpactMap.set(lCode, {
+          leagueCode: lCode,
+          leagueName: f.leagueName || regEntry?.leagueName || f.league || lCode,
+          upcomingCount: 1,
+          below70Count: availability.isEligible ? 0 : 1,
+          below90Count: availability.score < 0.9 ? 1 : 0,
+          missingArchive: lHistCount < 25,
+          missingStandings: !hasStandings,
+          flashscoreUrl: resolvedLeagueUrl,
+        });
+      }
+    }
+
+    if (options?.persist !== false && dbUpdates.length > 0) {
+      db.updateUpcomingFixturesAlignmentAndCompletenessBatch(dbUpdates);
+    }
+
+    const n = unstarted.length;
+    const pct = (count: number) => Number(((count / n) * 100).toFixed(1));
+
+    const report: DataCompletenessReport = {
+      evaluatedAt: new Date().toISOString(),
+      totalUpcoming: n,
+      eligible70PlusCount,
+      eligible70PlusPct: pct(eligible70PlusCount),
+      highData90PlusCount,
+      highData90PlusPct: pct(highData90PlusCount),
+      avgCompletenessPct: Number(((scoreSum / n) * 100).toFixed(1)),
+      pillars: {
+        metadataPct: pct(metadataCount),
+        homeDepth6PlusPct: pct(homeDepth6PlusCount),
+        awayDepth6PlusPct: pct(awayDepth6PlusCount),
+        homeDepth2PlusPct: pct(homeDepth2PlusCount),
+        awayDepth2PlusPct: pct(awayDepth2PlusCount),
+        leagueBaselinePct: pct(leagueBaselineCount),
+        contextPct: pct(contextCount),
+        melbetOddsPct: pct(melbetOddsCount),
+        h2hPct: pct(h2hCount),
+        standingsPct: pct(standingsCount),
+        tacticalPct: pct(tacticalCount),
+        shotsCoveragePct: pct(shotsCoveredFixtures),
+      },
+    };
+
+    const topMissingLeagues = Array.from(leagueImpactMap.values())
+      .filter((l) => l.below70Count > 0 || l.below90Count > 0 || l.missingArchive || l.missingStandings)
+      .sort((a, b) => {
+        if (a.below70Count !== b.below70Count) return b.below70Count - a.below70Count;
+        if (a.below90Count !== b.below90Count) return b.below90Count - a.below90Count;
+        const popA = getLeaguePopularityScore(a.leagueCode, a.leagueName);
+        const popB = getLeaguePopularityScore(b.leagueCode, b.leagueName);
+        if (popA !== popB) return popB - popA;
+        return b.upcomingCount - a.upcomingCount;
+      })
+      .slice(0, 25);
+
+    const summary: DetailedCompletenessSummary = { report, topMissingLeagues };
+    this.cachedDetailed = summary;
+    this.cachedAtMs = Date.now();
+    return summary;
+  }
+}
+
+export const completenessService = new CompletenessService();

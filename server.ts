@@ -20,6 +20,8 @@ import { ServerEngine } from './src/core/serverEngine.js';
 import { fixturesWorkerService } from './src/services/fixturesWorkerService.js';
 import { loggerService } from './src/services/loggerService.js';
 import { melbetOddsService } from './src/services/melbetOddsService.js';
+import { hydrationWorkerService } from './src/services/hydrationWorkerService.js';
+import { syncJobService } from './src/services/syncJobService.js';
 
 // Top-level crash guards: Prevent unhandled rejections or uncaught exceptions from abruptly terminating the container
 process.on('uncaughtException', (err) => {
@@ -174,6 +176,8 @@ async function startServer() {
           runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
           setTimeout(() => {
             ServerEngine.scheduleCalibrationBootstrapIfNeeded();
+            syncJobService.resumeInterruptedJobsOnBoot();
+            hydrationWorkerService.resumeIfPending();
           }, bootstrapDelayMs);
           console.log(
             `[SQLite] Active primary SQLite storage initialized (sqlite=${restored.sqliteGate.enabled}, scraping=${restored.scrapingGate.enabled}).`
@@ -197,6 +201,9 @@ async function startServer() {
     shuttingDown = true;
     console.log(`[Server] Received ${signal}; checkpointing SQLite & closing server cleanly...`);
     clearInterval(idleHousekeeper);
+    try {
+      hydrationWorkerService.stop();
+    } catch {}
     try {
       closeSqliteDb();
     } catch {}

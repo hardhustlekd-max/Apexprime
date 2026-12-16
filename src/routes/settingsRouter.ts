@@ -36,6 +36,8 @@ import { loggerService } from '../services/loggerService.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { computeLeagueVolatilities } from '../core/leagueVolatility.js';
 import { invalidatePublicPerformanceCache } from '../services/publicMetricsService.js';
+import { hydrationWorkerService } from '../services/hydrationWorkerService.js';
+import { completenessService } from '../core/completenessService.js';
 
 export const settingsRouter = Router();
 settingsRouter.use(requireAuth);
@@ -298,6 +300,8 @@ const toggleLoadDataHandler = async (req: any, res: any) => {
       flashscoreScraperService.clearCaches();
       fixturesWorkerService.clearLiveCache();
       ServerEngine.scheduleCalibrationBootstrapIfNeeded();
+      syncJobService.resumeInterruptedJobsOnBoot();
+      hydrationWorkerService.resumeIfPending();
 
       const merged = getLoadDataGateState();
       const stats = getSqliteDbStats();
@@ -332,6 +336,8 @@ const toggleLoadDataHandler = async (req: any, res: any) => {
       }
 
       const merged = disableLoadDataManually();
+      hydrationWorkerService.stop();
+      completenessService.invalidateCache();
       invalidatePublicPerformanceCache();
       predictionsDb.stopAutoReconciliationScheduler();
       fixturesWorkerService.invalidate();
@@ -550,9 +556,11 @@ settingsRouter.post('/volatility/calibrate', requireAdmin, async (_req, res) => 
 settingsRouter.post('/clear-all-data', requireAdmin, async (_req, res) => {
   try {
     syncJobService.cancelAllActiveJobs();
+    hydrationWorkerService.stop();
     predictionsDb.stopAutoReconciliationScheduler();
 
     setActiveCalibrationProfile(null);
+    completenessService.invalidateCache();
     flashscoreScraperService.clearCaches();
     melbetOddsService.trimIdleCaches();
     fixturesWorkerService.clearLiveCache();

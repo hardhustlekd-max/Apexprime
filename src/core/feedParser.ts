@@ -6,8 +6,8 @@ import {
   LeagueStandingGroup,
   TeamFormMatch,
 } from './types.js';
-import { getStandardDateStr, normalizeDateStr } from './dateUtils.js';
-import { isExcludedLeague, isSimulationLeague, resolveDisplayCompetitionName } from './leagueMapper.js';
+import { getCurrentSeason, getStandardDateStr, normalizeDateStr } from './dateUtils.js';
+import { isExcludedLeague, isSimulationLeague, mapTournamentToLeagueCode, resolveDisplayCompetitionName } from './leagueMapper.js';
 
 export const H2H_PARSER_VERSION = 3;
 
@@ -176,7 +176,11 @@ function normSpacedTeam(name?: string): string {
   if (!name) return '';
   const collapsed = String(name).replace(/\b([A-Za-z])\.([A-Za-z])\.?([A-Za-z])?\.?/g, (m) => m.replace(/\./g, ''));
   const strippedNumberPrefix = collapsed.replace(/^\s*\d+\.\s*/, '');
-  return foldLatinAccents(strippedNumberPrefix).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const base = foldLatinAccents(strippedNumberPrefix).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  return base
+    .replace(/\bman\s+(utd|united)\b/g, 'manchester united')
+    .replace(/\bman\s+city\b/g, 'manchester city')
+    .replace(/\bparis\s+sg\b/g, 'paris saint germain');
 }
 
 function normCoreTeam(name?: string): string {
@@ -189,6 +193,7 @@ const COMMON_TEAM_TOKEN_SYNONYMS: Record<string, string> = {
   st: 'saint',
   athl: 'athletic',
   ath: 'athletic',
+  atl: 'athletic',
   atlet: 'athletic',
   atletico: 'athletic',
   wed: 'wednesday',
@@ -204,6 +209,8 @@ const COMMON_TEAM_TOKEN_SYNONYMS: Record<string, string> = {
   gladbach: 'monchengladbach',
   wolves: 'wolverhampton',
   sheff: 'sheffield',
+  nottm: 'nottingham',
+  psg: 'parissaintgermain',
   rb: 'rasenballsport',
   mk: 'miltonkeynes',
   milton: 'miltonkeynes',
@@ -1514,4 +1521,128 @@ export function parseFlashscoreStandingsFeed(feedText: string): {
 
   const flatTable = groups.flatMap((g) => g.table);
   return { groups, table: flatTable };
+}
+
+function inferSeasonFromIsoDate(dateStr: string): string {
+  if (dateStr && /^\d{4}-\d{2}-\d{2}/.test(dateStr)) {
+    const year = parseInt(dateStr.slice(0, 4), 10);
+    const month = parseInt(dateStr.slice(5, 7), 10);
+    if (Number.isFinite(year) && Number.isFinite(month)) {
+      return month >= 7 ? `${year}/${year + 1}` : `${year - 1}/${year}`;
+    }
+  }
+  return getCurrentSeason();
+}
+
+function resolveProjectedCompetition(rawComp?: string): { div: string; leagueName: string } {
+  const trimmed = String(rawComp || '').trim();
+  if (!trimmed || isGenericCompetitionLabel(trimmed)) {
+    return { div: 'FLASHSCORE', leagueName: 'FLASHSCORE' };
+  }
+  if (trimmed.includes(':')) {
+    const idx = trimmed.indexOf(':');
+    const ctry = trimmed.slice(0, idx).trim();
+    const tour = trimmed.slice(idx + 1).trim();
+    if (tour) {
+      const mapped = mapTournamentToLeagueCode(tour, ctry);
+      return { div: mapped.code, leagueName: mapped.name };
+    }
+  }
+  const mapped = mapTournamentToLeagueCode(trimmed, '');
+  if (mapped.code && !mapped.code.startsWith('international_')) {
+    return { div: mapped.code, leagueName: mapped.name };
+  }
+  return { div: trimmed, leagueName: trimmed };
+}
+
+/**
+ * Projects cached Flashscore df_hh_1_ team recent matches into HistoricalMatch records,
+ * deduplicated against existing historical matches so team form depth & league baselines
+ * immediately benefit from scraped H2H feeds without duplicate counting.
+ */
+export function projectH2HMeasurementsToHistorical(
+  measurements: Iterable<HeadToHeadMeasurement> | Map<string, HeadToHeadMeasurement>,
+  existingMatches?: HistoricalMatch[]
+): HistoricalMatch[] {
+  const seenKeys = new Set<string>();
+  if (existingMatches && existingMatches.length > 0) {
+    for (const m of existingMatches) {
+      if (!m?.homeTeam || !m?.awayTeam || !m?.matchDate) continue;
+      const normDate = normalizeDateStr(m.matchDate);
+      seenKeys.add(`${normDate}__${m.homeTeam.toLowerCase().trim()}__${m.awayTeam.toLowerCase().trim()}`);
+    }
+  }
+
+  const projected: HistoricalMatch[] = [];
+  const iter = measurements instanceof Map ? measurements.values() : measurements;
+
+  const ingestRecentList = (clubName: string | undefined, items: TeamFormMatch[] | undefined) => {
+    const club = String(clubName || '').trim();
+    if (!club || !Array.isArray(items) || items.length === 0) return;
+
+    for (const item of items) {
+      if (!item?.date || !item?.opponent) continue;
+      const opp = String(item.opponent).trim();
+      if (!opp || opp.toLowerCase() === club.toLowerCase()) continue;
+
+      const gf = Number(item.goalsFor);
+      const ga = Number(item.goalsAgainst);
+      if (!Number.isFinite(gf) || !Number.isFinite(ga) || gf < 0 || ga < 0) continue;
+
+      const normDate = normalizeDateStr(item.date);
+      if (!normDate || normDate.length < 8) continue;
+
+      const homeTeam = item.isHome ? club : opp;
+      const awayTeam = item.isHome ? opp : club;
+      const fthg = item.isHome ? gf : ga;
+      const ftag = item.isHome ? ga : gf;
+
+      if (isSimulationLeague(undefined, item.competition, undefined, undefined, undefined, homeTeam, awayTeam)) {
+        continue;
+      }
+
+      const key = `${normDate}__${homeTeam.toLowerCase()}__${awayTeam.toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+
+      const { div, leagueName } = resolveProjectedCompetition(item.competition);
+      const ftr: 'H' | 'D' | 'A' = fthg > ftag ? 'H' : fthg < ftag ? 'A' : 'D';
+      const idSlug = `${normDate}_${homeTeam.slice(0, 12)}_${awayTeam.slice(0, 12)}`
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '');
+
+      projected.push({
+        id: `h2h_proj_${idSlug}_${projected.length}`,
+        div,
+        leagueName,
+        season: inferSeasonFromIsoDate(normDate),
+        matchDate: normDate,
+        homeTeam,
+        awayTeam,
+        fthg,
+        ftag,
+        ftr,
+        ...(typeof item.shotsFor === 'number' && typeof item.shotsAgainst === 'number'
+          ? {
+              hs: item.isHome ? item.shotsFor : item.shotsAgainst,
+              asShots: item.isHome ? item.shotsAgainst : item.shotsFor,
+            }
+          : {}),
+        ...(typeof item.shotsOnTargetFor === 'number' && typeof item.shotsOnTargetAgainst === 'number'
+          ? {
+              hst: item.isHome ? item.shotsOnTargetFor : item.shotsOnTargetAgainst,
+              ast: item.isHome ? item.shotsOnTargetAgainst : item.shotsOnTargetFor,
+            }
+          : {}),
+      });
+    }
+  };
+
+  for (const m of iter) {
+    if (!m) continue;
+    ingestRecentList(m.homeClub, m.homeRecentMatches);
+    ingestRecentList(m.awayClub, m.awayRecentMatches);
+  }
+
+  return projected;
 }

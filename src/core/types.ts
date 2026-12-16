@@ -586,6 +586,9 @@ export interface Fixture {
   h2hMatches?: any[];
   homeParticipantId?: string;
   awayParticipantId?: string;
+  flashscoreId?: string;
+  completenessScore?: number;
+  missingPillars?: string[];
   marketOdds?: ScrapedMarketOdds;
   hasPrediction?: boolean;
   authoritativePick?: {
@@ -1264,3 +1267,78 @@ export interface ValueEdgeEvaluationResponse {
   summary: ValueEdgeEvaluationSummary;
   recommendations: ValueEdgeRecommendationRecord[];
 }
+
+export interface LeagueRegistryEntry {
+  leagueKey: string;
+  leagueCode: string;
+  leagueName: string;
+  country?: string;
+  flashscoreUrl?: string;
+  flashscoreTournamentId?: string;
+  flashscoreStageId?: string;
+  flashscoreTemplateId?: string;
+  source?: string;
+  lastArchiveSyncedAt?: string;
+  lastFixturesSyncedAt?: string;
+  lastStandingsSyncedAt?: string;
+  archiveMatchesCount: number;
+  standingsTeamsCount: number;
+  noStandingsUntil?: string;
+  updatedAt: string;
+}
+
+export type HydrationTaskType =
+  | 'ARCHIVE'
+  | 'FIXTURES'
+  | 'STANDINGS'
+  | 'H2H'
+  | 'ODDS'
+  | 'TACTICAL'
+  | 'SHOTS';
+
+export type HydrationTaskStatus =
+  | 'PENDING'
+  | 'IN_PROGRESS'
+  | 'COMPLETED'
+  | 'SKIPPED'
+  | 'FAILED';
+
+export interface HydrationTask {
+  id: string;
+  fixtureId: string;
+  taskType: HydrationTaskType;
+  targetKey: string;
+  priority: number;
+  status: HydrationTaskStatus;
+  attempts: number;
+  lastError?: string;
+  nextRetryAt?: string;
+  payloadJson?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DataCompletenessReport {
+  evaluatedAt: string;
+  totalUpcoming: number;
+  eligible70PlusCount: number;
+  eligible70PlusPct: number;
+  highData90PlusCount: number;
+  highData90PlusPct: number;
+  avgCompletenessPct: number;
+  pillars: {
+    metadataPct: number;
+    homeDepth6PlusPct: number;
+    awayDepth6PlusPct: number;
+    homeDepth2PlusPct: number;
+    awayDepth2PlusPct: number;
+    leagueBaselinePct: number;
+    contextPct: number;
+    melbetOddsPct: number;
+    h2hPct: number;
+    standingsPct: number;
+    tacticalPct: number;
+    shotsCoveragePct: number;
+  };
+}
+

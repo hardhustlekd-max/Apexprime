@@ -9,6 +9,7 @@ import {
   isMatchStarted,
   resolveDateFilter,
 } from '../core/dateUtils.js';
+import { foldLatinAccents, resolveFixtureAlignment } from '../core/feedParser.js';
 import { FixtureCard } from './FixtureCard.js';
 import { SimplifiedPredictionsWireframe } from './SimplifiedPredictionsWireframe.js';
 import { LeagueSelectorModal } from './LeagueSelectorModal.js';
@@ -478,7 +479,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     const byPair = new Map<string, LiveScore>();
     const pairs = new Set<string>();
     const normTeam = (name?: string) =>
-      String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      foldLatinAccents(String(name || '')).toLowerCase().replace(/[^a-z0-9]/g, '');
 
     if (liveScores && liveScores.length > 0) {
       for (const s of liveScores) {
@@ -507,17 +508,27 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     if (activeScope === 'HISTORY') return historyFixtures;
 
     const normTeam = (name?: string) =>
-      String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      foldLatinAccents(String(name || '')).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    const findMatchedLiveScore = (f: Fixture): LiveScore | undefined => {
+      const cleanId = cleanFixtureId(f.id);
+      const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
+      const direct =
+        liveScoresMap.get(f.id) ||
+        liveScoresMap.get(cleanId) ||
+        liveScoresByPair.get(pairKey);
+      if (direct) return direct;
+      if (!liveScores || liveScores.length === 0) return undefined;
+      return liveScores.find((ls) => {
+        const align = resolveFixtureAlignment(f.homeTeam, f.awayTeam, ls.homeTeam, ls.awayTeam);
+        return align.matched && align.isHomeFixture;
+      });
+    };
 
     if (activeScope === 'LIVE') {
       if (liveScoresMap.size === 0) return propLiveFixtures;
       return propLiveFixtures.map((f) => {
-        const cleanId = cleanFixtureId(f.id);
-        const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
-        const ls =
-          liveScoresMap.get(f.id) ||
-          liveScoresMap.get(cleanId) ||
-          liveScoresByPair.get(pairKey);
+        const ls = findMatchedLiveScore(f);
         if (!ls) return f;
         return {
           ...f,
@@ -544,7 +555,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       }
       return true;
     });
-  }, [activeScope, fixtures, propLiveFixtures, historyFixtures, liveScoresMap, liveScoresByPair, liveTeamPairSet, upcomingTimeBucket]);
+  }, [activeScope, fixtures, propLiveFixtures, historyFixtures, liveScores, liveScoresMap, liveScoresByPair, liveTeamPairSet, upcomingTimeBucket]);
 
   const activeGroups = useMemo(() => {
     if (activeScope === 'LIVE') return liveGroups;

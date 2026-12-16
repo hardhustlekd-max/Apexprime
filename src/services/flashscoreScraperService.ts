@@ -175,6 +175,7 @@ import {
   buildFallbackH2HFromHistoricalDb,
   mergeH2HMeasurements,
   isPopulatedH2HMeasurement,
+  extractTournamentMetadataFromFeed,
   teamMatchScore,
   H2H_PARSER_VERSION,
   ScrapedRawMatch,
@@ -243,6 +244,7 @@ export class FlashscoreScraperService {
   private upcomingMultiDaySyncPromise: Promise<Fixture[]> | null = null;
   private lastMultiDaySyncAt = 0;
   private inFlightH2HRequests = new Map<string, Promise<HeadToHeadMeasurement>>();
+  private countryHubLinksCache = new Map<string, { fetchedAt: number; links: Array<{ path: string; slug: string; text: string }> }>();
 
   /**
    * Fetch raw feed string from Flashscore feed endpoint
@@ -726,6 +728,18 @@ export class FlashscoreScraperService {
     if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return 0;
     const dayOffsets = [0, 1, 2, 3, 4, 5, 6, 7];
     const scrapedMatchesForDb: any[] = [];
+    const registryEntries: Array<{
+      leagueKey: string;
+      leagueCode: string;
+      leagueName: string;
+      country?: string;
+      flashscoreUrl?: string;
+      flashscoreTournamentId?: string;
+      flashscoreStageId?: string;
+      flashscoreTemplateId?: string;
+      source?: string;
+    }> = [];
+    const seenLeagueKeys = new Set<string>();
     const seenMatchIds = new Set<string>();
 
     for (const offset of dayOffsets) {
@@ -734,6 +748,28 @@ export class FlashscoreScraperService {
       try {
         const feedText = await this.fetchAndPersistRawFeed(feedPath);
         if (!feedText) continue;
+
+        const metas = extractTournamentMetadataFromFeed(feedText);
+        for (const meta of metas) {
+          const mapped = this.mapToLeagueCode(meta.tournament, meta.country);
+          if (isExcludedLeague(mapped.code, mapped.name, meta.country, meta.leagueUrl, meta.tournament)) continue;
+          const lKey = mapped.code.toLowerCase();
+          if (!seenLeagueKeys.has(lKey)) {
+            seenLeagueKeys.add(lKey);
+            registryEntries.push({
+              leagueKey: lKey,
+              leagueCode: lKey,
+              leagueName: mapped.name,
+              country: meta.country,
+              flashscoreUrl: this.normalizeLeagueBasePath(meta.leagueUrl),
+              flashscoreTournamentId: meta.tournamentId,
+              flashscoreStageId: meta.tournamentStageId,
+              flashscoreTemplateId: meta.tournamentTemplateId,
+              source: 'FLASHSCORE_DAILY_FEED',
+            });
+          }
+        }
+
         const rawMatches = parseFeedText(feedText);
         for (const m of rawMatches) {
           if (['3', '4', '5', '6', '10', '11', '36', '37', '38', '47', '48', '49'].includes(m.statusCode || '')) {
@@ -784,6 +820,10 @@ export class FlashscoreScraperService {
           });
         }
       } catch {}
+    }
+
+    if (registryEntries.length > 0) {
+      db.upsertLeagueRegistryBatch(registryEntries);
     }
 
     if (scrapedMatchesForDb.length > 0) {
@@ -1017,6 +1057,7 @@ export class FlashscoreScraperService {
   public clearCaches(): void {
     this.lastFetchTime = 0;
     this.lastMultiDaySyncAt = 0;
+    this.countryHubLinksCache.clear();
   }
 
   /**
@@ -1313,6 +1354,483 @@ export class FlashscoreScraperService {
     return historicalMatches;
   }
 
+  private getMarqueeLeagues(): Array<{ code: string; name: string; country: string; url: string }> {
+    return [
+      { code: 'england_premier_league', name: 'Premier League', country: 'England', url: '/football/england/premier-league/' },
+      { code: 'spain_la_liga', name: 'La Liga', country: 'Spain', url: '/football/spain/laliga/' },
+      { code: 'germany_bundesliga', name: 'Bundesliga', country: 'Germany', url: '/football/germany/bundesliga/' },
+      { code: 'italy_serie_a', name: 'Serie A', country: 'Italy', url: '/football/italy/serie-a/' },
+      { code: 'france_ligue_1', name: 'Ligue 1', country: 'France', url: '/football/france/ligue-1/' },
+      { code: 'europe_champions_league_league_phase', name: 'UEFA Champions League', country: 'Europe', url: '/football/europe/champions-league/' },
+      { code: 'europe_europa_league_league_phase', name: 'UEFA Europa League', country: 'Europe', url: '/football/europe/europa-league/' },
+      { code: 'europe_uefa_conference_league', name: 'UEFA Conference League', country: 'Europe', url: '/football/europe/conference-league/' },
+      { code: 'england_championship', name: 'EFL Championship', country: 'England', url: '/football/england/championship/' },
+      { code: 'netherlands_eredivisie', name: 'Eredivisie', country: 'Netherlands', url: '/football/netherlands/eredivisie/' },
+      { code: 'portugal_primeira_liga', name: 'Liga Portugal', country: 'Portugal', url: '/football/portugal/liga-portugal/' },
+      { code: 'germany_2_bundesliga', name: '2. Bundesliga', country: 'Germany', url: '/football/germany/2-bundesliga/' },
+      { code: 'france_ligue_2', name: 'Ligue 2', country: 'France', url: '/football/france/ligue-2/' },
+      { code: 'italy_serie_b', name: 'Serie B', country: 'Italy', url: '/football/italy/serie-b/' },
+      { code: 'spain_la_liga_2', name: 'LaLiga2', country: 'Spain', url: '/football/spain/laliga2/' },
+      { code: 'turkey_super_lig', name: 'Süper Lig', country: 'Turkey', url: '/football/turkey/super-lig/' },
+      { code: 'belgium_jupiler_pro_league', name: 'Jupiler Pro League', country: 'Belgium', url: '/football/belgium/jupiler-pro-league/' },
+      { code: 'scotland_premiership', name: 'Premiership', country: 'Scotland', url: '/football/scotland/premiership/' },
+      { code: 'austria_bundesliga', name: 'Bundesliga', country: 'Austria', url: '/football/austria/bundesliga/' },
+      { code: 'switzerland_super_league', name: 'Super League', country: 'Switzerland', url: '/football/switzerland/super-league/' },
+      { code: 'denmark_superliga', name: 'Superliga', country: 'Denmark', url: '/football/denmark/superliga/' },
+      { code: 'norway_eliteserien', name: 'Eliteserien', country: 'Norway', url: '/football/norway/eliteserien/' },
+      { code: 'sweden_allsvenskan', name: 'Allsvenskan', country: 'Sweden', url: '/football/sweden/allsvenskan/' },
+      { code: 'greece_super_league', name: 'Super League', country: 'Greece', url: '/football/greece/super-league/' },
+      { code: 'poland_ekstraklasa', name: 'Ekstraklasa', country: 'Poland', url: '/football/poland/ekstraklasa/' },
+      { code: 'mexico_liga_mx', name: 'Liga MX', country: 'Mexico', url: '/football/mexico/liga-mx/' },
+      { code: 'argentina_liga_profesional', name: 'Torneo Betano', country: 'Argentina', url: '/football/argentina/torneo-betano/' },
+      { code: 'japan_j1_league', name: 'J1 League', country: 'Japan', url: '/football/japan/j1-league/' },
+      { code: 'south_korea_k_league_1', name: 'K League 1', country: 'South Korea', url: '/football/south-korea/k-league-1/' },
+    ];
+  }
+
+  private slugifySegment(raw?: string): string {
+    return String(raw || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+
+  private parseCountryAndTournament(leagueName?: string, country?: string): { country: string; tournament: string } {
+    const rawName = String(leagueName || '').trim();
+    const rawCountry = String(country || '').trim();
+    if (rawName.includes(':')) {
+      const idx = rawName.indexOf(':');
+      const prefix = rawName.slice(0, idx).trim();
+      const suffix = rawName.slice(idx + 1).trim();
+      return {
+        country: rawCountry || prefix || 'International',
+        tournament: suffix || rawName,
+      };
+    }
+    return {
+      country: rawCountry || 'International',
+      tournament: rawName,
+    };
+  }
+
+  /**
+   * Seeds and synchronizes `league_registry` from marquee leagues, global dataset,
+   * discovered Flashscore feeds, upcoming fixtures, and historical match counts.
+   */
+  public seedAndSyncLeagueRegistry(extraUpcoming?: Fixture[]): void {
+    if (!isSqliteEnabled()) return;
+    try {
+      const matchCountMap = db.getLeagueRegistryMatchCountMap();
+      const urlMap = this.getKnownStandingsUrlMap();
+      const merged = new Map<string, {
+        leagueKey: string;
+        leagueCode: string;
+        leagueName: string;
+        country?: string;
+        flashscoreUrl?: string;
+        flashscoreTournamentId?: string;
+        flashscoreStageId?: string;
+        flashscoreTemplateId?: string;
+        source?: string;
+        archiveMatchesCount?: number;
+      }>();
+
+      const mergeEntry = (entry: {
+        leagueCode: string;
+        leagueName: string;
+        country?: string;
+        flashscoreUrl?: string;
+        flashscoreTournamentId?: string;
+        flashscoreStageId?: string;
+        flashscoreTemplateId?: string;
+        source?: string;
+      }) => {
+        const cleanCode = String(entry.leagueCode || '').toLowerCase().trim();
+        if (!cleanCode || cleanCode === 'all' || cleanCode === 'flashscore' || cleanCode === 'melbet') return;
+        const normUrl = this.normalizeLeagueBasePath(entry.flashscoreUrl);
+        if (isExcludedLeague(cleanCode, entry.leagueName, entry.country, normUrl)) return;
+        const histCount = matchCountMap.get(cleanCode) || 0;
+        const prev = merged.get(cleanCode);
+        if (prev) {
+          if (!prev.flashscoreUrl && normUrl) prev.flashscoreUrl = normUrl;
+          if (!prev.flashscoreTournamentId && entry.flashscoreTournamentId) prev.flashscoreTournamentId = entry.flashscoreTournamentId;
+          if (!prev.flashscoreStageId && entry.flashscoreStageId) prev.flashscoreStageId = entry.flashscoreStageId;
+          if (!prev.flashscoreTemplateId && entry.flashscoreTemplateId) prev.flashscoreTemplateId = entry.flashscoreTemplateId;
+          if ((!prev.country || prev.country === 'International') && entry.country) prev.country = entry.country;
+          if (entry.leagueName && (!prev.leagueName || prev.leagueName === prev.leagueCode)) prev.leagueName = entry.leagueName;
+          return;
+        }
+        merged.set(cleanCode, {
+          leagueKey: cleanCode,
+          leagueCode: cleanCode,
+          leagueName: entry.leagueName || cleanCode,
+          country: entry.country || 'International',
+          flashscoreUrl: normUrl || urlMap[cleanCode]?.path,
+          flashscoreTournamentId: entry.flashscoreTournamentId,
+          flashscoreStageId: entry.flashscoreStageId,
+          flashscoreTemplateId: entry.flashscoreTemplateId,
+          source: entry.source || 'CATALOG',
+          archiveMatchesCount: histCount,
+        });
+      };
+
+      for (const m of this.getMarqueeLeagues()) {
+        mergeEntry({
+          leagueCode: m.code,
+          leagueName: m.name,
+          country: m.country,
+          flashscoreUrl: m.url,
+          source: 'MARQUEE',
+        });
+      }
+
+      for (const g of GLOBAL_LEAGUES_DATASET) {
+        const c = g.code.toLowerCase();
+        mergeEntry({
+          leagueCode: c,
+          leagueName: g.name,
+          country: g.country || 'International',
+          flashscoreUrl: urlMap[c]?.path,
+          source: 'GLOBAL_DATASET',
+        });
+      }
+
+      const discovered = db.getDiscoveredTournamentsFromDb();
+      for (const d of discovered) {
+        const mapped = this.mapToLeagueCode(d.tournament, d.country);
+        const parsed = this.parseCountryAndTournament(d.tournament, d.country);
+        mergeEntry({
+          leagueCode: (d.leagueCode || mapped.code).toLowerCase(),
+          leagueName: parsed.tournament || mapped.name,
+          country: parsed.country,
+          flashscoreUrl: d.leagueUrl,
+          flashscoreTournamentId: d.tournamentId,
+          flashscoreStageId: d.tournamentStageId,
+          flashscoreTemplateId: d.tournamentTemplateId,
+          source: 'DISCOVERED',
+        });
+      }
+
+      const upcomingList =
+        extraUpcoming && extraUpcoming.length > 0
+          ? extraUpcoming
+          : db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 5000 });
+      for (const f of upcomingList) {
+        if (!f?.league) continue;
+        const parsed = this.parseCountryAndTournament(f.leagueName, undefined);
+        mergeEntry({
+          leagueCode: f.league.toLowerCase(),
+          leagueName: parsed.tournament || f.leagueName || f.league,
+          country: parsed.country,
+          flashscoreUrl: f.leagueUrl,
+          source: 'UPCOMING',
+        });
+      }
+
+      if (merged.size > 0) {
+        db.upsertLeagueRegistryBatch(Array.from(merged.values()));
+      }
+    } catch (err: any) {
+      console.warn('[FlashscoreScraper] seedAndSyncLeagueRegistry notice:', err?.message);
+    }
+  }
+
+  /**
+   * Fetches a Flashscore country football hub page (`/football/{countrySlug}/`) once per country
+   * and matches a tournament path (`/football/{country}/{slug}/`) for the given competition.
+   */
+  public async discoverFlashscoreTournamentPath(
+    country?: string,
+    leagueName?: string,
+    leagueCode?: string
+  ): Promise<string | null> {
+    if (!isScrapingEnabled()) return null;
+
+    const cleanCode = String(leagueCode || '').toLowerCase().trim();
+    const urlMap = this.getKnownStandingsUrlMap();
+    if (cleanCode && urlMap[cleanCode]?.path) {
+      return urlMap[cleanCode].path;
+    }
+
+    if (isSqliteEnabled() && cleanCode) {
+      const regHit = db.getLeagueRegistryAll().find((r) => r.leagueCode === cleanCode && r.flashscoreUrl);
+      if (regHit?.flashscoreUrl) {
+        return this.normalizeLeagueBasePath(regHit.flashscoreUrl) || null;
+      }
+    }
+
+    const parsed = this.parseCountryAndTournament(leagueName, country);
+    let countrySlug = this.slugifySegment(parsed.country);
+    if (!countrySlug || countrySlug === 'international' || countrySlug === 'worldwide') {
+      const prefix = cleanCode.split('_')[0];
+      if (prefix && prefix.length >= 3 && !['e0', 'e1', 'sp1', 'd1', 'd2', 'i1', 'f1', 'n1', 'p1', 'ucl', 'uel'].includes(prefix)) {
+        countrySlug = prefix;
+      } else {
+        countrySlug = 'europe';
+      }
+    }
+    const countryAliases: Record<string, string> = {
+      'united-states': 'usa',
+      'united-arab-emirates': 'uae',
+      'bosnia-herzegovina': 'bosnia-and-herzegovina',
+      'czechia': 'czech-republic',
+      'korea-republic': 'south-korea',
+      'ivory-coast': 'cote-d-ivoire',
+      'turkiye': 'turkey',
+    };
+    countrySlug = countryAliases[countrySlug] || countrySlug;
+
+    const cacheEntry = this.countryHubLinksCache.get(countrySlug);
+    let links: Array<{ path: string; slug: string; text: string }> = [];
+    if (cacheEntry && Date.now() - cacheEntry.fetchedAt < 30 * 60_000) {
+      links = cacheEntry.links;
+    } else {
+      let timeout: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const controller = new AbortController();
+        timeout = setTimeout(() => controller.abort(), 5000);
+        const res = await fetch(`https://www.flashscore.com/football/${countrySlug}/`, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const html = await res.text();
+          const escapedCountry = countrySlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const linkRegex = new RegExp(
+            `href=["'](\\/football\\/${escapedCountry}\\/([a-z0-9-]+)\\/)["'][^>]*>([^<]{0,80})`,
+            'gi'
+          );
+          const seenPaths = new Set<string>();
+          let m: RegExpExecArray | null;
+          while ((m = linkRegex.exec(html)) !== null) {
+            const p = m[1];
+            const slug = m[2];
+            const text = (m[3] || slug.replace(/-/g, ' ')).trim();
+            if (!p || !slug || seenPaths.has(p)) continue;
+            seenPaths.add(p);
+            links.push({ path: p, slug, text });
+          }
+          // Fallback bare href scan without anchor text
+          if (links.length === 0) {
+            const bareRegex = new RegExp(`(\\/football\\/${escapedCountry}\\/([a-z0-9-]+)\\/)`, 'gi');
+            while ((m = bareRegex.exec(html)) !== null) {
+              const p = m[1];
+              const slug = m[2];
+              if (!p || !slug || seenPaths.has(p)) continue;
+              seenPaths.add(p);
+              links.push({ path: p, slug, text: slug.replace(/-/g, ' ') });
+            }
+          }
+          this.countryHubLinksCache.set(countrySlug, { fetchedAt: Date.now(), links });
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
+    }
+
+    if (links.length === 0) return null;
+
+    const targetName = (parsed.tournament || cleanCode.replace(/_/g, ' ')).trim();
+    const targetSlug = this.slugifySegment(targetName);
+    const targetTokens = new Set(targetSlug.split('-').filter((t) => t.length >= 2));
+    const targetIsWomen = /\b(?:women|fem|frauen|vrouwen|damer|w)\b/i.test(targetName);
+    const targetIsYouth = /\b(?:u\d{2}|youth|reserves|junior)\b/i.test(targetName);
+
+    let bestPath: string | null = null;
+    let bestScore = 0;
+
+    for (const cand of links) {
+      const candStr = `${cand.slug} ${cand.text}`.toLowerCase();
+      if (!targetIsWomen && /\b(?:women|feminin|frauen|vrouwen)\b/i.test(candStr)) continue;
+      if (!targetIsYouth && /\b(?:u1\d|u2\d|youth|reserves)\b/i.test(candStr)) continue;
+
+      let score = 0;
+      if (cand.slug === targetSlug) score = 1000;
+      else if (this.slugifySegment(cand.text) === targetSlug) score = 950;
+      else {
+        const candTokens = new Set(cand.slug.split('-').filter((t) => t.length >= 2));
+        let overlap = 0;
+        for (const t of targetTokens) {
+          if (candTokens.has(t)) overlap++;
+        }
+        if (overlap > 0 && targetTokens.size > 0) {
+          score = (overlap / Math.max(targetTokens.size, candTokens.size)) * 700 + overlap * 40;
+        }
+        if (cand.slug.includes(targetSlug) || targetSlug.includes(cand.slug)) {
+          score = Math.max(score, 500);
+        }
+      }
+
+      if (score > bestScore && score >= 250) {
+        bestScore = score;
+        bestPath = cand.path;
+      }
+    }
+
+    if (bestPath && isSqliteEnabled() && cleanCode) {
+      db.upsertLeagueRegistryBatch([
+        {
+          leagueKey: cleanCode,
+          leagueCode: cleanCode,
+          leagueName: parsed.tournament || cleanCode,
+          country: parsed.country,
+          flashscoreUrl: bestPath,
+          source: 'HTML_DISCOVERY',
+        },
+      ]);
+    }
+
+    return bestPath;
+  }
+
+  /**
+   * Scrapes upcoming fixtures directly from a competition's Flashscore `/fixtures/` page
+   * so matches missing from the global 7-day daily summary (`f_1_*`) get real Flashscore IDs.
+   */
+  public async scrapeLeagueUpcomingFixtures(
+    baseLeaguePath: string,
+    leagueCode: string,
+    leagueName?: string,
+    country?: string
+  ): Promise<{ scrapedCount: number; scheduledMatchIds: string[] }> {
+    if (!isScrapingEnabled() || !isSqliteEnabled() || isSimulationLeague(leagueCode, leagueName, country, baseLeaguePath)) {
+      return { scrapedCount: 0, scheduledMatchIds: [] };
+    }
+
+    const normBase = this.normalizeLeagueBasePath(baseLeaguePath);
+    if (!normBase) return { scrapedCount: 0, scheduledMatchIds: [] };
+
+    const fixturesUrl = `https://www.flashscore.com${normBase}fixtures/`;
+    let timeout: ReturnType<typeof setTimeout> | null = null;
+
+    try {
+      const controller = new AbortController();
+      timeout = setTimeout(() => controller.abort(), 5500);
+      const res = await fetch(fixturesUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        signal: controller.signal,
+      });
+
+      if (!res.ok) return { scrapedCount: 0, scheduledMatchIds: [] };
+      const html = await res.text();
+      const feedMatch = html.match(/cjs\.initialFeeds\[['"](?:summary-)?fixtures['"]\]\s*=\s*\{\s*data:\s*[`"']([\s\S]*?)[`"']\s*\}/);
+      const tidMatch = html.match(/(?:["']?tournamentId["']?)\s*:\s*["']([A-Za-z0-9]+)["']/);
+      const sidMatch = html.match(/(?:["']?tournamentStageId["']?)\s*:\s*["']([A-Za-z0-9]+)["']/);
+
+      const cleanCode = leagueCode.toLowerCase().trim();
+      const parsedComp = this.parseCountryAndTournament(leagueName, country);
+
+      if (!feedMatch?.[1]) {
+        if (tidMatch?.[1] && sidMatch?.[1]) {
+          db.upsertLeagueRegistryBatch([
+            {
+              leagueKey: cleanCode,
+              leagueCode: cleanCode,
+              leagueName: parsedComp.tournament || cleanCode,
+              country: parsedComp.country,
+              flashscoreUrl: normBase,
+              flashscoreTournamentId: tidMatch[1],
+              flashscoreStageId: sidMatch[1],
+              lastFixturesSyncedAt: new Date().toISOString(),
+            },
+          ]);
+        }
+        return { scrapedCount: 0, scheduledMatchIds: [] };
+      }
+
+      const rawMatches = parseFeedText(feedMatch[1]);
+      const scrapedMatchesForDb: any[] = [];
+      const scheduledMatchIds: string[] = [];
+      const seenIds = new Set<string>();
+
+      for (const m of rawMatches) {
+        if (!m.matchId || seenIds.has(m.matchId)) continue;
+        if (['3', '4', '5', '6', '10', '11', '36', '37', '38', '47', '48', '49'].includes(m.statusCode || '')) {
+          continue;
+        }
+        seenIds.add(m.matchId);
+        const effTournament = m.tournament && m.tournament !== 'Football Competition' ? m.tournament : (parsedComp.tournament || leagueName || cleanCode);
+        const effCountry = m.country && m.country !== 'International' ? m.country : parsedComp.country;
+        const mapped = this.mapToLeagueCode(effTournament, effCountry);
+        if (isExcludedLeague(mapped.code, mapped.name, effCountry, normBase, effTournament, m.homeTeam, m.awayTeam)) {
+          continue;
+        }
+
+        const matchDateObj = m.timestamp ? new Date(m.timestamp * 1000) : new Date();
+        const year = matchDateObj.getUTCFullYear();
+        const month = String(matchDateObj.getUTCMonth() + 1).padStart(2, '0');
+        const day = String(matchDateObj.getUTCDate()).padStart(2, '0');
+        const dateStr = `${year}-${month}-${day}`;
+        const hours = String(matchDateObj.getUTCHours()).padStart(2, '0');
+        const minutes = String(matchDateObj.getUTCMinutes()).padStart(2, '0');
+        const kickOffTime = `${hours}:${minutes}`;
+
+        scheduledMatchIds.push(m.matchId);
+        scrapedMatchesForDb.push({
+          matchId: m.matchId,
+          stage: effTournament,
+          status: m.statusCode === '2' ? 'LIVE' : 'SCHEDULED',
+          date: `${dateStr} ${kickOffTime}`,
+          country: effCountry,
+          leagueName: mapped.name || leagueName || cleanCode,
+          home: {
+            name: m.homeTeam,
+            image: m.homeBadge ? `${STATIC_IMAGE_BASE}${m.homeBadge}` : undefined,
+          },
+          away: {
+            name: m.awayTeam,
+            image: m.awayBadge ? `${STATIC_IMAGE_BASE}${m.awayBadge}` : undefined,
+          },
+          result: {
+            home: m.homeScore !== undefined ? String(m.homeScore) : undefined,
+            away: m.awayScore !== undefined ? String(m.awayScore) : undefined,
+          },
+          information: [
+            { category: 'Source', value: 'Flashscore Competition Fixtures' },
+            { category: 'Country', value: effCountry },
+            { category: 'Competition', value: mapped.name || leagueName || cleanCode },
+          ],
+          statistics: m.statistics || [],
+        });
+      }
+
+      if (scrapedMatchesForDb.length > 0) {
+        db.saveFlashscoreScrapedMatches(scrapedMatchesForDb);
+      }
+
+      db.upsertLeagueRegistryBatch([
+        {
+          leagueKey: cleanCode,
+          leagueCode: cleanCode,
+          leagueName: parsedComp.tournament || cleanCode,
+          country: parsedComp.country,
+          flashscoreUrl: normBase,
+          flashscoreTournamentId: tidMatch?.[1],
+          flashscoreStageId: sidMatch?.[1],
+          lastFixturesSyncedAt: new Date().toISOString(),
+        },
+      ]);
+
+      return { scrapedCount: scrapedMatchesForDb.length, scheduledMatchIds };
+    } catch {
+      return { scrapedCount: 0, scheduledMatchIds: [] };
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  }
+
   /**
    * Scrapes completed match results from Flashscore to populate historical database
    */
@@ -1332,7 +1850,7 @@ export class FlashscoreScraperService {
       level: 'INFO',
       category: 'SCRAPER',
       source: 'FlashscoreScraperService',
-      message: `Starting syncHistoricalData with multi-year archive crawling (daysBack: ${daysBack})`,
+      message: `Starting syncHistoricalData with multi-year archive crawling & active league discovery (daysBack: ${daysBack})`,
     });
 
     let inserted = 0;
@@ -1344,12 +1862,45 @@ export class FlashscoreScraperService {
     }
     const historicalMatches: HistoricalMatch[] = [];
     const seenHistIds = new Set<string>();
+    const discoveredRegistryEntries: Array<{
+      leagueKey: string;
+      leagueCode: string;
+      leagueName: string;
+      country?: string;
+      flashscoreUrl?: string;
+      flashscoreTournamentId?: string;
+      flashscoreStageId?: string;
+      flashscoreTemplateId?: string;
+      source?: string;
+    }> = [];
+    const seenRegistryKeys = new Set<string>();
 
     for (const offset of historyDayOffsets) {
       if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) break;
       const feedPath = `f_1_${offset}_3_en_1`;
       const feedText = await this.fetchAndPersistRawFeed(feedPath);
       if (!feedText) continue;
+
+      const metas = extractTournamentMetadataFromFeed(feedText);
+      for (const meta of metas) {
+        const mapped = this.mapToLeagueCode(meta.tournament, meta.country);
+        if (isExcludedLeague(mapped.code, mapped.name, meta.country, meta.leagueUrl, meta.tournament)) continue;
+        const lk = mapped.code.toLowerCase();
+        if (!seenRegistryKeys.has(lk)) {
+          seenRegistryKeys.add(lk);
+          discoveredRegistryEntries.push({
+            leagueKey: lk,
+            leagueCode: lk,
+            leagueName: mapped.name,
+            country: meta.country,
+            flashscoreUrl: this.normalizeLeagueBasePath(meta.leagueUrl),
+            flashscoreTournamentId: meta.tournamentId,
+            flashscoreStageId: meta.tournamentStageId,
+            flashscoreTemplateId: meta.tournamentTemplateId,
+            source: 'FLASHSCORE_HISTORY_FEED',
+          });
+        }
+      }
 
       const rawMatches = parseFeedText(feedText);
       const finished = rawMatches.filter((m) =>
@@ -1373,40 +1924,7 @@ export class FlashscoreScraperService {
         const homeScore = m.homeScore!;
         const awayScore = m.awayScore!;
         const ftr = homeScore > awayScore ? 'H' : homeScore < awayScore ? 'A' : 'D';
-
-        // Extract shots from statistics (supports both "total-onTarget" and separate Flashscore stat categories)
-        let hs: number | undefined;
-        let asShots: number | undefined;
-        let hst: number | undefined;
-        let ast: number | undefined;
-        if (Array.isArray(m.statistics) && m.statistics.length > 0) {
-          for (const st of m.statistics) {
-            const cat = String(st?.category || '').toLowerCase();
-            const hRaw = String(st?.homeValue ?? '').trim();
-            const aRaw = String(st?.awayValue ?? '').trim();
-            if (!cat) continue;
-            if (cat.includes('shots on goal') || cat.includes('shots on target')) {
-              const pH = parseInt(hRaw, 10);
-              const pA = parseInt(aRaw, 10);
-              if (Number.isFinite(pH)) hst = pH;
-              if (Number.isFinite(pA)) ast = pA;
-            } else if (cat.includes('goal attempts') || cat === 'shots' || cat.includes('total shots')) {
-              if (hRaw.includes('-') && aRaw.includes('-')) {
-                const [hTot, hOn] = hRaw.split('-').map((x) => parseInt(x, 10));
-                const [aTot, aOn] = aRaw.split('-').map((x) => parseInt(x, 10));
-                if (Number.isFinite(hTot)) hs = hTot;
-                if (Number.isFinite(aTot)) asShots = aTot;
-                if (Number.isFinite(hOn) && hst === undefined) hst = hOn;
-                if (Number.isFinite(aOn) && ast === undefined) ast = aOn;
-              } else {
-                const pH = parseInt(hRaw, 10);
-                const pA = parseInt(aRaw, 10);
-                if (Number.isFinite(pH)) hs = pH;
-                if (Number.isFinite(pA)) asShots = pA;
-              }
-            }
-          }
-        }
+        const shots = extractShotsFromStatsArray(m.statistics);
 
         historicalMatches.push({
           id: `fs_hist_${m.matchId}`,
@@ -1420,62 +1938,119 @@ export class FlashscoreScraperService {
           ftr,
           hthg: m.homeHtScore !== undefined && Number.isFinite(m.homeHtScore) ? m.homeHtScore : undefined,
           htag: m.awayHtScore !== undefined && Number.isFinite(m.awayHtScore) ? m.awayHtScore : undefined,
-          hs,
-          asShots,
-          hst,
-          ast,
+          ...shots,
         });
       }
     }
 
-    // Expanded multi-year completed season results for the last 3 complete seasons across global leagues
-    const tournamentPages = [
-      { path: '/football/england/premier-league/results/', code: 'england_premier_league' },
-      { path: '/football/spain/laliga/results/', code: 'spain_la_liga' },
-      { path: '/football/germany/bundesliga/results/', code: 'germany_bundesliga' },
-      { path: '/football/italy/serie-a/results/', code: 'italy_serie_a' },
-      { path: '/football/france/ligue-1/results/', code: 'france_ligue_1' },
-      { path: '/football/europe/champions-league/results/', code: 'europe_champions_league_league_phase' },
-      { path: '/football/europe/europa-league/results/', code: 'europe_europa_league_league_phase' },
-      { path: '/football/england/championship/results/', code: 'england_championship' },
-      { path: '/football/netherlands/eredivisie/results/', code: 'netherlands_eredivisie' },
-      { path: '/football/portugal/liga-portugal/results/', code: 'portugal_primeira_liga' },
-      { path: '/football/germany/2-bundesliga/results/', code: 'germany_2_bundesliga' },
-      { path: '/football/france/ligue-2/results/', code: 'france_ligue_2' },
-      { path: '/football/italy/serie-b/results/', code: 'italy_serie_b' },
-      { path: '/football/spain/laliga2/results/', code: 'spain_la_liga_2' },
-      { path: '/football/turkey/super-lig/results/', code: 'turkey_super_lig' },
-      { path: '/football/belgium/jupiler-pro-league/results/', code: 'belgium_jupiler_pro_league' },
-      { path: '/football/scotland/premiership/results/', code: 'scotland_premiership' },
-      { path: '/football/austria/bundesliga/results/', code: 'austria_bundesliga' },
-      { path: '/football/switzerland/super-league/results/', code: 'switzerland_super_league' },
-      { path: '/football/denmark/superliga/results/', code: 'denmark_superliga' },
-      { path: '/football/norway/eliteserien/results/', code: 'norway_eliteserien' },
-      { path: '/football/sweden/allsvenskan/results/', code: 'sweden_allsvenskan' },
-      { path: '/football/greece/super-league/results/', code: 'greece_super_league' },
-      { path: '/football/poland/ekstraklasa/results/', code: 'poland_ekstraklasa' },
-      { path: '/football/mexico/liga-mx/results/', code: 'mexico_liga_mx' },
-      { path: '/football/argentina/liga-profesional/results/', code: 'argentina_liga_profesional' },
-      { path: '/football/japan/j1-league/results/', code: 'japan_j1_league' },
-      { path: '/football/south-korea/k-league-1/results/', code: 'south_korea_k_league_1' },
-    ];
+    if (discoveredRegistryEntries.length > 0) {
+      db.upsertLeagueRegistryBatch(discoveredRegistryEntries);
+    }
+
+    this.seedAndSyncLeagueRegistry();
+
+    // Expanded multi-year completed season results for marquee leagues + top active under-covered leagues
+    const archiveTargets: Array<{ path: string; code: string; name: string; country: string; seasons: number }> =
+      this.getMarqueeLeagues().map((m) => ({
+        path: `${m.url}results/`,
+        code: m.code,
+        name: m.name,
+        country: m.country,
+        seasons: 3,
+      }));
+    const seenArchiveCodes = new Set(archiveTargets.map((t) => t.code.toLowerCase()));
+
+    // Dynamically add up to 16 active upcoming leagues that currently have <25 historical matches
+    try {
+      const histCountMap = db.getLeagueRegistryMatchCountMap();
+      const registryByCode = new Map(db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r]));
+      const activeUpcoming = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 3000 });
+      const activeLeagues = new Map<string, { code: string; name: string; count: number; pop: number }>();
+
+      for (const f of activeUpcoming) {
+        if (!f.league) continue;
+        const c = f.league.toLowerCase().trim();
+        if (seenArchiveCodes.has(c) || isExcludedLeague(c, f.leagueName, undefined, f.leagueUrl)) continue;
+        const curHist = histCountMap.get(c) || 0;
+        if (curHist >= 25) continue;
+        const prev = activeLeagues.get(c);
+        if (prev) {
+          prev.count++;
+        } else {
+          activeLeagues.set(c, {
+            code: c,
+            name: f.leagueName || c,
+            count: 1,
+            pop: getLeaguePopularityScore(f.league, f.leagueName, f.stage),
+          });
+        }
+      }
+
+      const topUnderCovered = Array.from(activeLeagues.values())
+        .sort((a, b) => b.pop - a.pop || b.count - a.count)
+        .slice(0, 16);
+
+      for (const item of topUnderCovered) {
+        if (options?.shouldStop?.()) break;
+        const reg = registryByCode.get(item.code);
+        let baseUrl = this.normalizeLeagueBasePath(reg?.flashscoreUrl);
+        if (!baseUrl) {
+          const parsedComp = this.parseCountryAndTournament(item.name, reg?.country);
+          baseUrl = (await this.discoverFlashscoreTournamentPath(parsedComp.country, parsedComp.tournament, item.code)) || undefined;
+        }
+        if (baseUrl) {
+          seenArchiveCodes.add(item.code);
+          archiveTargets.push({
+            path: `${baseUrl}results/`,
+            code: item.code,
+            name: reg?.leagueName || item.name,
+            country: reg?.country || 'International',
+            seasons: 2,
+          });
+        }
+      }
+    } catch {}
+
+    const archiveRegistryUpdates: Array<{
+      leagueKey: string;
+      leagueCode: string;
+      leagueName: string;
+      country?: string;
+      flashscoreUrl?: string;
+      lastArchiveSyncedAt: string;
+      archiveMatchesCount: number;
+    }> = [];
+    const archiveNowIso = new Date().toISOString();
 
     const archiveBatchSize = 5;
-    for (let i = 0; i < tournamentPages.length; i += archiveBatchSize) {
+    for (let i = 0; i < archiveTargets.length; i += archiveBatchSize) {
       if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) break;
-      const batch = tournamentPages.slice(i, i + archiveBatchSize);
+      const batch = archiveTargets.slice(i, i + archiveBatchSize);
       await Promise.allSettled(
         batch.map(async (t) => {
           if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return;
-          const archivedMatches = await this.scrapeLeagueArchive(t.path, t.code, 3, false);
+          const archivedMatches = await this.scrapeLeagueArchive(t.path, t.code, t.seasons, false);
           for (const am of archivedMatches) {
             if (!seenHistIds.has(am.id)) {
               seenHistIds.add(am.id);
               historicalMatches.push(am);
             }
           }
+          archiveRegistryUpdates.push({
+            leagueKey: t.code.toLowerCase(),
+            leagueCode: t.code.toLowerCase(),
+            leagueName: t.name,
+            country: t.country,
+            flashscoreUrl: this.normalizeLeagueBasePath(t.path),
+            lastArchiveSyncedAt: archiveNowIso,
+            archiveMatchesCount: archivedMatches.length,
+          });
         })
       );
+    }
+
+    if (archiveRegistryUpdates.length > 0 && isSqliteEnabled()) {
+      db.upsertLeagueRegistryBatch(archiveRegistryUpdates);
     }
 
     if (historicalMatches.length > 0 && isSqliteEnabled()) {
@@ -1495,12 +2070,12 @@ export class FlashscoreScraperService {
 
     return {
       success: true,
-      matchesCount: historicalMatches.length + upcoming.length,
-      message: `FlashscoreScraping synchronized ${historicalMatches.length} historical results and ${upcoming.length} upcoming fixtures into database.`,
+      matchesCount: Math.max(inserted, historicalMatches.length) + upcoming.length,
+      message: `FlashscoreScraping synchronized ${historicalMatches.length} historical results across ${archiveTargets.length} competitions and ${upcoming.length} upcoming fixtures into database.`,
     };
   }
 
-  private resolveFlashscoreMatchId(matchId: string, homeTeam?: string, awayTeam?: string): string | null {
+  public resolveFlashscoreMatchId(matchId: string, homeTeam?: string, awayTeam?: string, matchDate?: string): string | null {
     const raw = String(matchId || '').trim();
     const isExplicitMelbet = /^mb_/i.test(raw);
     const isExplicitFlashscore = /^(?:fs_|fs_hist_)/i.test(raw);
@@ -1518,22 +2093,26 @@ export class FlashscoreScraperService {
       try {
         let resolvedHome = homeTeam;
         let resolvedAway = awayTeam;
-        if (!resolvedHome || !resolvedAway) {
-          const directFixture = db.getFixtureById(raw) || db.getFixtureById(clean);
-          if (directFixture) {
-            resolvedHome = resolvedHome || directFixture.homeTeam;
-            resolvedAway = resolvedAway || directFixture.awayTeam;
-          } else {
-            const scrapedDirect = db.getFlashscoreScrapedMatchById(raw);
-            if (scrapedDirect) {
-              resolvedHome = resolvedHome || scrapedDirect.home?.name;
-              resolvedAway = resolvedAway || scrapedDirect.away?.name;
-            }
+        let resolvedDate = matchDate;
+        const directFixture = db.getFixtureById(raw) || db.getFixtureById(clean);
+        if (directFixture) {
+          if (directFixture.flashscoreId && /^[A-Za-z0-9]{6,12}$/.test(directFixture.flashscoreId)) {
+            return directFixture.flashscoreId;
+          }
+          resolvedHome = resolvedHome || directFixture.homeTeam;
+          resolvedAway = resolvedAway || directFixture.awayTeam;
+          resolvedDate = resolvedDate || directFixture.matchDate;
+        } else if (!resolvedHome || !resolvedAway) {
+          const scrapedDirect = db.getFlashscoreScrapedMatchById(raw);
+          if (scrapedDirect) {
+            resolvedHome = resolvedHome || scrapedDirect.home?.name;
+            resolvedAway = resolvedAway || scrapedDirect.away?.name;
+            resolvedDate = resolvedDate || (scrapedDirect.date ? scrapedDirect.date.slice(0, 10) : undefined);
           }
         }
 
         if (resolvedHome && resolvedAway) {
-          const matchedFsId = db.findFlashscoreMatchIdByTeams(resolvedHome, resolvedAway);
+          const matchedFsId = db.findFlashscoreMatchIdByTeams(resolvedHome, resolvedAway, resolvedDate);
           if (matchedFsId) {
             return matchedFsId;
           }
@@ -1801,107 +2380,184 @@ export class FlashscoreScraperService {
   }
 
   /**
-   * Prefetches and persists H2H raw feeds for upcoming matches during sync/prediction prep.
-   * Skips already-fresh H2H caches (parserVersion >= H2H_PARSER_VERSION) and finished matches,
-   * prioritizing top competitions and imminent kickoffs.
+   * Prefetches and persists H2H & recent form for upcoming matches.
+   * Matches with a resolved Flashscore ID fetch remote `df_hh_1_` + local supplements;
+   * matches without a resolved Flashscore ID still build & persist local historical/team-cache H2H supplements.
    */
   async prefetchH2HForUpcomingFixtures(
     upcoming: Fixture[],
     limit = 140,
     concurrency = 6,
-    shouldStop?: () => boolean
+    shouldStop?: () => boolean,
+    options?: { allowLocalFallback?: boolean }
   ): Promise<number> {
-    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
+    if (!isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
+    const allowRemote = isScrapingEnabled();
+    const allowLocalFallback = options?.allowLocalFallback ?? true;
     const existingH2H = db.getAllPredictionMeasurements();
     const seenResolvedFsIds = new Set<string>();
-    const candidates = upcoming
-      .filter((f) => {
-        if (!f?.id) return false;
-        if (f.status === 'FINISHED' || f.status === 'CANCELLED' || f.status === 'POSTPONED') return false;
-        const cleanId = cleanFixtureId(f.id);
-        if (!cleanId) return false;
-        const cached = existingH2H.get(cleanId) || existingH2H.get(f.id);
-        if (cached && (cached.parserVersion ?? 0) >= H2H_PARSER_VERSION && isPopulatedH2HMeasurement(cached)) {
-          return false;
-        }
-        const resolvedFsId = this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam);
-        if (!resolvedFsId) return false;
-        const cachedByFs = existingH2H.get(resolvedFsId);
-        if (cachedByFs && (cachedByFs.parserVersion ?? 0) >= H2H_PARSER_VERSION && isPopulatedH2HMeasurement(cachedByFs)) {
-          db.savePredictionMeasurement(cleanId, cachedByFs);
-          return false;
-        }
-        if (seenResolvedFsIds.has(resolvedFsId)) return false;
-        seenResolvedFsIds.add(resolvedFsId);
-        return true;
-      })
+    const remoteCandidates: Array<{ fixture: Fixture; fsId: string }> = [];
+    const localOnlyCandidates: Fixture[] = [];
+
+    const sortedUpcoming = [...upcoming]
+      .filter((f) => f?.id && f.status !== 'FINISHED' && f.status !== 'CANCELLED' && f.status !== 'POSTPONED')
       .sort((a, b) => {
         const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);
         const popB = getLeaguePopularityScore(b.league, b.leagueName, b.stage);
         if (popA !== popB) return popB - popA;
         return getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b);
-      })
-      .slice(0, limit);
+      });
 
-    if (candidates.length === 0) return 0;
-
-    let count = 0;
-    const batchSize = Math.max(1, Math.min(8, concurrency));
-    for (let i = 0; i < candidates.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) break;
-      const slice = candidates.slice(i, i + batchSize);
-      const settled = await Promise.allSettled(
-        slice.map(async (f) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return false;
-          await this.getMatchHeadToHead(f.id, f.homeTeam, f.awayTeam);
-          return true;
-        })
-      );
-      for (const r of settled) {
-        if (r.status === 'fulfilled' && r.value) count++;
+    for (const f of sortedUpcoming) {
+      const cleanId = cleanFixtureId(f.id);
+      if (!cleanId) continue;
+      const cached = existingH2H.get(cleanId) || existingH2H.get(f.id);
+      if (cached && (cached.parserVersion ?? 0) >= H2H_PARSER_VERSION && isPopulatedH2HMeasurement(cached)) {
+        continue;
+      }
+      const resolvedFsId = this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate);
+      if (resolvedFsId) {
+        const cachedByFs = existingH2H.get(resolvedFsId);
+        if (cachedByFs && (cachedByFs.parserVersion ?? 0) >= H2H_PARSER_VERSION && isPopulatedH2HMeasurement(cachedByFs)) {
+          db.savePredictionMeasurement(cleanId, cachedByFs);
+          continue;
+        }
+        if (seenResolvedFsIds.has(resolvedFsId)) continue;
+        seenResolvedFsIds.add(resolvedFsId);
+        remoteCandidates.push({ fixture: f, fsId: resolvedFsId });
+      } else if (allowLocalFallback) {
+        localOnlyCandidates.push(f);
       }
     }
+
+    const cappedRemote = limit > 0 ? remoteCandidates.slice(0, limit) : remoteCandidates;
+    let count = 0;
+
+    if (allowRemote && cappedRemote.length > 0) {
+      const batchSize = Math.max(1, Math.min(8, concurrency));
+      for (let i = 0; i < cappedRemote.length; i += batchSize) {
+        if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) break;
+        const slice = cappedRemote.slice(i, i + batchSize);
+        const settled = await Promise.allSettled(
+          slice.map(async ({ fixture }) => {
+            if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return false;
+            const res = await this.getMatchHeadToHead(fixture.id, fixture.homeTeam, fixture.awayTeam);
+            return isPopulatedH2HMeasurement(res);
+          })
+        );
+        for (const r of settled) {
+          if (r.status === 'fulfilled' && r.value) count++;
+        }
+      }
+    }
+
+    // Build local historical + team-cache H2H for fixtures without a Flashscore ID (pure SQLite, zero network)
+    if (allowLocalFallback && localOnlyCandidates.length > 0 && !shouldStop?.()) {
+      const localCap = limit > 0 ? Math.max(limit * 2, 350) : localOnlyCandidates.length;
+      const localSlice = localOnlyCandidates.slice(0, localCap);
+      const localBatch: Array<{ fixtureId: string; h2h: HeadToHeadMeasurement }> = [];
+
+      for (let i = 0; i < localSlice.length; i++) {
+        if (!isSqliteEnabled() || shouldStop?.()) break;
+        const f = localSlice[i];
+        const cleanId = cleanFixtureId(f.id);
+        if (!cleanId) continue;
+
+        const homeHist = f.homeTeam ? db.getTeamHistoricalMatches(f.homeTeam, 20) : [];
+        const awayHist = f.awayTeam ? db.getTeamHistoricalMatches(f.awayTeam, 20) : [];
+        const directH2H = f.homeTeam && f.awayTeam ? db.getDirectH2HHistoricalMatches(f.homeTeam, f.awayTeam, 15) : [];
+        let meas = buildFallbackH2HFromHistoricalDb(
+          f.homeTeam || '',
+          f.awayTeam || '',
+          homeHist,
+          awayHist,
+          directH2H,
+          { computeSwingMultipliers: true }
+        );
+        const homeCached = f.homeTeam && (meas.homeRecentMatches?.length ?? 0) < 20 ? db.getTeamRecentMatchesFromCache(f.homeTeam, 20) : [];
+        const awayCached = f.awayTeam && (meas.awayRecentMatches?.length ?? 0) < 20 ? db.getTeamRecentMatchesFromCache(f.awayTeam, 20) : [];
+        if (homeCached.length > 0 || awayCached.length > 0) {
+          meas =
+            mergeH2HMeasurements(
+              meas,
+              {
+                parserVersion: H2H_PARSER_VERSION,
+                matchesCount: 0,
+                homeWins: 0,
+                draws: 0,
+                awayWins: 0,
+                homeGoalsAvg: 0,
+                awayGoalsAvg: 0,
+                h2hMultiplierHome: 1.0,
+                h2hMultiplierAway: 1.0,
+                recentH2H: [],
+                homeClub: f.homeTeam,
+                awayClub: f.awayTeam,
+                homeRecentMatches: homeCached,
+                awayRecentMatches: awayCached,
+              },
+              f.homeTeam,
+              f.awayTeam
+            ) || meas;
+        }
+        if (isPopulatedH2HMeasurement(meas)) {
+          localBatch.push({ fixtureId: cleanId, h2h: meas });
+          count++;
+        }
+        if ((i & 15) === 15) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+
+      if (localBatch.length > 0) {
+        db.savePredictionMeasurementsBatch(localBatch);
+      }
+    }
+
     return count;
   }
 
   /**
    * Batch-prefetches tactical summary metadata (missing players, injuries/suspensions, referee, venue)
-   * for imminent unstarted fixtures within the next 48 hours and persists merged `information` in SQLite.
+   * for imminent unstarted fixtures within the horizon (default 48h, configurable via options)
+   * and persists merged `information` in SQLite.
    */
   async prefetchTacticalSummariesForUpcomingFixtures(
     upcoming: Fixture[],
     limit = 80,
     concurrency = 6,
-    shouldStop?: () => boolean
+    shouldStopOrOpts?: (() => boolean) | { shouldStop?: () => boolean; horizonHours?: number }
   ): Promise<number> {
+    const shouldStop = typeof shouldStopOrOpts === 'function' ? shouldStopOrOpts : shouldStopOrOpts?.shouldStop;
+    const horizonHours = typeof shouldStopOrOpts === 'object' && shouldStopOrOpts?.horizonHours ? shouldStopOrOpts.horizonHours : 48;
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
     const nowMs = Date.now();
-    const horizonMs = nowMs + 48 * 3600_000;
+    const horizonMs = nowMs + horizonHours * 3600_000;
     const hasTacticalMetadata = (info?: Array<{ category: string; value: string }>) => {
       if (!Array.isArray(info) || info.length === 0) return false;
       const cats = new Set(info.map((x) => String(x?.category || '').toLowerCase()));
       return cats.has('missing players') || (cats.has('referee') && cats.has('venue'));
     };
 
-    const candidates = upcoming
+    const sortedCandidates = upcoming
       .filter((f) => {
         if (!f?.id) return false;
         if (f.status === 'FINISHED' || f.status === 'CANCELLED' || f.status === 'POSTPONED') return false;
         if (hasTacticalMetadata(f.information)) return false;
         const dt = getFixtureSortableDateTime(f);
         if (Number.isFinite(dt) && dt > horizonMs) return false;
-        return Boolean(this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam));
+        return Boolean(this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate));
       })
       .sort((a, b) => {
         const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);
         const popB = getLeaguePopularityScore(b.league, b.leagueName, b.stage);
         if (popA !== popB) return popB - popA;
         return getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b);
-      })
-      .slice(0, limit);
+      });
 
+    const candidates = limit > 0 ? sortedCandidates.slice(0, limit) : sortedCandidates;
     if (candidates.length === 0) return 0;
 
     const batchSize = Math.max(1, Math.min(8, concurrency));
@@ -2017,26 +2673,33 @@ export class FlashscoreScraperService {
     upcoming: Fixture[],
     limit = 70,
     concurrency = 6,
-    shouldStop?: () => boolean
+    shouldStopOrOpts?: (() => boolean) | { shouldStop?: () => boolean; fixtureWindowLimit?: number }
   ): Promise<number> {
+    const shouldStop = typeof shouldStopOrOpts === 'function' ? shouldStopOrOpts : shouldStopOrOpts?.shouldStop;
+    const fixtureWindowLimit =
+      typeof shouldStopOrOpts === 'object' && shouldStopOrOpts?.fixtureWindowLimit !== undefined
+        ? shouldStopOrOpts.fixtureWindowLimit
+        : 120;
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
-    const prioritizedUpcoming = upcoming
+    const sortedUpcoming = upcoming
       .filter((f) => f.status !== 'FINISHED' && f.status !== 'CANCELLED' && f.status !== 'POSTPONED')
       .sort((a, b) => {
         const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);
         const popB = getLeaguePopularityScore(b.league, b.leagueName, b.stage);
         if (popA !== popB) return popB - popA;
         return getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b);
-      })
-      .slice(0, 120);
+      });
+
+    const prioritizedUpcoming = fixtureWindowLimit > 0 ? sortedUpcoming.slice(0, fixtureWindowLimit) : sortedUpcoming;
 
     const teamNames = Array.from(
       new Set(prioritizedUpcoming.flatMap((f) => [f.homeTeam, f.awayTeam]).filter(Boolean))
     );
     if (teamNames.length === 0) return 0;
 
-    const missingTargets = db.getRecentFinishedMatchesMissingShotsForTeams(teamNames, limit);
+    const effectiveLimit = limit > 0 ? limit : 1000;
+    const missingTargets = db.getRecentFinishedMatchesMissingShotsForTeams(teamNames, effectiveLimit);
     if (missingTargets.length === 0) return 0;
 
     const updates: Array<{
@@ -2414,13 +3077,20 @@ export class FlashscoreScraperService {
     const urlMap = this.getKnownStandingsUrlMap();
     const mappedUrlInfo = urlMap[cleanCode];
 
+    const regEntry = db.getLeagueRegistryAll().find((r) => r.leagueCode === cleanCode);
+    if (regEntry?.noStandingsUntil && Date.parse(regEntry.noStandingsUntil) > Date.now()) {
+      return null;
+    }
+
     let resolvedName =
       (typeof targetInput === 'object' ? targetInput.leagueName : undefined) ||
       mappedUrlInfo?.name ||
+      regEntry?.leagueName ||
       rawCode.replace(/_/g, ' ');
     let resolvedCountry =
       (typeof targetInput === 'object' ? targetInput.country : undefined) ||
       mappedUrlInfo?.country ||
+      regEntry?.country ||
       'International';
 
     if (resolvedName.includes(':')) {
@@ -2437,30 +3107,25 @@ export class FlashscoreScraperService {
 
     let baseLeagueUrl =
       this.normalizeLeagueBasePath(typeof targetInput === 'object' ? targetInput.leagueUrl : undefined) ||
-      mappedUrlInfo?.path;
+      mappedUrlInfo?.path ||
+      this.normalizeLeagueBasePath(regEntry?.flashscoreUrl);
 
     if (isSimulationLeague(cleanCode, resolvedName, resolvedCountry, baseLeagueUrl)) {
       return null;
     }
 
     if (!baseLeagueUrl) {
-      const countrySlug = resolvedCountry
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '');
+      baseLeagueUrl = (await this.discoverFlashscoreTournamentPath(resolvedCountry, resolvedName, cleanCode)) || undefined;
+    }
+
+    if (!baseLeagueUrl) {
+      const countrySlug = this.slugifySegment(resolvedCountry);
       const parts = cleanCode.split('_');
       if (countrySlug && countrySlug !== 'international') {
         const prefixCheck = `${countrySlug.replace(/-/g, '_')}_`;
         const slugRemainder = cleanCode.startsWith(prefixCheck)
           ? cleanCode.slice(prefixCheck.length).replace(/_/g, '-')
-          : resolvedName
-              .toLowerCase()
-              .normalize('NFD')
-              .replace(/[\u0300-\u036f]/g, '')
-              .replace(/[^a-z0-9]+/g, '-')
-              .replace(/^-+|-+$/g, '');
+          : this.slugifySegment(resolvedName);
         if (slugRemainder) {
           baseLeagueUrl = `/football/${countrySlug}/${slugRemainder}/`;
         }
@@ -2469,11 +3134,15 @@ export class FlashscoreScraperService {
       }
     }
 
-    let resolvedTid = typeof targetInput === 'object' ? targetInput.tournamentId : undefined;
-    let resolvedSid = typeof targetInput === 'object' ? targetInput.tournamentStageId : undefined;
+    let resolvedTid =
+      (typeof targetInput === 'object' ? targetInput.tournamentId : undefined) ||
+      regEntry?.flashscoreTournamentId;
+    let resolvedSid =
+      (typeof targetInput === 'object' ? targetInput.tournamentStageId : undefined) ||
+      regEntry?.flashscoreStageId;
     let feedText: string | null = null;
 
-    // 1. Direct fast path using ZE + ZC IDs from daily Flashscore feeds
+    // 1. Direct fast path using ZE + ZC IDs from daily Flashscore feeds / league_registry
     if (resolvedTid && resolvedSid) {
       feedText = await this.fetchDirectStandingsFeed(resolvedTid, resolvedSid);
     }
@@ -2492,10 +3161,36 @@ export class FlashscoreScraperService {
       }
     }
 
-    if (!feedText) return null;
+    if (!feedText) {
+      db.upsertLeagueRegistryBatch([
+        {
+          leagueKey: cleanCode,
+          leagueCode: cleanCode,
+          leagueName: resolvedName,
+          country: resolvedCountry,
+          flashscoreUrl: baseLeagueUrl,
+          flashscoreTournamentId: resolvedTid,
+          flashscoreStageId: resolvedSid,
+          noStandingsUntil: new Date(Date.now() + 24 * 3600_000).toISOString(),
+        },
+      ]);
+      return null;
+    }
 
     const parsed = parseFlashscoreStandingsFeed(feedText);
     if (!parsed.table || parsed.table.length === 0) {
+      db.upsertLeagueRegistryBatch([
+        {
+          leagueKey: cleanCode,
+          leagueCode: cleanCode,
+          leagueName: resolvedName,
+          country: resolvedCountry,
+          flashscoreUrl: baseLeagueUrl,
+          flashscoreTournamentId: resolvedTid,
+          flashscoreStageId: resolvedSid,
+          noStandingsUntil: new Date(Date.now() + 24 * 3600_000).toISOString(),
+        },
+      ]);
       return null;
     }
 
@@ -2513,6 +3208,19 @@ export class FlashscoreScraperService {
     };
 
     db.saveLeagueStandings(table);
+    db.upsertLeagueRegistryBatch([
+      {
+        leagueKey: cleanCode,
+        leagueCode: cleanCode,
+        leagueName: resolvedName,
+        country: resolvedCountry,
+        flashscoreUrl: baseLeagueUrl,
+        flashscoreTournamentId: resolvedTid,
+        flashscoreStageId: resolvedSid,
+        standingsTeamsCount: parsed.table.length,
+        lastStandingsSyncedAt: table.updatedAt,
+      },
+    ]);
     return table;
   }
 
@@ -2538,10 +3246,17 @@ export class FlashscoreScraperService {
 
     const dedupMap = new Map<string, CatalogTarget>();
     const urlMap = this.getKnownStandingsUrlMap();
+    const noStandingsSkipCodes = new Set(
+      db
+        .getLeagueRegistryAll()
+        .filter((r) => r.noStandingsUntil && Date.parse(r.noStandingsUntil) > Date.now())
+        .map((r) => r.leagueCode.toLowerCase())
+    );
 
     const mergeTarget = (candidate: CatalogTarget) => {
       const normUrl = this.normalizeLeagueBasePath(candidate.leagueUrl);
       const normCode = candidate.leagueCode.toLowerCase().trim();
+      if (noStandingsSkipCodes.has(normCode)) return;
       if (isSimulationLeague(normCode, candidate.leagueName, candidate.country, normUrl)) {
         return;
       }
@@ -2570,39 +3285,7 @@ export class FlashscoreScraperService {
     };
 
     // 1. Seed popular top leagues (ensures marquee competitions are always included even off-season)
-    const marqueeLeagues: Array<{ code: string; name: string; country: string; url: string }> = [
-      { code: 'england_premier_league', name: 'Premier League', country: 'England', url: '/football/england/premier-league/' },
-      { code: 'spain_la_liga', name: 'La Liga', country: 'Spain', url: '/football/spain/laliga/' },
-      { code: 'germany_bundesliga', name: 'Bundesliga', country: 'Germany', url: '/football/germany/bundesliga/' },
-      { code: 'italy_serie_a', name: 'Serie A', country: 'Italy', url: '/football/italy/serie-a/' },
-      { code: 'france_ligue_1', name: 'Ligue 1', country: 'France', url: '/football/france/ligue-1/' },
-      { code: 'europe_champions_league_league_phase', name: 'UEFA Champions League', country: 'Europe', url: '/football/europe/champions-league/' },
-      { code: 'europe_europa_league_league_phase', name: 'UEFA Europa League', country: 'Europe', url: '/football/europe/europa-league/' },
-      { code: 'europe_uefa_conference_league', name: 'UEFA Conference League', country: 'Europe', url: '/football/europe/conference-league/' },
-      { code: 'england_championship', name: 'EFL Championship', country: 'England', url: '/football/england/championship/' },
-      { code: 'netherlands_eredivisie', name: 'Eredivisie', country: 'Netherlands', url: '/football/netherlands/eredivisie/' },
-      { code: 'portugal_primeira_liga', name: 'Liga Portugal', country: 'Portugal', url: '/football/portugal/liga-portugal/' },
-      { code: 'germany_2_bundesliga', name: '2. Bundesliga', country: 'Germany', url: '/football/germany/2-bundesliga/' },
-      { code: 'france_ligue_2', name: 'Ligue 2', country: 'France', url: '/football/france/ligue-2/' },
-      { code: 'italy_serie_b', name: 'Serie B', country: 'Italy', url: '/football/italy/serie-b/' },
-      { code: 'spain_la_liga_2', name: 'LaLiga2', country: 'Spain', url: '/football/spain/laliga2/' },
-      { code: 'turkey_super_lig', name: 'Süper Lig', country: 'Turkey', url: '/football/turkey/super-lig/' },
-      { code: 'belgium_jupiler_pro_league', name: 'Jupiler Pro League', country: 'Belgium', url: '/football/belgium/jupiler-pro-league/' },
-      { code: 'scotland_premiership', name: 'Premiership', country: 'Scotland', url: '/football/scotland/premiership/' },
-      { code: 'austria_bundesliga', name: 'Bundesliga', country: 'Austria', url: '/football/austria/bundesliga/' },
-      { code: 'switzerland_super_league', name: 'Super League', country: 'Switzerland', url: '/football/switzerland/super-league/' },
-      { code: 'denmark_superliga', name: 'Superliga', country: 'Denmark', url: '/football/denmark/superliga/' },
-      { code: 'norway_eliteserien', name: 'Eliteserien', country: 'Norway', url: '/football/norway/eliteserien/' },
-      { code: 'sweden_allsvenskan', name: 'Allsvenskan', country: 'Sweden', url: '/football/sweden/allsvenskan/' },
-      { code: 'greece_super_league', name: 'Super League', country: 'Greece', url: '/football/greece/super-league/' },
-      { code: 'poland_ekstraklasa', name: 'Ekstraklasa', country: 'Poland', url: '/football/poland/ekstraklasa/' },
-      { code: 'mexico_liga_mx', name: 'Liga MX', country: 'Mexico', url: '/football/mexico/liga-mx/' },
-      { code: 'argentina_liga_profesional', name: 'Torneo Betano', country: 'Argentina', url: '/football/argentina/torneo-betano/' },
-      { code: 'japan_j1_league', name: 'J1 League', country: 'Japan', url: '/football/japan/j1-league/' },
-      { code: 'south_korea_k_league_1', name: 'K League 1', country: 'South Korea', url: '/football/south-korea/k-league-1/' },
-    ];
-
-    for (const m of marqueeLeagues) {
+    for (const m of this.getMarqueeLeagues()) {
       mergeTarget({
         leagueCode: m.code,
         leagueName: m.name,
@@ -2615,14 +3298,14 @@ export class FlashscoreScraperService {
       const codeLower = g.code.toLowerCase();
       const mapped = urlMap[codeLower];
       mergeTarget({
-        leagueCode: mapped ? codeLower : codeLower,
+        leagueCode: codeLower,
         leagueName: g.name,
         country: g.country || 'International',
         leagueUrl: mapped?.path,
       });
     }
 
-    // 2. Discover every league present in stored Flashscore raw feeds & upcoming fixtures
+    // 2. Discover every league present in stored Flashscore raw feeds, league_registry & upcoming fixtures
     const discovered = db.getDiscoveredTournamentsFromDb();
     for (const item of discovered) {
       const mapped = this.mapToLeagueCode(item.tournament, item.country);

@@ -174,18 +174,27 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
   if (!stored.prediction) {
     const pairedIds = db.findPairedFixtureIds(fixtureId, stored.homeTeam, stored.awayTeam);
     const predMap = predictionsDb.getPredictionsByIds([fixtureId, cleanId, ...pairedIds]);
-    const predStored =
+    let predStored =
       predMap.get(fixtureId) ||
       predMap.get(cleanId) ||
       Array.from(predMap.values()).find((p) => Boolean(p?.prediction)) ||
       null;
+
+    if (!predStored && stored.homeTeam && stored.awayTeam) {
+      predStored = predictionsDb.findPredictionByTeams(stored.homeTeam, stored.awayTeam, stored.matchDate);
+    }
+
     if (predStored && predStored.prediction) {
       stored.prediction = predStored.prediction;
       stored.markets = stored.markets?.length ? stored.markets : predStored.markets;
+      stored.mostLikelyOutcome = stored.mostLikelyOutcome || predStored.mostLikelyOutcome || predStored.prediction.mostLikelyOutcome;
       stored.homeStats = stored.homeStats || predStored.homeStats;
       stored.awayStats = stored.awayStats || predStored.awayStats;
       stored.measurements = stored.measurements || predStored.measurements;
       stored.h2hMatches = stored.h2hMatches?.length ? stored.h2hMatches : predStored.h2hMatches;
+      if ((!stored.marketOdds || stored.marketOdds.provider !== 'MELBET') && predStored.marketOdds?.provider === 'MELBET') {
+        stored.marketOdds = predStored.marketOdds;
+      }
     }
   }
 
