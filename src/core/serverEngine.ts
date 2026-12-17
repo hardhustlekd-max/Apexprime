@@ -747,7 +747,8 @@ export class ServerEngine {
       cachedH2H?.homeRecentMatches?.length || 0,
       scrapedHome?.homeRecentMatches?.length || 0
     );
-    const effectiveHomeDepth = Math.max(homeMatchesCount, homeRecentCount, homeStandingsPlayed);
+    const actualHomeDepth = Math.max(homeMatchesCount, homeRecentCount);
+    const effectiveHomeDepth = actualHomeDepth > 0 ? Math.max(actualHomeDepth, homeStandingsPlayed) : 0;
 
     // 3. Away Team Historical Depth (Weight: 25% = 0.25) - O(1) WeakMap-indexed lookup
     const awayClean = (fixture.awayTeam || '').toLowerCase().trim();
@@ -758,16 +759,17 @@ export class ServerEngine {
       cachedH2H?.awayRecentMatches?.length || 0,
       scrapedAway?.awayRecentMatches?.length || 0
     );
-    const effectiveAwayDepth = Math.max(awayMatchesCount, awayRecentCount, awayStandingsPlayed);
+    const actualAwayDepth = Math.max(awayMatchesCount, awayRecentCount);
+    const effectiveAwayDepth = actualAwayDepth > 0 ? Math.max(actualAwayDepth, awayStandingsPlayed) : 0;
 
     const hasTeamInfoOrStanding =
-      effectiveHomeDepth >= 1 || effectiveAwayDepth >= 1 || Boolean(standingsPair.homeMatch || standingsPair.awayMatch);
+      actualHomeDepth >= 1 || actualAwayDepth >= 1 || Boolean(standingsPair.homeMatch || standingsPair.awayMatch);
     if (!hasTeamInfoOrStanding) {
       missingFields.push('team_info_or_league_standing_missing');
     }
 
-    const hasValidHomeHistory = effectiveHomeDepth >= 2;
-    if (effectiveHomeDepth >= 6) {
+    const hasValidHomeHistory = actualHomeDepth >= 2;
+    if (hasValidHomeHistory && effectiveHomeDepth >= 6) {
       score += 0.25;
     } else if (hasValidHomeHistory) {
       score += 0.20;
@@ -775,8 +777,8 @@ export class ServerEngine {
       missingFields.push('home_historical_depth');
     }
 
-    const hasValidAwayHistory = effectiveAwayDepth >= 2;
-    if (effectiveAwayDepth >= 6) {
+    const hasValidAwayHistory = actualAwayDepth >= 2;
+    if (hasValidAwayHistory && effectiveAwayDepth >= 6) {
       score += 0.25;
     } else if (hasValidAwayHistory) {
       score += 0.20;
@@ -829,9 +831,15 @@ export class ServerEngine {
       missingFields.push('market_or_h2h_context');
     }
 
-    const effectiveMinDepth = Math.min(effectiveHomeDepth, effectiveAwayDepth);
+    const effectiveMinDepth = Math.min(actualHomeDepth, actualAwayDepth);
     const roundedScore = Number(score.toFixed(2));
-    const isEligible = roundedScore >= 0.70 && hasValidHomeHistory && hasValidAwayHistory && hasTeamInfoOrStanding && hasHome && hasAway;
+    const isEligible =
+      roundedScore >= 0.70 &&
+      hasValidHomeHistory &&
+      hasValidAwayHistory &&
+      hasTeamInfoOrStanding &&
+      hasHome &&
+      hasAway;
 
     if (!isEligible && fixture.id && !precomputed?.quiet) {
       console.warn(`[ServerEngine] Match ${fixture.id} (${fixture.homeTeam} vs ${fixture.awayTeam}) ineligible for prediction: score ${roundedScore}, minDepth=${effectiveMinDepth}, missing: ${missingFields.join(', ')}`);

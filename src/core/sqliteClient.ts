@@ -584,47 +584,32 @@ export function checkAndRepairSqliteIntegrity(dbInstance?: Database.Database): b
     const isOk = rows.length === 1 && String(rows[0]?.integrity_check || '') === 'ok';
     if (!isOk) {
       const resultStr = rows.map((r) => r.integrity_check).join('; ');
-      console.warn('[SQLite] Integrity check failed:', resultStr.slice(0, 180));
+      console.warn('[SQLite] Integrity check detected corruption; triggering automatic recovery:', resultStr.slice(0, 180));
       loggerService.addLog({
-        level: 'ERROR',
+        level: 'WARN',
         category: 'DATABASE',
         source: 'SQLiteClient',
-        message: `SQLite integrity check failed: ${resultStr.slice(0, 220)}`,
+        message: `SQLite integrity check detected corruption; initiating automatic recovery: ${resultStr.slice(0, 220)}`,
         details: { integrityCheck: resultStr },
       });
       try {
         fs.appendFileSync('sqlite_debug.log', `[${new Date().toISOString()}] Integrity check failed: ${resultStr}\n`);
       } catch {}
-
-      if (!isRecoveringDb) {
-        try {
-          recoverCorruptedSqliteDb();
-          return true;
-        } catch (recErr: any) {
-          console.warn('[SQLite] Recovery from integrity check failure failed:', recErr?.message);
-        }
-      }
       return false;
     }
     return true;
   } catch (err: any) {
     console.warn('[SQLite] Exception during integrity check:', err?.message);
     loggerService.addLog({
-      level: 'ERROR',
+      level: 'WARN',
       category: 'DATABASE',
       source: 'SQLiteClient',
-      message: `Exception during SQLite integrity check: ${err?.message || 'Unknown error'}`,
+      message: `SQLite integrity check exception; initiating automatic recovery: ${err?.message || 'Unknown error'}`,
       details: { error: err?.message, stack: err?.stack },
     });
     try {
       fs.appendFileSync('sqlite_debug.log', `[${new Date().toISOString()}] Exception during integrity check: ${err?.message}\n`);
     } catch {}
-    if (!isRecoveringDb) {
-      try {
-        recoverCorruptedSqliteDb();
-        return true;
-      } catch {}
-    }
     return false;
   }
 }
@@ -1303,6 +1288,10 @@ export function initSqliteSchema(): void {
     if (!checkAndRepairSqliteIntegrity(db)) {
       db = recoverCorruptedSqliteDb();
     }
+    if (!db || !db.open) {
+      rawDbInstance = null;
+      db = getSqliteDb();
+    }
     initSqliteSchemaInternal(db);
 
     // Schema Migration: Ensure halftime columns exist in historical_matches
@@ -1419,34 +1408,38 @@ export function initSqliteSchema(): void {
           DELETE FROM upcoming_fixtures WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
           DELETE FROM predictions WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
 
-          -- Purge obscure amateur divisions and unsupported minor leagues with insufficient global data
+          -- Purge obscure amateur divisions, youth/reserve fixtures, and unsupported minor leagues
           DELETE FROM upcoming_fixtures WHERE
-            lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
+            lower(league_name) LIKE '%premier league 2%' OR lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
             lower(league_name) LIKE '%oberliga%' OR lower(league_name) LIKE '%verbandsliga%' OR lower(league_name) LIKE '%landesliga%' OR lower(league_name) LIKE '%bezirksliga%' OR
             lower(league_name) LIKE '%tweede divisie%' OR lower(league_name) LIKE '%derde divisie%' OR lower(league_name) LIKE '%vierde divisie%' OR lower(league_name) LIKE '%hoofdklasse%' OR
             lower(league_name) LIKE '%serie d%' OR lower(league_name) LIKE '%eccellenza%' OR lower(league_name) LIKE '%promozione%' OR
-            lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%regional preferente%' OR
+            lower(league_name) LIKE '%segunda federaci%' OR lower(league_name) LIKE '%segunda rfef%' OR lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%tercera rfef%' OR lower(league_name) LIKE '%regional preferente%' OR
             lower(league_name) LIKE '%national 2%' OR lower(league_name) LIKE '%national 3%' OR
             lower(league_name) LIKE '%liga alef%' OR lower(league_name) LIKE '%liga bet%' OR lower(league_name) LIKE '%liga gimel%' OR
             lower(league_name) LIKE '%inter-r%' OR lower(league_name) LIKE '%interr%' OR
             lower(league_name) LIKE '%second division b%' OR lower(league_name) LIKE '%third division%' OR
             lower(league_name) LIKE '%kings league%' OR lower(league_name) LIKE '%baller league%' OR lower(league_name) LIKE '%barrios%' OR
-            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
-            lower(country) IN ('cuba', 'gambia', 'lesotho', 'mali', 'mauritania', 'myanmar', 'rwanda', 'san marino', 'uganda', 'laos', 'cambodia', 'gibraltar', 'bermuda', 'barbados', 'bhutan', 'maldives', 'somalia', 'south sudan', 'yemen', 'djibouti', 'eswatini', 'burundi', 'chad', 'central african republic', 'eritrea');
+            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%u23%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
+            lower(home_team) LIKE '%u19%' OR lower(home_team) LIKE '%u20%' OR lower(home_team) LIKE '%u21%' OR lower(home_team) LIKE '%u23%' OR lower(home_team) LIKE '%reserves%' OR
+            lower(away_team) LIKE '%u19%' OR lower(away_team) LIKE '%u20%' OR lower(away_team) LIKE '%u21%' OR lower(away_team) LIKE '%u23%' OR lower(away_team) LIKE '%reserves%' OR
+            lower(league_name) LIKE 'cuba:%' OR lower(league_name) LIKE 'gambia:%' OR lower(league_name) LIKE 'lesotho:%' OR lower(league_name) LIKE 'mali:%' OR lower(league_name) LIKE 'mauritania:%' OR lower(league_name) LIKE 'myanmar:%' OR lower(league_name) LIKE 'rwanda:%' OR lower(league_name) LIKE 'san marino:%' OR lower(league_name) LIKE 'uganda:%' OR lower(league_name) LIKE 'laos:%' OR lower(league_name) LIKE 'cambodia:%' OR lower(league_name) LIKE 'gibraltar:%' OR lower(league_name) LIKE 'bermuda:%' OR lower(league_name) LIKE 'barbados:%' OR lower(league_name) LIKE 'bhutan:%' OR lower(league_name) LIKE 'maldives:%' OR lower(league_name) LIKE 'somalia:%' OR lower(league_name) LIKE 'south sudan:%' OR lower(league_name) LIKE 'yemen:%' OR lower(league_name) LIKE 'djibouti:%' OR lower(league_name) LIKE 'eswatini:%' OR lower(league_name) LIKE 'burundi:%' OR lower(league_name) LIKE 'chad:%' OR lower(league_name) LIKE 'central african republic:%' OR lower(league_name) LIKE 'eritrea:%';
 
           DELETE FROM predictions WHERE
-            lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
+            lower(league_name) LIKE '%premier league 2%' OR lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
             lower(league_name) LIKE '%oberliga%' OR lower(league_name) LIKE '%verbandsliga%' OR lower(league_name) LIKE '%landesliga%' OR lower(league_name) LIKE '%bezirksliga%' OR
             lower(league_name) LIKE '%tweede divisie%' OR lower(league_name) LIKE '%derde divisie%' OR lower(league_name) LIKE '%vierde divisie%' OR lower(league_name) LIKE '%hoofdklasse%' OR
             lower(league_name) LIKE '%serie d%' OR lower(league_name) LIKE '%eccellenza%' OR lower(league_name) LIKE '%promozione%' OR
-            lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%regional preferente%' OR
+            lower(league_name) LIKE '%segunda federaci%' OR lower(league_name) LIKE '%segunda rfef%' OR lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%tercera rfef%' OR lower(league_name) LIKE '%regional preferente%' OR
             lower(league_name) LIKE '%national 2%' OR lower(league_name) LIKE '%national 3%' OR
             lower(league_name) LIKE '%liga alef%' OR lower(league_name) LIKE '%liga bet%' OR lower(league_name) LIKE '%liga gimel%' OR
             lower(league_name) LIKE '%inter-r%' OR lower(league_name) LIKE '%interr%' OR
             lower(league_name) LIKE '%second division b%' OR lower(league_name) LIKE '%third division%' OR
             lower(league_name) LIKE '%kings league%' OR lower(league_name) LIKE '%baller league%' OR lower(league_name) LIKE '%barrios%' OR
-            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
-            lower(country) IN ('cuba', 'gambia', 'lesotho', 'mali', 'mauritania', 'myanmar', 'rwanda', 'san marino', 'uganda', 'laos', 'cambodia', 'gibraltar', 'bermuda', 'barbados', 'bhutan', 'maldives', 'somalia', 'south sudan', 'yemen', 'djibouti', 'eswatini', 'burundi', 'chad', 'central african republic', 'eritrea');
+            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%u23%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
+            lower(home_team) LIKE '%u19%' OR lower(home_team) LIKE '%u20%' OR lower(home_team) LIKE '%u21%' OR lower(home_team) LIKE '%u23%' OR lower(home_team) LIKE '%reserves%' OR
+            lower(away_team) LIKE '%u19%' OR lower(away_team) LIKE '%u20%' OR lower(away_team) LIKE '%u21%' OR lower(away_team) LIKE '%u23%' OR lower(away_team) LIKE '%reserves%' OR
+            lower(league_name) LIKE 'cuba:%' OR lower(league_name) LIKE 'gambia:%' OR lower(league_name) LIKE 'lesotho:%' OR lower(league_name) LIKE 'mali:%' OR lower(league_name) LIKE 'mauritania:%' OR lower(league_name) LIKE 'myanmar:%' OR lower(league_name) LIKE 'rwanda:%' OR lower(league_name) LIKE 'san marino:%' OR lower(league_name) LIKE 'uganda:%' OR lower(league_name) LIKE 'laos:%' OR lower(league_name) LIKE 'cambodia:%' OR lower(league_name) LIKE 'gibraltar:%' OR lower(league_name) LIKE 'bermuda:%' OR lower(league_name) LIKE 'barbados:%' OR lower(league_name) LIKE 'bhutan:%' OR lower(league_name) LIKE 'maldives:%' OR lower(league_name) LIKE 'somalia:%' OR lower(league_name) LIKE 'south sudan:%' OR lower(league_name) LIKE 'yemen:%' OR lower(league_name) LIKE 'djibouti:%' OR lower(league_name) LIKE 'eswatini:%' OR lower(league_name) LIKE 'burundi:%' OR lower(league_name) LIKE 'chad:%' OR lower(league_name) LIKE 'central african republic:%' OR lower(league_name) LIKE 'eritrea:%';
 
           DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
           UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';
@@ -1455,13 +1448,20 @@ export function initSqliteSchema(): void {
           SCHEMA_HYGIENE_VERSION
         );
       }
-    } catch {}
+    } catch (hygieneErr: any) {
+      console.warn('[SQLite] Schema hygiene note:', hygieneErr?.message);
+    }
 
     isSchemaInitialized = true;
   } catch (err: any) {
-    if (isFatalSqliteCorruptionError(err)) {
-      console.warn('[SQLite] Corruption detected during schema init; triggering automatic recovery...');
-      recoverCorruptedSqliteDb();
+    const errMsg = String(err?.message || '').toLowerCase();
+    if (isFatalSqliteCorruptionError(err) || errMsg.includes('database connection is not open')) {
+      console.warn('[SQLite] Corruption or stale handle detected during schema init; triggering automatic recovery...');
+      if (rawDbInstance && !rawDbInstance.open) {
+        rawDbInstance = null;
+      }
+      const freshDb = recoverCorruptedSqliteDb();
+      initSqliteSchemaInternal(freshDb);
       isSchemaInitialized = true;
       return;
     }

@@ -55,6 +55,7 @@ const ALIAS_GROUPS: string[][] = [
   ],
   [
     'UECL',
+    'UCOL',
     'EUR-ECL',
     'EUROPE_UEFA_CONFERENCE_LEAGUE',
     'EUROPE_CONFERENCE_LEAGUE',
@@ -72,7 +73,9 @@ const ALIAS_GROUPS: string[][] = [
   [
     'E1',
     'ENGLAND_CHAMPIONSHIP',
+    'ENGLAND_EFL_CHAMPIONSHIP',
     'CHAMPIONSHIP',
+    'EFL CHAMPIONSHIP',
     'ENGLISH CHAMPIONSHIP',
   ],
   [
@@ -85,10 +88,19 @@ const ALIAS_GROUPS: string[][] = [
     'LALIGA',
   ],
   [
+    'SPAIN_LA_LIGA_2',
+    'SPAIN_LALIGA2',
+    'SPAIN_LALIGA_2',
+    'SPAIN_SEGUNDA_DIVISION',
+    'LALIGA2',
+    'SEGUNDA DIVISION',
+  ],
+  [
     'D1',
     'GER-BL',
     'GERMANY_BUNDESLIGA',
     'BUNDESLIGA',
+    'BUNDESLIGA_GERMANY',
     'GERMAN BUNDESLIGA',
   ],
   [
@@ -115,12 +127,14 @@ const ALIAS_GROUPS: string[][] = [
   ],
   [
     'N1',
+    'NL1',
     'NETHERLANDS_EREDIVISIE',
     'EREDIVISIE',
     'DUTCH EREDIVISIE',
   ],
   [
     'P1',
+    'PO1',
     'PORTUGAL_PRIMEIRA_LIGA',
     'PORTUGAL_LIGA_PORTUGAL',
     'PRIMEIRA_LIGA',
@@ -128,11 +142,121 @@ const ALIAS_GROUPS: string[][] = [
     'LIGA PORTUGAL',
   ],
   [
+    'PORTUGAL_LIGA_PORTUGAL_2',
+    'PORTUGAL_SEGUNDA_LIGA',
+    'LIGA PORTUGAL 2',
+    'SEGUNDA LIGA',
+  ],
+  [
     'BE1',
     'BELGIUM_JUPILER_PRO_LEAGUE',
+    'BELGIUM_JUPILER_LEAGUE',
     'BELGIAN_PRO_LEAGUE',
     'BELGIAN PRO LEAGUE',
     'JUPILER PRO LEAGUE',
+    'JUPILER LEAGUE',
+  ],
+  [
+    'TUR1',
+    'TURKEY_SUPER_LIG',
+    'TURKEY_SUPERLIGA',
+    'SUPER LIG',
+    'SUPERLIGA',
+  ],
+  [
+    'SCO1',
+    'SCOTLAND_PREMIERSHIP',
+    'SCOTLAND_PREMIER_LEAGUE',
+  ],
+  [
+    'GREECE_SUPER_LEAGUE',
+    'GREECE_SUPERLEAGUE',
+  ],
+  [
+    'SWITZERLAND_SUPER_LEAGUE',
+    'SWITZERLAND_CHAMPIONSHIP',
+  ],
+  [
+    'JAPAN_J1_LEAGUE',
+    'JAPAN_J_LEAGUE',
+  ],
+  [
+    'AUS1',
+    'AUSTRALIA_A_LEAGUE',
+    'AUSTRALIA_A_LEAGUE_MEN',
+  ],
+  [
+    'ARG1',
+    'ARGENTINA_LIGA_PROFESIONAL',
+    'ARGENTINA_LIGA_PROFESIONAL_CLAUSURA',
+    'ARGENTINA_TORNEO_BETANO',
+  ],
+  [
+    'SAUDI_ARABIA_SAUDI_PROFESSIONAL_LEAGUE',
+    'SAUDI_ARABIA_ROSHN_SAUDI_LEAGUE',
+  ],
+  [
+    'NORTHERN_IRELAND_IFA_PREMIERSHIP',
+    'NORTHERN_IRELAND_NIFL_PREMIERSHIP',
+  ],
+  [
+    'OMAN_SULTAN_CUP',
+    'OMAN_SULTAN_QABOOS_CUP',
+    'SULTAN_QABOOS_CUP',
+    'INTERNATIONAL_SULTAN_QABOOS_CUP',
+  ],
+  [
+    'ASIA_SUPER_CUP_UAE_QATAR',
+    'QATAR_UAE_SUPER_CUP',
+    'INTERNATIONAL_QATAR_UAE_SUPER_CUP',
+  ],
+  [
+    'THAILAND_THAI_FA_CUP',
+    'THAILAND_FA_CUP',
+  ],
+  [
+    'VIETNAM_V_LEAGUE_1',
+    'VIETNAM_V_LEAGUE',
+  ],
+  [
+    'SOUTH_AFRICA_MOTSEPE_FOUNDATION_CHAMPIONSHIP',
+    'SOUTH_AFRICA_1ST_DIVISION',
+  ],
+  [
+    'EGYPT_SECOND_DIVISION',
+    'EGYPT_DIVISION_2_A',
+  ],
+  [
+    'SPAIN_COPA_DEL_REY',
+    'SPAIN_SPAIN_COPA_DEL_REY',
+  ],
+  [
+    'GERMANY_DFB_POKAL',
+    'INTERNATIONAL_GERMANY_DFB_POKAL',
+  ],
+  [
+    'WORLD_FRIENDLY_INTERNATIONAL',
+    'FRIENDLIES_NATIONAL_TEAMS',
+    'INTERNATIONAL_FRIENDLIES_NATIONAL_TEAMS',
+  ],
+  [
+    'WORLD_FRIENDLY_CLUB_TOURNAMENT',
+    'CLUB_FRIENDLIES',
+    'INTERNATIONAL_CLUB_FRIENDLIES',
+  ],
+  [
+    'ENGLAND_EFL_CUP',
+    'ENGLAND_LEAGUE_CUP',
+    'ENGLAND_CARABAO_CUP',
+    'EFL_CUP',
+    'LEAGUE_CUP',
+    'CARABAO_CUP',
+  ],
+  [
+    'SERBIA_PRVA_LIGA',
+    'SERBIA_MOZZART_BET_PRVA_LIGA',
+    'SERBIA_1ST_LEAGUE',
+    'SERBIA_FIRST_LEAGUE',
   ],
 ];
 
@@ -315,16 +439,16 @@ export function isSpecialOrFakeMatch(homeTeam?: string, awayTeam?: string): bool
 const MINOR_AMATEUR_LEAGUE_PATTERNS = [
   // Youth / Academy / Reserves
   /\b(?:u\s*1[4-9]|u\s*2[0-3]|under\s*1[4-9]|under\s*2[0-3]|youth|junior|academy|reserve(?:s|\s+league)?|primavera|next\s*gen|development\s+league|elite\s+league\s+u20)\b/i,
-  // England lower non-league amateur
-  /\b(?:northern\s+premier|southern\s+league|isthmian|northern\s+league\s+div|essex\s+senior|hellenic\s+league|north\s+west\s+counties|western\s+league|combined\s+counties|midland\s+football\s+league|spartan\s+south\s+midlands|leinster\s+senior)\b/i,
+  // England lower non-league / U21 reserve
+  /\b(?:premier\s+league\s+2|northern\s+premier|southern\s+league|isthmian|northern\s+league\s+div|essex\s+senior|hellenic\s+league|north\s+west\s+counties|western\s+league|combined\s+counties|midland\s+football\s+league|spartan\s+south\s+midlands|leinster\s+senior)\b/i,
   // Germany amateur (Oberliga / Verbandsliga / Landesliga / Bezirksliga)
   /\b(?:oberliga|verbandsliga|landesliga|bezirksliga)\b/i,
   // Netherlands amateur (Tweede / Derde / Vierde Divisie / Hoofdklasse)
   /\b(?:tweede\s+divisie|derde\s+divisie|vierde\s+divisie|hoofdklasse)\b/i,
   // Italy amateur (Serie D and below)
   /\b(?:serie\s+d|eccellenza|promozione)\b/i,
-  // Spain amateur (Tercera Federacion / Preferente / Autonomica)
-  /\b(?:tercera\s+federaci[oó]n|regional\s+preferente|divisi[oó]n\s+de\s+honor\s+juvenil)\b/i,
+  // Spain amateur (Segunda/Tercera Federacion / RFEF / Preferente / Autonomica)
+  /\b(?:(?:segunda|tercera)\s+(?:federaci[oó]n|rfef)|regional\s+preferente|divisi[oó]n\s+de\s+honor\s+juvenil)\b/i,
   // France amateur (National 2 & 3 / Regional)
   /\b(?:national\s+[23]|r[eé]gional\s+[123])\b/i,
   // Israel lower amateur
@@ -387,7 +511,10 @@ export function isExcludedLeague(
   homeTeam?: string,
   awayTeam?: string
 ): boolean {
-  if (isSpecialOrFakeMatch(homeTeam, awayTeam)) {
+  if (
+    (homeTeam !== undefined || awayTeam !== undefined) &&
+    isSpecialOrFakeMatch(homeTeam, awayTeam)
+  ) {
     return true;
   }
 
@@ -400,6 +527,12 @@ export function isExcludedLeague(
   }
 
   if (isUnsupportedMinorLeague(league, leagueName, country, stage)) {
+    return true;
+  }
+
+  // Exclude explicit youth / U14-U23 / reserve fixtures even when competition string omits age suffix
+  const youthTeamPattern = /\b(?:u\s*1[4-9]|u\s*2[0-3]|under\s*1[4-9]|under\s*2[0-3]|reserves?)\b/i;
+  if ((homeTeam && youthTeamPattern.test(homeTeam)) || (awayTeam && youthTeamPattern.test(awayTeam))) {
     return true;
   }
 
@@ -536,9 +669,26 @@ export function mapTournamentToLeagueCode(
   country: string
 ): { code: string; name: string } {
   let cleanedTournament = String(tournament || '').replace(/^[A-Z\s]+:\s*/, '').trim();
-  const trimmedCountry = String(country || '').trim();
+  let trimmedCountry = String(country || '').trim();
 
-  // Melbet often formats L/LE as "<Country>. <League Name>" (e.g. "England. Premier League")
+  // Melbet often formats L/LE as "<Country>. <League Name>" (e.g. "England. Premier League") with empty CN
+  if (!trimmedCountry) {
+    const dotOrColonMatch = cleanedTournament.match(/^([A-Za-zÀ-ÿ&.\-\s]{2,34}?)[.:]\s+(.+)$/);
+    if (dotOrColonMatch) {
+      const candCountry = dotOrColonMatch[1].trim();
+      const candLeague = dotOrColonMatch[2].trim();
+      if (
+        candLeague.length > 0 &&
+        !/^\d+$/.test(candCountry) &&
+        !/^(?:friendlies(?:\s+u\d+)?|friendly|fc|afc|caf|uefa|concacaf|asean|copa|coppa|coupe|liga|super|cup|u\d{2})$/i.test(candCountry)
+      ) {
+        trimmedCountry = candCountry;
+        cleanedTournament = candLeague;
+      }
+    }
+  }
+
+  // Strip country prefix if still present on tournament title
   if (trimmedCountry) {
     const escapedCountry = trimmedCountry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     cleanedTournament = cleanedTournament

@@ -1,4 +1,4 @@
-import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, EngineSettings, Fixture, MarketOption, PersistedLeaguePerformanceRecord, ScrapedMarketOdds } from './types.js';
+import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, EngineSettings, Fixture, LeagueCode, MarketOption, PersistedLeaguePerformanceRecord, ScrapedMarketOdds } from './types.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import { cleanStr, isSimulationLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getUtcDateStr, isMatchStarted, normalizeDateStr, normalizeTimeStr, resolveDateFilter } from './dateUtils.js';
@@ -1741,14 +1741,40 @@ export class PredictionsDB {
   }
 
   private applyMatchOutcomeToDb(
-    row: { fixture_id: string; full_fixture_json: string },
+    row: {
+      fixture_id: string;
+      full_fixture_json: string;
+      home_team?: string;
+      away_team?: string;
+      match_date?: string;
+      league?: string;
+      league_name?: string;
+    },
     status: 'FINISHED' | 'LIVE' | 'SCHEDULED' | 'POSTPONED' | 'CANCELLED',
     homeScore?: number,
     awayScore?: number
   ): void {
     if (!isSqliteEnabled()) return;
     const cleanId = getCleanId(row.fixture_id);
-    const fixture = JSON.parse(row.full_fixture_json) as Fixture;
+    let fixture: Fixture;
+    try {
+      fixture = JSON.parse(row.full_fixture_json) as Fixture;
+      if (!fixture || typeof fixture !== 'object') {
+        throw new Error('Invalid fixture payload');
+      }
+    } catch {
+      fixture = {
+        id: row.fixture_id,
+        providerId: String(row.fixture_id).startsWith('mb_') ? 'MELBET' : 'FLASHSCORE',
+        league: (row.league || 'all') as LeagueCode,
+        leagueName: row.league_name || row.league || 'Football',
+        matchDate: row.match_date || '',
+        kickOffTime: status === 'FINISHED' ? 'FT' : '00:00',
+        homeTeam: row.home_team || 'Home',
+        awayTeam: row.away_team || 'Away',
+        status,
+      };
+    }
 
     if (!fixture.marketOdds || fixture.marketOdds.provider !== 'MELBET') {
       try {

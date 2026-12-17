@@ -3,8 +3,9 @@ import { LiveScore } from '../providers/types.js';
 import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
-import { isExcludedLeague, isSimulationLeague } from '../core/leagueMapper.js';
+import { isExcludedLeague, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
 import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
+import { melbetOddsService } from './melbetOddsService.js';
 
 export function extractShotsFromStatsArray(
   statistics?: Array<{ category?: string; homeValue?: any; awayValue?: any }>
@@ -411,7 +412,12 @@ export class FlashscoreScraperService {
                 status: mappedStatus,
                 kickOffTime: mappedStatus,
               });
-            } else if (!isFinished && !isCancelledOrPostponed) {
+            } else if (
+              !isFinished &&
+              !isCancelledOrPostponed &&
+              !isExcludedLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam) &&
+              melbetOddsService.isLeagueOnMelbet(code, name, m.country, m.tournament)
+            ) {
               upcomingFixturesToSave.push({
                 id: `fs_${m.matchId}`,
                 providerId: 'FLASHSCORE',
@@ -438,26 +444,28 @@ export class FlashscoreScraperService {
               });
             }
 
-            scrapedMatchesForDb.push({
-              matchId: m.matchId,
-              stage: m.tournament,
-              status: mappedStatus,
-              date: `${dateStr} ${kickOffTime}`,
-              country: m.country,
-              leagueName: name,
-              home: { name: m.homeTeam, image: m.homeBadge ? `${STATIC_IMAGE_BASE}${m.homeBadge}` : undefined },
-              away: { name: m.awayTeam, image: m.awayBadge ? `${STATIC_IMAGE_BASE}${m.awayBadge}` : undefined },
-              result: {
-                home: m.homeScore !== undefined ? String(m.homeScore) : undefined,
-                away: m.awayScore !== undefined ? String(m.awayScore) : undefined,
-              },
-              information: [
-                { category: 'Source', value: 'Flashscore Scraping Feed Auto-Parser' },
-                { category: 'Country', value: m.country },
-                { category: 'Competition', value: name },
-              ],
-              statistics: m.statistics || [],
-            });
+            if (isFinished || isLive || melbetOddsService.isLeagueOnMelbet(code, name, m.country, m.tournament)) {
+              scrapedMatchesForDb.push({
+                matchId: m.matchId,
+                stage: m.tournament,
+                status: mappedStatus,
+                date: `${dateStr} ${kickOffTime}`,
+                country: m.country,
+                leagueName: name,
+                home: { name: m.homeTeam, image: m.homeBadge ? `${STATIC_IMAGE_BASE}${m.homeBadge}` : undefined },
+                away: { name: m.awayTeam, image: m.awayBadge ? `${STATIC_IMAGE_BASE}${m.awayBadge}` : undefined },
+                result: {
+                  home: m.homeScore !== undefined ? String(m.homeScore) : undefined,
+                  away: m.awayScore !== undefined ? String(m.awayScore) : undefined,
+                },
+                information: [
+                  { category: 'Source', value: 'Flashscore Scraping Feed Auto-Parser' },
+                  { category: 'Country', value: m.country },
+                  { category: 'Competition', value: name },
+                ],
+                statistics: m.statistics || [],
+              });
+            }
           }
 
           if (upcomingFixturesToSave.length > 0) {
@@ -484,40 +492,8 @@ export class FlashscoreScraperService {
    * Map tournament/country string to application LeagueCode
    */
   public mapToLeagueCode(tournament: string, country: string): { code: LeagueCode; name: string } {
-    const cleanedTournament = tournament.replace(/^[A-Z\s]+:\s*/, '').trim();
-    const cleanedLower = cleanedTournament.toLowerCase();
-    const countryLower = (country || '').toLowerCase();
-
-    const matchesCountry = (l: (typeof GLOBAL_LEAGUES_DATASET)[number]) =>
-      l.country?.toLowerCase() === countryLower || countryLower === 'international';
-
-    // 1. Exact league name match first (prevents "LaLiga" matching "LaLiga 2" or "Bundesliga" matching "2. Bundesliga")
-    const exactMatch = GLOBAL_LEAGUES_DATASET.find(
-      (l) => l.name.toLowerCase() === cleanedLower && matchesCountry(l)
-    );
-    if (exactMatch) {
-      return { code: exactMatch.code as LeagueCode, name: exactMatch.name };
-    }
-
-    // 2. Fallback to substring match in Global Leagues Dataset
-    const match = GLOBAL_LEAGUES_DATASET.find(
-      (l) => l.name.toLowerCase().includes(cleanedLower) && matchesCountry(l)
-    );
-
-    if (match) {
-      return { code: match.code as LeagueCode, name: match.name };
-    }
-
-    const countryPrefix = country ? country.trim() : 'International';
-    
-    // Fallback: Generate native Flashscore naming/slug code
-    const nativeCode = `${countryPrefix}_${cleanedTournament}`
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_+|_+$/g, '');
-
-    const name = country ? `${country}: ${cleanedTournament}` : cleanedTournament;
-    return { code: nativeCode as LeagueCode, name };
+    const mapped = mapTournamentToLeagueCode(tournament, country);
+    return { code: mapped.code as LeagueCode, name: mapped.name };
   }
 
 
@@ -623,7 +599,10 @@ export class FlashscoreScraperService {
           const kickOffTime = `${hours}:${minutes}`;
 
           const { code, name } = this.mapToLeagueCode(m.tournament, m.country);
-          if (isExcludedLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam)) {
+          if (
+            isExcludedLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam) ||
+            !melbetOddsService.isLeagueOnMelbet(code, name, m.country, m.tournament)
+          ) {
             continue;
           }
 
@@ -726,6 +705,7 @@ export class FlashscoreScraperService {
    */
   async syncUpcomingFlashscoreMatches(options?: { shouldStop?: () => boolean }): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return 0;
+    await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
     const dayOffsets = [0, 1, 2, 3, 4, 5, 6, 7];
     const scrapedMatchesForDb: any[] = [];
     const registryEntries: Array<{
@@ -752,7 +732,12 @@ export class FlashscoreScraperService {
         const metas = extractTournamentMetadataFromFeed(feedText);
         for (const meta of metas) {
           const mapped = this.mapToLeagueCode(meta.tournament, meta.country);
-          if (isExcludedLeague(mapped.code, mapped.name, meta.country, meta.leagueUrl, meta.tournament)) continue;
+          if (
+            isExcludedLeague(mapped.code, mapped.name, meta.country, meta.leagueUrl, meta.tournament) ||
+            !melbetOddsService.isLeagueOnMelbet(mapped.code, mapped.name, meta.country, meta.tournament)
+          ) {
+            continue;
+          }
           const lKey = mapped.code.toLowerCase();
           if (!seenLeagueKeys.has(lKey)) {
             seenLeagueKeys.add(lKey);
@@ -779,7 +764,10 @@ export class FlashscoreScraperService {
           seenMatchIds.add(m.matchId);
 
           const { code, name } = this.mapToLeagueCode(m.tournament, m.country);
-          if (isExcludedLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam)) {
+          if (
+            isExcludedLeague(code, name, m.country, m.leagueUrl, m.tournament, m.homeTeam, m.awayTeam) ||
+            !melbetOddsService.isLeagueOnMelbet(code, name, m.country, m.tournament)
+          ) {
             continue;
           }
 
@@ -1355,7 +1343,7 @@ export class FlashscoreScraperService {
   }
 
   private getMarqueeLeagues(): Array<{ code: string; name: string; country: string; url: string }> {
-    return [
+    const all: Array<{ code: string; name: string; country: string; url: string }> = [
       { code: 'england_premier_league', name: 'Premier League', country: 'England', url: '/football/england/premier-league/' },
       { code: 'spain_la_liga', name: 'La Liga', country: 'Spain', url: '/football/spain/laliga/' },
       { code: 'germany_bundesliga', name: 'Bundesliga', country: 'Germany', url: '/football/germany/bundesliga/' },
@@ -1386,6 +1374,10 @@ export class FlashscoreScraperService {
       { code: 'japan_j1_league', name: 'J1 League', country: 'Japan', url: '/football/japan/j1-league/' },
       { code: 'south_korea_k_league_1', name: 'K League 1', country: 'South Korea', url: '/football/south-korea/k-league-1/' },
     ];
+    if (!melbetOddsService.hasActiveMelbetLeaguesLoaded()) {
+      return all;
+    }
+    return all.filter((m) => melbetOddsService.isLeagueOnMelbet(m.code, m.name, m.country));
   }
 
   private slugifySegment(raw?: string): string {
@@ -1451,6 +1443,7 @@ export class FlashscoreScraperService {
         if (!cleanCode || cleanCode === 'all' || cleanCode === 'flashscore' || cleanCode === 'melbet') return;
         const normUrl = this.normalizeLeagueBasePath(entry.flashscoreUrl);
         if (isExcludedLeague(cleanCode, entry.leagueName, entry.country, normUrl)) return;
+        if (!melbetOddsService.isLeagueOnMelbet(cleanCode, entry.leagueName, entry.country)) return;
         const histCount = matchCountMap.get(cleanCode) || 0;
         const prev = merged.get(cleanCode);
         if (prev) {
@@ -1527,6 +1520,21 @@ export class FlashscoreScraperService {
           flashscoreUrl: f.leagueUrl,
           source: 'UPCOMING',
         });
+      }
+
+      if (melbetOddsService.hasActiveMelbetLeaguesLoaded()) {
+        for (const ml of melbetOddsService.getCachedMelbetLeagues()) {
+          mergeEntry({
+            leagueCode: ml.code.toLowerCase(),
+            leagueName: ml.name,
+            country: ml.country,
+            flashscoreUrl: urlMap[ml.code.toLowerCase()]?.path,
+            source: 'MELBET',
+          });
+        }
+        db.purgeNonMelbetLeagues((code, leagueName, country, stage) =>
+          melbetOddsService.isLeagueOnMelbet(code, leagueName, country, stage)
+        );
       }
 
       if (merged.size > 0) {
@@ -1881,10 +1889,16 @@ export class FlashscoreScraperService {
       const feedText = await this.fetchAndPersistRawFeed(feedPath);
       if (!feedText) continue;
 
+      await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
       const metas = extractTournamentMetadataFromFeed(feedText);
       for (const meta of metas) {
         const mapped = this.mapToLeagueCode(meta.tournament, meta.country);
-        if (isExcludedLeague(mapped.code, mapped.name, meta.country, meta.leagueUrl, meta.tournament)) continue;
+        if (
+          isExcludedLeague(mapped.code, mapped.name, meta.country, meta.leagueUrl, meta.tournament) ||
+          !melbetOddsService.isLeagueOnMelbet(mapped.code, mapped.name, meta.country, meta.tournament)
+        ) {
+          continue;
+        }
         const lk = mapped.code.toLowerCase();
         if (!seenRegistryKeys.has(lk)) {
           seenRegistryKeys.add(lk);
@@ -1970,7 +1984,13 @@ export class FlashscoreScraperService {
       for (const f of activeUpcoming) {
         if (!f.league) continue;
         const c = f.league.toLowerCase().trim();
-        if (seenArchiveCodes.has(c) || isExcludedLeague(c, f.leagueName, undefined, f.leagueUrl)) continue;
+        if (
+          seenArchiveCodes.has(c) ||
+          isExcludedLeague(c, f.leagueName, undefined, f.leagueUrl) ||
+          !melbetOddsService.isLeagueOnMelbet(c, f.leagueName, undefined, f.stage)
+        ) {
+          continue;
+        }
         const curHist = histCountMap.get(c) || 0;
         if (curHist >= 25) continue;
         const prev = activeLeagues.get(c);
@@ -3253,11 +3273,16 @@ export class FlashscoreScraperService {
         .map((r) => r.leagueCode.toLowerCase())
     );
 
+    await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
     const mergeTarget = (candidate: CatalogTarget) => {
       const normUrl = this.normalizeLeagueBasePath(candidate.leagueUrl);
       const normCode = candidate.leagueCode.toLowerCase().trim();
       if (noStandingsSkipCodes.has(normCode)) return;
-      if (isSimulationLeague(normCode, candidate.leagueName, candidate.country, normUrl)) {
+      if (
+        isSimulationLeague(normCode, candidate.leagueName, candidate.country, normUrl) ||
+        isExcludedLeague(normCode, candidate.leagueName, candidate.country, normUrl) ||
+        !melbetOddsService.isLeagueOnMelbet(normCode, candidate.leagueName, candidate.country)
+      ) {
         return;
       }
       const tidKey =

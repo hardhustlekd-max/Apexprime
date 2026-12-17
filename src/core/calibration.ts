@@ -80,9 +80,9 @@ export function fitBinaryPlatt(samples: BinaryCalibrationSample[]): BinaryPlattP
     ys[i] = samples[i].actual;
   }
 
-  // Regularization scaled inversely with N so short-term variance does not over-shift totals & BTTS intercepts
-  const lambdaA = 36 / n;
-  const lambdaB = 90 / n;
+  // Stronger L2 shrinkage prevents small-sample over-inflation of totals & BTTS intercepts
+  const lambdaA = 60 / n;
+  const lambdaB = 150 / n;
 
   const evalLoss = (a: number, b: number): number => {
     let nll = 0;
@@ -128,8 +128,8 @@ export function fitBinaryPlatt(samples: BinaryCalibrationSample[]): BinaryPlattP
     let alpha = 1.0;
     let accepted = false;
     while (alpha >= 0.05) {
-      const candA = Math.max(0.55, Math.min(1.55, a + alpha * stepA));
-      const candB = Math.max(-0.85, Math.min(0.85, b + alpha * stepB));
+      const candA = Math.max(0.75, Math.min(1.30, a + alpha * stepA));
+      const candB = Math.max(-0.35, Math.min(0.35, b + alpha * stepB));
       const candLoss = evalLoss(candA, candB);
       if (candLoss < curLoss) {
         a = candA;
@@ -143,7 +143,7 @@ export function fitBinaryPlatt(samples: BinaryCalibrationSample[]): BinaryPlattP
     if (!accepted) break;
   }
 
-  if (curLoss >= identityLoss - 1e-5) {
+  if (n < 60 || curLoss >= identityLoss - 1e-4) {
     return { slope: 1.0, intercept: 0.0, n };
   }
 
@@ -178,8 +178,8 @@ export function fitOneX2Calibration(samples: OneX2CalibrationSample[]): OneX2Cal
     target[i] = s.actual === 'H' ? 0 : s.actual === 'D' ? 1 : 2;
   }
 
-  const lambdaT = 20 / n;
-  const lambdaBias = 45 / n;
+  const lambdaT = 65 / n;
+  const lambdaBias = 160 / n;
 
   const evalObj = (invTemp: number, biasH: number, biasD: number): { loss: number; gT: number; gH: number; gD: number } => {
     const biasA = -(biasH + biasD);
@@ -231,12 +231,12 @@ export function fitOneX2Calibration(samples: OneX2CalibrationSample[]): OneX2Cal
   const identityLoss = cur.loss;
 
   const clampParams = (t: number, bH: number, bD: number): [number, number, number] => {
-    const ct = Math.max(0.65, Math.min(1.55, t));
-    let cH = Math.max(-0.55, Math.min(0.55, bH));
-    let cD = Math.max(-0.55, Math.min(0.55, bD));
+    const ct = Math.max(0.78, Math.min(1.25, t));
+    let cH = Math.max(-0.12, Math.min(0.12, bH));
+    let cD = Math.max(-0.12, Math.min(0.12, bD));
     const cA = -(cH + cD);
-    if (Math.abs(cA) > 0.55) {
-      const scale = 0.55 / Math.abs(cA);
+    if (Math.abs(cA) > 0.12) {
+      const scale = 0.12 / Math.abs(cA);
       cH *= scale;
       cD *= scale;
     }
@@ -269,7 +269,7 @@ export function fitOneX2Calibration(samples: OneX2CalibrationSample[]): OneX2Cal
     if (!improved) break;
   }
 
-  if (cur.loss >= identityLoss - 1e-5) {
+  if (n < 80 || cur.loss >= identityLoss - 1e-4) {
     return { invTemp: 1.0, biasH: 0.0, biasD: 0.0, biasA: 0.0, n };
   }
 

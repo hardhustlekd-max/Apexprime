@@ -32,7 +32,7 @@ import {
 import { ApexEngine } from '../core/poisson.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
-import { cleanStr, getLeagueAliases, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
+import { cleanStr, getLeagueAliases, isExcludedLeague, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
 import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from '../core/feedParser.js';
 import { isFavoriteLeagueMatch, matchesAnyFavoriteLeague } from '../core/favoriteLeagues.js';
 import {
@@ -2954,14 +2954,42 @@ class FixturesWorkerService {
       };
     };
 
+    if (isScrapingEnabled() && !melbetOddsService.hasActiveMelbetLeaguesLoaded()) {
+      await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
+    }
+    const melbetLoaded = melbetOddsService.hasActiveMelbetLeaguesLoaded();
+    const isAllowedOnLeagueList = (code?: string, name?: string, country?: string, url?: string, stage?: string): boolean => {
+      if (isSimulationLeague(code, name, country, url, stage)) return false;
+      if (isExcludedLeague(code, name, country, url, stage)) return false;
+      if (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(code, name, country, stage)) {
+        return false;
+      }
+      return true;
+    };
+
     const map = new Map<string, { code: string; name: string; country?: string }>();
     for (const l of GLOBAL_LEAGUES_DATASET) {
-      if (!isSimulationLeague(l.code, l.name, l.country)) {
+      if (isAllowedOnLeagueList(l.code, l.name, l.country)) {
         map.set(l.code.toLowerCase(), {
           code: l.code,
           name: l.name,
           country: l.country,
         });
+      }
+    }
+
+    if (melbetLoaded) {
+      for (const ml of melbetOddsService.getCachedMelbetLeagues()) {
+        const key = String(ml.code || '').toLowerCase().trim();
+        if (!key || key === 'all') continue;
+        if (!isExcludedLeague(ml.code, ml.name, ml.country, undefined, ml.rawTitle) && !map.has(key)) {
+          const parsed = parseCountryAndName(ml.name, ml.country);
+          map.set(key, {
+            code: ml.code,
+            name: parsed.name,
+            country: ml.country && ml.country !== 'International' ? ml.country : parsed.country,
+          });
+        }
       }
     }
 
@@ -2973,8 +3001,8 @@ class FixturesWorkerService {
             const code = String(dl.league).trim();
             const rawName = String(dl.leagueName).trim();
             const key = code.toLowerCase();
-            if (!isSimulationLeague(code, rawName, undefined, undefined, dl.stage)) {
-              const parsed = parseCountryAndName(rawName, dl.stage);
+            const parsed = parseCountryAndName(rawName, dl.stage);
+            if (isAllowedOnLeagueList(code, rawName, parsed.country, undefined, dl.stage)) {
               if (!map.has(key)) {
                 map.set(key, {
                   code,
@@ -2997,8 +3025,8 @@ class FixturesWorkerService {
           const code = String(f.league).trim();
           const rawName = String(f.leagueName).trim();
           const key = code.toLowerCase();
-          if (!isSimulationLeague(code, rawName, undefined, f.leagueUrl, f.stage)) {
-            const parsed = parseCountryAndName(rawName, f.stage);
+          const parsed = parseCountryAndName(rawName, f.stage);
+          if (isAllowedOnLeagueList(code, rawName, parsed.country, f.leagueUrl, f.stage)) {
             if (!map.has(key)) {
               map.set(key, {
                 code,
@@ -3014,7 +3042,7 @@ class FixturesWorkerService {
     const rankedHistory = sqliteActive ? this.getRankedHistoricalLeagues() : [];
     const catalogList: LeagueOptionDTO[] = Array.from(map.values()).map((item) => ({ ...item }));
 
-    // Ensure every evaluated league from prediction history appears in the catalog
+    // Ensure every evaluated Melbet-supported league from prediction history appears in the catalog
     for (const hist of rankedHistory) {
       const alreadyPresent = catalogList.some((entry) =>
         isFavoriteLeagueMatch(
@@ -3024,7 +3052,7 @@ class FixturesWorkerService {
           entry.country
         )
       );
-      if (!alreadyPresent && !isSimulationLeague(hist.code, hist.name, hist.country)) {
+      if (!alreadyPresent && isAllowedOnLeagueList(hist.code, hist.name, hist.country)) {
         catalogList.push({
           code: hist.code || hist.name,
           name: hist.name,
@@ -3181,11 +3209,22 @@ class FixturesWorkerService {
       }
     };
 
+    if (isScrapingEnabled() && !melbetOddsService.hasActiveMelbetLeaguesLoaded()) {
+      await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
+    }
+    const melbetLoaded = melbetOddsService.hasActiveMelbetLeaguesLoaded();
+
     // 1. Register all synced leagues already stored in league_standings
     for (const s of summaries) {
       const country = (s.country || 'International').trim();
       const name = cleanDisplayName(s.leagueName, country);
-      if (isSimulationLeague(s.leagueCode, name, country, s.leagueUrl)) continue;
+      if (
+        isSimulationLeague(s.leagueCode, name, country, s.leagueUrl) ||
+        isExcludedLeague(s.leagueCode, name, country, s.leagueUrl) ||
+        (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(s.leagueCode, name, country))
+      ) {
+        continue;
+      }
       const existing = findExisting(s.leagueCode, name, country, s.leagueUrl);
       if (existing) {
         if (!existing.hasStandings && s.teamCount > 0) {
@@ -3221,7 +3260,13 @@ class FixturesWorkerService {
       const name = cleanDisplayName(d.tournament, country);
       const fallbackCode = cleanStr(`${country}_${name}`) || cleanStr(name);
       const code = (d.leagueCode || fallbackCode).toLowerCase();
-      if (isSimulationLeague(code, name, country, d.leagueUrl, d.tournament)) continue;
+      if (
+        isSimulationLeague(code, name, country, d.leagueUrl, d.tournament) ||
+        isExcludedLeague(code, name, country, d.leagueUrl, d.tournament) ||
+        (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(code, name, country, d.tournament))
+      ) {
+        continue;
+      }
       const existing = findExisting(code, name, country, d.leagueUrl);
       if (existing) {
         if (!existing.leagueUrl && d.leagueUrl) {
@@ -3246,7 +3291,13 @@ class FixturesWorkerService {
     // 3. Merge Global Leagues Dataset entries if not already present
     for (const g of GLOBAL_LEAGUES_DATASET) {
       const country = (g.country || 'International').trim();
-      if (isSimulationLeague(g.code, g.name, country)) continue;
+      if (
+        isSimulationLeague(g.code, g.name, country) ||
+        isExcludedLeague(g.code, g.name, country) ||
+        (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(g.code, g.name, country))
+      ) {
+        continue;
+      }
       const existing = findExisting(g.code, g.name, country);
       if (existing) continue;
 

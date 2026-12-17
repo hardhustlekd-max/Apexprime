@@ -1,7 +1,14 @@
 import { cleanFixtureId, Fixture, LeagueCode, MarketKey, ScrapedMarketOdds } from '../core/types.js';
 import { getUtcDateStr, matchesDateFilter } from '../core/dateUtils.js';
 import { foldLatinAccents, teamMatchScore } from '../core/feedParser.js';
-import { isExcludedLeague, isSimulationLeague, isSpecialOrFakeMatch, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
+import {
+  cleanStr,
+  getLeagueAliases,
+  isExcludedLeague,
+  isSimulationLeague,
+  isSpecialOrFakeMatch,
+  mapTournamentToLeagueCode,
+} from '../core/leagueMapper.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
@@ -165,6 +172,155 @@ function pickLongestToken(teamName: string): string {
   return tokens.sort((a, b) => b.length - a.length)[0];
 }
 
+export interface ActiveMelbetLeague {
+  champId: number;
+  code: string;
+  name: string;
+  rawTitle: string;
+  country: string;
+  aliases: string[];
+}
+
+const ACTIVE_MELBET_LEAGUES_SETTING_KEY = 'active_melbet_leagues';
+const ACTIVE_LEAGUES_CACHE_TTL_MS = 15 * 60 * 1000;
+
+const KNOWN_TITLE_COUNTRIES: Array<{ pattern: RegExp; country: string }> = [
+  { pattern: /^spain\b/i, country: 'Spain' },
+  { pattern: /^germany\b/i, country: 'Germany' },
+  { pattern: /^greek\b/i, country: 'Greece' },
+  { pattern: /\bcoupe de france\b/i, country: 'France' },
+  { pattern: /^russian\b/i, country: 'Russia' },
+  { pattern: /\bcopa colombia\b/i, country: 'Colombia' },
+  { pattern: /^bahrain\b/i, country: 'Bahrain' },
+  { pattern: /^sultan qaboos cup\b/i, country: 'Oman' },
+  { pattern: /^qatar\s*-\s*uae\b/i, country: 'Asia' },
+  { pattern: /^uefa\b/i, country: 'Europe' },
+  { pattern: /^afc\b|^asean\b/i, country: 'Asia' },
+  { pattern: /^caf\b|^africa\b/i, country: 'Africa' },
+  { pattern: /^copa libertadores\b|^copa sudamericana\b/i, country: 'South America' },
+  { pattern: /^friendlies\b|^club friendlies\b/i, country: 'World' },
+  { pattern: /^ukraine\b/i, country: 'Ukraine' },
+  { pattern: /^thailand\b/i, country: 'Thailand' },
+  { pattern: /^switzerland\b/i, country: 'Switzerland' },
+  { pattern: /^burkina faso\b/i, country: 'Burkina Faso' },
+  { pattern: /^angola\b/i, country: 'Angola' },
+  { pattern: /^botswana\b/i, country: 'Botswana' },
+  { pattern: /^gibraltar\b/i, country: 'Gibraltar' },
+  { pattern: /^seychelles\b/i, country: 'Seychelles' },
+  { pattern: /^niger\b/i, country: 'Niger' },
+  { pattern: /^nicaragua\b/i, country: 'Nicaragua' },
+  { pattern: /^zambia\b/i, country: 'Zambia' },
+];
+
+function extractCountryAndTitle(rawTitle: string, explicitCountry?: string): { country: string; tournament: string } {
+  let title = String(rawTitle || '').trim();
+  let country = String(explicitCountry || '').trim();
+
+  if (!country) {
+    const colonOrDot = title.match(/^([A-Za-zÀ-ÿ&.\-\s]{2,34}?)[.:]\s+(.+)$/);
+    if (colonOrDot) {
+      const candCountry = colonOrDot[1].trim();
+      const candTitle = colonOrDot[2].trim();
+      if (
+        candTitle.length > 0 &&
+        !/^\d+$/.test(candCountry) &&
+        !/^(?:friendlies(?:\s+u\d+)?|friendly|fc|afc|caf|uefa|concacaf|asean|copa|coppa|coupe|liga|super|cup|u\d{2})$/i.test(
+          candCountry
+        )
+      ) {
+        country = candCountry;
+        title = candTitle;
+      }
+    }
+  }
+
+  if (!country) {
+    for (const rule of KNOWN_TITLE_COUNTRIES) {
+      if (rule.pattern.test(title)) {
+        country = rule.country;
+        break;
+      }
+    }
+  }
+
+  if (country) {
+    const esc = country.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const stripped = title
+      .replace(new RegExp(`^${esc}\\.\\s*`, 'i'), '')
+      .replace(new RegExp(`^${esc}:\\s*`, 'i'), '')
+      .trim();
+    if (stripped) {
+      title = stripped;
+    }
+  }
+
+  return { country: country || 'International', tournament: title };
+}
+
+function compactLeagueName(raw?: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\b(primera|segunda|tercera)\s+division\s+(rfef)\b/gi, '$1 $2')
+    .replace(/\bsuper\s*league\b|\bsuperliga\b/gi, 'superleague')
+    .replace(/\bla\s*liga\b/gi, 'laliga')
+    .replace(/\bprimeira\s+liga\b|\bliga\s+portugal\b/gi, 'primeiraliga')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+const AMBIGUOUS_BARE_LEAGUE_ALIASES = new Set<string>([
+  'premier_league',
+  'english_premier_league',
+  'championship',
+  'efl_championship',
+  'english_championship',
+  'la_liga',
+  'laliga',
+  'laliga2',
+  'la_liga_2',
+  'segunda_division',
+  'bundesliga',
+  '2_bundesliga',
+  'german_bundesliga',
+  'serie_a',
+  'serie_b',
+  'italian_serie_a',
+  'ligue_1',
+  'ligue_2',
+  'french_ligue_1',
+  'eredivisie',
+  'dutch_eredivisie',
+  'primeira_liga',
+  'liga_portugal',
+  'liga_portugal_2',
+  'segunda_liga',
+  'jupiler_pro_league',
+  'jupiler_league',
+  'belgian_pro_league',
+  'super_lig',
+  'superliga',
+  'super_league',
+  'premiership',
+  'a_league',
+  'fa_cup',
+  'league_cup',
+  'league_one',
+  'league_two',
+  'national_league',
+  'first_division',
+  '1st_division',
+  'second_division',
+  'division_1',
+  'division_2',
+  'primera_division',
+  'challenge_league',
+  'pro_league',
+  'elite_one',
+  'kings_cup',
+  'super_cup',
+]);
+
 export class MelbetOddsService {
   private listingCache: { fetchedAt: number; games: MelbetGameSummary[] } | null = null;
   private listingPromise: Promise<MelbetGameSummary[]> | null = null;
@@ -176,11 +332,276 @@ export class MelbetOddsService {
   private preferredOriginIndex = 0;
   private originCooldownUntil: number[] = ALLOWLISTED_MELBET_ORIGINS.map(() => 0);
   private originHardBlockUntil: number[] = ALLOWLISTED_MELBET_ORIGINS.map(() => 0);
+  private activeLeaguesCache: { fetchedAt: number; leagues: ActiveMelbetLeague[] } | null = null;
+  private activeLeaguesPromise: Promise<ActiveMelbetLeague[]> | null = null;
+  private melbetAliasSet = new Set<string>();
+  private melbetCountryTitleSet = new Set<string>();
+  private melbetGlobalTitleSet = new Set<string>();
 
   public trimIdleCaches(): void {
     this.listingCache = null;
     this.searchCache.clear();
     this.gameMatchCache.clear();
+  }
+
+  private rebuildActiveLeaguesIndex(leagues: ActiveMelbetLeague[]): void {
+    const aliasSet = new Set<string>();
+    const countryTitleSet = new Set<string>();
+    const globalTitleSet = new Set<string>();
+
+    const addSafeAlias = (val?: string) => {
+      if (!val) return;
+      const cleaned = cleanStr(val);
+      if (cleaned && !AMBIGUOUS_BARE_LEAGUE_ALIASES.has(cleaned)) {
+        aliasSet.add(cleaned);
+      }
+    };
+
+    const addCodeAliases = (codeVal?: string) => {
+      if (!codeVal) return;
+      addSafeAlias(codeVal);
+      for (const a of getLeagueAliases(codeVal)) {
+        addSafeAlias(a);
+      }
+    };
+
+    for (const item of leagues) {
+      addCodeAliases(item.code);
+      addSafeAlias(item.rawTitle);
+      if (item.country && item.country !== 'International') {
+        addSafeAlias(`${item.country}_${item.name}`);
+      } else {
+        addCodeAliases(item.name);
+      }
+      for (const a of item.aliases || []) {
+        addSafeAlias(a);
+      }
+
+      const parsed = extractCountryAndTitle(item.rawTitle || item.name, item.country);
+      const compactTitle = compactLeagueName(parsed.tournament);
+      const compactCountry = cleanStr(parsed.country);
+      if (compactTitle) {
+        if (!compactCountry || compactCountry === 'international' || compactCountry === 'world' || compactCountry === 'europe') {
+          globalTitleSet.add(compactTitle);
+        } else {
+          countryTitleSet.add(`${compactCountry}::${compactTitle}`);
+        }
+      }
+    }
+
+    this.melbetAliasSet = aliasSet;
+    this.melbetCountryTitleSet = countryTitleSet;
+    this.melbetGlobalTitleSet = globalTitleSet;
+  }
+
+  private hydrateActiveLeaguesFromDbIfNeeded(): void {
+    if (this.activeLeaguesCache && this.activeLeaguesCache.leagues.length > 0) {
+      return;
+    }
+    if (!isSqliteEnabled()) return;
+    const saved = db.getAppSettingJson<{ fetchedAt?: number; leagues?: ActiveMelbetLeague[] }>(
+      ACTIVE_MELBET_LEAGUES_SETTING_KEY
+    );
+    if (saved && Array.isArray(saved.leagues) && saved.leagues.length > 0) {
+      this.activeLeaguesCache = {
+        fetchedAt: typeof saved.fetchedAt === 'number' ? saved.fetchedAt : 0,
+        leagues: saved.leagues,
+      };
+      this.rebuildActiveLeaguesIndex(saved.leagues);
+    }
+  }
+
+  public getCachedMelbetLeagues(): ActiveMelbetLeague[] {
+    this.hydrateActiveLeaguesFromDbIfNeeded();
+    return this.activeLeaguesCache?.leagues || [];
+  }
+
+  public hasActiveMelbetLeaguesLoaded(): boolean {
+    this.hydrateActiveLeaguesFromDbIfNeeded();
+    return Boolean(this.activeLeaguesCache && this.activeLeaguesCache.leagues.length > 0);
+  }
+
+  public async getActiveMelbetLeagues(options?: {
+    forceRefresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<ActiveMelbetLeague[]> {
+    this.hydrateActiveLeaguesFromDbIfNeeded();
+
+    if (
+      !options?.forceRefresh &&
+      this.activeLeaguesCache &&
+      this.activeLeaguesCache.leagues.length > 0 &&
+      Date.now() - this.activeLeaguesCache.fetchedAt < ACTIVE_LEAGUES_CACHE_TTL_MS
+    ) {
+      return this.activeLeaguesCache.leagues;
+    }
+
+    if (!isScrapingEnabled()) {
+      return this.activeLeaguesCache?.leagues || [];
+    }
+
+    if (this.activeLeaguesPromise) {
+      return this.activeLeaguesPromise;
+    }
+
+    this.activeLeaguesPromise = (async () => {
+      try {
+        const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
+          '/service-api/LineFeed/GetChampsZip?sport=1&lng=en',
+          options?.signal
+        );
+        const rawList = Array.isArray(res?.Value) ? res.Value : [];
+        if (rawList.length === 0) {
+          return this.activeLeaguesCache?.leagues || [];
+        }
+
+        const deduped = new Map<string, ActiveMelbetLeague>();
+        for (const champ of rawList) {
+          if (!champ || typeof champ.LI !== 'number' || champ.LI <= 0) continue;
+          const rawTitle = String(champ.LE || champ.L || '').trim();
+          const rawCountry = String(champ.CN || '').trim();
+          if (!rawTitle) continue;
+
+          const parsed = extractCountryAndTitle(rawTitle, rawCountry);
+          if (
+            NON_MATCH_CHAMPIONSHIP_PATTERN.test(rawTitle) ||
+            CYBER_OR_VIRTUAL_PATTERN.test(rawTitle) ||
+            isExcludedLeague(undefined, parsed.tournament, parsed.country, undefined, rawTitle)
+          ) {
+            continue;
+          }
+
+          const mapped = mapTournamentToLeagueCode(
+            rawTitle,
+            parsed.country === 'International' ? '' : parsed.country
+          );
+          const cleanCode = mapped.code;
+          if (!cleanCode || cleanCode === 'all') continue;
+          if (isExcludedLeague(cleanCode, mapped.name, parsed.country, undefined, rawTitle)) {
+            continue;
+          }
+
+          const aliasSet = new Set<string>();
+          const pushAlias = (val?: string) => {
+            const c = cleanStr(val || '');
+            if (c && !AMBIGUOUS_BARE_LEAGUE_ALIASES.has(c)) aliasSet.add(c);
+          };
+          pushAlias(cleanCode);
+          pushAlias(rawTitle);
+          pushAlias(`${parsed.country}_${parsed.tournament}`);
+          for (const a of getLeagueAliases(cleanCode)) {
+            pushAlias(a);
+          }
+
+          const key = cleanStr(cleanCode);
+          const existing = deduped.get(key);
+          if (existing) {
+            for (const a of aliasSet) {
+              if (!existing.aliases.includes(a)) existing.aliases.push(a);
+            }
+          } else {
+            deduped.set(key, {
+              champId: champ.LI,
+              code: cleanCode,
+              name: mapped.name,
+              rawTitle,
+              country: parsed.country,
+              aliases: Array.from(aliasSet),
+            });
+          }
+        }
+
+        const leagues = Array.from(deduped.values());
+        if (leagues.length > 0) {
+          const fetchedAt = Date.now();
+          this.activeLeaguesCache = { fetchedAt, leagues };
+          this.rebuildActiveLeaguesIndex(leagues);
+          if (isSqliteEnabled()) {
+            db.setAppSettingJson(ACTIVE_MELBET_LEAGUES_SETTING_KEY, { fetchedAt, leagues });
+          }
+        }
+        return leagues;
+      } finally {
+        this.activeLeaguesPromise = null;
+      }
+    })();
+
+    return this.activeLeaguesPromise;
+  }
+
+  public isLeagueOnMelbet(
+    code?: string,
+    leagueName?: string,
+    country?: string,
+    stage?: string
+  ): boolean {
+    this.hydrateActiveLeaguesFromDbIfNeeded();
+    if (!this.activeLeaguesCache || this.activeLeaguesCache.leagues.length === 0) {
+      return true;
+    }
+
+    const parsed = extractCountryAndTitle(String(leagueName || stage || ''), country);
+    const hasSpecificCountry =
+      Boolean(parsed.country) &&
+      !['international', 'global', 'world'].includes(parsed.country.toLowerCase());
+
+    const candidates: string[] = [];
+    const addCandidate = (val?: string, expandAliases = false) => {
+      if (!val) return;
+      const c = cleanStr(val);
+      if (c && !AMBIGUOUS_BARE_LEAGUE_ALIASES.has(c)) {
+        candidates.push(c);
+      }
+      if (expandAliases) {
+        for (const a of getLeagueAliases(val)) {
+          const ca = cleanStr(a);
+          if (ca && !AMBIGUOUS_BARE_LEAGUE_ALIASES.has(ca)) {
+            candidates.push(ca);
+          }
+        }
+      }
+    };
+
+    if (code) {
+      addCandidate(code, true);
+    }
+
+    if (leagueName && !hasSpecificCountry) {
+      addCandidate(leagueName, true);
+    }
+
+    if (parsed.tournament) {
+      const mapped = mapTournamentToLeagueCode(
+        parsed.tournament,
+        hasSpecificCountry ? parsed.country : ''
+      );
+      addCandidate(mapped.code, true);
+      if (hasSpecificCountry) {
+        addCandidate(`${parsed.country}_${parsed.tournament}`, false);
+      } else {
+        addCandidate(mapped.name, true);
+      }
+    }
+
+    for (const cand of candidates) {
+      if (cand && this.melbetAliasSet.has(cand)) {
+        return true;
+      }
+    }
+
+    const compactTitle = compactLeagueName(parsed.tournament);
+    const compactCountry = cleanStr(parsed.country);
+    if (compactTitle) {
+      if (hasSpecificCountry) {
+        if (this.melbetCountryTitleSet.has(`${compactCountry}::${compactTitle}`)) {
+          return true;
+        }
+      } else if (this.melbetGlobalTitleSet.has(compactTitle)) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   private areAllOriginsHardBlocked(): boolean {
@@ -676,6 +1097,9 @@ export class MelbetOddsService {
       const champs = await this.fetch7DayChampionships(horizonMinutes, options?.signal).catch(
         () => [] as MelbetChampSummary[]
       );
+      await this.getActiveMelbetLeagues({ forceRefresh: Boolean(options?.forceRefresh), signal: options?.signal }).catch(
+        () => [] as ActiveMelbetLeague[]
+      );
 
       if (champs.length > 0 && !isStopped()) {
         const poolConcurrency = runtimeConstraints.isLowMemoryMode ? 6 : 10;
@@ -718,6 +1142,12 @@ export class MelbetOddsService {
         for (const g of featuredRes?.Value || []) {
           ingestGame(g);
         }
+      }
+
+      if (this.hasActiveMelbetLeaguesLoaded()) {
+        db.purgeNonMelbetLeagues((code, leagueName, country, stage) =>
+          this.isLeagueOnMelbet(code, leagueName, country, stage)
+        );
       }
 
       if (scrapedFixtures.length > 0) {

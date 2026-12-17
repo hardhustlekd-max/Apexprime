@@ -1688,6 +1688,30 @@ export class FootballDB {
     }
   }
 
+  getAppSettingJson<T>(key: string): T | null {
+    if (!isSqliteEnabled() || !key) return null;
+    try {
+      const row = sqliteDb
+        .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+        .get(key) as { value?: string } | undefined;
+      if (!row?.value) return null;
+      return safeJsonParse<T | null>(row.value, null);
+    } catch {
+      return null;
+    }
+  }
+
+  setAppSettingJson(key: string, value: unknown): void {
+    if (!isSqliteEnabled() || !key) return;
+    try {
+      sqliteDb
+        .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
+        .run(key, JSON.stringify(value));
+    } catch (err: any) {
+      console.warn(`[FootballDB] Error saving app setting '${key}':`, err?.message);
+    }
+  }
+
   clearHistoricalData(origin?: DbClearOrigin): void {
     if (!isSqliteEnabled()) return;
     if (origin !== 'fullsync') {
@@ -4303,6 +4327,67 @@ export class FootballDB {
     } catch {
       return [];
     }
+  }
+
+  purgeNonMelbetLeagues(
+    isLeagueOnMelbet: (code?: string, leagueName?: string, country?: string, stage?: string) => boolean
+  ): { upcomingRemoved: number; registryRemoved: number } {
+    if (!isSqliteEnabled()) return { upcomingRemoved: 0, registryRemoved: 0 };
+    let upcomingRemoved = 0;
+    let registryRemoved = 0;
+
+    try {
+      const regRows = sqliteDb
+        .prepare('SELECT league_key, league_code, league_name, country FROM league_registry')
+        .all() as Array<{ league_key: string; league_code: string; league_name: string; country?: string }>;
+      const badKeys = regRows
+        .filter((r) => !isLeagueOnMelbet(r.league_code, r.league_name, r.country || undefined))
+        .map((r) => r.league_key);
+
+      if (badKeys.length > 0) {
+        const delReg = sqliteDb.prepare('DELETE FROM league_registry WHERE league_key = ?');
+        const tx = sqliteDb.transaction((keys: string[]) => {
+          for (const k of keys) {
+            const res = delReg.run(k);
+            registryRemoved += Number(res.changes || 0);
+          }
+        });
+        tx(badKeys);
+      }
+
+      const upRows = sqliteDb
+        .prepare(
+          `SELECT id, provider_id, league, league_name, stage
+           FROM upcoming_fixtures
+           WHERE COALESCE(UPPER(provider_id), '') != 'MELBET'
+             AND id NOT LIKE 'mb_%'
+             AND UPPER(COALESCE(status, 'SCHEDULED')) IN ('SCHEDULED', 'TIMED')`
+        )
+        .all() as Array<{ id: string; provider_id?: string; league?: string; league_name?: string; stage?: string }>;
+
+      const badFixtureIds = upRows
+        .filter((r) => !isLeagueOnMelbet(r.league, r.league_name, undefined, r.stage))
+        .map((r) => r.id);
+
+      if (badFixtureIds.length > 0) {
+        const delFix = sqliteDb.prepare('DELETE FROM upcoming_fixtures WHERE id = ?');
+        const txFix = sqliteDb.transaction((ids: string[]) => {
+          for (const id of ids) {
+            const res = delFix.run(id);
+            upcomingRemoved += Number(res.changes || 0);
+          }
+        });
+        txFix(badFixtureIds);
+      }
+
+      if (upcomingRemoved > 0 || registryRemoved > 0) {
+        notifyDbMutation();
+      }
+    } catch (err: any) {
+      console.warn('[FootballDB] Error purging non-Melbet leagues:', err?.message);
+    }
+
+    return { upcomingRemoved, registryRemoved };
   }
 
   getLeagueRegistryMatchCountMap(): Map<string, number> {
