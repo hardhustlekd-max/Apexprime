@@ -383,27 +383,27 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   const getRankBadgeClass = (zoneCode: string | undefined, rank: number, totalRows: number): string => {
     const z = (zoneCode || '').toLowerCase();
     if (z.startsWith('q')) {
-      return 'bg-theme-primary text-theme-primary-text';
+      return 'bg-theme-primary-subtle text-theme-primary font-semibold';
     }
     if (z.startsWith('p')) {
-      return 'bg-amber-500/15 text-theme-warning';
+      return 'bg-amber-500/12 text-theme-warning font-semibold';
     }
     if (z.startsWith('r')) {
-      return 'bg-rose-500/15 text-theme-danger';
+      return 'bg-rose-500/12 text-theme-danger font-semibold';
     }
     if (!zoneCode && totalRows >= 10) {
-      if (rank <= 4) return 'bg-theme-primary text-theme-primary-text';
-      if (rank > totalRows - 3) return 'bg-rose-500/15 text-theme-danger';
+      if (rank <= 4) return 'bg-theme-primary-subtle text-theme-primary font-semibold';
+      if (rank > totalRows - 3) return 'bg-rose-500/12 text-theme-danger font-semibold';
     }
-    return 'text-theme-sub font-medium';
+    return 'text-theme-dim font-medium';
   };
 
   const renderGroupTable = (group: LeagueStandingGroup, showGroupHeader: boolean, groupIdx: number) => (
     <Card key={`${group.name}-${groupIdx}`} surface="default" padding="none" radius="2xl" className="overflow-hidden">
       {showGroupHeader && (
-        <div className="min-h-[2rem] px-3 py-1.5 bg-theme-card-elevated flex items-center justify-between gap-2">
+        <div className="min-h-[2.5rem] px-3.5 py-2 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2">
           <span className="text-sm font-semibold text-theme-main truncate">{group.name}</span>
-          <span className="text-xs font-normal text-theme-sub tabular-nums shrink-0">
+          <span className="text-xs font-normal text-theme-dim tabular-nums shrink-0">
             {group.table.length} teams
           </span>
         </div>
@@ -411,7 +411,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
       <div className="overflow-x-auto no-scrollbar">
         <table className="w-full text-left border-collapse text-sm">
           <thead>
-            <tr className="h-[2rem] bg-theme-card-elevated text-2xs uppercase tracking-[0.06em] font-medium text-theme-sub">
+            <tr className="h-[2.25rem] bg-theme-card border-b border-theme-subdued text-xs font-medium text-theme-dim">
               <th className="py-1.5 pl-2.5 pr-1 text-center w-7 tabular-nums">#</th>
               <th className="py-1.5 px-2">Team</th>
               <th className="py-1.5 px-1 text-center w-7 tabular-nums" title="Matches Played">MP</th>
@@ -447,10 +447,10 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
                       : ''
                   }`}
                 >
-                  <td className="py-1 pl-2.5 pr-1 text-center tabular-nums text-xs">
+                  <td className="py-1.5 pl-2.5 pr-1 text-center tabular-nums text-xs">
                     <span
                       title={row.zoneLabel || undefined}
-                      className={`inline-flex items-center justify-center w-[1.25rem] h-[1.25rem] rounded-full text-2xs font-bold ${badgeCls}`}
+                      className={`inline-flex items-center justify-center w-[1.375rem] h-[1.375rem] rounded-md text-xs ${badgeCls}`}
                     >
                       {row.rank}
                     </span>
@@ -647,9 +647,9 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
           surface="default"
           padding="none"
           radius="2xl"
-          className="lg:col-span-4 overflow-hidden lg:sticky lg:top-[3.5rem]"
+          className="lg:col-span-4 overflow-hidden lg:sticky lg:top-[4.25rem]"
         >
-          <div className="p-2.5 space-y-2 bg-theme-card-elevated">
+          <div className="p-3 space-y-2.5 bg-theme-card border-b border-theme-subdued">
             <Input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -734,7 +734,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
                       className="flex-1 min-w-0 text-left flex items-center justify-between gap-2 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                     >
                       <div className="min-w-0 flex-1">
-                        <span className="text-2xs uppercase tracking-[0.05em] text-theme-dim block truncate">
+                        <span className="text-2xs text-theme-dim block truncate">
                           {item.country}
                         </span>
                         <span

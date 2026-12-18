@@ -823,7 +823,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       : 'No historical predictions found';
 
   return (
-    <div className="space-y-2.5 font-sans flex-1 flex flex-col pb-28 sm:pb-32">
+    <div className="space-y-3.5 font-sans flex-1 flex flex-col pb-28 sm:pb-32">
       {/* 7-Day Selector Bar */}
       <div className="grid grid-cols-7 gap-1 items-center justify-items-center w-full">
         {calendarDays.map((cd) => {
@@ -905,7 +905,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       </div>
 
       {/* League Quick Toggles + Market Filter Tabs Strip */}
-      <div className="space-y-1.5">
+      <div className="space-y-2">
         {(topWinningLeagues.length > 0 ||
           mostLosingLeagues.length > 0 ||
           favorites.length > 0 ||
@@ -925,20 +925,20 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                     ? 'Show all leagues'
                     : 'Filter by Top Winning Leagues from Prediction History'
                 }
-                className={`h-[1.875rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.95rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'TOP_WINNING'
-                    ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                    : 'bg-theme-glass border-theme-subdued text-theme-main hover:bg-theme-card font-medium'
+                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                    : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
                 }`}
               >
                 <Trophy
                   strokeWidth={2}
                   className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'TOP_WINNING' ? '' : 'text-theme-success'
+                    selectedLeague === 'TOP_WINNING' ? 'text-theme-primary' : 'text-theme-success'
                   }`}
                 />
                 <span>Top Winning</span>
-                <span className="tabular-nums opacity-80">({topWinningLeagues.length})</span>
+                <span className="tabular-nums opacity-75">({topWinningLeagues.length})</span>
               </button>
             )}
             {(mostLosingLeagues.length > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
@@ -953,20 +953,20 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                     ? 'Show all leagues'
                     : 'Exclude Most Losing Leagues from Prediction History'
                 }
-                className={`h-[1.875rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.95rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'EXCLUDE_LOSING'
-                    ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                    : 'bg-theme-glass border-theme-subdued text-theme-main hover:bg-theme-card font-medium'
+                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                    : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
                 }`}
               >
                 <Ban
                   strokeWidth={2}
                   className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'EXCLUDE_LOSING' ? '' : 'text-theme-danger'
+                    selectedLeague === 'EXCLUDE_LOSING' ? 'text-theme-primary' : 'text-theme-danger'
                   }`}
                 />
                 <span>Exclude Losing</span>
-                <span className="tabular-nums opacity-80">({mostLosingLeagues.length})</span>
+                <span className="tabular-nums opacity-75">({mostLosingLeagues.length})</span>
               </button>
             )}
             {(favorites.length > 0 || selectedLeague === 'FAVORITES') && (
@@ -981,22 +981,18 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                     ? 'Show all leagues'
                     : 'Filter by favorite leagues'
                 }
-                className={`h-[1.875rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.95rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'FAVORITES'
-                    ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                    : 'bg-theme-glass border-theme-subdued text-theme-main hover:bg-theme-card font-medium'
+                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                    : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
                 }`}
               >
                 <Star
                   strokeWidth={1.9}
-                  className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'FAVORITES'
-                      ? 'fill-current'
-                      : 'fill-current text-theme-primary'
-                  }`}
+                  className="w-3 h-3 shrink-0 fill-current text-theme-primary"
                 />
                 <span>Favorites</span>
-                <span className="tabular-nums opacity-80">({favorites.length})</span>
+                <span className="tabular-nums opacity-75">({favorites.length})</span>
               </button>
             )}
           </div>
@@ -1004,7 +1000,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         <div
           role="tablist"
           aria-label="Market filter categories"
-          className="w-full min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar p-[0.1875rem] bg-theme-glass border border-theme-subdued rounded-xl"
+          className="w-full min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar p-[0.1875rem] bg-theme-subtle border border-theme-subdued rounded-xl"
         >
             {compactMarketTabs.map((tab) => {
               const isTabActive = activeMarketTabKey === tab.key;
@@ -1021,10 +1017,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                       ? `Prioritize top 3 markets: ${popularMarkets.map((p) => p.shortLabel).join(', ')}`
                       : undefined
                   }
-                  className={`h-[1.625rem] px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                  className={`h-[1.75rem] px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-[background-color,color,box-shadow] duration-150 inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                     isTabActive
-                      ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                      : 'text-theme-sub hover:text-theme-main font-medium'
+                      ? 'bg-theme-card text-theme-main border border-theme-subdued shadow-theme-sm font-semibold'
+                      : 'border border-transparent text-theme-dim hover:text-theme-main font-medium'
                   }`}
                 >
                   <span>{tab.label}</span>
@@ -1034,10 +1030,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         </div>
 
         {activeMarketTabKey === 'POPULAR' && popularMarkets.length > 0 && (
-          <div className="flex items-center gap-1.5 flex-wrap px-2.5 py-1.5 rounded-xl bg-theme-subtle border border-theme-subdued text-xs">
-            <span className="text-2xs font-semibold uppercase tracking-[0.05em] text-theme-sub inline-flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap px-3 py-2 rounded-xl bg-theme-card border border-theme-subdued text-xs">
+            <span className="text-xs font-medium text-theme-dim inline-flex items-center gap-1 shrink-0">
               <Flame className="w-3.5 h-3.5 text-theme-warning" />
-              <span>Top 3 Active:</span>
+              <span>Top 3 active</span>
             </span>
             {popularMarkets.map((pm, idx) => (
               <button
@@ -1045,12 +1041,12 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                 type="button"
                 onClick={() => setMarketChoiceFilter(pm.key)}
                 title={`Filter strictly by #${idx + 1} ${pm.label}`}
-                className="h-[1.375rem] px-2 rounded-lg bg-theme-card hover:bg-theme-card-elevated text-theme-main text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                className="h-[1.5rem] px-2.5 rounded-lg bg-theme-subtle hover:bg-theme-card-elevated text-theme-main text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               >
-                <span className="text-theme-primary font-bold">#{idx + 1}</span>
+                <span className="text-theme-primary font-semibold">#{idx + 1}</span>
                 <span>{pm.shortLabel}</span>
                 {pm.count > 0 && (
-                  <span className="text-2xs text-theme-sub font-normal">({pm.count})</span>
+                  <span className="text-xs text-theme-dim font-normal">({pm.count})</span>
                 )}
               </button>
             ))}

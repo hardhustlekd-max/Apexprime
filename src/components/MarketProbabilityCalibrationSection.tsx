@@ -12,7 +12,6 @@ import {
   Percent,
   Search,
   ShieldCheck,
-  Sparkles,
   Target,
   TrendingUp,
   XCircle,
@@ -683,28 +682,28 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
               ? 'Good empirical calibration'
               : 'Moderate model variance'
           }
-          icon={<Sparkles className="w-3.5 h-3.5" />}
+          icon={<Target className="w-3.5 h-3.5" />}
           tone={macroStats.ecePct <= 3.5 ? 'accent' : macroStats.ecePct <= 6.0 ? 'info' : 'warning'}
           surface="card"
         />
       </div>
 
       {/* Filter Controls Card */}
-      <Card surface="elevated" padding="sm" radius="2xl" className="space-y-2.5">
+      <Card surface="default" padding="md" radius="2xl" className="space-y-3">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           {/* Prediction Scope Toggle: General (All Markets) vs Top Recommended Tips */}
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-2xs font-semibold uppercase tracking-wider text-theme-sub mr-1">
-              Scope:
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-medium text-theme-dim">
+              Scope
             </span>
-            <div className="inline-flex rounded-xl bg-theme-subtle p-0.5 border border-theme-subdued">
+            <div className="inline-flex rounded-xl bg-theme-subtle p-[0.1875rem] border border-theme-subdued">
               <button
                 type="button"
                 onClick={() => setPredictionScope('ALL_GENERAL')}
-                className={`px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                className={`px-3 py-1 text-xs rounded-lg transition-colors cursor-pointer ${
                   predictionScope === 'ALL_GENERAL'
-                    ? 'bg-theme-card-elevated text-theme-primary shadow-theme-xs'
-                    : 'text-theme-sub hover:text-theme-main'
+                    ? 'bg-theme-card text-theme-main border border-theme-subdued shadow-theme-sm font-semibold'
+                    : 'border border-transparent text-theme-dim hover:text-theme-main font-medium'
                 }`}
               >
                 All General Predictions (All Markets)
@@ -712,10 +711,10 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
               <button
                 type="button"
                 onClick={() => setPredictionScope('TOP_RECOMMENDED')}
-                className={`px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                className={`px-3 py-1 text-xs rounded-lg transition-colors cursor-pointer ${
                   predictionScope === 'TOP_RECOMMENDED'
-                    ? 'bg-theme-card-elevated text-theme-primary shadow-theme-xs'
-                    : 'text-theme-sub hover:text-theme-main'
+                    ? 'bg-theme-card text-theme-main border border-theme-subdued shadow-theme-sm font-semibold'
+                    : 'border border-transparent text-theme-dim hover:text-theme-main font-medium'
                 }`}
               >
                 Top Recommended Tip Only
@@ -725,9 +724,9 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
 
           {/* Granularity & Range Scope Options */}
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5">
-              <span className="text-2xs font-semibold uppercase tracking-wider text-theme-sub">
-                Range:
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-theme-dim">
+                Range
               </span>
               <Select
                 selectSize="sm"

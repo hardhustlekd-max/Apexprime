@@ -254,7 +254,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
     <>
       <aside
         aria-label="Bet slip builder tray"
-        className="fixed bottom-[calc(env(safe-area-inset-bottom)+4.75rem)] lg:bottom-4 right-3 lg:right-4 z-50 w-[calc(100vw-1.5rem)] max-w-sm bg-theme-glass border border-theme-subdued rounded-3xl shadow-theme-md overflow-hidden font-sans sheet-slide-enter"
+        className="fixed bottom-[calc(env(safe-area-inset-bottom)+4.25rem)] lg:bottom-4 right-3 lg:right-4 z-50 w-[calc(100vw-1.5rem)] max-w-sm bg-theme-card border border-theme-subdued rounded-2xl shadow-theme-md overflow-hidden font-sans sheet-slide-enter"
       >
         {/* Header Bar */}
         <div
@@ -267,18 +267,18 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
               setIsExpanded(!isExpanded);
             }
           }}
-          className="min-h-[2.5rem] px-3.5 py-2 bg-theme-card-elevated border-b border-theme-subdued flex items-center justify-between gap-2 cursor-pointer select-none"
+          className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 cursor-pointer select-none"
         >
-          <div className="flex items-center gap-2">
-            <Ticket className="w-4 h-4 text-theme-primary shrink-0" />
-            <span className="font-semibold text-sm text-theme-main">
+          <div className="flex items-center gap-2 min-w-0">
+            <Ticket className="w-4 h-4 text-theme-sub shrink-0" />
+            <span className="font-semibold text-sm text-theme-main truncate">
               Bet Slip ({selections.length})
             </span>
-            <span className="text-2xs font-semibold px-2 py-0.5 rounded-md bg-theme-primary/15 text-theme-primary">
-              {selections.length > 1 ? `Combo (${selections.length}-Fold)` : 'Single'}
+            <span className="text-xs font-medium text-theme-dim shrink-0">
+              · {selections.length > 1 ? `Combo (${selections.length}-Fold)` : 'Single'}
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <span className="text-xs font-bold text-theme-primary tabular-nums">
               {totalOdds.toFixed(2)}x
             </span>
@@ -287,10 +287,10 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
         </div>
 
         {isExpanded && (
-          <div className="p-3 space-y-3 bg-transparent">
-            <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--border-subdued)]">
-              <span className="text-2xs font-semibold uppercase tracking-[0.06em] text-theme-sub">
-                Selected Matches ({selections.length})
+          <div className="p-3.5 space-y-3 bg-transparent">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border-subdued)]">
+              <span className="text-xs font-medium text-theme-dim">
+                Selected matches ({selections.length})
               </span>
               <button
                 type="button"
@@ -299,7 +299,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                   onClearSelections();
                 }}
                 disabled={isPlacing || selections.length === 0}
-                className="inline-flex items-center gap-1 text-2xs font-semibold text-theme-danger hover:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer"
+                className="inline-flex items-center gap-1 text-xs font-medium text-theme-danger hover:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer"
                 aria-label="Clear all matches from Bet Builder"
               >
                 <Trash2 className="w-3 h-3" />

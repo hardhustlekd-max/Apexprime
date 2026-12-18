@@ -896,13 +896,13 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   if (tips.length === 0) {
     return (
       <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
-        <div className="min-h-[2.5rem] px-3.5 py-2 bg-theme-card-elevated flex items-center justify-between gap-2 flex-wrap">
+        <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
           <SectionHeader
             title="Featured 60%+ Accumulators"
             icon={<Award className="w-4 h-4" />}
             size="md"
           />
-          <span className="text-xs font-medium text-theme-sub">
+          <span className="text-xs font-medium text-theme-dim">
             ≥60.0% Model Prob · Top Winning Leagues Only · Melbet Odds
           </span>
         </div>
@@ -933,12 +933,12 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     return (
       <div
         key={acc.id}
-        className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 transition-colors duration-150 ${
+        className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 transition-colors duration-150 ${
           !acc.available
             ? 'bg-theme-subtle border-theme-subdued'
             : isTierFiltering
-            ? 'bg-theme-card-elevated border-theme-primary'
-            : 'bg-theme-card border-theme-subdued hover:bg-theme-card-elevated'
+            ? 'bg-theme-card border-theme-accent'
+            : 'bg-theme-card border-theme-subdued hover:bg-theme-subtle/50'
         }`}
       >
         <div className="space-y-1.5">
@@ -1078,11 +1078,11 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   );
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {/* Multi-Tier Accumulator Builder */}
       {accumulators.length > 0 && (
         <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
-          <div className="min-h-[2.5rem] px-3.5 py-2 bg-theme-card-elevated border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
+          <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
               <SectionHeader
                 title="Accumulator Builder"
@@ -1162,19 +1162,19 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                   ? 'Show featured tips from all qualifying leagues'
                   : 'Show featured tips only from Top Winning leagues'
               }
-              className={`h-[2.125rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+              className={`h-[2.25rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                 topWinningOnly
-                  ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-card-elevated font-medium'
+                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
               }`}
             >
               <Trophy
                 className={`w-3 h-3 shrink-0 ${
-                  topWinningOnly ? '' : 'text-theme-success'
+                  topWinningOnly ? 'text-theme-primary' : 'text-theme-success'
                 }`}
               />
               <span>Top Winning</span>
-              <span className="tabular-nums opacity-80">({topWinningTipsCount})</span>
+              <span className="tabular-nums opacity-75">({topWinningTipsCount})</span>
             </button>
           )}
           {(mostLosingTipsCount > 0 || excludeMostLosing) && (
@@ -1187,19 +1187,19 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                   ? 'Include Most Losing leagues'
                   : 'Exclude Most Losing leagues from featured picks'
               }
-              className={`h-[2.125rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+              className={`h-[2.25rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                 excludeMostLosing
-                  ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-card-elevated font-medium'
+                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
               }`}
             >
               <Ban
                 className={`w-3 h-3 shrink-0 ${
-                  excludeMostLosing ? '' : 'text-theme-danger'
+                  excludeMostLosing ? 'text-theme-primary' : 'text-theme-danger'
                 }`}
               />
               <span>Excl. Losing</span>
-              <span className="tabular-nums opacity-80">({mostLosingTipsCount})</span>
+              <span className="tabular-nums opacity-75">({mostLosingTipsCount})</span>
             </button>
           )}
           {favorites.length > 0 && (
@@ -1212,27 +1212,25 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                   ? 'Show featured tips from all leagues'
                   : 'Show featured tips only from favorite leagues'
               }
-              className={`h-[2.125rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+              className={`h-[2.25rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                 favoritesOnly
-                  ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-card-elevated font-medium'
+                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
               }`}
             >
               <Star
                 strokeWidth={1.9}
-                className={`w-3 h-3 shrink-0 ${
-                  favoritesOnly ? 'fill-current' : 'fill-current text-theme-primary'
-                }`}
+                className="w-3 h-3 shrink-0 fill-current text-theme-primary"
               />
               <span>Favorites</span>
-              <span className="tabular-nums opacity-80">({favoriteTipsCount})</span>
+              <span className="tabular-nums opacity-75">({favoriteTipsCount})</span>
             </button>
           )}
         </div>
       </div>
 
       <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
-        <div className="min-h-[2.5rem] px-3.5 py-2 bg-theme-card-elevated flex items-center justify-between gap-2 flex-wrap">
+        <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap">
             <SectionHeader
               title={

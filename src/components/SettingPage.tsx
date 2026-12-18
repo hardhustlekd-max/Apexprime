@@ -7,7 +7,7 @@ import {
   Database,
   RefreshCw,
   Server,
-  Sparkles,
+  Palette,
   TrendingUp,
   Download,
   Upload,
@@ -523,8 +523,8 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       <div aria-hidden="true" className="ambient-backdrop" />
       {/* Full-Page Top Bar */}
       <header className="relative z-10 bg-theme-glass border-b border-theme-subdued shrink-0 pt-[env(safe-area-inset-top)]">
-        <div className="max-w-4xl mx-auto w-full px-3 sm:px-5">
-          <div className="min-h-[3rem] flex items-center justify-between gap-2">
+        <div className="max-w-4xl mx-auto w-full px-4 sm:px-6">
+          <div className="min-h-[3.25rem] flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
@@ -1332,7 +1332,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                     <div>
                       <div className="max-h-72 overflow-y-auto">
                         <table className="w-full text-left text-xs tabular-nums">
-                          <thead className="sticky top-0 bg-theme-card text-2xs uppercase tracking-[0.06em] text-theme-sub z-10">
+                          <thead className="sticky top-0 bg-theme-card border-b border-theme-subdued text-xs text-theme-dim z-10">
                             <tr>
                               <th className="px-3 py-1.5 font-semibold">League</th>
                               <th className="px-2 py-1.5 font-semibold text-right">Matches</th>
@@ -1404,7 +1404,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
               />
 
               <div className="space-y-1 pt-0.5">
-                <label className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] block">
+                <label className="text-xs font-medium text-theme-sub block">
                   Sort Order (Probability %)
                 </label>
                 <Select
@@ -1481,25 +1481,25 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 <button
                   type="button"
                   onClick={() => theme !== 'light' && onToggleTheme()}
-                  className={`h-[2.125rem] px-3.5 rounded-xl flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                  className={`h-[2.25rem] px-3.5 rounded-xl flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                     theme === 'light'
-                      ? 'bg-theme-primary text-theme-primary-text font-semibold'
+                      ? 'bg-theme-primary-subtle border border-theme-accent text-theme-primary font-semibold'
                       : 'bg-theme-subtle border border-theme-subdued text-theme-sub font-medium hover:bg-theme-card-elevated hover:text-theme-main'
                   }`}
                 >
-                  <span className="text-base">Light</span>
+                  <span className="text-sm">Light</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => theme !== 'dark' && onToggleTheme()}
-                  className={`h-[2.125rem] px-3.5 rounded-xl flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                  className={`h-[2.25rem] px-3.5 rounded-xl flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                     theme === 'dark'
-                      ? 'bg-theme-primary text-theme-primary-text font-semibold'
+                      ? 'bg-theme-primary-subtle border border-theme-accent text-theme-primary font-semibold'
                       : 'bg-theme-subtle border border-theme-subdued text-theme-sub font-medium hover:bg-theme-card-elevated hover:text-theme-main'
                   }`}
                 >
-                  <span className="text-base">Dark</span>
+                  <span className="text-sm">Dark</span>
                 </button>
               </div>
             </Card>
@@ -1508,7 +1508,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
             <Card surface="elevated" padding="sm" radius="2xl" className="sm:p-3.5 space-y-2.5">
               <SectionHeader
                 title="Theme Palette"
-                icon={<Sparkles className="w-3.5 h-3.5" />}
+                icon={<Palette className="w-3.5 h-3.5" />}
                 size="sm"
               />
 
@@ -1529,8 +1529,8 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                       }}
                       className={`group relative rounded-xl overflow-hidden transition-colors duration-150 cursor-pointer flex flex-col justify-between focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                         isSelected
-                          ? 'bg-theme-card glass-surface ring-2 ring-theme-accent'
-                          : 'bg-theme-card glass-surface border border-theme-subdued hover:bg-theme-subtle'
+                          ? 'bg-theme-card ring-2 ring-theme-accent shadow-theme-sm'
+                          : 'bg-theme-card border border-theme-subdued hover:bg-theme-subtle'
                       }`}
                     >
                       {/* Theme Accent Gradient Strip Header */}
@@ -1612,7 +1612,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
             <Card surface="elevated" padding="sm" radius="2xl" className="sm:p-3.5 space-y-2.5">
               <SectionHeader
                 title="App Emblem Varieties (Light & Dark)"
-                icon={<Sparkles className="w-3.5 h-3.5" />}
+                icon={<Palette className="w-3.5 h-3.5" />}
                 size="sm"
               />
 

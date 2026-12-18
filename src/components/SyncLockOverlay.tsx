@@ -1,5 +1,5 @@
 import React from 'react';
-import { RefreshCw, Database, Sparkles, WifiOff } from 'lucide-react';
+import { RefreshCw, Database, Cpu, WifiOff } from 'lucide-react';
 import { SyncJobState } from '../services/syncJobService.js';
 import { Button, Card, ProgressBar } from './ui/index.js';
 
@@ -33,7 +33,7 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
           {job?.connectionLost ? (
             <WifiOff className="w-4 h-4 animate-pulse text-theme-warning" />
           ) : isPredictionJob ? (
-            <Sparkles className="w-4 h-4 animate-pulse text-theme-primary" />
+            <Cpu className="w-4 h-4 animate-pulse text-theme-primary" />
           ) : (
             <Database className="w-4 h-4 text-theme-primary" />
           )}

@@ -122,7 +122,7 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
       title="Filters"
       icon={<Filter className="w-4 h-4" />}
       closeLabel="Close filters"
-      bodyClassName="p-3 sm:p-3.5 flex flex-col gap-2.5 overflow-y-auto overscroll-contain"
+      bodyClassName="p-4 flex flex-col gap-3.5 overflow-y-auto overscroll-contain"
       footer={
         <div className="flex items-center gap-2 w-full">
           {onResetFilters && (
@@ -147,22 +147,22 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
       <div className="w-full relative min-w-0">
         <div className="flex items-center justify-between mb-1.5 gap-2 flex-wrap">
           <label
-            className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] truncate"
+            className="text-xs font-medium text-theme-dim truncate"
           >
-            League Filter
+            League filter
           </label>
           <div className="flex items-center gap-1.5 flex-wrap">
             {(topWinningCount > 0 || selectedLeague === 'TOP_WINNING') && (
               <button
                 type="button"
                 onClick={() => onSelectLeague(selectedLeague === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING')}
-                className={`h-[1.5rem] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.625rem] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'TOP_WINNING'
-                    ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                    : 'bg-theme-subtle text-theme-main hover:bg-theme-card-elevated'
+                    ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
+                    : 'bg-theme-subtle text-theme-sub hover:text-theme-main hover:bg-theme-card-elevated'
                 }`}
               >
-                <Trophy strokeWidth={2} className={`w-3 h-3 shrink-0 ${selectedLeague === 'TOP_WINNING' ? '' : 'text-theme-success'}`} />
+                <Trophy strokeWidth={2} className={`w-3 h-3 shrink-0 ${selectedLeague === 'TOP_WINNING' ? 'text-theme-primary' : 'text-theme-success'}`} />
                 <span>Top Winning ({topWinningCount})</span>
               </button>
             )}
@@ -170,13 +170,13 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
               <button
                 type="button"
                 onClick={() => onSelectLeague(selectedLeague === 'EXCLUDE_LOSING' ? 'ALL' : 'EXCLUDE_LOSING')}
-                className={`h-[1.5rem] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.625rem] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'EXCLUDE_LOSING'
-                    ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                    : 'bg-theme-subtle text-theme-main hover:bg-theme-card-elevated'
+                    ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
+                    : 'bg-theme-subtle text-theme-sub hover:text-theme-main hover:bg-theme-card-elevated'
                 }`}
               >
-                <Ban strokeWidth={2} className={`w-3 h-3 shrink-0 ${selectedLeague === 'EXCLUDE_LOSING' ? '' : 'text-theme-danger'}`} />
+                <Ban strokeWidth={2} className={`w-3 h-3 shrink-0 ${selectedLeague === 'EXCLUDE_LOSING' ? 'text-theme-primary' : 'text-theme-danger'}`} />
                 <span>Excl. Losing ({mostLosingCount})</span>
               </button>
             )}
@@ -184,13 +184,13 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
               <button
                 type="button"
                 onClick={() => onSelectLeague(selectedLeague === 'FAVORITES' ? 'ALL' : 'FAVORITES')}
-                className={`h-[1.5rem] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.625rem] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'FAVORITES'
-                    ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                    : 'bg-theme-subtle text-theme-main hover:bg-theme-card-elevated'
+                    ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
+                    : 'bg-theme-subtle text-theme-sub hover:text-theme-main hover:bg-theme-card-elevated'
                 }`}
               >
-                <Star strokeWidth={1.9} className={`w-3 h-3 shrink-0 ${selectedLeague === 'FAVORITES' ? 'fill-current' : 'fill-current text-theme-primary'}`} />
+                <Star strokeWidth={1.9} className="w-3 h-3 shrink-0 fill-current text-theme-primary" />
                 <span>Favorites ({favorites.length})</span>
               </button>
             )}
@@ -222,13 +222,13 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
       </div>
 
       {/* Date Range & Market Category */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="relative min-w-0">
           <label
             htmlFor="upcoming-date-filter"
-            className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] block mb-1.5"
+            className="text-xs font-medium text-theme-dim block mb-1.5"
           >
-            Date Range
+            Date range
           </label>
           <Select
             id="upcoming-date-filter"
@@ -252,9 +252,9 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
         <div className="relative min-w-0">
           <label
             htmlFor="upcoming-market-category-filter"
-            className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] block mb-1.5"
+            className="text-xs font-medium text-theme-dim block mb-1.5"
           >
-            Market Category
+            Market category
           </label>
           <Select
             id="upcoming-market-category-filter"
@@ -276,10 +276,10 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
         <div className="flex items-center justify-between mb-1.5">
           <label
             htmlFor="upcoming-market-type-filter"
-            className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] flex items-center gap-1"
+            className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
           >
-            <Layers className="w-3.5 h-3.5 text-theme-primary" />
-            <span>Market Type</span>
+            <Layers className="w-3.5 h-3.5 text-theme-sub" />
+            <span>Market type</span>
           </label>
           {marketChoiceFilter !== 'MOST_LIKELY' && (
             <button
@@ -352,9 +352,9 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
         <div className="flex items-center justify-between mb-1.5">
           <label
             htmlFor="sort-predictions-by-percentage"
-            className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] block"
+            className="text-xs font-medium text-theme-dim block"
           >
-            Sort by Percentage
+            Sort by percentage
           </label>
           {sortBy && sortBy !== 'DEFAULT' && (
             <button

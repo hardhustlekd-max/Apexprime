@@ -2316,12 +2316,12 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       ) : (
         <>
       {/* Expandable Filter Accordion: Market Scope Tabs (including Combos) + Full Filter Controls */}
-      <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
+      <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
         <div
-          className={`w-full min-h-[2.5rem] flex items-center justify-between gap-2 px-3 sm:px-3.5 py-2 select-none transition-colors ${
+          className={`w-full min-h-[2.75rem] flex items-center justify-between gap-2 px-3.5 py-2 select-none transition-colors ${
             isFiltersExpanded
-              ? 'bg-theme-card-elevated border-b border-theme-subdued'
-              : 'bg-transparent hover:bg-theme-subtle'
+              ? 'bg-theme-card border-b border-theme-subdued'
+              : 'bg-transparent hover:bg-theme-subtle/50'
           }`}
         >
           <button
@@ -2375,20 +2375,20 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                     ? 'Show all leagues'
                     : `Filter by Top Winning Leagues (${topWinningAggregate.winRate}% avg win)`
                 }
-                className={`h-[1.625rem] px-2 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.75rem] px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'TOP_WINNING'
-                    ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                    : 'bg-theme-subtle border-theme-subdued text-theme-main hover:bg-theme-card font-medium'
+                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                    : 'bg-theme-subtle border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-card font-medium'
                 }`}
               >
                 <Trophy
                   className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'TOP_WINNING' ? '' : 'text-theme-success'
+                    selectedLeague === 'TOP_WINNING' ? 'text-theme-primary' : 'text-theme-success'
                   }`}
                 />
                 <span className="hidden sm:inline">Top Winning</span>
                 <span className="sm:hidden">Top</span>
-                <span className="tabular-nums opacity-80">({topWinningLeagues.length || allTopWinningRefs.length})</span>
+                <span className="tabular-nums opacity-75">({topWinningLeagues.length || allTopWinningRefs.length})</span>
               </button>
             )}
 
@@ -2406,20 +2406,20 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                     ? 'Include all leagues'
                     : `Exclude ${mostLosingLeagues.length || allMostLosingRefs.length} most losing leagues (${mostLosingAggregate.lossRate}% avg loss)`
                 }
-                className={`h-[1.625rem] px-2 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`h-[1.75rem] px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'EXCLUDE_LOSING'
-                    ? 'bg-theme-primary text-theme-primary-text border-transparent font-semibold'
-                    : 'bg-theme-subtle border-theme-subdued text-theme-main hover:bg-theme-card font-medium'
+                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                    : 'bg-theme-subtle border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-card font-medium'
                 }`}
               >
                 <Ban
                   className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'EXCLUDE_LOSING' ? '' : 'text-theme-danger'
+                    selectedLeague === 'EXCLUDE_LOSING' ? 'text-theme-primary' : 'text-theme-danger'
                   }`}
                 />
                 <span className="hidden sm:inline">Excl. Losing</span>
                 <span className="sm:hidden">Excl.</span>
-                <span className="tabular-nums opacity-80">({mostLosingLeagues.length || allMostLosingRefs.length})</span>
+                <span className="tabular-nums opacity-75">({mostLosingLeagues.length || allMostLosingRefs.length})</span>
               </button>
             )}
 
@@ -2465,10 +2465,10 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           <div className="space-y-1 sm:col-span-2 lg:col-span-2">
             <label
               htmlFor="history-search-input"
-              className="text-2xs font-medium text-theme-sub uppercase tracking-[0.05em] flex items-center gap-1"
+              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
             >
-              <Search className="w-3.5 h-3.5 text-theme-primary" />
-              <span>Search Match</span>
+              <Search className="w-3.5 h-3.5 text-theme-sub" />
+              <span>Search match</span>
             </label>
             <Input
               id="history-search-input"
@@ -2488,9 +2488,9 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
             <div className="flex items-center justify-between gap-1.5">
               <label
                 htmlFor="history-league-filter"
-                className="text-2xs font-medium text-theme-sub uppercase tracking-[0.05em] flex items-center gap-1 shrink-0"
+                className="text-xs font-medium text-theme-dim flex items-center gap-1.5 shrink-0"
               >
-                <Trophy className="w-3.5 h-3.5 text-theme-primary" />
+                <Trophy className="w-3.5 h-3.5 text-theme-sub" />
                 <span>League</span>
               </label>
               <div className="flex items-center gap-1 min-w-0">
@@ -2613,10 +2613,10 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           <div className="space-y-1">
             <label
               htmlFor="history-specific-market"
-              className="text-2xs font-medium text-theme-sub uppercase tracking-[0.05em] flex items-center gap-1"
+              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
             >
-              <Layers className="w-3.5 h-3.5 text-theme-primary" />
-              <span>Specific Market</span>
+              <Layers className="w-3.5 h-3.5 text-theme-sub" />
+              <span>Specific market</span>
             </label>
             <Select
               id="history-specific-market"
@@ -2664,10 +2664,10 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           <div className="space-y-1">
             <label
               htmlFor="history-date-filter"
-              className="text-2xs font-medium text-theme-sub uppercase tracking-[0.05em] flex items-center gap-1"
+              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
             >
-              <Calendar className="w-3.5 h-3.5 text-theme-primary" />
-              <span>Date Filter</span>
+              <Calendar className="w-3.5 h-3.5 text-theme-sub" />
+              <span>Date filter</span>
             </label>
             <Select
               id="history-date-filter"
@@ -2688,9 +2688,9 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           <div className="space-y-1">
             <label
               htmlFor="history-prob-filter"
-              className="text-2xs font-medium text-theme-sub uppercase tracking-[0.05em] flex items-center gap-1"
+              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
             >
-              <Percent className="w-3.5 h-3.5 text-theme-primary" />
+              <Percent className="w-3.5 h-3.5 text-theme-sub" />
               <span>Probability %</span>
             </label>
             <Select
@@ -2709,9 +2709,9 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           <div className="space-y-1">
             <label
               htmlFor="history-outcome-filter"
-              className="text-2xs font-medium text-theme-sub uppercase tracking-[0.05em] block"
+              className="text-xs font-medium text-theme-dim block"
             >
-              Result Status
+              Result status
             </label>
             <Select
               id="history-outcome-filter"

@@ -226,8 +226,8 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
   return (
     <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans">
       {/* Single-Row Top Bar */}
-      <header className="sticky top-0 z-40 h-[2.75rem] bg-theme-glass border-b border-theme-subdued">
-        <div className="w-full max-w-6xl h-full mx-auto px-3.5 sm:px-5 flex items-center justify-between gap-4">
+      <header className="sticky top-0 z-40 h-[3.25rem] bg-theme-glass border-b border-theme-subdued">
+        <div className="w-full max-w-6xl h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <AppLogo size={28} mode={theme} title="Apex predictions" />
             <span className="font-bold text-base tracking-[-0.015em] text-theme-main whitespace-nowrap truncate">
@@ -257,7 +257,7 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-5 py-5 sm:py-7 space-y-5">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-6">
         {/* Split Hero: Settled Accuracy Record (Left) + Inline Auth Form (Right) */}
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
           <div className="lg:col-span-7 min-w-0 flex flex-col gap-3.5">
@@ -304,7 +304,7 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
                 </div>
 
                 <div
-                  className="h-2.5 w-full rounded-full overflow-hidden bg-theme-subtle flex"
+                  className="h-1.5 w-full rounded-full overflow-hidden bg-theme-subtle flex"
                   role="img"
                   aria-label={`Win rate ${formatPct(winPct)}, Loss rate ${formatPct(lossPct)}`}
                 >
@@ -596,7 +596,7 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
                         </span>
                       </div>
                     </div>
-                    <div className="h-1.5 w-full rounded-full bg-theme-subtle overflow-hidden">
+                    <div className="h-1 w-full rounded-full bg-theme-subtle overflow-hidden">
                       <div
                         className="h-full rounded-full bg-theme-primary transition-[width] duration-200"
                         style={{ width: `${Math.min(100, Math.max(0, m.winPct))}%` }}
