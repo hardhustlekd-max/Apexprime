@@ -363,7 +363,7 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
             )}
 
           {(activeFilterTab === 'ALL' || activeFilterTab === 'MOST_LOSING') &&
-            mostLosingAggregate.count > 0 && (
+            (mostLosingAggregate.count > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
               <button
                 type="button"
                 onClick={() => handleSelectAndClose('EXCLUDE_LOSING')}

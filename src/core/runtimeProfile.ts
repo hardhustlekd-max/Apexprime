@@ -27,7 +27,7 @@ export const runtimeConstraints = {
   workerLiveQueryCacheMax: isLowMemoryMode ? 6 : 12,
   scraperMaxConcurrency: isLowMemoryMode ? 4 : 6,
   sqlitePageCacheKB: isLowMemoryMode ? 24576 : 32768,
-  sqliteMmapBytes: isLowMemoryMode ? 67108864 : 134217728,
+  sqliteMmapBytes: 0,
   authSqlitePageCacheKB: isLowMemoryMode ? 2048 : 4096,
   workerChunkSize: isLowMemoryMode ? 40 : 100,
 } as const;

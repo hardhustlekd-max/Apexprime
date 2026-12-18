@@ -233,6 +233,20 @@ export function hasMatchStarted(
   return false;
 }
 
+const FORMAT_DATE_TIME_CACHE_MAX = 2000;
+const formatDateTimeCache = new Map<string, { dateStr: string; timeStr: string }>();
+
+function setFormatDateTimeCache(key: string, val: { dateStr: string; timeStr: string }): { dateStr: string; timeStr: string } {
+  if (formatDateTimeCache.size >= FORMAT_DATE_TIME_CACHE_MAX) {
+    const oldestKey = formatDateTimeCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      formatDateTimeCache.delete(oldestKey);
+    }
+  }
+  formatDateTimeCache.set(key, val);
+  return val;
+}
+
 /**
  * Formats match date and time for UI display in standard Flashscore UTC format.
  */
@@ -241,6 +255,11 @@ export function formatMatchDateTime(
   kickOffTime: string,
   epochTimestamp?: number | string
 ): { dateStr: string; timeStr: string } {
+  const tzOffset = new Date().getTimezoneOffset();
+  const cacheKey = `${matchDate || ''}|${kickOffTime || ''}|${epochTimestamp ?? ''}|${tzOffset}`;
+  const cached = formatDateTimeCache.get(cacheKey);
+  if (cached) return cached;
+
   const normTime = normalizeTimeStr(kickOffTime);
   const upperTime = normTime.toUpperCase();
 
@@ -249,10 +268,10 @@ export function formatMatchDateTime(
     ['FT', 'HT', 'AET', 'AP', 'LIVE', 'FINISHED', 'IN_PLAY', 'TBD', 'POSTPONED', 'PST', 'CANCELLED', 'CAN'].includes(upperTime) ||
     upperTime.endsWith("'")
   ) {
-    return {
+    return setFormatDateTimeCache(cacheKey, {
       dateStr: normalizeDateStr(matchDate),
       timeStr: normTime,
-    };
+    });
   }
 
   // 1. If epochTimestamp is provided and valid, format in local browser timezone
@@ -265,10 +284,10 @@ export function formatMatchDateTime(
       const day = String(d.getDate()).padStart(2, '0');
       const hours = String(d.getHours()).padStart(2, '0');
       const minutes = String(d.getMinutes()).padStart(2, '0');
-      return {
+      return setFormatDateTimeCache(cacheKey, {
         dateStr: `${year}-${month}-${day}`,
         timeStr: `${hours}:${minutes}`,
-      };
+      });
     }
   }
 
@@ -290,18 +309,18 @@ export function formatMatchDateTime(
         const day = String(d.getDate()).padStart(2, '0');
         const hours = String(d.getHours()).padStart(2, '0');
         const minutes = String(d.getMinutes()).padStart(2, '0');
-        return {
+        return setFormatDateTimeCache(cacheKey, {
           dateStr: `${year}-${month}-${day}`,
           timeStr: `${hours}:${minutes}`,
-        };
+        });
       }
     }
   }
 
-  return {
+  return setFormatDateTimeCache(cacheKey, {
     dateStr: normalizeDateStr(matchDate),
     timeStr: normTime,
-  };
+  });
 }
 
 /**

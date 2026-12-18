@@ -237,10 +237,12 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     highlightTeams?.awayTeam,
   ]);
 
-  const prevRefreshKeyRef = useRef<number>(refreshKey);
+  const prevCatalogRefreshKeyRef = useRef<number>(refreshKey);
+  const prevStandingsRefreshKeyRef = useRef<number>(refreshKey);
 
   useEffect(() => {
-    const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
+    const isRefreshBump = refreshKey !== prevCatalogRefreshKeyRef.current && refreshKey > 0;
+    prevCatalogRefreshKeyRef.current = refreshKey;
     void fetchCatalog(isRefreshBump);
   }, [fetchCatalog, refreshKey]);
 
@@ -278,8 +280,8 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
       }
       return;
     }
-    const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
-    prevRefreshKeyRef.current = refreshKey;
+    const isRefreshBump = refreshKey !== prevStandingsRefreshKeyRef.current && refreshKey > 0;
+    prevStandingsRefreshKeyRef.current = refreshKey;
     const code =
       currentLeague &&
       currentLeague !== 'ALL' &&

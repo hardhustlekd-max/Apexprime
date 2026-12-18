@@ -1,4 +1,5 @@
 import { isFavoriteLeagueMatch } from './favoriteLeagues.js';
+import { cleanStr, matchesLeague } from './leagueMapper.js';
 
 export interface TopWinningLeagueInput {
   code?: string;
@@ -240,14 +241,13 @@ export function extractMostLosingRefs<T extends TopWinningLeagueStat>(
     }));
 }
 
-export function matchesTopWinningLeagueRefs(
-  leagueCode: string | undefined,
-  leagueName: string | undefined,
-  refs: Array<Pick<TopWinningLeagueRef, 'code' | 'name' | 'country'>>,
+export function isLeagueRefMatch(
+  ref: { code?: string; name: string; country?: string },
+  leagueCode?: string,
+  leagueName?: string,
   explicitCountry?: string
 ): boolean {
-  if (!refs || refs.length === 0) return false;
-  return refs.some((ref) =>
+  if (
     isFavoriteLeagueMatch(
       {
         code: ref.code || ref.name,
@@ -258,6 +258,45 @@ export function matchesTopWinningLeagueRefs(
       leagueName,
       explicitCountry
     )
+  ) {
+    return true;
+  }
+
+  // Check alias groups, slug mapping, and dataset matching via matchesLeague
+  if (ref.code && matchesLeague(leagueCode, leagueName, ref.code)) {
+    return true;
+  }
+  if (ref.name && matchesLeague(leagueCode, leagueName, ref.name)) {
+    return true;
+  }
+  if (ref.country && ref.name) {
+    const combined = `${ref.country}: ${ref.name}`;
+    if (matchesLeague(leagueCode, leagueName, combined)) {
+      return true;
+    }
+  }
+
+  // Clean string direct match
+  const cLeague = leagueCode ? cleanStr(leagueCode) : '';
+  const cName = leagueName ? cleanStr(leagueName) : '';
+  const cRefCode = ref.code ? cleanStr(ref.code) : '';
+  const cRefName = ref.name ? cleanStr(ref.name) : '';
+
+  if (cRefCode && (cLeague === cRefCode || cName === cRefCode)) return true;
+  if (cRefName && (cLeague === cRefName || cName === cRefName)) return true;
+
+  return false;
+}
+
+export function matchesTopWinningLeagueRefs(
+  leagueCode: string | undefined,
+  leagueName: string | undefined,
+  refs: Array<Pick<TopWinningLeagueRef, 'code' | 'name' | 'country'>>,
+  explicitCountry?: string
+): boolean {
+  if (!refs || refs.length === 0) return false;
+  return refs.some((ref) =>
+    isLeagueRefMatch(ref, leagueCode, leagueName, explicitCountry)
   );
 }
 
@@ -269,15 +308,6 @@ export function matchesMostLosingLeagueRefs(
 ): boolean {
   if (!refs || refs.length === 0) return false;
   return refs.some((ref) =>
-    isFavoriteLeagueMatch(
-      {
-        code: ref.code || ref.name,
-        name: ref.name,
-        country: ref.country,
-      },
-      leagueCode,
-      leagueName,
-      explicitCountry
-    )
+    isLeagueRefMatch(ref, leagueCode, leagueName, explicitCountry)
   );
 }

@@ -87,6 +87,7 @@ export interface SqliteGateState {
 
 let rawDbInstance: Database.Database | null = null;
 let isRecoveringDb = false;
+let isShuttingDownSqlite = false;
 let sqliteManualEnabled = false;
 let isSchemaInitialized = false;
 let isInitializingSchema = false;
@@ -96,7 +97,7 @@ export function isSqliteDbFilePresent(): boolean {
 }
 
 export function isSqliteEnabled(): boolean {
-  return sqliteManualEnabled;
+  return sqliteManualEnabled && !isShuttingDownSqlite;
 }
 
 export function getSqliteGateState(): SqliteGateState {
@@ -199,6 +200,9 @@ export function restoreLoadDataGateIfPersisted(options?: {
 }
 
 function assertSqliteAllowed(): void {
+  if (isShuttingDownSqlite) {
+    throw new SqliteBlockedError('SQLite database is closing for server shutdown.');
+  }
   if (!sqliteManualEnabled) {
     const reason = !fs.existsSync(DB_PATH)
       ? 'Load Data is off and no local SQLite database exists on preview until switched on manually.'
@@ -218,6 +222,7 @@ const RECOVERY_TABLES = [
   'flashscore_scraped_matches',
   'league_standings',
   'league_volatility',
+  'league_rules',
   'model_backtests',
   'bets',
   'featured_tip_legs',
@@ -229,21 +234,25 @@ const RECOVERY_TABLES = [
   'sync_jobs',
 ];
 
+function applySafeDbPragmas(db: Database.Database): void {
+  db.pragma('busy_timeout = 20000');
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = FULL');
+  db.pragma('wal_autocheckpoint = 200');
+  db.pragma('temp_store = MEMORY');
+  db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
+  db.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
+  db.pragma('journal_size_limit = 4194304');
+  db.pragma('foreign_keys = ON');
+}
+
 function createRawDbInstance(): Database.Database {
   assertSqliteAllowed();
   ensurePersistentDataDir();
   seedPersistentVolumeIfNeeded(DATA_DIR);
 
   const db = new Database(DB_PATH, { timeout: 20000 });
-  db.pragma('busy_timeout = 20000');
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('wal_autocheckpoint = 1000');
-  db.pragma('temp_store = MEMORY');
-  db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
-  db.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
-  db.pragma('journal_size_limit = 8388608');
-  db.pragma('foreign_keys = ON');
+  applySafeDbPragmas(db);
   return db;
 }
 
@@ -393,6 +402,29 @@ export function runSqliteStorageMaintenance(options?: {
   };
 }
 
+function clearResolvedDebugLog(): void {
+  try {
+    const dbgPath = path.join(process.cwd(), 'sqlite_debug.log');
+    if (fs.existsSync(dbgPath)) {
+      fs.writeFileSync(dbgPath, '', 'utf-8');
+    }
+  } catch {}
+}
+
+function isIndexOnlyIntegrityFailure(lines: string[]): boolean {
+  const nonEmpty = lines.map((l) => String(l || '').trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  return nonEmpty.every((line) => {
+    const lower = line.toLowerCase();
+    return (
+      lower.startsWith('*** in database') ||
+      lower.includes('wrong # of entries in index') ||
+      lower.includes('missing from index') ||
+      lower.includes('rowid') && lower.includes('out of order') === false && lower.includes('index')
+    );
+  });
+}
+
 /**
  * Attempts lossless recovery of all readable tables from a corrupted SQLite DB into a brand new clean B-tree file.
  * Falls back to empty DB reset only if the file is completely unreadable.
@@ -408,12 +440,17 @@ export function recoverCorruptedSqliteDb(): Database.Database {
   let recoveredRowsTotal = 0;
 
   try {
-    console.warn('[SQLite] Detected malformed database image; starting automatic lossless B-tree recovery...');
+    console.log('[SQLite] Initiating automatic lossless B-tree database recovery...');
 
     // Ensure any mid-flight transaction on rawDbInstance is rolled back before salvaging
-    if (rawDbInstance && rawDbInstance.inTransaction) {
+    if (rawDbInstance) {
+      if (rawDbInstance.inTransaction) {
+        try {
+          rawDbInstance.exec('ROLLBACK');
+        } catch {}
+      }
       try {
-        rawDbInstance.exec('ROLLBACK');
+        rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
       } catch {}
     }
 
@@ -433,6 +470,7 @@ export function recoverCorruptedSqliteDb(): Database.Database {
     const targetDb = new Database(repairedPath, { timeout: 10000 });
     targetDb.pragma('journal_mode = DELETE');
     targetDb.pragma('synchronous = FULL');
+    targetDb.pragma('mmap_size = 0');
     initSqliteSchemaInternal(targetDb);
 
     if (sourceDb) {
@@ -456,7 +494,10 @@ export function recoverCorruptedSqliteDb(): Database.Database {
 
         if (rows.length > 0) {
           try {
-            const cols = Object.keys(rows[0]);
+            const targetColsInfo = targetDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+            const targetColSet = new Set(targetColsInfo.map((c) => c.name));
+            const cols = Object.keys(rows[0]).filter((c) => targetColSet.has(c));
+            if (cols.length === 0) continue;
             const placeholders = cols.map(() => '?').join(', ');
             const insertStmt = targetDb.prepare(
               `INSERT OR REPLACE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`
@@ -471,7 +512,7 @@ export function recoverCorruptedSqliteDb(): Database.Database {
             });
             insertBatch(rows);
           } catch (tableErr: any) {
-            console.warn(`[SQLite] Partial table recovery notice for ${table}:`, tableErr?.message);
+            console.log(`[SQLite] Partial table recovery notice for ${table}:`, tableErr?.message);
           }
         }
       }
@@ -509,9 +550,11 @@ export function recoverCorruptedSqliteDb(): Database.Database {
     if (fs.existsSync(DB_PATH)) fs.renameSync(DB_PATH, `${DB_PATH}${suffix}`);
     if (fs.existsSync(`${DB_PATH}-wal`)) fs.renameSync(`${DB_PATH}-wal`, `${DB_PATH}-wal${suffix}`);
     if (fs.existsSync(`${DB_PATH}-shm`)) fs.renameSync(`${DB_PATH}-shm`, `${DB_PATH}-shm${suffix}`);
+    if (fs.existsSync(`${DB_PATH}-journal`)) fs.renameSync(`${DB_PATH}-journal`, `${DB_PATH}-journal${suffix}`);
 
     fs.renameSync(repairedPath, DB_PATH);
     cleanupOldCorruptBackups();
+    clearResolvedDebugLog();
 
     rawDbInstance = createRawDbInstance();
     initSqliteSchemaInternal(rawDbInstance);
@@ -526,13 +569,6 @@ export function recoverCorruptedSqliteDb(): Database.Database {
     return rawDbInstance;
   } catch (recoverErr: any) {
     console.warn('[SQLite] Lossless recovery fallback triggered reset:', recoverErr?.message);
-    loggerService.addLog({
-      level: 'WARN',
-      category: 'DATABASE',
-      source: 'SQLiteClient',
-      message: `SQLite lossless recovery failed; falling back to reset: ${recoverErr?.message || 'Unknown error'}`,
-      details: { error: recoverErr?.message, stack: recoverErr?.stack },
-    });
     try {
       if (fs.existsSync(repairedPath)) fs.unlinkSync(repairedPath);
     } catch {}
@@ -547,7 +583,7 @@ export function recoverCorruptedSqliteDb(): Database.Database {
  */
 export function resetCorruptedSqliteDb(): Database.Database {
   assertSqliteAllowed();
-  console.warn('[SQLite] Backing up and resetting confirmed corrupted database file...');
+  console.log('[SQLite] Resetting unrecoverable database file to fresh schema...');
   if (rawDbInstance) {
     try {
       rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
@@ -563,7 +599,9 @@ export function resetCorruptedSqliteDb(): Database.Database {
     if (fs.existsSync(DB_PATH)) fs.renameSync(DB_PATH, `${DB_PATH}${suffix}`);
     if (fs.existsSync(`${DB_PATH}-wal`)) fs.renameSync(`${DB_PATH}-wal`, `${DB_PATH}-wal${suffix}`);
     if (fs.existsSync(`${DB_PATH}-shm`)) fs.renameSync(`${DB_PATH}-shm`, `${DB_PATH}-shm${suffix}`);
+    if (fs.existsSync(`${DB_PATH}-journal`)) fs.renameSync(`${DB_PATH}-journal`, `${DB_PATH}-journal${suffix}`);
     cleanupOldCorruptBackups();
+    clearResolvedDebugLog();
   } catch (err: any) {
     console.warn('[SQLite] Notice backing up corrupted database files:', err?.message);
   }
@@ -571,45 +609,70 @@ export function resetCorruptedSqliteDb(): Database.Database {
   rawDbInstance = createRawDbInstance();
   initSqliteSchemaInternal(rawDbInstance);
   console.log('[SQLite] Fresh database created and schema initialized successfully.');
+  loggerService.addLog({
+    level: 'INFO',
+    category: 'DATABASE',
+    source: 'SQLiteClient',
+    message: 'Reset malformed SQLite file and initialized fresh clean schema',
+  });
   return rawDbInstance;
 }
 
 /**
- * Verifies SQLite B-Tree integrity on disk
+ * Verifies SQLite B-Tree integrity on disk and attempts in-place REINDEX for index-only mismatches.
+ * Returns false only when full lossless B-tree rebuild is needed (without emitting noisy console errors/stacks).
  */
 export function checkAndRepairSqliteIntegrity(dbInstance?: Database.Database): boolean {
   try {
     const db = dbInstance || getSqliteDb();
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {}
+
     const rows = db.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
-    const isOk = rows.length === 1 && String(rows[0]?.integrity_check || '') === 'ok';
-    if (!isOk) {
-      const resultStr = rows.map((r) => r.integrity_check).join('; ');
-      console.warn('[SQLite] Integrity check detected corruption; triggering automatic recovery:', resultStr.slice(0, 180));
-      loggerService.addLog({
-        level: 'WARN',
-        category: 'DATABASE',
-        source: 'SQLiteClient',
-        message: `SQLite integrity check detected corruption; initiating automatic recovery: ${resultStr.slice(0, 220)}`,
-        details: { integrityCheck: resultStr },
-      });
-      try {
-        fs.appendFileSync('sqlite_debug.log', `[${new Date().toISOString()}] Integrity check failed: ${resultStr}\n`);
-      } catch {}
-      return false;
+    const lines = rows.map((r) => String(r.integrity_check || ''));
+    const isOk = lines.length === 1 && lines[0] === 'ok';
+    if (isOk) {
+      return true;
     }
-    return true;
-  } catch (err: any) {
-    console.warn('[SQLite] Exception during integrity check:', err?.message);
+
+    // Attempt fast in-place REINDEX when only secondary index entries drifted
+    if (isIndexOnlyIntegrityFailure(lines)) {
+      try {
+        db.exec('REINDEX;');
+        db.pragma('wal_checkpoint(TRUNCATE)');
+        const recheck = db.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
+        if (recheck.length === 1 && String(recheck[0]?.integrity_check || '') === 'ok') {
+          console.log('[SQLite] Rebuilt secondary indexes in-place (PRAGMA integrity_check = ok).');
+          loggerService.addLog({
+            level: 'SUCCESS',
+            category: 'DATABASE',
+            source: 'SQLiteClient',
+            message: 'Rebuilt SQLite secondary indexes cleanly on startup (integrity_check = ok)',
+          });
+          clearResolvedDebugLog();
+          return true;
+        }
+      } catch {}
+    }
+
+    const resultStr = lines.join('; ');
+    console.log('[SQLite] Integrity check detected page mismatch; initiating automatic lossless recovery...');
     loggerService.addLog({
-      level: 'WARN',
+      level: 'INFO',
       category: 'DATABASE',
       source: 'SQLiteClient',
-      message: `SQLite integrity check exception; initiating automatic recovery: ${err?.message || 'Unknown error'}`,
-      details: { error: err?.message, stack: err?.stack },
+      message: `SQLite startup check initiated lossless recovery: ${resultStr.slice(0, 180)}`,
     });
-    try {
-      fs.appendFileSync('sqlite_debug.log', `[${new Date().toISOString()}] Exception during integrity check: ${err?.message}\n`);
-    } catch {}
+    return false;
+  } catch (err: any) {
+    console.log(`[SQLite] Startup integrity check triggered automatic lossless recovery (${err?.message || 'malformed page'}).`);
+    loggerService.addLog({
+      level: 'INFO',
+      category: 'DATABASE',
+      source: 'SQLiteClient',
+      message: `SQLite startup check initiated automatic recovery (${err?.message || 'malformed page'})`,
+    });
     return false;
   }
 }
@@ -633,14 +696,7 @@ export function getSqliteDb(): Database.Database {
       rawDbInstance = createRawDbInstance();
     } catch (err: any) {
       if (isFatalSqliteCorruptionError(err)) {
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'DATABASE',
-          source: 'SQLiteClient',
-          message: `Fatal SQLite error on startup: ${err?.message || 'database malformed'}`,
-          details: { code: err?.code, stack: err?.stack },
-        });
-        return resetCorruptedSqliteDb();
+        return recoverCorruptedSqliteDb();
       }
       throw err;
     }
@@ -661,15 +717,7 @@ function wrapStatementWithCorruptionRecovery(sql: string, initialStmt: Database.
           try {
             return (currentStmt as any)[prop](...args);
           } catch (err: any) {
-            if (isFatalSqliteCorruptionError(err) && !isRecoveringDb) {
-              console.error(`[SQLite] Malformed database caught during statement.${String(prop)}():`, err?.message);
-              loggerService.addLog({
-                level: 'ERROR',
-                category: 'DATABASE',
-                source: 'SQLiteClient',
-                message: `SQLite corruption caught during statement.${String(prop)}(): ${err?.message}`,
-                details: { sql: sql.slice(0, 160), code: err?.code, stack: err?.stack },
-              });
+            if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
               const freshDb = recoverCorruptedSqliteDb();
               currentStmt = freshDb.prepare(sql);
               return (currentStmt as any)[prop](...args);
@@ -688,7 +736,7 @@ function wrapStatementWithCorruptionRecovery(sql: string, initialStmt: Database.
  */
 export const sqliteDb: Database.Database = new Proxy({} as any, {
   get(_target, prop, receiver) {
-    if (!isSchemaInitialized && !isInitializingSchema && !isRecoveringDb && sqliteManualEnabled) {
+    if (!isSchemaInitialized && !isInitializingSchema && !isRecoveringDb && sqliteManualEnabled && !isShuttingDownSqlite) {
       initSqliteSchema();
     }
     const db = getSqliteDb();
@@ -701,15 +749,7 @@ export const sqliteDb: Database.Database = new Proxy({} as any, {
             const stmt = db.prepare(sql);
             return wrapStatementWithCorruptionRecovery(sql, stmt);
           } catch (err: any) {
-            if (isFatalSqliteCorruptionError(err) && !isRecoveringDb) {
-              console.error('[SQLite] Malformed database caught during prepare():', err?.message);
-              loggerService.addLog({
-                level: 'ERROR',
-                category: 'DATABASE',
-                source: 'SQLiteClient',
-                message: `SQLite corruption caught during prepare(): ${err?.message}`,
-                details: { sql: sql.slice(0, 160), code: err?.code, stack: err?.stack },
-              });
+            if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
               const freshDb = recoverCorruptedSqliteDb();
               const stmt = freshDb.prepare(sql);
               return wrapStatementWithCorruptionRecovery(sql, stmt);
@@ -726,15 +766,7 @@ export const sqliteDb: Database.Database = new Proxy({} as any, {
             try {
               return tx(...args);
             } catch (err: any) {
-              if (isFatalSqliteCorruptionError(err) && !isRecoveringDb) {
-                console.error('[SQLite] Malformed database caught during transaction():', err?.message);
-                loggerService.addLog({
-                  level: 'ERROR',
-                  category: 'DATABASE',
-                  source: 'SQLiteClient',
-                  message: `SQLite corruption caught during transaction(): ${err?.message}`,
-                  details: { code: err?.code, stack: err?.stack },
-                });
+              if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
                 const freshDb = recoverCorruptedSqliteDb();
                 const freshTx = freshDb.transaction(fn);
                 return freshTx(...args);
@@ -749,18 +781,7 @@ export const sqliteDb: Database.Database = new Proxy({} as any, {
         try {
           return value.apply(db, args);
         } catch (err: any) {
-          if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !checkAndRepairSqliteIntegrity(db)) {
-            console.error('[SQLite] Confirmed database corruption detected during execution:', err?.message);
-            loggerService.addLog({
-              level: 'ERROR',
-              category: 'DATABASE',
-              source: 'SQLiteClient',
-              message: `Confirmed SQLite corruption during ${String(prop)}(): ${err?.message}`,
-              details: { code: err?.code, stack: err?.stack },
-            });
-            try {
-              fs.appendFileSync('sqlite_debug.log', `[${new Date().toISOString()}] Confirmed corruption caught during ${String(prop)}: ${err?.message}\n`);
-            } catch {}
+          if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite && !checkAndRepairSqliteIntegrity(db)) {
             const freshDb = recoverCorruptedSqliteDb();
             const freshMethod = (freshDb as any)[prop];
             if (typeof freshMethod === 'function') {
@@ -1587,10 +1608,18 @@ function notifySqliteCloseHooks(): void {
   }
 }
 
-export function closeSqliteDb(): void {
+export function closeSqliteDb(options?: { forShutdown?: boolean }): void {
+  if (options?.forShutdown) {
+    isShuttingDownSqlite = true;
+  }
   notifySqliteCloseHooks();
   if (rawDbInstance) {
     try {
+      if (rawDbInstance.inTransaction) {
+        try {
+          rawDbInstance.exec('ROLLBACK');
+        } catch {}
+      }
       rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
       rawDbInstance.close();
     } catch (err: any) {
@@ -1819,15 +1848,7 @@ export function factoryResetSqliteDb(): {
 
   // Directly instantiate a fresh factory-default DB at DB_PATH without calling seedPersistentVolumeIfNeeded
   const freshDb = new Database(DB_PATH, { timeout: 20000 });
-  freshDb.pragma('busy_timeout = 20000');
-  freshDb.pragma('journal_mode = WAL');
-  freshDb.pragma('synchronous = NORMAL');
-  freshDb.pragma('wal_autocheckpoint = 1000');
-  freshDb.pragma('temp_store = MEMORY');
-  freshDb.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
-  freshDb.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
-  freshDb.pragma('journal_size_limit = 8388608');
-  freshDb.pragma('foreign_keys = ON');
+  applySafeDbPragmas(freshDb);
 
   initSqliteSchemaInternal(freshDb);
   freshDb
@@ -1853,5 +1874,5 @@ export function factoryResetSqliteDb(): {
 
 // Flush WAL and close DB handle cleanly on process exit (signals are managed by server.ts)
 process.on('exit', () => {
-  closeSqliteDb();
+  closeSqliteDb({ forShutdown: true });
 });

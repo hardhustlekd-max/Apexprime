@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect, useRef } from 'react';
+import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import { Ban, Calendar, ChevronDown, Flame, Star, Trophy } from 'lucide-react';
 import { BetSelection, cleanFixtureId, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
@@ -28,9 +28,14 @@ import {
 import {
   isFavoriteLeagueMatch,
   isLeagueFavorited,
+  matchesAnyFavoriteLeague,
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
+import {
+  matchesMostLosingLeagueRefs,
+  matchesTopWinningLeagueRefs,
+} from '../core/topWinningLeagues.js';
 import {
   formatLeagueRuleBadge,
   resolveTierRuleFallback,
@@ -231,12 +236,12 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  const toggleLeagueExpand = (headerKey: string) => {
+  const toggleLeagueExpand = useCallback((headerKey: string) => {
     setExpandedLeagues((prev) => ({
       ...prev,
       [headerKey]: !(prev[headerKey] ?? true),
     }));
-  };
+  }, [setExpandedLeagues]);
 
   const dateOptions = useMemo(() => getDateFilterOptions(), []);
 
@@ -290,8 +295,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         byCode.set(l.code.toLowerCase(), l);
       }
     }
-    for (const f of [...fixtures, ...propLiveFixtures]) {
-      if (!f?.league || !f?.leagueName) continue;
+    const addFromFixture = (f: Fixture) => {
+      if (!f?.league || !f?.leagueName) return;
       const code = String(f.league).trim();
       const key = code.toLowerCase();
       if (!byCode.has(key)) {
@@ -301,7 +306,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         const country = colonIdx > 0 ? raw.slice(0, colonIdx).trim() : (f.stage || 'Global');
         byCode.set(key, { code, name, country });
       }
-    }
+    };
+    for (const f of fixtures) addFromFixture(f);
+    for (const f of propLiveFixtures) addFromFixture(f);
     return Array.from(byCode.values());
   }, [propLeaguesCatalog, fetchedLeaguesCatalog, fixtures, propLiveFixtures]);
 
@@ -329,7 +336,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     return map;
   }, [rankedLeaguesPool]);
 
-  const resolveGroupRanking = (leagueKey: string, leagueName: string, subDivision?: string): LeagueOptionDTO | null => {
+  const resolveGroupRanking = useCallback((leagueKey: string, leagueName: string, subDivision?: string): LeagueOptionDTO | null => {
     if (rankedLeaguesPool.length === 0) return null;
     const direct =
       rankedLeagueByCode.get(leagueKey.trim().toLowerCase()) ||
@@ -345,7 +352,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         )
       ) || null
     );
-  };
+  }, [rankedLeaguesPool, rankedLeagueByCode]);
 
   const leagueOptions = useMemo(
     () => [
@@ -525,37 +532,65 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       });
     };
 
+    let list: Fixture[];
     if (activeScope === 'LIVE') {
-      if (liveScoresMap.size === 0) return propLiveFixtures;
-      return propLiveFixtures.map((f) => {
-        const ls = findMatchedLiveScore(f);
-        if (!ls) return f;
-        return {
-          ...f,
-          status: (ls.status === 'FINISHED' ? 'FINISHED' : 'LIVE') as any,
-          minute: ls.minute ?? f.minute,
-          score: { home: ls.homeScore, away: ls.awayScore },
-          kickOffTime: ls.status === 'FINISHED' ? 'FT' : ls.minute ? `${ls.minute}'` : 'Live',
-        };
+      if (liveScoresMap.size === 0) {
+        list = propLiveFixtures;
+      } else {
+        list = propLiveFixtures.map((f) => {
+          const ls = findMatchedLiveScore(f);
+          if (!ls) return f;
+          return {
+            ...f,
+            status: (ls.status === 'FINISHED' ? 'FINISHED' : 'LIVE') as any,
+            minute: ls.minute ?? f.minute,
+            score: { home: ls.homeScore, away: ls.awayScore },
+            kickOffTime: ls.status === 'FINISHED' ? 'FT' : ls.minute ? `${ls.minute}'` : 'Live',
+          };
+        });
+      }
+    } else {
+      void upcomingTimeBucket;
+      list = fixtures.filter((f) => {
+        const cleanId = cleanFixtureId(f.id);
+        if (liveScoresMap.has(f.id) || liveScoresMap.has(cleanId)) {
+          return false;
+        }
+        if (liveTeamPairSet.size > 0) {
+          const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
+          if (liveTeamPairSet.has(pairKey)) return false;
+        }
+        if (isMatchStarted(f)) {
+          return false;
+        }
+        return true;
       });
     }
 
-    void upcomingTimeBucket;
-    return fixtures.filter((f) => {
-      const cleanId = cleanFixtureId(f.id);
-      if (liveScoresMap.has(f.id) || liveScoresMap.has(cleanId)) {
-        return false;
-      }
-      if (liveTeamPairSet.size > 0) {
-        const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
-        if (liveTeamPairSet.has(pairKey)) return false;
-      }
-      if (isMatchStarted(f)) {
-        return false;
-      }
-      return true;
-    });
-  }, [activeScope, fixtures, propLiveFixtures, historyFixtures, liveScores, liveScoresMap, liveScoresByPair, liveTeamPairSet, upcomingTimeBucket]);
+    if (selectedLeague === 'EXCLUDE_LOSING' && mostLosingLeagues.length > 0) {
+      list = list.filter((f) => !matchesMostLosingLeagueRefs(f.league, f.leagueName, mostLosingLeagues));
+    } else if (selectedLeague === 'TOP_WINNING' && topWinningLeagues.length > 0) {
+      list = list.filter((f) => matchesTopWinningLeagueRefs(f.league, f.leagueName, topWinningLeagues));
+    } else if (selectedLeague === 'FAVORITES' && favorites.length > 0) {
+      list = list.filter((f) => matchesAnyFavoriteLeague(f.league, f.leagueName, favorites));
+    }
+
+    return list;
+  }, [
+    activeScope,
+    fixtures,
+    propLiveFixtures,
+    historyFixtures,
+    liveScores,
+    liveScoresMap,
+    liveScoresByPair,
+    liveTeamPairSet,
+    upcomingTimeBucket,
+    selectedLeague,
+    mostLosingLeagues,
+    topWinningLeagues,
+    favorites,
+  ]);
 
   const activeGroups = useMemo(() => {
     if (activeScope === 'LIVE') return liveGroups;
@@ -695,6 +730,35 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const paginatedCardsLeagues = useMemo(() => {
     return groupedByLeague.slice(cardsLeagueStartIdx, cardsLeagueStartIdx + cardsLeaguesPageSize);
   }, [groupedByLeague, cardsLeagueStartIdx, cardsLeaguesPageSize]);
+
+  const cardsGroupMetaByHeaderKey = useMemo(() => {
+    const meta = new Map<
+      string,
+      {
+        isFavLeague: boolean;
+        groupRanking: LeagueOptionDTO | null;
+        ruleBadge: ReturnType<typeof formatLeagueRuleBadge>;
+        ruleBadgeVariant: Exclude<ReturnType<typeof formatLeagueRuleBadge>['variant'], 'neutral'> | 'default';
+      }
+    >();
+    for (const group of paginatedCardsLeagues) {
+      const isFavLeague = isLeagueFavorited(group.leagueKey, group.leagueName, favorites);
+      const groupRanking = resolveGroupRanking(group.leagueKey, group.leagueName, group.subDivision);
+      const groupRule =
+        group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
+        resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
+      const ruleBadge = formatLeagueRuleBadge(groupRule);
+      const ruleBadgeVariant = ruleBadge.variant === 'neutral' ? 'default' : ruleBadge.variant;
+      meta.set(group.headerKey, {
+        isFavLeague,
+        groupRanking,
+        ruleBadge,
+        ruleBadgeVariant,
+      });
+    }
+    return meta;
+  }, [paginatedCardsLeagues, favorites, resolveGroupRanking]);
+
   const cardsLeagueStartDisplay = groupedByLeague.length === 0 ? 0 : cardsLeagueStartIdx + 1;
   const cardsLeagueEndDisplay = Math.min(
     safeCardsLeaguesPage * cardsLeaguesPageSize,
@@ -1053,13 +1117,11 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
               ? group.fixtures.slice(groupStartIdx, groupStartIdx + cardsPageSize)
               : group.fixtures;
 
-            const isFavLeague = isLeagueFavorited(group.leagueKey, group.leagueName, favorites);
-            const groupRanking = resolveGroupRanking(group.leagueKey, group.leagueName, group.subDivision);
-            const groupRule =
-              group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
-              resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
-            const ruleBadge = formatLeagueRuleBadge(groupRule);
-            const ruleBadgeVariant = ruleBadge.variant === 'neutral' ? 'default' : ruleBadge.variant;
+            const cachedMeta = cardsGroupMetaByHeaderKey.get(group.headerKey)!;
+            const isFavLeague = cachedMeta.isFavLeague;
+            const groupRanking = cachedMeta.groupRanking;
+            const ruleBadge = cachedMeta.ruleBadge;
+            const ruleBadgeVariant = cachedMeta.ruleBadgeVariant;
 
             return (
               <div key={group.headerKey} className="bg-theme-card glass-surface border border-theme-subdued rounded-2xl overflow-hidden">

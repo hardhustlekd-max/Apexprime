@@ -62,7 +62,13 @@ import {
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
-import { rankTopWinningLeagues } from '../core/topWinningLeagues.js';
+import {
+  rankTopWinningLeagues,
+  matchesMostLosingLeagueRefs,
+  matchesTopWinningLeagueRefs,
+  MostLosingLeagueRef,
+  TopWinningLeagueRef,
+} from '../core/topWinningLeagues.js';
 import {
   TIER_RULE_PRIORS,
   formatLeagueRuleBadge,
@@ -1583,6 +1589,100 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     [mostLosingLeagues]
   );
 
+  const allMostLosingRefs = useMemo<Array<Pick<MostLosingLeagueRef, 'code' | 'name' | 'country'>>>(() => {
+    const list: Array<Pick<MostLosingLeagueRef, 'code' | 'name' | 'country'>> = [];
+    const seen = new Set<string>();
+
+    for (const opt of mostLosingLeagues) {
+      const key = `${opt.code || ''}|${opt.name || opt.label}`.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({
+          code: opt.code,
+          name: opt.name || opt.label,
+          country: opt.country,
+        });
+      }
+    }
+
+    if (persistedRankings?.rankings) {
+      for (const r of persistedRankings.rankings) {
+        if (r.isMostLosing) {
+          const key = `${r.leagueCode || ''}|${r.leagueName}`.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            list.push({
+              code: r.leagueCode,
+              name: r.leagueName,
+              country: r.country,
+            });
+          }
+        }
+      }
+    }
+
+    return list;
+  }, [mostLosingLeagues, persistedRankings]);
+
+  const allTopWinningRefs = useMemo<Array<Pick<TopWinningLeagueRef, 'code' | 'name' | 'country'>>>(() => {
+    const list: Array<Pick<TopWinningLeagueRef, 'code' | 'name' | 'country'>> = [];
+    const seen = new Set<string>();
+
+    for (const opt of topWinningLeagues) {
+      const key = `${opt.code || ''}|${opt.name || opt.label}`.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({
+          code: opt.code,
+          name: opt.name || opt.label,
+          country: opt.country,
+        });
+      }
+    }
+
+    if (persistedRankings?.rankings) {
+      for (const r of persistedRankings.rankings) {
+        if (r.isTopWinning) {
+          const key = `${r.leagueCode || ''}|${r.leagueName}`.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            list.push({
+              code: r.leagueCode,
+              name: r.leagueName,
+              country: r.country,
+            });
+          }
+        }
+      }
+    }
+
+    return list;
+  }, [topWinningLeagues, persistedRankings]);
+
+  const isMostLosingMatch = useCallback(
+    (leagueCode?: string, leagueName?: string) => {
+      if (allMostLosingRefs.length > 0 && matchesMostLosingLeagueRefs(leagueCode, leagueName, allMostLosingRefs)) {
+        return true;
+      }
+      const c1 = leagueName ? leagueName.toLowerCase() : '';
+      const c2 = leagueCode ? leagueCode.toLowerCase() : '';
+      return (c1 !== '' && mostLosingLeagueKeys.has(c1)) || (c2 !== '' && mostLosingLeagueKeys.has(c2));
+    },
+    [allMostLosingRefs, mostLosingLeagueKeys]
+  );
+
+  const isTopWinningMatch = useCallback(
+    (leagueCode?: string, leagueName?: string) => {
+      if (allTopWinningRefs.length > 0 && matchesTopWinningLeagueRefs(leagueCode, leagueName, allTopWinningRefs)) {
+        return true;
+      }
+      const c1 = leagueName ? leagueName.toLowerCase() : '';
+      const c2 = leagueCode ? leagueCode.toLowerCase() : '';
+      return (c1 !== '' && topWinningLeagueKeys.has(c1)) || (c2 !== '' && topWinningLeagueKeys.has(c2));
+    },
+    [allTopWinningRefs, topWinningLeagueKeys]
+  );
+
   const mostLosingAggregate = useMemo(() => {
     let lost = 0;
     let settled = 0;
@@ -1600,6 +1700,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   );
 
   useEffect(() => {
+    if (isLoading) return;
     if (selectedLeague === 'FAVORITES') {
       if (favorites.length === 0) {
         setSelectedLeague('ALL');
@@ -1607,29 +1708,37 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       return;
     }
     if (selectedLeague === 'TOP_WINNING') {
-      if (topWinningLeagueKeys.size === 0) {
+      if (topWinningLeagues.length === 0 && allTopWinningRefs.length === 0 && topWinningLeagueKeys.size === 0) {
         setSelectedLeague('ALL');
       }
       return;
     }
     if (selectedLeague === 'EXCLUDE_LOSING') {
-      if (mostLosingLeagueKeys.size === 0) {
-        setSelectedLeague('ALL');
-      }
+      // Keep filter active as selected by user
       return;
     }
     if (selectedLeague !== 'ALL' && !leagueOptions.some((opt) => opt.value === selectedLeague)) {
       setSelectedLeague('ALL');
     }
-  }, [leagueOptions, selectedLeague, favorites.length, topWinningLeagueKeys, mostLosingLeagueKeys]);
+  }, [
+    isLoading,
+    leagueOptions,
+    selectedLeague,
+    favorites.length,
+    topWinningLeagues.length,
+    allTopWinningRefs.length,
+    topWinningLeagueKeys.size,
+  ]);
 
   const selectedLeagueLabel = useMemo(() => {
     if (selectedLeague === 'ALL') return null;
     if (selectedLeague === 'TOP_WINNING') {
-      return `Top Winning Leagues (${topWinningLeagueKeys.size})`;
+      const count = topWinningLeagues.length || allTopWinningRefs.length || topWinningLeagueKeys.size;
+      return `Top Winning Leagues (${count})`;
     }
     if (selectedLeague === 'EXCLUDE_LOSING') {
-      return `Exclude Most Losing (${mostLosingLeagueKeys.size})`;
+      const count = mostLosingLeagues.length || allMostLosingRefs.length || mostLosingLeagueKeys.size;
+      return `Exclude Most Losing (${count})`;
     }
     if (selectedLeague === 'FAVORITES') return `Favorite Leagues (${favorites.length})`;
     return leagueOptions.find((opt) => opt.value === selectedLeague)?.label || null;
@@ -1637,7 +1746,11 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     leagueOptions,
     selectedLeague,
     favorites.length,
+    topWinningLeagues.length,
+    allTopWinningRefs.length,
     topWinningLeagueKeys.size,
+    mostLosingLeagues.length,
+    allMostLosingRefs.length,
     mostLosingLeagueKeys.size,
   ]);
 
@@ -1663,9 +1776,9 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         if (selectedLeague === 'FAVORITES') {
           if (!isLeagueFavorited(item.league, itemLeagueLabel, favorites)) return;
         } else if (selectedLeague === 'TOP_WINNING') {
-          if (!topWinningLeagueKeys.has(itemLeagueKey)) return;
+          if (!isTopWinningMatch(item.league, itemLeagueLabel)) return;
         } else if (selectedLeague === 'EXCLUDE_LOSING') {
-          if (mostLosingLeagueKeys.has(itemLeagueKey)) return;
+          if (isMostLosingMatch(item.league, itemLeagueLabel)) return;
         } else if (selectedLeague !== 'ALL' && itemLeagueKey !== selectedLeague) {
           return;
         }
@@ -1696,9 +1809,9 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         if (selectedLeague === 'FAVORITES') {
           if (!isLeagueFavorited(f.league, fixtureLeagueLabel, favorites)) continue;
         } else if (selectedLeague === 'TOP_WINNING') {
-          if (!topWinningLeagueKeys.has(fixtureLeagueKey)) continue;
+          if (!isTopWinningMatch(f.league, fixtureLeagueLabel)) continue;
         } else if (selectedLeague === 'EXCLUDE_LOSING') {
-          if (mostLosingLeagueKeys.has(fixtureLeagueKey)) continue;
+          if (isMostLosingMatch(f.league, fixtureLeagueLabel)) continue;
         } else if (selectedLeague !== 'ALL' && fixtureLeagueKey !== selectedLeague) {
           continue;
         }
@@ -1748,8 +1861,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     specificMarket,
     selectedLeague,
     favorites,
-    topWinningLeagueKeys,
-    mostLosingLeagueKeys,
+    isTopWinningMatch,
+    isMostLosingMatch,
   ]);
 
   // Apply Search, Date, Probability, Outcome filters + Sorting
@@ -1762,11 +1875,11 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           return false;
         }
       } else if (selectedLeague === 'TOP_WINNING') {
-        if (!topWinningLeagueKeys.has(row.leagueKey)) {
+        if (!isTopWinningMatch(row.leagueCode, row.leagueLabel)) {
           return false;
         }
       } else if (selectedLeague === 'EXCLUDE_LOSING') {
-        if (mostLosingLeagueKeys.has(row.leagueKey)) {
+        if (isMostLosingMatch(row.leagueCode, row.leagueLabel)) {
           return false;
         }
       } else if (selectedLeague !== 'ALL' && row.leagueKey !== selectedLeague) {
@@ -1822,8 +1935,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     allEvaluatedRows,
     selectedLeague,
     favorites,
-    topWinningLeagueKeys,
-    mostLosingLeagueKeys,
+    isTopWinningMatch,
+    isMostLosingMatch,
     deferredSearchQuery,
     dateFilter,
     probFilter,
@@ -2248,11 +2361,13 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {(topWinningLeagues.length > 0 || selectedLeague === 'TOP_WINNING') && (
+            {(topWinningLeagues.length > 0 || allTopWinningRefs.length > 0 || selectedLeague === 'TOP_WINNING') && (
               <button
                 type="button"
                 onClick={() =>
-                  setSelectedLeague((prev) => (prev === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING'))
+                  setSelectedLeague((prev) =>
+                    prev === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING'
+                  )
                 }
                 aria-pressed={selectedLeague === 'TOP_WINNING'}
                 title={
@@ -2273,11 +2388,11 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 />
                 <span className="hidden sm:inline">Top Winning</span>
                 <span className="sm:hidden">Top</span>
-                <span className="tabular-nums opacity-80">({topWinningLeagues.length})</span>
+                <span className="tabular-nums opacity-80">({topWinningLeagues.length || allTopWinningRefs.length})</span>
               </button>
             )}
 
-            {(mostLosingLeagues.length > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
+            {(mostLosingLeagues.length > 0 || allMostLosingRefs.length > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
               <button
                 type="button"
                 onClick={() =>
@@ -2289,7 +2404,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 title={
                   selectedLeague === 'EXCLUDE_LOSING'
                     ? 'Include all leagues'
-                    : `Exclude ${mostLosingLeagues.length} most losing leagues (${mostLosingAggregate.lossRate}% avg loss)`
+                    : `Exclude ${mostLosingLeagues.length || allMostLosingRefs.length} most losing leagues (${mostLosingAggregate.lossRate}% avg loss)`
                 }
                 className={`h-[1.625rem] px-2 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   selectedLeague === 'EXCLUDE_LOSING'
@@ -2304,7 +2419,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 />
                 <span className="hidden sm:inline">Excl. Losing</span>
                 <span className="sm:hidden">Excl.</span>
-                <span className="tabular-nums opacity-80">({mostLosingLeagues.length})</span>
+                <span className="tabular-nums opacity-80">({mostLosingLeagues.length || allMostLosingRefs.length})</span>
               </button>
             )}
 
@@ -2392,10 +2507,10 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         : 'text-theme-success hover:bg-theme-subtle'
                     }`}
                   >
-                    Top ({topWinningLeagues.length})
+                    Top ({topWinningLeagues.length || allTopWinningRefs.length})
                   </button>
                 )}
-                {mostLosingLeagues.length > 0 && (
+                {(mostLosingLeagues.length > 0 || allMostLosingRefs.length > 0) && (
                   <button
                     type="button"
                     onClick={() =>
@@ -2410,7 +2525,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         : 'text-theme-danger hover:bg-theme-subtle'
                     }`}
                   >
-                    Excl. ({mostLosingLeagues.length})
+                    Excl. ({mostLosingLeagues.length || allMostLosingRefs.length})
                   </button>
                 )}
               </div>
@@ -2427,14 +2542,14 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
               <option value="ALL" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
                 All Leagues ({totalRawCount})
               </option>
-              {topWinningLeagues.length > 0 && (
+              {(topWinningLeagues.length > 0 || allTopWinningRefs.length > 0) && (
                 <option value="TOP_WINNING" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
-                  Top Winning Leagues ({topWinningLeagues.length} · {topWinningAggregate.winRate}% win)
+                  Top Winning Leagues ({topWinningLeagues.length || allTopWinningRefs.length} · {topWinningAggregate.winRate}% win)
                 </option>
               )}
-              {mostLosingLeagues.length > 0 && (
+              {(mostLosingLeagues.length > 0 || allMostLosingRefs.length > 0) && (
                 <option value="EXCLUDE_LOSING" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
-                  Exclude Most Losing Leagues ({mostLosingLeagues.length} · {mostLosingAggregate.lossRate}% loss)
+                  Exclude Most Losing Leagues ({mostLosingLeagues.length || allMostLosingRefs.length} · {mostLosingAggregate.lossRate}% loss)
                 </option>
               )}
               {favorites.length > 0 && (

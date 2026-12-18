@@ -91,12 +91,16 @@ export class PredictionsDB {
   private remoteSyncInFlight: Promise<void> | null = null;
   private lastRemoteSyncAt = 0;
   private readonly REMOTE_SYNC_COOLDOWN_MS = 30_000;
+  private localReconcileInFlight: Promise<number> | null = null;
+  private lastLocalReconcileAt = 0;
+  private readonly LOCAL_RECONCILE_TTL_MS = 10_000;
   private autoReconcileTimer: ReturnType<typeof setInterval> | null = null;
   private unregisterCloseHook: (() => void) | null = null;
   private cachedLeagueAccuracies: Map<string, LeagueModelAccuracyRecord> | null = null;
 
   public invalidateLeagueAccuraciesCache(): void {
     this.cachedLeagueAccuracies = null;
+    this.lastLocalReconcileAt = 0;
   }
 
   public syncMissingUpcomingPredictionsFromUpcomingTable(): number {
@@ -1928,40 +1932,58 @@ export class PredictionsDB {
     return false;
   }
 
-  async reconcileStaleMatches(): Promise<number> {
+  async reconcileStaleMatches(force = false): Promise<number> {
     if (!isSqliteEnabled()) return 0;
-    let updatedCount = 0;
+    if (this.localReconcileInFlight) {
+      return this.localReconcileInFlight;
+    }
+    const now = Date.now();
+    if (!force && this.lastLocalReconcileAt > 0 && now - this.lastLocalReconcileAt < this.LOCAL_RECONCILE_TTL_MS) {
+      return 0;
+    }
 
-    try {
-      // 1. Repair rows that already have finished scores so match_state, status, kick_off_time, and full_fixture_json stay consistent
-      const repairRows = sqliteDb.prepare(`
-        SELECT fixture_id, status, match_state, kick_off_time, home_score, away_score, full_fixture_json
-        FROM predictions
-        WHERE home_score IS NOT NULL AND away_score IS NOT NULL
-          AND UPPER(status) = 'FINISHED'
-          AND (match_state != 'completed' OR kick_off_time != 'FT')
-      `).all() as any[];
+    const runReconcile = async (): Promise<number> => {
+      if (!isSqliteEnabled()) return 0;
+      let updatedCount = 0;
 
-      for (const r of repairRows) {
-        this.applyMatchOutcomeToDb(r, 'FINISHED', Number(r.home_score), Number(r.away_score));
-        updatedCount++;
-      }
+      try {
+        // 1. Repair rows that already have finished scores so match_state, status, kick_off_time, and full_fixture_json stay consistent
+        const repairRows = sqliteDb.prepare(`
+          SELECT fixture_id, status, match_state, kick_off_time, home_score, away_score, full_fixture_json
+          FROM predictions
+          WHERE home_score IS NOT NULL AND away_score IS NOT NULL
+            AND UPPER(status) = 'FINISHED'
+            AND (match_state != 'completed' OR kick_off_time != 'FT')
+        `).all() as any[];
 
-      // 2. Reconcile any predictions missing final scores or still marked upcoming/live against local DB tables
-      const pendingRows = sqliteDb.prepare(`
-        SELECT fixture_id, home_team, away_team, match_date, kick_off_time, status, match_state, home_score, away_score, full_fixture_json
-        FROM predictions
-        WHERE (home_score IS NULL OR away_score IS NULL OR UPPER(status) != 'FINISHED' OR match_state != 'completed')
-          AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED')
-      `).all() as any[];
+        for (const r of repairRows) {
+          this.applyMatchOutcomeToDb(r, 'FINISHED', Number(r.home_score), Number(r.away_score));
+          updatedCount++;
+        }
 
-      if (pendingRows.length === 0) {
-        featuredTipsDb.reconcileFeaturedTipsOutcomes();
-        try {
-          valueEdgeDb.reconcileValueEdgeOutcomes();
-        } catch {}
-        return updatedCount;
-      }
+        // 2. Reconcile predictions within the active/past date window (or marked live/finished/FT) against local DB tables
+        const tomorrowStr = getRelativeDateStr(1);
+        const pendingRows = sqliteDb.prepare(`
+          SELECT fixture_id, home_team, away_team, match_date, kick_off_time, status, match_state, home_score, away_score, full_fixture_json
+          FROM predictions
+          WHERE (home_score IS NULL OR away_score IS NULL OR UPPER(status) != 'FINISHED' OR match_state != 'completed')
+            AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED')
+            AND (
+              match_date <= ?
+              OR UPPER(status) IN ('LIVE', 'FINISHED')
+              OR match_state = 'completed'
+              OR UPPER(kick_off_time) = 'FT'
+            )
+        `).all(tomorrowStr) as any[];
+
+        if (pendingRows.length === 0) {
+          featuredTipsDb.reconcileFeaturedTipsOutcomes();
+          try {
+            valueEdgeDb.reconcileValueEdgeOutcomes();
+          } catch {}
+          this.lastLocalReconcileAt = Date.now();
+          return updatedCount;
+        }
 
       const scrapedStmt = sqliteDb.prepare(`
         SELECT status, home_score, away_score
@@ -2134,12 +2156,23 @@ export class PredictionsDB {
         this.recomputeAndPersistLeagueRankings();
       }
 
-      featuredTipsDb.reconcileFeaturedTipsOutcomes();
-    } catch (err: any) {
-      console.error('[PredictionsDB] Error reconciling stale matches:', err?.message);
-    }
+        featuredTipsDb.reconcileFeaturedTipsOutcomes();
+      } catch (err: any) {
+        console.error('[PredictionsDB] Error reconciling stale matches:', err?.message);
+      }
 
-    return updatedCount;
+      this.lastLocalReconcileAt = Date.now();
+      return updatedCount;
+    };
+
+    const reconcilePromise = runReconcile().finally(() => {
+      if (this.localReconcileInFlight === reconcilePromise) {
+        this.localReconcileInFlight = null;
+      }
+    });
+
+    this.localReconcileInFlight = reconcilePromise;
+    return reconcilePromise;
   }
 
   async syncPendingPredictionResultsFromRemote(force = false): Promise<void> {
@@ -2151,7 +2184,7 @@ export class PredictionsDB {
 
     const now = Date.now();
     if (!force && now - this.lastRemoteSyncAt < this.REMOTE_SYNC_COOLDOWN_MS) {
-      await this.reconcileStaleMatches();
+      await this.reconcileStaleMatches(false);
       return;
     }
 
@@ -2159,7 +2192,7 @@ export class PredictionsDB {
       this.lastRemoteSyncAt = Date.now();
 
       // 1. Always attempt local SQLite reconciliation first
-      await this.reconcileStaleMatches();
+      await this.reconcileStaleMatches(force);
 
       // Do not hit remote Flashscore feeds/headers when data scraping is switched off
       if (!isScrapingEnabled()) {
@@ -2167,12 +2200,19 @@ export class PredictionsDB {
       }
 
       // 2. Find remaining predictions whose kickoff/date has passed and lack confirmed final scores
+      const tomorrowStr = getRelativeDateStr(1);
       const candidates = sqliteDb.prepare(`
         SELECT fixture_id, home_team, away_team, match_date, kick_off_time, status, match_state, home_score, away_score, full_fixture_json
         FROM predictions
         WHERE (home_score IS NULL OR away_score IS NULL OR UPPER(status) != 'FINISHED' OR match_state != 'completed')
           AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED')
-      `).all() as any[];
+          AND (
+            match_date <= ?
+            OR UPPER(status) IN ('LIVE', 'FINISHED')
+            OR match_state = 'completed'
+            OR UPPER(kick_off_time) = 'FT'
+          )
+      `).all(tomorrowStr) as any[];
 
       const readyToCheck = candidates.filter((row) => {
         try {
@@ -2210,8 +2250,8 @@ export class PredictionsDB {
 
       if (!isSqliteEnabled()) return;
 
-      // Re-run local reconciliation after persisting daily feeds
-      const feedMatchedCount = await this.reconcileStaleMatches();
+      // Re-run local reconciliation immediately after persisting daily feeds
+      const feedMatchedCount = await this.reconcileStaleMatches(true);
 
       if (!isSqliteEnabled() || !isScrapingEnabled()) return;
 
@@ -2221,7 +2261,13 @@ export class PredictionsDB {
         FROM predictions
         WHERE (home_score IS NULL OR away_score IS NULL OR UPPER(status) != 'FINISHED' OR match_state != 'completed')
           AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED')
-      `).all() as any[];
+          AND (
+            match_date <= ?
+            OR UPPER(status) IN ('LIVE', 'FINISHED')
+            OR match_state = 'completed'
+            OR UPPER(kick_off_time) = 'FT'
+          )
+      `).all(getRelativeDateStr(1)) as any[];
 
       const stillMissing = remainingCandidates
         .filter((row) => {

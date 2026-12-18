@@ -1,4 +1,4 @@
-import React, { useMemo, useEffect, useRef } from 'react';
+import React, { useMemo, useEffect, useRef, useCallback } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { BetSelection, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
@@ -653,7 +653,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
     return map;
   }, [rankedLeaguesPool]);
 
-  const resolveGroupRanking = (leagueKey: string, leagueName: string, subDivision?: string): LeagueOptionDTO | null => {
+  const resolveGroupRanking = useCallback((leagueKey: string, leagueName: string, subDivision?: string): LeagueOptionDTO | null => {
     if (rankedLeaguesPool.length === 0) return null;
     const direct =
       rankedLeagueByCode.get(leagueKey.trim().toLowerCase()) ||
@@ -669,7 +669,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         )
       ) || null
     );
-  };
+  }, [rankedLeaguesPool, rankedLeagueByCode]);
 
   // Server already deduplicates and sorts fixtures by active sortBy/marketFilter
   const orderedFixtures = fixtures;
@@ -778,12 +778,12 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
     }
   }, [marketFilter, sortBy, leagueGroupsSignature, setCurrentPage, setLeagueListPage, setLeaguePages]);
 
-  const toggleLeagueExpand = (headerKey: string) => {
+  const toggleLeagueExpand = useCallback((headerKey: string) => {
     setExpandedLeagues((prev) => ({
       ...prev,
       [headerKey]: !(prev[headerKey] ?? true),
     }));
-  };
+  }, [setExpandedLeagues]);
 
   const totalPages = Math.max(1, Math.ceil(orderedFixtures.length / pageSize));
   const safeCurrentPage = Math.min(currentPage, totalPages);
@@ -816,20 +816,45 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
     return groupedByLeague.slice(leagueStartIdx, leagueStartIdx + leagueListPageSize);
   }, [groupedByLeague, leagueStartIdx, leagueListPageSize]);
 
+  const groupMetaByHeaderKey = useMemo(() => {
+    const meta = new Map<
+      string,
+      {
+        isFavLeague: boolean;
+        groupRanking: LeagueOptionDTO | null;
+        ruleBadge: ReturnType<typeof formatLeagueRuleBadge>;
+        ruleBadgeVariant: Exclude<ReturnType<typeof formatLeagueRuleBadge>['variant'], 'neutral'> | 'default';
+      }
+    >();
+    for (const group of paginatedLeagues) {
+      const isFavLeague = isLeagueFavorited(group.leagueKey, group.leagueName, favorites);
+      const groupRanking = resolveGroupRanking(group.leagueKey, group.leagueName, group.subDivision);
+      const groupRule =
+        group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
+        resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
+      const ruleBadge = formatLeagueRuleBadge(groupRule);
+      const ruleBadgeVariant = ruleBadge.variant === 'neutral' ? 'default' : ruleBadge.variant;
+      meta.set(group.headerKey, {
+        isFavLeague,
+        groupRanking,
+        ruleBadge,
+        ruleBadgeVariant,
+      });
+    }
+    return meta;
+  }, [paginatedLeagues, favorites, resolveGroupRanking]);
+
   const leagueStartDisplay = groupedByLeague.length === 0 ? 0 : leagueStartIdx + 1;
   const leagueEndDisplay = Math.min(
     safeLeagueListPage * leagueListPageSize,
     groupedByLeague.length
   );
 
-
-
-
   const isPercentageSortActive = sortBy && sortBy !== 'DEFAULT';
   const areAllLeaguesExpanded =
     paginatedLeagues.length > 0 && paginatedLeagues.every((g) => expandedLeagues[g.headerKey] ?? true);
 
-  const handleToggleAllLeagues = () => {
+  const handleToggleAllLeagues = useCallback(() => {
     setExpandedLeagues((prev) => {
       const next = { ...prev };
       for (const g of paginatedLeagues) {
@@ -837,7 +862,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
       }
       return next;
     });
-  };
+  }, [paginatedLeagues, areAllLeaguesExpanded, setExpandedLeagues]);
 
   return (
     <div ref={listTopRef} className="w-full max-w-full space-y-2.5 text-theme-main font-sans">
@@ -970,13 +995,11 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
               ? group.fixtures.slice(groupStartIdx, groupStartIdx + pageSize)
               : group.fixtures;
 
-            const isFavLeague = isLeagueFavorited(group.leagueKey, group.leagueName, favorites);
-            const groupRanking = resolveGroupRanking(group.leagueKey, group.leagueName, group.subDivision);
-            const groupRule =
-              group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
-              resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
-            const ruleBadge = formatLeagueRuleBadge(groupRule);
-            const ruleBadgeVariant = ruleBadge.variant === 'neutral' ? 'default' : ruleBadge.variant;
+            const cachedMeta = groupMetaByHeaderKey.get(group.headerKey)!;
+            const isFavLeague = cachedMeta.isFavLeague;
+            const groupRanking = cachedMeta.groupRanking;
+            const ruleBadge = cachedMeta.ruleBadge;
+            const ruleBadgeVariant = cachedMeta.ruleBadgeVariant;
 
             return (
               <div

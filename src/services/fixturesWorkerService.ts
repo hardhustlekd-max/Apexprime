@@ -87,6 +87,7 @@ interface WorkerIndexedRecord {
   fullMarkets?: MarketOption[];
   marketOdds?: ScrapedMarketOdds;
   cleanId: string;
+  teamPairKey?: string;
   sortableDateTime: number;
   searchBlob: string;
   isLiveInDb: boolean;
@@ -237,7 +238,8 @@ function mapMarketToPickType(
 }
 
 function computePrecomputedFields(
-  f: Fixture
+  f: Fixture,
+  activeSettings?: any
 ): {
   authoritativePick?: Fixture['authoritativePick'];
   highestPick?: Fixture['highestPick'];
@@ -332,10 +334,10 @@ function computePrecomputedFields(
   if (hasStoredCombos && hasStoredTotals && f.markets) {
     resolvedMarkets = f.markets.filter((m) => !isDisallowedMarketKey(m.key) && m.key !== 'DOUBLE_CHANCE_12');
   } else {
-    const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
+    const resolvedSettings = activeSettings || db.getSettings() || DEFAULT_ENGINE_SETTINGS;
     const calc = ApexEngine.calculateMarkets(
       pred,
-      activeSettings,
+      resolvedSettings,
       f.homeTeam,
       f.awayTeam,
       f.marketOdds || pred.marketOdds
@@ -490,9 +492,10 @@ function computePrecomputedFields(
 
 function buildSlimFixture(
   source: Fixture,
-  timestamp?: number
+  timestamp?: number,
+  activeSettings?: any
 ): { slimFixture: Fixture; computed: ReturnType<typeof computePrecomputedFields> } {
-  const computed = computePrecomputedFields(source);
+  const computed = computePrecomputedFields(source, activeSettings);
   const slimMarketOdds: ScrapedMarketOdds | undefined =
     source.marketOdds?.provider === 'MELBET'
       ? {
@@ -721,6 +724,7 @@ class FixturesWorkerService {
   private byTeamPair = new Map<string, WorkerIndexedRecord>();
 
   private queryCache = new Map<string, CachedSerializedResponse>();
+  private historyQueryCache = new Map<string, CachedSerializedResponse>();
   private featuredTipsCache: CachedSerializedResponse | null = null;
   private featuredEvaluationCache: CachedSerializedResponse | null = null;
   private valueEdgeEvaluationCache: CachedSerializedResponse | null = null;
@@ -734,6 +738,7 @@ class FixturesWorkerService {
 
   private readonly INDEX_TTL_MS = 5 * 60 * 1000; // Warm 5m index, auto-invalidated on DB writes
   private readonly QUERY_CACHE_MAX = runtimeConstraints.workerQueryCacheMax;
+  private readonly HISTORY_QUERY_CACHE_MAX = 16;
   private readonly LIVE_QUERY_CACHE_MAX = runtimeConstraints.workerLiveQueryCacheMax;
   private readonly LIVE_SCORES_TTL_MS = 8 * 1000; // 8s live cache deduplicates concurrent pollers while keeping 10s polls fresh
 
@@ -747,6 +752,7 @@ class FixturesWorkerService {
     this.byCleanId.clear();
     this.byTeamPair.clear();
     this.queryCache.clear();
+    this.historyQueryCache.clear();
     this.featuredTipsCache = null;
     this.featuredEvaluationCache = null;
     this.valueEdgeEvaluationCache = null;
@@ -768,6 +774,7 @@ class FixturesWorkerService {
       this.byTeamPair.clear();
     }
     this.queryCache.clear();
+    this.historyQueryCache.clear();
     this.featuredTipsCache = null;
     this.featuredEvaluationCache = null;
     this.valueEdgeEvaluationCache = null;
@@ -781,6 +788,7 @@ class FixturesWorkerService {
     this.liveScoresPromise = null;
     this.liveQueryCache.clear();
     this.queryCache.clear();
+    this.historyQueryCache.clear();
   }
 
   private getRankedHistoricalLeagues(): Array<TopWinningLeagueInput & TopWinningLeagueStat> {
@@ -860,6 +868,7 @@ class FixturesWorkerService {
         const upcomingList = db.getUpcomingFixtures({ skipSort: true, listProjection: true });
         const predictionsList = predictionsDb.getUpcomingPredictionsForIndex();
         const oddsMap = db.getActiveMatchOddsCache();
+        const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
 
         // Run multi-day coverage sync asynchronously only when remote data scraping & SQLite are enabled
         if (isScrapingEnabled() && isSqliteEnabled()) {
@@ -1044,12 +1053,15 @@ class FixturesWorkerService {
                     (existingRec.fullMarkets && existingRec.fullMarkets.length > 0 ? existingRec.fullMarkets : undefined),
                   mostLikelyOutcome: mergedSource.mostLikelyOutcome || existingRec.slimFixture.mostLikelyOutcome,
                 };
-                const { slimFixture, computed } = buildSlimFixture(combinedSource, combinedSource.timestamp);
+                const { slimFixture, computed } = buildSlimFixture(combinedSource, combinedSource.timestamp, activeSettings);
+                const hPair = normTeamKey(slimFixture.homeTeam);
+                const aPair = normTeamKey(slimFixture.awayTeam);
                 const rec: WorkerIndexedRecord = {
                   slimFixture,
                   fullMarkets: computed.resolvedMarkets || combinedSource.markets,
                   marketOdds: combinedSource.marketOdds,
                   cleanId: cleanFixtureId(slimFixture.id),
+                  teamPairKey: hPair && aPair ? `${hPair}__${aPair}` : undefined,
                   sortableDateTime: getFixtureSortableDateTime(slimFixture),
                   searchBlob: `${slimFixture.homeTeam || ''} ${slimFixture.awayTeam || ''} ${slimFixture.leagueName || ''}`.toLowerCase(),
                   isLiveInDb: slimFixture.status === 'LIVE',
@@ -1060,12 +1072,15 @@ class FixturesWorkerService {
               }
             }
 
-            const { slimFixture, computed } = buildSlimFixture(mergedSource, resolvedTimestamp);
+            const { slimFixture, computed } = buildSlimFixture(mergedSource, resolvedTimestamp, activeSettings);
+            const hPair = normTeamKey(slimFixture.homeTeam);
+            const aPair = normTeamKey(slimFixture.awayTeam);
             const rec: WorkerIndexedRecord = {
               slimFixture,
               fullMarkets: computed.resolvedMarkets || p?.markets || f.markets,
               marketOdds: resolvedOdds,
               cleanId,
+              teamPairKey: hPair && aPair ? `${hPair}__${aPair}` : undefined,
               sortableDateTime: getFixtureSortableDateTime(slimFixture),
               searchBlob: `${slimFixture.homeTeam || ''} ${slimFixture.awayTeam || ''} ${slimFixture.leagueName || ''}`.toLowerCase(),
               isLiveInDb: slimFixture.status === 'LIVE',
@@ -1092,12 +1107,15 @@ class FixturesWorkerService {
                   markets: p.markets || existingRec.fullMarkets,
                   mostLikelyOutcome: p.mostLikelyOutcome || p.prediction?.mostLikelyOutcome,
                 };
-                const { slimFixture, computed } = buildSlimFixture(enrichedSource, enrichedSource.timestamp);
+                const { slimFixture, computed } = buildSlimFixture(enrichedSource, enrichedSource.timestamp, activeSettings);
+                const hPair = normTeamKey(slimFixture.homeTeam);
+                const aPair = normTeamKey(slimFixture.awayTeam);
                 mergedMap.set(existingKey, {
                   slimFixture,
                   fullMarkets: computed.resolvedMarkets || p.markets,
                   marketOdds: enrichedSource.marketOdds,
                   cleanId: existingRec.cleanId,
+                  teamPairKey: hPair && aPair ? `${hPair}__${aPair}` : undefined,
                   sortableDateTime: getFixtureSortableDateTime(slimFixture),
                   searchBlob: `${slimFixture.homeTeam || ''} ${slimFixture.awayTeam || ''} ${slimFixture.leagueName || ''}`.toLowerCase(),
                   isLiveInDb: slimFixture.status === 'LIVE',
@@ -1121,12 +1139,15 @@ class FixturesWorkerService {
                 ? p.prediction.marketOdds
                 : undefined;
             const resolvedOdds = cachedMapOdds?.provider === 'MELBET' ? cachedMapOdds : fallbackOdds;
-            const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, pTimestamp);
+            const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, pTimestamp, activeSettings);
+            const hPair = normTeamKey(slimFixture.homeTeam);
+            const aPair = normTeamKey(slimFixture.awayTeam);
             const rec: WorkerIndexedRecord = {
               slimFixture,
               fullMarkets: computed.resolvedMarkets || p.markets,
               marketOdds: resolvedOdds,
               cleanId,
+              teamPairKey: hPair && aPair ? `${hPair}__${aPair}` : undefined,
               sortableDateTime: getFixtureSortableDateTime(slimFixture),
               searchBlob: `${slimFixture.homeTeam || ''} ${slimFixture.awayTeam || ''} ${slimFixture.leagueName || ''}`.toLowerCase(),
               isLiveInDb: slimFixture.status === 'LIVE',
@@ -1156,12 +1177,15 @@ class FixturesWorkerService {
                 ? p.prediction.marketOdds
                 : undefined;
             const resolvedOdds = cachedMapOdds?.provider === 'MELBET' ? cachedMapOdds : fallbackOdds;
-            const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, pTimestamp);
+            const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, pTimestamp, activeSettings);
+            const hPair = normTeamKey(slimFixture.homeTeam);
+            const aPair = normTeamKey(slimFixture.awayTeam);
             const rec: WorkerIndexedRecord = {
               slimFixture,
               fullMarkets: computed.resolvedMarkets || p.markets,
               marketOdds: resolvedOdds,
               cleanId,
+              teamPairKey: hPair && aPair ? `${hPair}__${aPair}` : undefined,
               sortableDateTime: getFixtureSortableDateTime(slimFixture),
               searchBlob: `${slimFixture.homeTeam || ''} ${slimFixture.awayTeam || ''} ${slimFixture.leagueName || ''}`.toLowerCase(),
               isLiveInDb: slimFixture.status === 'LIVE',
@@ -1188,13 +1212,8 @@ class FixturesWorkerService {
           if (rec.slimFixture.id) {
             this.byCleanId.set(rec.slimFixture.id, rec);
           }
-          const hKey = normTeamKey(rec.slimFixture.homeTeam);
-          const aKey = normTeamKey(rec.slimFixture.awayTeam);
-          if (hKey && aKey) {
-            const pairKey = `${hKey}__${aKey}`;
-            if (!this.byTeamPair.has(pairKey)) {
-              this.byTeamPair.set(pairKey, rec);
-            }
+          if (rec.teamPairKey && !this.byTeamPair.has(rec.teamPairKey)) {
+            this.byTeamPair.set(rec.teamPairKey, rec);
           }
         }
 
@@ -1559,8 +1578,7 @@ class FixturesWorkerService {
       const f = r.slimFixture;
       if (r.isLiveInDb) return false;
       if (liveData.liveIdSet.has(r.cleanId) || liveData.liveIdSet.has(f.id)) return false;
-      const pairKey = `${normTeamKey(f.homeTeam)}__${normTeamKey(f.awayTeam)}`;
-      if (livePairSet.has(pairKey)) return false;
+      if (r.teamPairKey && livePairSet.has(r.teamPairKey)) return false;
       if (isMatchStarted(f)) return false;
       return true;
     });
@@ -1629,14 +1647,6 @@ class FixturesWorkerService {
         if (!matchesResolvedDateFilter(f, resolvedDateObj)) continue;
       }
 
-      if ((!checkLeague || isExcludeLosingFilter) && excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) {
-        continue;
-      }
-
-      if (hasSearch && !r.searchBlob.includes(search)) {
-        continue;
-      }
-
       const activeMarketPick = resolveMarketPickForMarkets(r.fullMarkets, marketFilter, popularMarkets, r.marketOdds);
       if (activeMarketPick === null) {
         continue;
@@ -1655,12 +1665,6 @@ class FixturesWorkerService {
       for (const r of nonLiveRecords) {
         const f = r.slimFixture;
         if (!candidateMatchesQueryFilters(f, r.searchBlob)) continue;
-        if ((!checkLeague || isExcludeLosingFilter) && excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) {
-          continue;
-        }
-        if (hasSearch && !r.searchBlob.includes(search)) {
-          continue;
-        }
         const activeMarketPick = resolveMarketPickForMarkets(r.fullMarkets, marketFilter, popularMarkets, r.marketOdds);
         if (activeMarketPick === null) continue;
         fallbackFiltered.push(activeMarketPick ? { ...f, activeMarketPick } : f);
@@ -2744,14 +2748,36 @@ class FixturesWorkerService {
     await predictionsDb.init();
     await predictionsDb.reconcileAndSyncResults({ force: Boolean(params?.forceRefresh) });
 
+    const historyCacheKey = JSON.stringify({
+      v: this.indexVersion,
+      league: params?.league || 'ALL',
+      fav: params?.league?.toUpperCase() === 'FAVORITES' ? (params?.favoriteLeagues || []) : undefined,
+      search: (params?.search || '').trim().toLowerCase(),
+      sortBy: (params?.sortBy || 'DEFAULT').toUpperCase(),
+      marketFilter: (params?.marketFilter || 'MOST_LIKELY').toUpperCase(),
+      popularMarkets: params?.popularMarkets,
+      dateFilter: params?.dateFilter || 'ALL',
+      limit: params?.limit ?? 300,
+    });
+    if (!params?.forceRefresh) {
+      const cachedHistory = this.historyQueryCache.get(historyCacheKey);
+      if (cachedHistory) {
+        return {
+          jsonPayload: cachedHistory.jsonPayload,
+          etag: cachedHistory.etag,
+        };
+      }
+    }
+
     const upperLeague = String(params?.league || '').toUpperCase();
     const isFavoritesFilter = upperLeague === 'FAVORITES';
     const isTopWinningFilter = upperLeague === 'TOP_WINNING';
     const isExcludeLosingFilter = upperLeague === 'EXCLUDE_LOSING';
+    const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
     const resolvedFavoriteLeagues = isFavoritesFilter
       ? (params?.favoriteLeagues && params.favoriteLeagues.length > 0
           ? params.favoriteLeagues
-          : db.getSettings()?.favoriteLeagues || [])
+          : activeSettings.favoriteLeagues || [])
       : [];
     const resolvedTopWinningLeagues = isTopWinningFilter
       ? this.getTopWinningLeagueRefs()
@@ -2832,13 +2858,12 @@ class FixturesWorkerService {
         cachedOddsMap.get(`scraped_${cleanId}`) ||
         resolveTeamDateMelbetOdds(m.homeTeam, m.awayTeam, m.matchDate);
 
-      const { slimFixture } = buildSlimFixture(m, m.timestamp);
+      const { slimFixture } = buildSlimFixture(m, m.timestamp, activeSettings);
       if (resolvedMelbetOdds?.provider === 'MELBET') {
         slimFixture.marketOdds = resolvedMelbetOdds;
       }
       const hasStoredOverUnder = Array.isArray(m.markets) && m.markets.some((mk) => mk.key === 'OVER_25');
       const hasStoredCombos = Array.isArray(m.markets) && m.markets.some((mk) => String(mk.key || '').startsWith('COMBO_'));
-      const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
       const rawMarketsSource =
         m.markets && m.markets.length > 0 && hasStoredOverUnder && hasStoredCombos
           ? m.markets
@@ -2898,6 +2923,15 @@ class FixturesWorkerService {
       summary,
     });
     const etag = makeEtag(jsonPayload);
+    if (this.historyQueryCache.size >= this.HISTORY_QUERY_CACHE_MAX) {
+      const oldestKey = this.historyQueryCache.keys().next().value;
+      if (oldestKey) this.historyQueryCache.delete(oldestKey);
+    }
+    this.historyQueryCache.set(historyCacheKey, {
+      jsonPayload,
+      etag,
+      timestamp: Date.now(),
+    });
     return { jsonPayload, etag };
   }
 
@@ -2955,7 +2989,15 @@ class FixturesWorkerService {
     };
 
     if (isScrapingEnabled() && !melbetOddsService.hasActiveMelbetLeaguesLoaded()) {
-      await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
+      void melbetOddsService
+        .getActiveMelbetLeagues()
+        .then((list) => {
+          if (list && list.length > 0) {
+            this.leaguesCatalogCache = null;
+            this.standingsCatalogCache = null;
+          }
+        })
+        .catch(() => {});
     }
     const melbetLoaded = melbetOddsService.hasActiveMelbetLeaguesLoaded();
     const isAllowedOnLeagueList = (code?: string, name?: string, country?: string, url?: string, stage?: string): boolean => {
@@ -3042,22 +3084,73 @@ class FixturesWorkerService {
     const rankedHistory = sqliteActive ? this.getRankedHistoricalLeagues() : [];
     const catalogList: LeagueOptionDTO[] = Array.from(map.values()).map((item) => ({ ...item }));
 
+    // Build O(1) bucket index so matching rankedHistory -> catalogList avoids O(N * M) linear scans
+    const catalogBuckets = new Map<string, LeagueOptionDTO[]>();
+    const addCatalogToBuckets = (entry: LeagueOptionDTO) => {
+      const keys = new Set<string>();
+      const cCode = cleanStr(entry.code || '');
+      if (cCode) keys.add(`c:${cCode}`);
+      for (const alias of getLeagueAliases(entry.code || '')) {
+        const ca = cleanStr(alias);
+        if (ca) keys.add(`c:${ca}`);
+      }
+      const cName = cleanStr(entry.name || '');
+      if (cName) keys.add(`n:${cName}`);
+      const cCountry = cleanStr(entry.country || '');
+      if (cCountry && cName) keys.add(`c:${cCountry}_${cName}`);
+      for (const k of keys) {
+        let list = catalogBuckets.get(k);
+        if (!list) {
+          list = [];
+          catalogBuckets.set(k, list);
+        }
+        if (!list.includes(entry)) list.push(entry);
+      }
+    };
+    const findCatalogMatches = (code?: string, name?: string, country?: string): LeagueOptionDTO[] => {
+      const keys = new Set<string>();
+      const cCode = cleanStr(code || '');
+      if (cCode) keys.add(`c:${cCode}`);
+      for (const alias of getLeagueAliases(code || '')) {
+        const ca = cleanStr(alias);
+        if (ca) keys.add(`c:${ca}`);
+      }
+      const cName = cleanStr(name || '');
+      if (cName) keys.add(`n:${cName}`);
+      const cCountry = cleanStr(country || '');
+      if (cCountry && cName) keys.add(`c:${cCountry}_${cName}`);
+
+      const seen = new Set<LeagueOptionDTO>();
+      const hits: LeagueOptionDTO[] = [];
+      for (const k of keys) {
+        const list = catalogBuckets.get(k);
+        if (!list) continue;
+        for (const entry of list) {
+          if (seen.has(entry)) continue;
+          seen.add(entry);
+          if (isFavoriteLeagueMatch({ code: code || name || '', name: name || code || '', country }, entry.code, entry.name, entry.country)) {
+            hits.push(entry);
+          }
+        }
+      }
+      return hits;
+    };
+
+    for (const entry of catalogList) {
+      addCatalogToBuckets(entry);
+    }
+
     // Ensure every evaluated Melbet-supported league from prediction history appears in the catalog
     for (const hist of rankedHistory) {
-      const alreadyPresent = catalogList.some((entry) =>
-        isFavoriteLeagueMatch(
-          { code: hist.code || hist.name, name: hist.name, country: hist.country },
-          entry.code,
-          entry.name,
-          entry.country
-        )
-      );
-      if (!alreadyPresent && isAllowedOnLeagueList(hist.code, hist.name, hist.country)) {
-        catalogList.push({
+      const existingMatches = findCatalogMatches(hist.code, hist.name, hist.country);
+      if (existingMatches.length === 0 && isAllowedOnLeagueList(hist.code, hist.name, hist.country)) {
+        const newEntry: LeagueOptionDTO = {
           code: hist.code || hist.name,
           name: hist.name,
           country: hist.country || 'Global',
-        });
+        };
+        catalogList.push(newEntry);
+        addCatalogToBuckets(newEntry);
       }
     }
 
@@ -3065,14 +3158,7 @@ class FixturesWorkerService {
     const assignedWinRanks = new Set<number>();
     const assignedLossRanks = new Set<number>();
     for (const hist of rankedHistory) {
-      const matchingEntries = catalogList.filter((entry) =>
-        isFavoriteLeagueMatch(
-          { code: hist.code || hist.name, name: hist.name, country: hist.country },
-          entry.code,
-          entry.name,
-          entry.country
-        )
-      );
+      const matchingEntries = findCatalogMatches(hist.code, hist.name, hist.country);
       if (matchingEntries.length === 0) continue;
 
       // Prefer exact code match or canonical slug match when picking the primary ranked row
@@ -3210,7 +3296,15 @@ class FixturesWorkerService {
     };
 
     if (isScrapingEnabled() && !melbetOddsService.hasActiveMelbetLeaguesLoaded()) {
-      await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
+      void melbetOddsService
+        .getActiveMelbetLeagues()
+        .then((list) => {
+          if (list && list.length > 0) {
+            this.leaguesCatalogCache = null;
+            this.standingsCatalogCache = null;
+          }
+        })
+        .catch(() => {});
     }
     const melbetLoaded = melbetOddsService.hasActiveMelbetLeaguesLoaded();
 

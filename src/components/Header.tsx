@@ -89,7 +89,57 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const trimmedQuery = searchQuery.trim();
+  const [draftQuery, setDraftQuery] = useState<string>(searchQuery);
+  const lastEmittedQueryRef = useRef<string>(searchQuery);
+  const emitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (searchQuery !== lastEmittedQueryRef.current) {
+      if (emitTimerRef.current) {
+        clearTimeout(emitTimerRef.current);
+        emitTimerRef.current = null;
+      }
+      lastEmittedQueryRef.current = searchQuery;
+      setDraftQuery(searchQuery);
+    }
+  }, [searchQuery]);
+
+  useEffect(() => {
+    return () => {
+      if (emitTimerRef.current) {
+        clearTimeout(emitTimerRef.current);
+        emitTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const emitQueryImmediate = useCallback(
+    (val: string) => {
+      if (emitTimerRef.current) {
+        clearTimeout(emitTimerRef.current);
+        emitTimerRef.current = null;
+      }
+      lastEmittedQueryRef.current = val;
+      setSearchQuery?.(val);
+    },
+    [setSearchQuery]
+  );
+
+  const emitQueryDebounced = useCallback(
+    (val: string) => {
+      if (emitTimerRef.current) {
+        clearTimeout(emitTimerRef.current);
+      }
+      emitTimerRef.current = setTimeout(() => {
+        emitTimerRef.current = null;
+        lastEmittedQueryRef.current = val;
+        setSearchQuery?.(val);
+      }, 180);
+    },
+    [setSearchQuery]
+  );
+
+  const trimmedQuery = draftQuery.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
   const deferredNormalizedQuery = useDeferredValue(normalizedQuery);
 
@@ -327,6 +377,13 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     (team: TeamSuggestionDTO) => {
       setIsOpen(false);
       setHighlightedIndex(-1);
+      if (emitTimerRef.current) {
+        clearTimeout(emitTimerRef.current);
+        emitTimerRef.current = null;
+      }
+      const cleanName = team.name.trim();
+      setDraftQuery(cleanName);
+      lastEmittedQueryRef.current = cleanName;
       if (onSelectTeamSuggestion) {
         onSelectTeamSuggestion(team);
       } else {
@@ -339,7 +396,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextValue = e.target.value;
-    setSearchQuery?.(nextValue);
+    setDraftQuery(nextValue);
+    emitQueryDebounced(nextValue);
     if (nextValue.trim().length >= 1) {
       setIsOpen(true);
       setHighlightedIndex(-1);
@@ -371,6 +429,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         e.preventDefault();
         handleSelectTeam(suggestions[highlightedIndex]);
       } else {
+        emitQueryImmediate(draftQuery);
         setIsOpen(false);
       }
     } else if (e.key === 'Escape') {
@@ -383,7 +442,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   };
 
   const handleClear = () => {
-    setSearchQuery?.('');
+    setDraftQuery('');
+    emitQueryImmediate('');
     setIsOpen(false);
     setHighlightedIndex(-1);
     inputRef.current?.focus();
@@ -420,7 +480,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               aria-activedescendant={activeOptionId}
               aria-label="Search teams"
               placeholder="Search team (e.g. Arsenal)..."
-              value={searchQuery}
+              value={draftQuery}
               onChange={handleInputChange}
               onKeyDown={handleInputKeyDown}
               onFocus={() => {
@@ -430,7 +490,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               }}
               className="w-full h-[1.875rem] pl-8 pr-7 bg-theme-subtle rounded-xl text-xs text-theme-main placeholder:text-theme-dim focus:outline-none focus:ring-2 focus:ring-theme-accent transition-colors"
             />
-            {searchQuery && searchQuery.length > 0 && (
+            {draftQuery && draftQuery.length > 0 && (
               <button
                 type="button"
                 onClick={handleClear}

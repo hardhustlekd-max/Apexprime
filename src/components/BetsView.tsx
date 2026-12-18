@@ -67,10 +67,36 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
       hasLoadedOnceRef.current = true;
 
       setBets((prev) => {
-        if (prev.length === safeList.length && JSON.stringify(prev) === JSON.stringify(safeList)) {
-          return prev;
+        if (prev.length !== safeList.length) return safeList;
+        for (let i = 0; i < safeList.length; i++) {
+          const a = prev[i];
+          const b = safeList[i];
+          if (
+            a.id !== b.id ||
+            a.status !== b.status ||
+            a.stake !== b.stake ||
+            a.totalOdds !== b.totalOdds ||
+            a.potentialWin !== b.potentialWin ||
+            a.selections.length !== b.selections.length
+          ) {
+            return safeList;
+          }
+          for (let j = 0; j < b.selections.length; j++) {
+            const sa = a.selections[j];
+            const sb = b.selections[j];
+            if (
+              sa.fixtureId !== sb.fixtureId ||
+              sa.status !== sb.status ||
+              sa.matchStatus !== sb.matchStatus ||
+              sa.minute !== sb.minute ||
+              sa.score?.home !== sb.score?.home ||
+              sa.score?.away !== sb.score?.away
+            ) {
+              return safeList;
+            }
+          }
         }
-        return safeList;
+        return prev;
       });
     } catch (err) {
       console.error('Failed to load bets:', err);
@@ -81,7 +107,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     }
   }, [isLoadDataEnabled]);
 
-  const handleDeleteBet = async (id: string) => {
+  const handleDeleteBet = useCallback(async (id: string) => {
     if (!isLoadDataEnabled) return;
     try {
       await EngineService.deleteBet(id);
@@ -90,18 +116,25 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     } catch (err) {
       console.error('Failed to delete bet:', err);
     }
-  };
+  }, [isLoadDataEnabled, setExpandedIdsList]);
 
-  const toggleExpand = (id: string) => {
+  const toggleExpand = useCallback((id: string) => {
     setExpandedIdsList((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
-  };
+  }, [setExpandedIdsList]);
 
-  const filteredBets = bets.filter((b) => (filterStatus === 'ALL' ? true : b.status === filterStatus));
-  const allExpanded = filteredBets.length > 0 && filteredBets.every((b) => expandedIds.has(b.id));
+  const filteredBets = useMemo(
+    () => (filterStatus === 'ALL' ? bets : bets.filter((b) => b.status === filterStatus)),
+    [bets, filterStatus]
+  );
 
-  const toggleAll = () => {
+  const allExpanded = useMemo(
+    () => filteredBets.length > 0 && filteredBets.every((b) => expandedIds.has(b.id)),
+    [filteredBets, expandedIds]
+  );
+
+  const toggleAll = useCallback(() => {
     if (allExpanded) {
       const visibleIds = new Set(filteredBets.map((b) => b.id));
       setExpandedIdsList((prev) => prev.filter((id) => !visibleIds.has(id)));
@@ -112,7 +145,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
         return Array.from(next);
       });
     }
-  };
+  }, [allExpanded, filteredBets, setExpandedIdsList]);
 
   // Smooth silent background polling every 10s only while Load Data is ON and tab is visible
   useEffect(() => {
@@ -141,14 +174,31 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     { runOnVisible: false }
   );
 
-  const stats = {
-    total: bets.length,
-    pending: bets.filter((b) => b.status === 'PENDING').length,
-    won: bets.filter((b) => b.status === 'WON').length,
-    lost: bets.filter((b) => b.status === 'LOST').length,
-    totalStaked: bets.reduce((acc, b) => acc + b.stake, 0),
-    totalWon: bets.filter((b) => b.status === 'WON').reduce((acc, b) => acc + b.potentialWin, 0),
-  };
+  const stats = useMemo(() => {
+    let pending = 0;
+    let won = 0;
+    let lost = 0;
+    let totalStaked = 0;
+    let totalWon = 0;
+    for (const b of bets) {
+      totalStaked += b.stake;
+      if (b.status === 'PENDING') pending++;
+      else if (b.status === 'WON') {
+        won++;
+        totalWon += b.potentialWin;
+      } else if (b.status === 'LOST') {
+        lost++;
+      }
+    }
+    return {
+      total: bets.length,
+      pending,
+      won,
+      lost,
+      totalStaked,
+      totalWon,
+    };
+  }, [bets]);
 
   return (
     <div className="max-w-4xl mx-auto w-full space-y-3 font-sans">

@@ -1,11 +1,64 @@
 import { isFavoriteLeagueMatch } from './favoriteLeagues.js';
-import { isSimulationLeague } from './leagueMapper.js';
+import { cleanStr, getLeagueAliases, isSimulationLeague } from './leagueMapper.js';
 import { evaluateMarketOutcome } from './marketEvaluator.js';
 import { isSqliteEnabled, notifyDbMutation, sqliteDb } from './sqliteClient.js';
 import { rankTopWinningLeagues, TopWinningLeagueInput } from './topWinningLeagues.js';
 import { LeaguePerformanceRankingsResponse, PersistedLeaguePerformanceRecord } from './types.js';
 
 const IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY = 'imported_league_evaluation_outcomes';
+
+function buildLeagueLookupKeys(code?: string, name?: string, country?: string): string[] {
+  const keys = new Set<string>();
+  const cCode = cleanStr(code || '');
+  if (cCode) keys.add(`c:${cCode}`);
+  for (const alias of getLeagueAliases(code || '')) {
+    const ca = cleanStr(alias);
+    if (ca) keys.add(`c:${ca}`);
+  }
+  const cName = cleanStr(name || '');
+  if (cName) keys.add(`n:${cName}`);
+  const cCountry = cleanStr(country || '');
+  if (cCountry && cName) keys.add(`c:${cCountry}_${cName}`);
+  return Array.from(keys);
+}
+
+class LeagueBucketIndex<T> {
+  private buckets = new Map<string, T[]>();
+
+  find(
+    toFavRef: (item: T) => { code: string; name: string; country?: string },
+    code: string,
+    name: string,
+    country?: string
+  ): T | undefined {
+    const checked = new Set<T>();
+    for (const k of buildLeagueLookupKeys(code, name, country)) {
+      const list = this.buckets.get(k);
+      if (!list) continue;
+      for (const item of list) {
+        if (checked.has(item)) continue;
+        checked.add(item);
+        if (isFavoriteLeagueMatch(toFavRef(item), code, name, country)) {
+          return item;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  add(item: T, code: string, name: string, country?: string): void {
+    for (const k of buildLeagueLookupKeys(code, name, country)) {
+      let list = this.buckets.get(k);
+      if (!list) {
+        list = [];
+        this.buckets.set(k, list);
+      }
+      if (!list.includes(item)) {
+        list.push(item);
+      }
+    }
+  }
+}
 
 export interface ImportedLeagueOutcomeAggregate {
   leagueCode: string;
@@ -103,10 +156,10 @@ class LeaguePerformanceDatabase {
     voidCount: number;
   }> {
     if (!isSqliteEnabled()) return [];
-    const grouped = new Map<
-      string,
-      { code: string; name: string; country?: string; won: number; lost: number; voidCount: number }
-    >();
+    type DbGroupItem = { code: string; name: string; country?: string; won: number; lost: number; voidCount: number };
+    const grouped = new Map<string, DbGroupItem>();
+    const index = new LeagueBucketIndex<DbGroupItem>();
+    const toFavRef = (item: DbGroupItem) => ({ code: item.code || item.name, name: item.name, country: item.country });
 
     try {
       const rows = sqliteDb
@@ -149,18 +202,12 @@ class LeaguePerformanceDatabase {
         const country = parsed.country;
         const code = leagueCode || name;
 
-        let existing = Array.from(grouped.values()).find((item) =>
-          isFavoriteLeagueMatch(
-            { code: item.code || item.name, name: item.name, country: item.country },
-            code,
-            name,
-            country
-          )
-        );
+        let existing = index.find(toFavRef, code, name, country);
         if (!existing) {
           const k = buildCanonicalLeagueKey(code, name, country);
           existing = { code, name, country, won: 0, lost: 0, voidCount: 0 };
           grouped.set(k, existing);
+          index.add(existing, code, name, country);
         }
         if (outcome === 'WON') existing.won += 1;
         else if (outcome === 'LOST') existing.lost += 1;
@@ -184,6 +231,12 @@ class LeaguePerformanceDatabase {
     // Aggregate counts by league for this imported evaluation batch and replace matched leagues' imported counts cleanly
     // so re-importing the same evaluation file updates counts idempotently instead of double-counting.
     const batchMap = new Map<string, ImportedLeagueOutcomeAggregate>();
+    const batchIndex = new LeagueBucketIndex<ImportedLeagueOutcomeAggregate>();
+    const toFavRef = (entry: ImportedLeagueOutcomeAggregate) => ({
+      code: entry.leagueCode || entry.leagueName,
+      name: entry.leagueName,
+      country: entry.country,
+    });
 
     for (const item of evaluatedItems) {
       const state = String(item?.evaluationState || '').toUpperCase();
@@ -196,14 +249,7 @@ class LeaguePerformanceDatabase {
       const code = String(item?.league || name).trim();
       const country = parsed.country;
 
-      let existingBatch = Array.from(batchMap.values()).find((entry) =>
-        isFavoriteLeagueMatch(
-          { code: entry.leagueCode || entry.leagueName, name: entry.leagueName, country: entry.country },
-          code,
-          name,
-          country
-        )
-      );
+      let existingBatch = batchIndex.find(toFavRef, code, name, country);
       if (!existingBatch) {
         const key = buildCanonicalLeagueKey(code, name, country);
         existingBatch = {
@@ -216,6 +262,7 @@ class LeaguePerformanceDatabase {
           updatedAt: now,
         };
         batchMap.set(key, existingBatch);
+        batchIndex.add(existingBatch, code, name, country);
       }
 
       if (state === 'WON') existingBatch.won += 1;
@@ -223,20 +270,28 @@ class LeaguePerformanceDatabase {
       else existingBatch.voidCount += 1;
     }
 
+    const existingMapIndex = new LeagueBucketIndex<{ key: string; entry: ImportedLeagueOutcomeAggregate }>();
+    for (const [k, cur] of map.entries()) {
+      existingMapIndex.add({ key: k, entry: cur }, cur.leagueCode, cur.leagueName, cur.country);
+    }
+
     for (const [, batchEntry] of batchMap.entries()) {
-      const matchedKey = Array.from(map.entries()).find(([, cur]) =>
-        isFavoriteLeagueMatch(
-          { code: cur.leagueCode || cur.leagueName, name: cur.leagueName, country: cur.country },
-          batchEntry.leagueCode,
-          batchEntry.leagueName,
-          batchEntry.country
-        )
-      )?.[0];
+      const matched = existingMapIndex.find(
+        (pair) => toFavRef(pair.entry),
+        batchEntry.leagueCode,
+        batchEntry.leagueName,
+        batchEntry.country
+      );
 
       const key =
-        matchedKey ||
+        matched?.key ||
         buildCanonicalLeagueKey(batchEntry.leagueCode, batchEntry.leagueName, batchEntry.country);
       map.set(key, batchEntry);
+      if (!matched) {
+        existingMapIndex.add({ key, entry: batchEntry }, batchEntry.leagueCode, batchEntry.leagueName, batchEntry.country);
+      } else {
+        matched.entry = batchEntry;
+      }
     }
 
     this.writeImportedOutcomesMap(map);
@@ -291,9 +346,15 @@ class LeaguePerformanceDatabase {
     }
 
     const merged: MergedLeagueEntry[] = [];
+    const mergedIndex = new LeagueBucketIndex<MergedLeagueEntry>();
+    const toMergedFavRef = (item: MergedLeagueEntry) => ({
+      code: item.code || item.name,
+      name: item.name,
+      country: item.country,
+    });
 
     for (const d of dbList) {
-      merged.push({
+      const entry: MergedLeagueEntry = {
         leagueKey: buildCanonicalLeagueKey(d.code, d.name, d.country),
         code: d.code,
         name: d.name,
@@ -304,24 +365,19 @@ class LeaguePerformanceDatabase {
         importedWon: 0,
         importedLost: 0,
         importedVoid: 0,
-      });
+      };
+      merged.push(entry);
+      mergedIndex.add(entry, entry.code, entry.name, entry.country);
     }
 
     for (const imp of importedList) {
-      const existing = merged.find((item) =>
-        isFavoriteLeagueMatch(
-          { code: item.code || item.name, name: item.name, country: item.country },
-          imp.leagueCode,
-          imp.leagueName,
-          imp.country
-        )
-      );
+      const existing = mergedIndex.find(toMergedFavRef, imp.leagueCode, imp.leagueName, imp.country);
       if (existing) {
         existing.importedWon += imp.won;
         existing.importedLost += imp.lost;
         existing.importedVoid += imp.voidCount;
       } else {
-        merged.push({
+        const entry: MergedLeagueEntry = {
           leagueKey: buildCanonicalLeagueKey(imp.leagueCode, imp.leagueName, imp.country),
           code: imp.leagueCode,
           name: imp.leagueName,
@@ -332,7 +388,9 @@ class LeaguePerformanceDatabase {
           importedWon: imp.won,
           importedLost: imp.lost,
           importedVoid: imp.voidCount,
-        });
+        };
+        merged.push(entry);
+        mergedIndex.add(entry, entry.code, entry.name, entry.country);
       }
     }
 

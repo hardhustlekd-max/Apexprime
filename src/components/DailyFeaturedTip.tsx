@@ -805,12 +805,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     }
   }, [topWinningOnly, tips.length, topWinningTipsCount]);
 
-  useEffect(() => {
-    if (excludeMostLosing && tips.length > 0 && mostLosingTipsCount === 0) {
-      setExcludeMostLosing(false);
-    }
-  }, [excludeMostLosing, tips.length, mostLosingTipsCount]);
-
   const favoriteTipsCount = useMemo(() => {
     if (favorites.length === 0) return 0;
     return tips.filter((tip) =>
@@ -832,7 +826,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       base = base.filter((tip) => tip.isTopWinningLeague);
     }
 
-    if (excludeMostLosing && mostLosingTipsCount > 0) {
+    if (excludeMostLosing) {
       base = base.filter((tip) => !tip.isMostLosingLeague);
     }
 

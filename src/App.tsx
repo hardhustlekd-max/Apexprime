@@ -795,11 +795,11 @@ export default function App() {
     return () => window.removeEventListener('storage', handleStorageChange);
   }, []);
 
-  // Debounce search input cleanly before triggering server-side queries
+  // Sync search input cleanly before triggering server-side queries
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearchQuery(searchQuery);
-    }, 250);
+    }, 80);
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
@@ -1919,6 +1919,20 @@ export default function App() {
     [selectedLeague, dateFilter, favorites, topWinningLeagues, mostLosingLeagues]
   );
 
+  const handleDismissToast = useCallback(() => {
+    if (notificationTimerRef.current) {
+      clearTimeout(notificationTimerRef.current);
+      notificationTimerRef.current = null;
+    }
+    setNotification(null);
+  }, []);
+  const handleDismissSavedOverlay = useCallback(() => {
+    if (savedOverlayTimerRef.current) {
+      clearTimeout(savedOverlayTimerRef.current);
+      savedOverlayTimerRef.current = null;
+    }
+    setSavedOverlayMessage(null);
+  }, []);
   const handleOpenSettings = useCallback(() => setIsSettingsOpen(true), []);
   const handleCloseSettings = useCallback(() => setIsSettingsOpen(false), []);
   const handleOpenTerminal = useCallback(() => setIsTerminalOpen(true), []);
@@ -1960,18 +1974,12 @@ export default function App() {
         <Toast
           message={notification?.message ?? null}
           type={notification?.type ?? 'info'}
-          onDismiss={() => {
-            if (notificationTimerRef.current) {
-              clearTimeout(notificationTimerRef.current);
-              notificationTimerRef.current = null;
-            }
-            setNotification(null);
-          }}
+          onDismiss={handleDismissToast}
         />
         <SavedOverlayToast
           isOpen={Boolean(savedOverlayMessage)}
           message={savedOverlayMessage ?? 'Settings Saved'}
-          onDismiss={() => setSavedOverlayMessage(null)}
+          onDismiss={handleDismissSavedOverlay}
         />
         <PublicLandingPage
           theme={theme}
@@ -1991,18 +1999,12 @@ export default function App() {
       <Toast
         message={notification?.message ?? null}
         type={notification?.type ?? 'info'}
-        onDismiss={() => {
-          if (notificationTimerRef.current) {
-            clearTimeout(notificationTimerRef.current);
-            notificationTimerRef.current = null;
-          }
-          setNotification(null);
-        }}
+        onDismiss={handleDismissToast}
       />
       <SavedOverlayToast
         isOpen={Boolean(savedOverlayMessage)}
         message={savedOverlayMessage ?? 'Settings Saved'}
-        onDismiss={() => setSavedOverlayMessage(null)}
+        onDismiss={handleDismissSavedOverlay}
       />
 
       {/* Top Application Header */}

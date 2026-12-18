@@ -195,6 +195,7 @@ async function startServer() {
     })();
   });
 
+  // Shutdown handler: prevent background async work from re-opening SQLite after closing
   let shuttingDown = false;
   const gracefulShutdown = (signal: string) => {
     if (shuttingDown) return;
@@ -205,7 +206,7 @@ async function startServer() {
       hydrationWorkerService.stop();
     } catch {}
     try {
-      closeSqliteDb();
+      closeSqliteDb({ forShutdown: true });
     } catch {}
     try {
       closeAuthDb();
@@ -213,11 +214,12 @@ async function startServer() {
     server.close(() => {
       process.exit(0);
     });
-    setTimeout(() => process.exit(0), 3000).unref();
+    setTimeout(() => process.exit(0), 2500).unref();
   };
 
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGHUP', () => gracefulShutdown('SIGHUP'));
 }
 
 startServer().catch((err) => {
