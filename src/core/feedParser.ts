@@ -7,9 +7,15 @@ import {
   TeamFormMatch,
 } from './types.js';
 import { getCurrentSeason, getStandardDateStr, normalizeDateStr } from './dateUtils.js';
-import { isExcludedLeague, isSimulationLeague, mapTournamentToLeagueCode, resolveDisplayCompetitionName } from './leagueMapper.js';
+import { classifyLeagueTier, isExcludedLeague, isSimulationLeague, mapTournamentToLeagueCode, resolveDisplayCompetitionName } from './leagueMapper.js';
 
-export const H2H_PARSER_VERSION = 3;
+export const H2H_PARSER_VERSION = 4;
+
+export interface CompetitionContext {
+  div?: string | null;
+  leagueName?: string | null;
+  stage?: string | null;
+}
 
 export function isPopulatedH2HMeasurement(m?: HeadToHeadMeasurement | null): boolean {
   if (!m) return false;
@@ -99,50 +105,173 @@ export interface FlashscoreTournamentMeta {
   tournamentTemplateId?: string;
 }
 
-const TEAM_AFFIX_REGEX = /\b(fc|cf|sc|ac|fk|sk|sv|vfb|fsv|rb|bsc|tsg|vfl|spvgg|as|ss|us|cd|ud|sd|rc|ca|cp|afc|cs|cdu|univ|de|da|do|del|la|le|al|el|of|the|palloseura|04|05|96|1899|1904|1905)\b/gi;
-const COUNTRY_PAREN_REGEX = /\(\s*(?!(?:w|women|u\d{2}|b|ii)\b)[a-z]{3,}\s*\)/gi;
+const TEAM_AFFIX_REGEX = /\b(fc|cf|sc|ac|fk|sk|sv|vfb|fsv|rb|bsc|tsg|vfl|spvgg|as|ss|us|cd|ud|sd|rc|ca|cp|afc|cs|cdu|univ|de|da|do|del|la|le|al|el|of|the|club|palloseura|04|05|96|1899|1904|1905)\b/gi;
+const TEAM_AFFIX_SET = new Set([
+  'fc', 'cf', 'sc', 'ac', 'fk', 'sk', 'sv', 'vfb', 'fsv', 'rb', 'bsc', 'tsg', 'vfl', 'spvgg',
+  'as', 'ss', 'us', 'cd', 'ud', 'sd', 'rc', 'ca', 'cp', 'afc', 'cs', 'cdu', 'univ',
+  'de', 'da', 'do', 'del', 'la', 'le', 'al', 'el', 'of', 'the', 'club', 'palloseura',
+  '04', '05', '96', '1899', '1904', '1905',
+]);
+const CONFLICTING_CLUB_TOKENS = new Set([
+  'rayo', 'real', 'atletico', 'athletic', 'atletic', 'inter', 'sporting', 'deportivo', 'racing',
+  'dynamo', 'dinamo', 'lokomotiv', 'spartak', 'cska', 'olympique', 'olympic', 'cape', 'guayaquil',
+  'miami', 'city', 'united', 'town', 'county', 'rovers', 'wanderers', 'villa', 'forest', 'rangers',
+  'celtic', 'star', 'academy', 'youth', 'junior', 'juniors', 'juvenil', 'reserve', 'reserves', 'res',
+  'promesas', 'castilla', 'mestalla', 'fabril', 'vetusta', 'mirandilla', 'sanse', 'primavera',
+  'jong', 'futsal', 'beach', 'indoor', 'kings', 'women', 'woman', 'femenino', 'femenina', 'femenil',
+  'feminin', 'feminine', 'frauen', 'vrouwen', 'damer', 'kvinner', 'donne', 'femminile', 'ladies', 'girls',
+]);
+const COUNTRY_PAREN_REGEX = /\(\s*(?!(?:w|f|fem|femenino|femenina|frauen|vrouwen|ladies|women|u\s*-?\s*\d{2}|b|c|ii|iii|iv|2|3|res|reserves|youth|juv|juvenil|jong|atletic|castilla)\b)[a-z]{3,}\s*\)/gi;
 
-export type TeamCategory = 'SENIOR' | 'WOMEN' | `YOUTH_${string}` | `RESERVE_${string}`;
+export type TeamCategory = string;
+
+const RESERVE_NAME_SUFFIX_PATTERNS = [
+  { regex: /\b(?:barcelona|barca)\s+atletic\b/, tag: 'RESERVE_B' },
+  { regex: /\breal\s+madrid\s+castilla\b/, tag: 'RESERVE_B' },
+  { regex: /\bvalencia\s+mestalla\b/, tag: 'RESERVE_B' },
+  { regex: /\bosasuna\s+promesas\b/, tag: 'RESERVE_B' },
+  { regex: /\bsevilla\s+atletico\b/, tag: 'RESERVE_B' },
+  { regex: /\bbilbao\s+athletic\b/, tag: 'RESERVE_B' },
+  { regex: /\bbetis\s+deportivo\b/, tag: 'RESERVE_B' },
+  { regex: /\breal\s+oviedo\s+vetusta\b/, tag: 'RESERVE_B' },
+  { regex: /\bcadiz\s+mirandilla\b/, tag: 'RESERVE_B' },
+  { regex: /\bdeportivo\s+fabril\b/, tag: 'RESERVE_B' },
+  { regex: /\breal\s+sociedad\s+sanse\b/, tag: 'RESERVE_B' },
+];
 
 /**
- * Extracts squad category so Senior teams never match U17-U23 Youth, Women (W), or Reserve (B/II) teams.
+ * Extracts a composite squad category encoding gender, format, youth age group, and reserve team level.
+ * Guarantees Senior Men, Women, Women B/Youth, U17, U19, U21, U23, B/II/Atletic, C/III, and Futsal never cross-match.
  */
 export function extractTeamCategory(name?: string): TeamCategory {
   if (!name) return 'SENIOR';
   const raw = String(name).trim();
   if (!raw) return 'SENIOR';
 
-  // Keep parenthesized category markers like (W) or (U19), strip country codes like (Cze)/(Bel)
   const withoutCountry = raw.replace(COUNTRY_PAREN_REGEX, ' ');
   const spaced = normSpacedTeam(withoutCountry);
+  const rawLower = raw.toLowerCase();
 
-  // Youth markers: U15..U23 or Jong
-  const youthMatch = spaced.match(/\bu\s*(1[5-9]|2[0-3])\b/);
-  if (youthMatch) {
-    return `YOUTH_${youthMatch[1]}`;
-  }
-  if (/\bjong\b/.test(spaced)) {
-    return 'YOUTH_JONG';
+  // Small-sided / novelty sports (Futsal, Beach Soccer, Indoor, Kings League)
+  if (/\b(?:futsal|beach\s*soccer|indoor|7v7|6v6|kings?\s*(?:league|cup|world)|baller\s*league)\b/.test(spaced)) {
+    return 'SMALL_SIDED';
   }
 
-  // Women markers: "Women", trailing standalone "W", or "(W)"
-  if (/\bwomen\b/.test(spaced) || /\(\s*w\s*\)/i.test(raw) || /(?:^|\s)w$/.test(spaced)) {
-    return 'WOMEN';
+  // Axis 1: Women / Gender marker
+  const isWomen =
+    /\b(?:women(?:'?s)?|woman|femenin[oa]|femenil|feminin[ae]?|frauen|vrouwen|damer|kvinner|donne|femminile|ladies|girls)\b/.test(spaced) ||
+    /\(\s*(?:w|f|fem|femenino|femenina|frauen|vrouwen|ladies)\s*\)/i.test(rawLower) ||
+    /(?:^|\s)(?:w|f)$/.test(spaced);
+
+  // Axis 2: Youth / Age group marker (U10..U23, Under 10..23, Jong, Juvenil, Primavera, Academy, Youth)
+  let ageOrReserve = '';
+  const youthAgeMatch = spaced.match(/\b(?:u|under)\s*(1[0-9]|2[0-3])\b/);
+  if (youthAgeMatch) {
+    ageOrReserve = `YOUTH_${youthAgeMatch[1]}`;
+  } else if (/\bjong\b/.test(spaced)) {
+    ageOrReserve = 'YOUTH_JONG';
+  } else if (/\b(?:youth|juvenil|junior|academy|primavera|next\s*gen|development)\b/.test(spaced)) {
+    ageOrReserve = 'YOUTH_GENERIC';
   }
 
-  // Reserve markers: trailing standalone "B" or "II" (or "(B)"/"(II)") on multi-word club names
-  const tokens = spaced.split(' ').filter(Boolean);
-  if (tokens.length >= 2) {
-    const lastToken = tokens[tokens.length - 1];
-    if (lastToken === 'b' || lastToken === 'ii') {
-      return `RESERVE_${lastToken.toUpperCase()}`;
+  // Axis 3: Reserve / B / II / C / III / IV / Atletic / Castilla marker
+  if (!ageOrReserve) {
+    for (const pat of RESERVE_NAME_SUFFIX_PATTERNS) {
+      if (pat.regex.test(spaced)) {
+        ageOrReserve = pat.tag;
+        break;
+      }
     }
   }
-  if (/\(\s*(b|ii)\s*\)/i.test(raw)) {
-    return `RESERVE_${raw.match(/\(\s*(b|ii)\s*\)/i)![1].toUpperCase()}`;
+  if (!ageOrReserve) {
+    // Handle patterns like "Barcelona B W" where a gender marker trails the reserve marker
+    const tokensNoGender = spaced
+      .split(' ')
+      .filter(Boolean)
+      .filter((t, idx, arr) => {
+        if (idx === arr.length - 1 && isWomen && (t === 'w' || t === 'f' || t === 'women' || t === 'femenino' || t === 'femenina' || t === 'frauen' || t === 'vrouwen' || t === 'ladies')) {
+          return false;
+        }
+        return true;
+      });
+    if (tokensNoGender.length >= 2) {
+      const last = tokensNoGender[tokensNoGender.length - 1];
+      if (last === 'b' || last === 'ii' || last === '2' || last === 'res' || last === 'reserve' || last === 'reserves' || last === '2nd') {
+        ageOrReserve = 'RESERVE_B';
+      } else if (last === 'c' || last === 'iii' || last === '3') {
+        ageOrReserve = 'RESERVE_C';
+      } else if (last === 'iv' || last === '4') {
+        ageOrReserve = 'RESERVE_IV';
+      }
+    }
+  }
+  if (!ageOrReserve) {
+    const parenRes = rawLower.match(/\(\s*(b|c|ii|iii|iv|2|3|res|reserves|youth|juv|juvenil|jong)\s*\)/i);
+    if (parenRes) {
+      const m = parenRes[1].toLowerCase();
+      if (m === 'b' || m === 'ii' || m === '2' || m === 'res' || m === 'reserves') ageOrReserve = 'RESERVE_B';
+      else if (m === 'c' || m === 'iii' || m === '3') ageOrReserve = 'RESERVE_C';
+      else if (m === 'iv') ageOrReserve = 'RESERVE_IV';
+      else if (m === 'jong') ageOrReserve = 'YOUTH_JONG';
+      else ageOrReserve = 'YOUTH_GENERIC';
+    }
   }
 
+  if (isWomen && ageOrReserve) return `WOMEN_${ageOrReserve}`;
+  if (isWomen) return 'WOMEN';
+  if (ageOrReserve) return ageOrReserve;
   return 'SENIOR';
+}
+
+/**
+ * Resolves the strict team cohort combining BOTH team-name markers and competition/league tier.
+ * Ensures a bare team name like "Barcelona" inside a Youth, Women, or Futsal competition never merges into Senior Men.
+ */
+export function resolveTeamCohort(
+  teamName?: string,
+  competition?: CompetitionContext | string | null
+): TeamCategory {
+  const baseCat = extractTeamCategory(teamName);
+  if (!competition) return baseCat;
+
+  const compDiv = typeof competition === 'string' ? undefined : competition.div;
+  const compName = typeof competition === 'string' ? competition : competition.leagueName;
+  const compStage = typeof competition === 'string' ? undefined : competition.stage;
+  const compText = [compDiv, compName, compStage].filter(Boolean).join(' ').toLowerCase().replace(/[_-]+/g, ' ');
+  if (!compText) return baseCat;
+
+  const tier = classifyLeagueTier(compDiv, compName, compStage);
+  if (tier === 'NOVELTY_SMALL_SIDED') {
+    return 'SMALL_SIDED';
+  }
+
+  // Only upgrade SENIOR (or un-aged categories) with explicit competition tier info
+  if (tier === 'WOMEN_SENIOR' && !baseCat.startsWith('WOMEN')) {
+    return baseCat === 'SENIOR' ? 'WOMEN' : `WOMEN_${baseCat}`;
+  }
+
+  if (tier === 'YOUTH_ACADEMY') {
+    const compAgeMatch = compText.match(/\b(?:u|under)\s*-?\s*(1[0-9]|2[0-3])\b/);
+    const compAgeCat = compAgeMatch ? `YOUTH_${compAgeMatch[1]}` : 'YOUTH_GENERIC';
+    if (baseCat === 'SENIOR') return compAgeCat;
+    if (baseCat === 'WOMEN') return `WOMEN_${compAgeCat}`;
+  }
+
+  return baseCat;
+}
+
+/**
+ * Builds a cohort-isolated join key so "Barcelona", "Barcelona II", "Barcelona U21", "Barcelona U17", and "Barcelona W"
+ * never collide in database joins, caches, or Elo maps.
+ */
+export function getTeamJoinKey(
+  teamName?: string,
+  competition?: CompetitionContext | string | null
+): string {
+  const cohort = resolveTeamCohort(teamName, competition);
+  const compact = normCompactTeam(teamName);
+  if (!compact) return '';
+  return `${cohort}::${compact}`;
 }
 
 const EXTRA_LATIN_CHAR_MAP: Record<string, string> = {
@@ -272,17 +401,53 @@ function getTeamProfile(name?: string): TeamProfile | null {
   return profile;
 }
 
+function isEcuadorBarcelonaScMismatch(pA: TeamProfile, pB: TeamProfile): boolean {
+  const isBarcaA = pA.coreCompact === 'barcelona';
+  const isBarcaB = pB.coreCompact === 'barcelona';
+  if (!isBarcaA || !isBarcaB) return false;
+  const aIsSc = pA.tokens.length >= 2 && pA.tokens[pA.tokens.length - 1] === 'sc';
+  const bIsSc = pB.tokens.length >= 2 && pB.tokens[pB.tokens.length - 1] === 'sc';
+  return aIsSc !== bIsSc;
+}
+
+function hasIncompatibleExtraTokens(shorter: TeamProfile, longer: TeamProfile): boolean {
+  const shortSet = new Set(shorter.canonicalTokens);
+  const firstMatchIdx = longer.canonicalTokens.findIndex((t) => shortSet.has(t));
+  if (firstMatchIdx > 0) {
+    // Reject distinct club prefixes before the shared name (e.g. "Rayo de Barcelona" vs "Barcelona")
+    for (let i = 0; i < firstMatchIdx; i++) {
+      const tok = longer.canonicalTokens[i];
+      if (!TEAM_AFFIX_SET.has(tok) && !/^\d+$/.test(tok)) {
+        return true;
+      }
+    }
+  }
+  for (const tok of longer.canonicalTokens) {
+    if (!shortSet.has(tok) && CONFLICTING_CLUB_TOKENS.has(tok)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
   if (pTarget.category !== pCand.category) return 0;
+  if (isEcuadorBarcelonaScMismatch(pTarget, pCand)) return 0;
   if (pTarget.compact === pCand.compact) return 1000;
   if (pTarget.canonicalCompact && pCand.canonicalCompact && pTarget.canonicalCompact === pCand.canonicalCompact) return 950;
   if (pTarget.coreCompact && pCand.coreCompact && pTarget.coreCompact === pCand.coreCompact) return 800;
 
   if (pTarget.padded.includes(pCand.padded) && pCand.compact.length >= 3) {
-    return 400 + Math.round((pCand.compact.length / pTarget.compact.length) * 100);
+    if (!hasIncompatibleExtraTokens(pCand, pTarget)) {
+      return 400 + Math.round((pCand.compact.length / pTarget.compact.length) * 100);
+    }
+    return 0;
   }
   if (pCand.padded.includes(pTarget.padded) && pTarget.compact.length >= 3) {
-    return 400 + Math.round((pTarget.compact.length / pCand.compact.length) * 100);
+    if (!hasIncompatibleExtraTokens(pTarget, pCand)) {
+      return 400 + Math.round((pTarget.compact.length / pCand.compact.length) * 100);
+    }
+    return 0;
   }
 
   const minLen = Math.min(pTarget.compact.length, pCand.compact.length);
@@ -293,7 +458,11 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
     minLen / maxLen >= 0.65 &&
     (pTarget.compact.includes(pCand.compact) || pCand.compact.includes(pTarget.compact))
   ) {
-    return 100 + Math.round((minLen / maxLen) * 100);
+    const shorter = pTarget.compact.length <= pCand.compact.length ? pTarget : pCand;
+    const longer = shorter === pTarget ? pCand : pTarget;
+    if (!hasIncompatibleExtraTokens(shorter, longer)) {
+      return 100 + Math.round((minLen / maxLen) * 100);
+    }
   }
 
   const setTarget = new Set(pTarget.canonicalTokens.filter((t) => t.length >= 2));
@@ -305,10 +474,15 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
     }
   }
   const minTokens = Math.min(setTarget.size, setCand.size);
+  const shorter = setTarget.size <= setCand.size ? pTarget : pCand;
+  const longer = shorter === pTarget ? pCand : pTarget;
   if (sharedCount > 0 && sharedCount === minTokens && minTokens > 0) {
+    if (minTokens === 1 && hasIncompatibleExtraTokens(shorter, longer)) return 0;
+    if (hasIncompatibleExtraTokens(shorter, longer) && sharedCount < 2) return 0;
     return 300 + sharedCount * 50;
   }
   if (sharedCount >= 2) {
+    if (hasIncompatibleExtraTokens(shorter, longer)) return 0;
     return 200 + sharedCount * 40;
   }
 
@@ -348,27 +522,37 @@ interface TeamUniverseIndex<T> {
 const teamUniverseIndexCache = new WeakMap<object, TeamUniverseIndex<any>>();
 
 /**
- * Fast WeakMap-indexed team historical match lookup.
- * Produces the exact same set of matches as scanning allMatches with resolveTeamSide() !== null,
- * but runs ~500x faster on batch prediction workloads.
+ * Fast WeakMap-indexed team historical match lookup with strict cohort isolation
+ * (Senior vs Women vs U17/U19/U21/U23 Youth vs Reserve B/II/Atletic/Castilla vs Small-Sided).
  */
-export function getTeamHistoricalMatches<T extends { homeTeam: string; awayTeam: string }>(
+export function getTeamHistoricalMatches<
+  T extends { homeTeam: string; awayTeam: string; div?: string; leagueName?: string; stage?: string }
+>(
   teamName: string,
-  allMatches: T[]
+  allMatches: T[],
+  competitionContext?: CompetitionContext | string | null
 ): T[] {
   if (!teamName || !allMatches || allMatches.length === 0) return [];
 
   let index = teamUniverseIndexCache.get(allMatches) as TeamUniverseIndex<T> | undefined;
   if (!index) {
-    const byRaw = new Map<string, { rawName: string; profile: TeamProfile; matches: T[] }>();
+    const byKey = new Map<string, { rawName: string; profile: TeamProfile; matches: T[] }>();
     const addMatchForTeam = (raw: string, match: T) => {
       if (!raw) return;
-      let entry = byRaw.get(raw);
+      const cohort = resolveTeamCohort(raw, {
+        div: match.div,
+        leagueName: match.leagueName,
+        stage: match.stage,
+      });
+      const bucketKey = `${cohort}::${raw}`;
+      let entry = byKey.get(bucketKey);
       if (!entry) {
-        const profile = getTeamProfile(raw);
-        if (!profile) return;
+        const baseProfile = getTeamProfile(raw);
+        if (!baseProfile) return;
+        const profile: TeamProfile =
+          baseProfile.category === cohort ? baseProfile : { ...baseProfile, category: cohort };
         entry = { rawName: raw, profile, matches: [] };
-        byRaw.set(raw, entry);
+        byKey.set(bucketKey, entry);
       }
       const list = entry.matches;
       if (list[list.length - 1] !== match) {
@@ -384,17 +568,23 @@ export function getTeamHistoricalMatches<T extends { homeTeam: string; awayTeam:
     }
 
     index = {
-      uniqueTeams: Array.from(byRaw.values()),
+      uniqueTeams: Array.from(byKey.values()),
       resultCache: new Map<string, T[]>(),
     };
     teamUniverseIndexCache.set(allMatches, index);
   }
 
-  const cached = index.resultCache.get(teamName);
+  const targetCohort = resolveTeamCohort(teamName, competitionContext);
+  const cacheKey = `${targetCohort}::${teamName}`;
+  const cached = index.resultCache.get(cacheKey);
   if (cached) return cached;
 
-  const targetProfile = getTeamProfile(teamName);
-  if (!targetProfile) return [];
+  const baseTargetProfile = getTeamProfile(teamName);
+  if (!baseTargetProfile) return [];
+  const targetProfile: TeamProfile =
+    baseTargetProfile.category === targetCohort
+      ? baseTargetProfile
+      : { ...baseTargetProfile, category: targetCohort };
 
   const matchedSet = new Set<T>();
   for (const item of index.uniqueTeams) {
@@ -406,7 +596,7 @@ export function getTeamHistoricalMatches<T extends { homeTeam: string; awayTeam:
   }
 
   const result = Array.from(matchedSet);
-  index.resultCache.set(teamName, result);
+  index.resultCache.set(cacheKey, result);
   return result;
 }
 
@@ -631,7 +821,8 @@ export function parseHeadToHeadFeedText(
   feedText: string,
   matchId: string,
   fixtureHomeTeam?: string,
-  fixtureAwayTeam?: string
+  fixtureAwayTeam?: string,
+  competitionContext?: CompetitionContext | string | null
 ): HeadToHeadMeasurement | null {
   if (!feedText || (!feedText.includes('KB÷') && !feedText.includes('KC÷'))) {
     return null;
@@ -690,6 +881,10 @@ export function parseHeadToHeadFeedText(
 
     if (s.startsWith('KB÷Last matches: ')) {
       const rawHeaderClub = s.replace('KB÷Last matches: ', '').split('¬')[0].trim();
+      const hasFixtureHints = Boolean(fixtureHomeTeam || fixtureAwayTeam);
+      const headerCat = extractTeamCategory(rawHeaderClub);
+      const homeCohort = fixtureHomeTeam ? resolveTeamCohort(fixtureHomeTeam, competitionContext) : undefined;
+      const awayCohort = fixtureAwayTeam ? resolveTeamCohort(fixtureAwayTeam, competitionContext) : undefined;
       const homeHeaderScore = fixtureHomeTeam ? teamMatchScore(rawHeaderClub, fixtureHomeTeam) : 0;
       const awayHeaderScore = fixtureAwayTeam ? teamMatchScore(rawHeaderClub, fixtureAwayTeam) : 0;
 
@@ -701,6 +896,19 @@ export function parseHeadToHeadFeedText(
         currentSection = 'AWAY_RECENT';
         foundAwayHeader = true;
         parsedAwayHeaderClub = rawHeaderClub;
+      } else if (hasFixtureHints) {
+        // Reject mismatched squad categories (e.g. U19/U21/Women/B header on a Senior fixture)
+        if (!foundHomeHeader && (!homeCohort || headerCat === homeCohort) && (!awayCohort || headerCat !== awayCohort || homeCohort === awayCohort)) {
+          currentSection = 'HOME_RECENT';
+          foundHomeHeader = true;
+          parsedHomeHeaderClub = rawHeaderClub;
+        } else if (!foundAwayHeader && (!awayCohort || headerCat === awayCohort)) {
+          currentSection = 'AWAY_RECENT';
+          foundAwayHeader = true;
+          parsedAwayHeaderClub = rawHeaderClub;
+        } else {
+          currentSection = 'NONE';
+        }
       } else if (!foundHomeHeader) {
         currentSection = 'HOME_RECENT';
         foundHomeHeader = true;
@@ -782,8 +990,11 @@ export function parseHeadToHeadFeedText(
         if (seenHomeKeys.has(dedupKey)) continue;
 
         const target = parsedHomeHeaderClub || fixtureHomeTeam || '';
+        const targetCohort = resolveTeamCohort(fixtureHomeTeam || target, competitionContext);
         const side = resolveTeamSide(target, rawHome, rawAway);
         if (!side) continue;
+        const matchedTeam = side === 'HOME' ? rawHome : rawAway;
+        if (resolveTeamCohort(matchedTeam, competition) !== targetCohort) continue;
         seenHomeKeys.add(dedupKey);
 
         const isH = side === 'HOME';
@@ -808,8 +1019,11 @@ export function parseHeadToHeadFeedText(
         if (seenAwayKeys.has(dedupKey)) continue;
 
         const target = parsedAwayHeaderClub || fixtureAwayTeam || '';
+        const targetCohort = resolveTeamCohort(fixtureAwayTeam || target, competitionContext);
         const side = resolveTeamSide(target, rawHome, rawAway);
         if (!side) continue;
+        const matchedTeam = side === 'HOME' ? rawHome : rawAway;
+        if (resolveTeamCohort(matchedTeam, competition) !== targetCohort) continue;
         seenAwayKeys.add(dedupKey);
 
         const isH = side === 'HOME';
@@ -835,15 +1049,27 @@ export function parseHeadToHeadFeedText(
 
         const hTarget = fixtureHomeTeam || parsedHomeHeaderClub || '';
         const aTarget = fixtureAwayTeam || parsedAwayHeaderClub || '';
+        const hCohort = resolveTeamCohort(hTarget, competitionContext);
+        const aCohort = resolveTeamCohort(aTarget, competitionContext);
         let isHomeFixture = true;
 
         if (hTarget && aTarget) {
           const alignment = resolveFixtureAlignment(hTarget, aTarget, rawHome, rawAway);
           if (!alignment.matched) continue;
           isHomeFixture = alignment.isHomeFixture;
+          const mHomeTeam = isHomeFixture ? rawHome : rawAway;
+          const mAwayTeam = isHomeFixture ? rawAway : rawHome;
+          if (
+            resolveTeamCohort(mHomeTeam, competition) !== hCohort ||
+            resolveTeamCohort(mAwayTeam, competition) !== aCohort
+          ) {
+            continue;
+          }
         } else if (hTarget) {
           const side = resolveTeamSide(hTarget, rawHome, rawAway);
           if (!side) continue;
+          const matchedTeam = side === 'HOME' ? rawHome : rawAway;
+          if (resolveTeamCohort(matchedTeam, competition) !== hCohort) continue;
           isHomeFixture = side === 'HOME';
         } else {
           continue;
@@ -963,8 +1189,13 @@ export function parseHeadToHeadFeedText(
   };
 }
 
-function mapTeamRecentFromHistorical(teamName: string, matches: HistoricalMatch[]): TeamFormMatch[] {
+function mapTeamRecentFromHistorical(
+  teamName: string,
+  matches: HistoricalMatch[],
+  competitionContext?: CompetitionContext | string | null
+): TeamFormMatch[] {
   if (!teamName || matches.length === 0) return [];
+  const targetCohort = resolveTeamCohort(teamName, competitionContext);
   const sorted = matches
     .slice()
     .sort((a, b) => normalizeDateStr(b.matchDate).localeCompare(normalizeDateStr(a.matchDate)));
@@ -976,6 +1207,10 @@ function mapTeamRecentFromHistorical(teamName: string, matches: HistoricalMatch[
     }
     const side = resolveTeamSide(teamName, m.homeTeam, m.awayTeam);
     if (!side) continue;
+    const matchedTeam = side === 'HOME' ? m.homeTeam : m.awayTeam;
+    if (resolveTeamCohort(matchedTeam, { div: m.div, leagueName: m.leagueName }) !== targetCohort) {
+      continue;
+    }
     const isH = side === 'HOME';
     const gf = isH ? m.fthg : m.ftag;
     const ga = isH ? m.ftag : m.fthg;
@@ -1003,17 +1238,28 @@ export function buildFallbackH2HFromHistoricalDb(
   homeHist: HistoricalMatch[],
   awayHist: HistoricalMatch[],
   directH2H: HistoricalMatch[],
-  options?: { computeSwingMultipliers?: boolean }
+  options?: { computeSwingMultipliers?: boolean; competitionContext?: CompetitionContext | string | null }
 ): HeadToHeadMeasurement {
-  const homeRecentMatches = mapTeamRecentFromHistorical(homeTeam, homeHist);
-  const awayRecentMatches = mapTeamRecentFromHistorical(awayTeam, awayHist);
+  const ctx = options?.competitionContext;
+  const homeRecentMatches = mapTeamRecentFromHistorical(homeTeam, homeHist, ctx);
+  const awayRecentMatches = mapTeamRecentFromHistorical(awayTeam, awayHist, ctx);
+  const homeCohort = resolveTeamCohort(homeTeam, ctx);
+  const awayCohort = resolveTeamCohort(awayTeam, ctx);
 
   const sortedH2H = directH2H
-    .filter(
-      (m) =>
-        !isSimulationLeague(m.div, m.leagueName, undefined, undefined, undefined, m.homeTeam, m.awayTeam) &&
-        resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam).matched
-    )
+    .filter((m) => {
+      if (isSimulationLeague(m.div, m.leagueName, undefined, undefined, undefined, m.homeTeam, m.awayTeam)) {
+        return false;
+      }
+      const align = resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam);
+      if (!align.matched) return false;
+      const mHomeTeam = align.isHomeFixture ? m.homeTeam : m.awayTeam;
+      const mAwayTeam = align.isHomeFixture ? m.awayTeam : m.homeTeam;
+      return (
+        resolveTeamCohort(mHomeTeam, { div: m.div, leagueName: m.leagueName }) === homeCohort &&
+        resolveTeamCohort(mAwayTeam, { div: m.div, leagueName: m.leagueName }) === awayCohort
+      );
+    })
     .sort((a, b) => normalizeDateStr(b.matchDate).localeCompare(normalizeDateStr(a.matchDate)))
     .slice(0, 15);
 
@@ -1569,7 +1815,9 @@ export function projectH2HMeasurementsToHistorical(
     for (const m of existingMatches) {
       if (!m?.homeTeam || !m?.awayTeam || !m?.matchDate) continue;
       const normDate = normalizeDateStr(m.matchDate);
-      seenKeys.add(`${normDate}__${m.homeTeam.toLowerCase().trim()}__${m.awayTeam.toLowerCase().trim()}`);
+      seenKeys.add(
+        `${resolveTeamCohort(m.homeTeam, { div: m.div, leagueName: m.leagueName })}::${normDate}__${m.homeTeam.toLowerCase().trim()}__${m.awayTeam.toLowerCase().trim()}`
+      );
     }
   }
 
@@ -1580,6 +1828,7 @@ export function projectH2HMeasurementsToHistorical(
     const club = String(clubName || '').trim();
     if (!club || !Array.isArray(items) || items.length === 0) return;
 
+    const clubCohort = extractTeamCategory(club);
     for (const item of items) {
       if (!item?.date || !item?.opponent) continue;
       const opp = String(item.opponent).trim();
@@ -1592,6 +1841,11 @@ export function projectH2HMeasurementsToHistorical(
       const normDate = normalizeDateStr(item.date);
       if (!normDate || normDate.length < 8) continue;
 
+      // Never project a match whose competition tier conflicts with the club's squad category
+      if (item.competition && resolveTeamCohort(club, item.competition) !== clubCohort) {
+        continue;
+      }
+
       const homeTeam = item.isHome ? club : opp;
       const awayTeam = item.isHome ? opp : club;
       const fthg = item.isHome ? gf : ga;
@@ -1601,7 +1855,7 @@ export function projectH2HMeasurementsToHistorical(
         continue;
       }
 
-      const key = `${normDate}__${homeTeam.toLowerCase()}__${awayTeam.toLowerCase()}`;
+      const key = `${resolveTeamCohort(homeTeam, item.competition)}::${normDate}__${homeTeam.toLowerCase()}__${awayTeam.toLowerCase()}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
 

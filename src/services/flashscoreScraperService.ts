@@ -170,6 +170,7 @@ const FSIGN_HEADER = 'SW9D1eZo';
 const STATIC_IMAGE_BASE = 'https://static.flashscore.com/res/image/data/';
 
 import {
+  CompetitionContext,
   parseFeedText,
   parseHeadToHeadFeedText,
   parseFlashscoreStandingsFeed,
@@ -177,6 +178,7 @@ import {
   mergeH2HMeasurements,
   isPopulatedH2HMeasurement,
   extractTournamentMetadataFromFeed,
+  resolveTeamCohort,
   teamMatchScore,
   H2H_PARSER_VERSION,
   ScrapedRawMatch,
@@ -2203,31 +2205,54 @@ export class FlashscoreScraperService {
   /**
    * Scrapes real Head-to-Head (H2H) match history and recent matches directly from Flashscore detailed feed (df_hh_1_{id})
    */
-  async getMatchHeadToHead(matchId: string, fixtureHomeTeam?: string, fixtureAwayTeam?: string): Promise<HeadToHeadMeasurement> {
+  async getMatchHeadToHead(
+    matchId: string,
+    fixtureHomeTeam?: string,
+    fixtureAwayTeam?: string,
+    competitionContext?: CompetitionContext | string | null
+  ): Promise<HeadToHeadMeasurement> {
     let resolvedHome = fixtureHomeTeam;
     let resolvedAway = fixtureAwayTeam;
-    if (isSqliteEnabled() && (!resolvedHome || !resolvedAway)) {
+    let resolvedComp: CompetitionContext | undefined =
+      typeof competitionContext === 'string'
+        ? { leagueName: competitionContext }
+        : competitionContext
+        ? { ...competitionContext }
+        : undefined;
+    if (isSqliteEnabled() && (!resolvedHome || !resolvedAway || !resolvedComp?.leagueName)) {
       const stored = db.getFixtureById(matchId);
       if (stored) {
         resolvedHome = resolvedHome || stored.homeTeam;
         resolvedAway = resolvedAway || stored.awayTeam;
+        resolvedComp = {
+          div: resolvedComp?.div || stored.league || undefined,
+          leagueName: resolvedComp?.leagueName || stored.leagueName || undefined,
+          stage: resolvedComp?.stage || stored.stage || undefined,
+        };
       } else {
         const scraped = db.getFlashscoreScrapedMatchById(matchId);
         if (scraped) {
           resolvedHome = resolvedHome || scraped.home?.name;
           resolvedAway = resolvedAway || scraped.away?.name;
+          resolvedComp = {
+            div: resolvedComp?.div || undefined,
+            leagueName: resolvedComp?.leagueName || scraped.leagueName || undefined,
+            stage: resolvedComp?.stage || scraped.stage || undefined,
+          };
         }
       }
     }
 
     const cleanId = cleanFixtureId(matchId);
-    const dedupKey = `${cleanId}::${(resolvedHome || '').toLowerCase()}::${(resolvedAway || '').toLowerCase()}`;
+    const hCohort = resolveTeamCohort(resolvedHome, resolvedComp);
+    const aCohort = resolveTeamCohort(resolvedAway, resolvedComp);
+    const dedupKey = `${cleanId}::${hCohort}::${(resolvedHome || '').toLowerCase()}::${aCohort}::${(resolvedAway || '').toLowerCase()}`;
     const existingInFlight = this.inFlightH2HRequests.get(dedupKey);
     if (existingInFlight) {
       return existingInFlight;
     }
 
-    const runPromise = this.executeGetMatchHeadToHead(matchId, cleanId, resolvedHome, resolvedAway).finally(() => {
+    const runPromise = this.executeGetMatchHeadToHead(matchId, cleanId, resolvedHome, resolvedAway, resolvedComp).finally(() => {
       if (this.inFlightH2HRequests.get(dedupKey) === runPromise) {
         this.inFlightH2HRequests.delete(dedupKey);
       }
@@ -2240,7 +2265,8 @@ export class FlashscoreScraperService {
     matchId: string,
     cleanId: string,
     fixtureHomeTeam?: string,
-    fixtureAwayTeam?: string
+    fixtureAwayTeam?: string,
+    competitionContext?: CompetitionContext | string | null
   ): Promise<HeadToHeadMeasurement> {
     const emptyZeroH2H: HeadToHeadMeasurement = {
       parserVersion: H2H_PARSER_VERSION,
@@ -2271,11 +2297,11 @@ export class FlashscoreScraperService {
 
     const buildHistoricalH2HSupplement = (): HeadToHeadMeasurement | null => {
       if (!isSqliteEnabled() || (!fixtureHomeTeam && !fixtureAwayTeam)) return null;
-      const homeHist = fixtureHomeTeam ? db.getTeamHistoricalMatches(fixtureHomeTeam, 20) : [];
-      const awayHist = fixtureAwayTeam ? db.getTeamHistoricalMatches(fixtureAwayTeam, 20) : [];
+      const homeHist = fixtureHomeTeam ? db.getTeamHistoricalMatches(fixtureHomeTeam, 20, competitionContext) : [];
+      const awayHist = fixtureAwayTeam ? db.getTeamHistoricalMatches(fixtureAwayTeam, 20, competitionContext) : [];
       const directH2H =
         fixtureHomeTeam && fixtureAwayTeam
-          ? db.getDirectH2HHistoricalMatches(fixtureHomeTeam, fixtureAwayTeam, 15)
+          ? db.getDirectH2HHistoricalMatches(fixtureHomeTeam, fixtureAwayTeam, 15, competitionContext)
           : [];
 
       let fallbackMeasurement = buildFallbackH2HFromHistoricalDb(
@@ -2284,17 +2310,17 @@ export class FlashscoreScraperService {
         homeHist,
         awayHist,
         directH2H,
-        { computeSwingMultipliers: true }
+        { computeSwingMultipliers: true, competitionContext }
       );
 
       // Also supplement from any previously cached team recent matches in SQLite prediction_measurements_cache
       const homeCachedRecent =
         fixtureHomeTeam && (fallbackMeasurement.homeRecentMatches?.length ?? 0) < 20
-          ? db.getTeamRecentMatchesFromCache(fixtureHomeTeam, 20)
+          ? db.getTeamRecentMatchesFromCache(fixtureHomeTeam, 20, competitionContext)
           : [];
       const awayCachedRecent =
         fixtureAwayTeam && (fallbackMeasurement.awayRecentMatches?.length ?? 0) < 20
-          ? db.getTeamRecentMatchesFromCache(fixtureAwayTeam, 20)
+          ? db.getTeamRecentMatchesFromCache(fixtureAwayTeam, 20, competitionContext)
           : [];
 
       if (homeCachedRecent.length > 0 || awayCachedRecent.length > 0) {
@@ -2398,7 +2424,7 @@ export class FlashscoreScraperService {
       }
 
       if (feedText) {
-        const parsed = parseHeadToHeadFeedText(feedText, fsMatchId || cleanId, fixtureHomeTeam, fixtureAwayTeam);
+        const parsed = parseHeadToHeadFeedText(feedText, fsMatchId || cleanId, fixtureHomeTeam, fixtureAwayTeam, competitionContext);
         if (parsed && isPopulatedH2HMeasurement(parsed)) {
           let measurement = parsed;
           if (!hasTenRecentEach(parsed) || (parsed.recentH2H?.length ?? 0) === 0) {
@@ -2529,19 +2555,20 @@ export class FlashscoreScraperService {
         const cleanId = cleanFixtureId(f.id);
         if (!cleanId) continue;
 
-        const homeHist = f.homeTeam ? db.getTeamHistoricalMatches(f.homeTeam, 20) : [];
-        const awayHist = f.awayTeam ? db.getTeamHistoricalMatches(f.awayTeam, 20) : [];
-        const directH2H = f.homeTeam && f.awayTeam ? db.getDirectH2HHistoricalMatches(f.homeTeam, f.awayTeam, 15) : [];
+        const compCtx: CompetitionContext = { div: f.league, leagueName: f.leagueName, stage: f.stage };
+        const homeHist = f.homeTeam ? db.getTeamHistoricalMatches(f.homeTeam, 20, compCtx) : [];
+        const awayHist = f.awayTeam ? db.getTeamHistoricalMatches(f.awayTeam, 20, compCtx) : [];
+        const directH2H = f.homeTeam && f.awayTeam ? db.getDirectH2HHistoricalMatches(f.homeTeam, f.awayTeam, 15, compCtx) : [];
         let meas = buildFallbackH2HFromHistoricalDb(
           f.homeTeam || '',
           f.awayTeam || '',
           homeHist,
           awayHist,
           directH2H,
-          { computeSwingMultipliers: true }
+          { computeSwingMultipliers: true, competitionContext: compCtx }
         );
-        const homeCached = f.homeTeam && (meas.homeRecentMatches?.length ?? 0) < 20 ? db.getTeamRecentMatchesFromCache(f.homeTeam, 20) : [];
-        const awayCached = f.awayTeam && (meas.awayRecentMatches?.length ?? 0) < 20 ? db.getTeamRecentMatchesFromCache(f.awayTeam, 20) : [];
+        const homeCached = f.homeTeam && (meas.homeRecentMatches?.length ?? 0) < 20 ? db.getTeamRecentMatchesFromCache(f.homeTeam, 20, compCtx) : [];
+        const awayCached = f.awayTeam && (meas.awayRecentMatches?.length ?? 0) < 20 ? db.getTeamRecentMatchesFromCache(f.awayTeam, 20, compCtx) : [];
         if (homeCached.length > 0 || awayCached.length > 0) {
           meas =
             mergeH2HMeasurements(

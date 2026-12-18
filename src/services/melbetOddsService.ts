@@ -1,7 +1,8 @@
 import { cleanFixtureId, Fixture, LeagueCode, MarketKey, ScrapedMarketOdds } from '../core/types.js';
 import { getUtcDateStr, matchesDateFilter } from '../core/dateUtils.js';
-import { foldLatinAccents, teamMatchScore } from '../core/feedParser.js';
+import { foldLatinAccents, resolveTeamCohort, teamMatchScore } from '../core/feedParser.js';
 import {
+  classifyLeagueTier,
   cleanStr,
   compactLeagueName,
   extractCountryAndTitle,
@@ -753,6 +754,19 @@ export class MelbetOddsService {
       CYBER_OR_VIRTUAL_PATTERN.test(candHome) ||
       CYBER_OR_VIRTUAL_PATTERN.test(candAway) ||
       isExcludedLeague(candLeague, candLeague, cand.CN, undefined, undefined, candHome, candAway)
+    ) {
+      return -1;
+    }
+
+    if (lookup.leagueName && candLeague) {
+      const targetTier = classifyLeagueTier(undefined, lookup.leagueName);
+      const candTier = classifyLeagueTier(undefined, candLeague);
+      if (targetTier !== candTier) return -1;
+    }
+
+    if (
+      resolveTeamCohort(lookup.homeTeam, lookup.leagueName) !== resolveTeamCohort(candHome, candLeague) ||
+      resolveTeamCohort(lookup.awayTeam, lookup.leagueName) !== resolveTeamCohort(candAway, candLeague)
     ) {
       return -1;
     }

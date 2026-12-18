@@ -29,7 +29,15 @@ import {
   LeagueRuleProfile,
 } from './types.js';
 import { getCurrentSeason, normalizeDateStr } from './dateUtils.js';
-import { resolveTeamSide, resolveFixtureAlignment, teamMatchScore, getTeamHistoricalMatches } from './feedParser.js';
+import {
+  CompetitionContext,
+  getTeamJoinKey,
+  resolveTeamSide,
+  resolveFixtureAlignment,
+  resolveTeamCohort,
+  teamMatchScore,
+  getTeamHistoricalMatches,
+} from './feedParser.js';
 import { computeTeamEloTrend } from './eloTrend.js';
 import {
   classifyLeagueTier,
@@ -128,20 +136,25 @@ export class ApexEngine {
     return ms;
   }
 
-  private static getTeamSortedHistoricalMatches(teamName: string, allMatches: HistoricalMatch[]): HistoricalMatch[] {
+  private static getTeamSortedHistoricalMatches(
+    teamName: string,
+    allMatches: HistoricalMatch[],
+    competitionContext?: CompetitionContext | string | null
+  ): HistoricalMatch[] {
     if (!teamName || !allMatches || allMatches.length === 0) return [];
     let map = this.teamSortedHistoryCache.get(allMatches);
     if (!map) {
       map = new Map<string, HistoricalMatch[]>();
       this.teamSortedHistoryCache.set(allMatches, map);
     }
-    const cached = map.get(teamName);
+    const cacheKey = `${resolveTeamCohort(teamName, competitionContext)}::${teamName}`;
+    const cached = map.get(cacheKey);
     if (cached) return cached;
 
-    const sorted = [...getTeamHistoricalMatches(teamName, allMatches)].sort(
+    const sorted = [...getTeamHistoricalMatches(teamName, allMatches, competitionContext)].sort(
       (a, b) => this.getDateMs(b.matchDate) - this.getDateMs(a.matchDate)
     );
-    map.set(teamName, sorted);
+    map.set(cacheKey, sorted);
     return sorted;
   }
 
@@ -1176,8 +1189,9 @@ export class ApexEngine {
 
     for (let i = 0; i < sorted.length; i++) {
       const m = sorted[i];
-      const hKey = m.homeTeam?.toLowerCase().trim();
-      const aKey = m.awayTeam?.toLowerCase().trim();
+      const compCtx: CompetitionContext = { div: m.div, leagueName: m.leagueName };
+      const hKey = getTeamJoinKey(m.homeTeam, compCtx);
+      const aKey = getTeamJoinKey(m.awayTeam, compCtx);
       if (!hKey || !aKey || hKey === aKey) continue;
 
       const leaguePrior = this.getLeagueEloPrior(m.div, m.leagueName);
@@ -1217,27 +1231,39 @@ export class ApexEngine {
   public static getTeamElo(
     teamName: string,
     ratingsMap: Map<string, number>,
-    defaultElo = 1500
+    defaultElo = 1500,
+    competitionContext?: CompetitionContext | string | null
   ): number {
     const clean = teamName.toLowerCase().trim();
+    const targetCohort = resolveTeamCohort(teamName, competitionContext);
+    const joinKey = getTeamJoinKey(teamName, competitionContext);
+    if (joinKey && ratingsMap.has(joinKey)) return ratingsMap.get(joinKey)!;
     if (ratingsMap.has(clean)) return ratingsMap.get(clean)!;
+
     let mapCache = this.eloLookupCache.get(ratingsMap);
     if (!mapCache) {
       mapCache = new Map<string, number>();
       this.eloLookupCache.set(ratingsMap, mapCache);
     }
-    if (mapCache.has(clean)) return mapCache.get(clean)!;
+    const cacheKey = `${targetCohort}::${clean}`;
+    if (mapCache.has(cacheKey)) return mapCache.get(cacheKey)!;
+
     let bestScore = 0;
     let bestVal = defaultElo;
     for (const [key, val] of ratingsMap.entries()) {
-      const s = teamMatchScore(clean, key);
+      const sepIdx = key.indexOf('::');
+      const entryCohort = sepIdx >= 0 ? key.slice(0, sepIdx) : undefined;
+      const entryName = sepIdx >= 0 ? key.slice(sepIdx + 2) : key;
+      if (entryCohort && entryCohort !== targetCohort) continue;
+      if (!entryCohort && resolveTeamCohort(entryName) !== targetCohort) continue;
+      const s = teamMatchScore(clean, entryName);
       if (s > bestScore) {
         bestScore = s;
         bestVal = val;
       }
     }
     if (bestScore > 0) {
-      mapCache.set(clean, bestVal);
+      mapCache.set(cacheKey, bestVal);
       return bestVal;
     }
     return defaultElo;
@@ -1964,16 +1990,24 @@ export class ApexEngine {
       tacticalInput?.stage
     );
 
+    const matchCompCtx: CompetitionContext = {
+      div: volatilityConfig?.leagueId || standings?.leagueCode,
+      leagueName: volatilityConfig?.leagueName || standings?.leagueName,
+      stage: tacticalInput?.stage,
+    };
+    const homeEloJoinKey = getTeamJoinKey(homeTeam, matchCompCtx);
+    const awayEloJoinKey = getTeamJoinKey(awayTeam, matchCompCtx);
+
     // 1. Augmented Elo Ratings (recompute if causal filter stripped future matches, or augment with causalH2H if override lacks either team)
     let eloRatingsMap =
       !universeWasFiltered && eloRatingsMapOverride
         ? eloRatingsMapOverride
         : this.computeAugmentedEloRatings(historicalUniverse, () => vL);
-    let homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior);
-    let awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior);
+    let homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
+    let awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
     if (
       causalH2H &&
-      (universeWasFiltered || !eloRatingsMapOverride || !eloRatingsMap.has(homeTeam.toLowerCase().trim()) || !eloRatingsMap.has(awayTeam.toLowerCase().trim())) &&
+      (universeWasFiltered || !eloRatingsMapOverride || !eloRatingsMap.has(homeEloJoinKey) || !eloRatingsMap.has(awayEloJoinKey)) &&
       ((causalH2H.homeRecentMatches && causalH2H.homeRecentMatches.length > 0) ||
         (causalH2H.awayRecentMatches && causalH2H.awayRecentMatches.length > 0))
     ) {
@@ -1981,8 +2015,8 @@ export class ApexEngine {
         { ...causalH2H, homeClub: causalH2H.homeClub || homeTeam, awayClub: causalH2H.awayClub || awayTeam },
       ]);
       eloRatingsMap = this.computeAugmentedEloRatings(augmented, () => vL);
-      homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior);
-      awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior);
+      homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
+      awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
     }
 
     const rawRuleInput = options?.leagueRule ?? volatilityConfig?.leagueRule;
@@ -2226,7 +2260,7 @@ export class ApexEngine {
       : undefined;
 
     const computeHtDominanceMultiplier = (teamName: string): number => {
-      const sorted = this.getTeamSortedHistoricalMatches(teamName, historicalUniverse);
+      const sorted = this.getTeamSortedHistoricalMatches(teamName, historicalUniverse, matchCompCtx);
       let htDiffSum = 0;
       let htCount = 0;
       for (const m of sorted) {
@@ -3999,14 +4033,26 @@ export class ApexEngine {
   public static computeHeadToHead(
     homeTeam: string,
     awayTeam: string,
-    allMatches: HistoricalMatch[]
+    allMatches: HistoricalMatch[],
+    competitionContext?: CompetitionContext | string | null
   ): HeadToHeadMeasurement {
     const twoYearsAgoTime = Date.now() - (730 * 24 * 60 * 60 * 1000);
+    const homeCohort = resolveTeamCohort(homeTeam, competitionContext);
+    const awayCohort = resolveTeamCohort(awayTeam, competitionContext);
 
-    const h2hMatches = getTeamHistoricalMatches(homeTeam, allMatches)
+    const h2hMatches = getTeamHistoricalMatches(homeTeam, allMatches, competitionContext)
       .filter((m) => {
         const alignment = resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam);
         if (!alignment.matched) return false;
+        const mHome = alignment.isHomeFixture ? m.homeTeam : m.awayTeam;
+        const mAway = alignment.isHomeFixture ? m.awayTeam : m.homeTeam;
+        const mComp: CompetitionContext = { div: m.div, leagueName: m.leagueName };
+        if (
+          resolveTeamCohort(mHome, mComp) !== homeCohort ||
+          resolveTeamCohort(mAway, mComp) !== awayCohort
+        ) {
+          return false;
+        }
         if (!m.matchDate) return true;
         const mTime = new Date(m.matchDate).getTime();
         return isNaN(mTime) || mTime >= twoYearsAgoTime;

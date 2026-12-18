@@ -33,7 +33,14 @@ import { ApexEngine } from '../core/poisson.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
 import { cleanStr, getLeagueAliases, isExcludedLeague, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
-import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from '../core/feedParser.js';
+import {
+  CompetitionContext,
+  foldLatinAccents,
+  getTeamJoinKey,
+  resolveFixtureAlignment,
+  resolveTeamCohort,
+  teamMatchScore,
+} from '../core/feedParser.js';
 import { isFavoriteLeagueMatch, matchesAnyFavoriteLeague } from '../core/favoriteLeagues.js';
 import {
   extractMostLosingRefs,
@@ -112,10 +119,8 @@ function format1(val: number): string {
   return `${round1(val).toFixed(1)}%`;
 }
 
-function normTeamKey(name?: string): string {
-  return foldLatinAccents(String(name || ''))
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
+function normTeamKey(name?: string, comp?: CompetitionContext | string | null): string {
+  return getTeamJoinKey(name, comp);
 }
 
 export function extractMelbetOddsServer(
@@ -921,8 +926,9 @@ class FixturesWorkerService {
             const cId = cleanFixtureId(p.id);
             if (cId) predMap.set(cId, p);
           }
-          const hKey = normTeamKey(p.homeTeam);
-          const aKey = normTeamKey(p.awayTeam);
+          const pComp: CompetitionContext = { div: p.league, leagueName: p.leagueName, stage: p.stage };
+          const hKey = normTeamKey(p.homeTeam, pComp);
+          const aKey = normTeamKey(p.awayTeam, pComp);
           const dKey = normalizeDateStr(p.matchDate || '');
           if (hKey && aKey && dKey) {
             const k = `${dKey}__${hKey}__${aKey}`;
@@ -941,8 +947,9 @@ class FixturesWorkerService {
           const byId = predMap.get(f.id) || (cleanId ? predMap.get(cleanId) : undefined);
           if (byId) return byId;
 
-          const hKey = normTeamKey(f.homeTeam);
-          const aKey = normTeamKey(f.awayTeam);
+          const fComp: CompetitionContext = { div: f.league, leagueName: f.leagueName, stage: f.stage };
+          const hKey = normTeamKey(f.homeTeam, fComp);
+          const aKey = normTeamKey(f.awayTeam, fComp);
           if (!hKey || !aKey) return undefined;
 
           const dateWindow = getDateWindow(f.matchDate);
@@ -950,6 +957,9 @@ class FixturesWorkerService {
             const exact = predByTeamDateMap.get(`${dw}__${hKey}__${aKey}`);
             if (exact) return exact;
           }
+
+          const fHCohort = resolveTeamCohort(f.homeTeam, fComp);
+          const fACohort = resolveTeamCohort(f.awayTeam, fComp);
 
           // Fuzzy fallback across ±1 UTC day window (plus undated rows) for provider name variations
           let bestCand: { pred: Fixture; score: number } | null = null;
@@ -959,6 +969,13 @@ class FixturesWorkerService {
             if (!bucket) continue;
             for (const cand of bucket) {
               if (matchedPredictions.has(cand)) continue;
+              const cComp: CompetitionContext = { div: cand.league, leagueName: cand.leagueName, stage: cand.stage };
+              if (
+                resolveTeamCohort(cand.homeTeam, cComp) !== fHCohort ||
+                resolveTeamCohort(cand.awayTeam, cComp) !== fACohort
+              ) {
+                continue;
+              }
               const hScore = teamMatchScore(f.homeTeam, cand.homeTeam);
               if (hScore < 80) continue;
               const aScore = teamMatchScore(f.awayTeam, cand.awayTeam);
@@ -976,8 +993,9 @@ class FixturesWorkerService {
         const mergedByTeamDate = new Map<string, string>();
 
         const registerTeamDateKeys = (f: Fixture, canonicalCleanId: string) => {
-          const hk = normTeamKey(f.homeTeam);
-          const ak = normTeamKey(f.awayTeam);
+          const fComp: CompetitionContext = { div: f.league, leagueName: f.leagueName, stage: f.stage };
+          const hk = normTeamKey(f.homeTeam, fComp);
+          const ak = normTeamKey(f.awayTeam, fComp);
           const dk = normalizeDateStr(f.matchDate || '');
           if (hk && ak && dk) {
             const tdKey = `${dk}__${hk}__${ak}`;
@@ -988,8 +1006,9 @@ class FixturesWorkerService {
         };
 
         const findExistingMergedKeyByTeams = (f: Fixture): string | undefined => {
-          const hk = normTeamKey(f.homeTeam);
-          const ak = normTeamKey(f.awayTeam);
+          const fComp: CompetitionContext = { div: f.league, leagueName: f.leagueName, stage: f.stage };
+          const hk = normTeamKey(f.homeTeam, fComp);
+          const ak = normTeamKey(f.awayTeam, fComp);
           if (!hk || !ak) return undefined;
           for (const dw of getDateWindow(f.matchDate)) {
             const existingKey = mergedByTeamDate.get(`${dw}__${hk}__${ak}`);
@@ -1076,8 +1095,9 @@ class FixturesWorkerService {
                   mostLikelyOutcome: mergedSource.mostLikelyOutcome || existingRec.slimFixture.mostLikelyOutcome,
                 };
                 const { slimFixture, computed } = buildSlimFixture(combinedSource, combinedSource.timestamp, activeSettings);
-                const hPair = normTeamKey(slimFixture.homeTeam);
-                const aPair = normTeamKey(slimFixture.awayTeam);
+                const sComp: CompetitionContext = { div: slimFixture.league, leagueName: slimFixture.leagueName, stage: slimFixture.stage };
+                const hPair = normTeamKey(slimFixture.homeTeam, sComp);
+                const aPair = normTeamKey(slimFixture.awayTeam, sComp);
                 const rec: WorkerIndexedRecord = {
                   slimFixture,
                   fullMarkets: computed.resolvedMarkets || combinedSource.markets,
@@ -1095,8 +1115,9 @@ class FixturesWorkerService {
             }
 
             const { slimFixture, computed } = buildSlimFixture(mergedSource, resolvedTimestamp, activeSettings);
-            const hPair = normTeamKey(slimFixture.homeTeam);
-            const aPair = normTeamKey(slimFixture.awayTeam);
+            const sComp: CompetitionContext = { div: slimFixture.league, leagueName: slimFixture.leagueName, stage: slimFixture.stage };
+            const hPair = normTeamKey(slimFixture.homeTeam, sComp);
+            const aPair = normTeamKey(slimFixture.awayTeam, sComp);
             const rec: WorkerIndexedRecord = {
               slimFixture,
               fullMarkets: computed.resolvedMarkets || p?.markets || f.markets,
@@ -1130,8 +1151,9 @@ class FixturesWorkerService {
                   mostLikelyOutcome: p.mostLikelyOutcome || p.prediction?.mostLikelyOutcome,
                 };
                 const { slimFixture, computed } = buildSlimFixture(enrichedSource, enrichedSource.timestamp, activeSettings);
-                const hPair = normTeamKey(slimFixture.homeTeam);
-                const aPair = normTeamKey(slimFixture.awayTeam);
+                const sComp: CompetitionContext = { div: slimFixture.league, leagueName: slimFixture.leagueName, stage: slimFixture.stage };
+                const hPair = normTeamKey(slimFixture.homeTeam, sComp);
+                const aPair = normTeamKey(slimFixture.awayTeam, sComp);
                 mergedMap.set(existingKey, {
                   slimFixture,
                   fullMarkets: computed.resolvedMarkets || p.markets,
@@ -1162,8 +1184,9 @@ class FixturesWorkerService {
                 : undefined;
             const resolvedOdds = cachedMapOdds?.provider === 'MELBET' ? cachedMapOdds : fallbackOdds;
             const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, pTimestamp, activeSettings);
-            const hPair = normTeamKey(slimFixture.homeTeam);
-            const aPair = normTeamKey(slimFixture.awayTeam);
+            const sComp: CompetitionContext = { div: slimFixture.league, leagueName: slimFixture.leagueName, stage: slimFixture.stage };
+            const hPair = normTeamKey(slimFixture.homeTeam, sComp);
+            const aPair = normTeamKey(slimFixture.awayTeam, sComp);
             const rec: WorkerIndexedRecord = {
               slimFixture,
               fullMarkets: computed.resolvedMarkets || p.markets,
@@ -1200,8 +1223,9 @@ class FixturesWorkerService {
                 : undefined;
             const resolvedOdds = cachedMapOdds?.provider === 'MELBET' ? cachedMapOdds : fallbackOdds;
             const { slimFixture, computed } = buildSlimFixture({ ...p, marketOdds: resolvedOdds }, pTimestamp, activeSettings);
-            const hPair = normTeamKey(slimFixture.homeTeam);
-            const aPair = normTeamKey(slimFixture.awayTeam);
+            const sComp: CompetitionContext = { div: slimFixture.league, leagueName: slimFixture.leagueName, stage: slimFixture.stage };
+            const hPair = normTeamKey(slimFixture.homeTeam, sComp);
+            const aPair = normTeamKey(slimFixture.awayTeam, sComp);
             const rec: WorkerIndexedRecord = {
               slimFixture,
               fullMarkets: computed.resolvedMarkets || p.markets,
@@ -1277,25 +1301,24 @@ class FixturesWorkerService {
   }
 
   private findRecordForLiveScore(
-    s: Pick<LiveScore, 'fixtureId' | 'homeTeam' | 'awayTeam'>,
+    s: Pick<LiveScore, 'fixtureId' | 'homeTeam' | 'awayTeam' | 'league' | 'leagueName'>,
     dateWindow?: Set<string>
   ): WorkerIndexedRecord | undefined {
     const cleanId = cleanFixtureId(s.fixtureId);
     const direct = this.byCleanId.get(s.fixtureId) || (cleanId ? this.byCleanId.get(cleanId) : undefined);
     if (direct) return direct;
 
-    const normTeam = (val?: string) =>
-      foldLatinAccents(String(val || ''))
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, '');
-    const hk = normTeam(s.homeTeam);
-    const ak = normTeam(s.awayTeam);
+    const sComp: CompetitionContext = { div: s.league, leagueName: s.leagueName };
+    const hk = normTeamKey(s.homeTeam, sComp);
+    const ak = normTeamKey(s.awayTeam, sComp);
     if (hk && ak) {
       const exactPair = this.byTeamPair.get(`${hk}__${ak}`);
       if (exactPair) return exactPair;
     }
 
     if (!s.homeTeam || !s.awayTeam || this.records.length === 0) return undefined;
+    const sHCohort = resolveTeamCohort(s.homeTeam, sComp);
+    const sACohort = resolveTeamCohort(s.awayTeam, sComp);
     const allowedDates = dateWindow || this.buildLiveDateWindowSet();
     let bestRec: WorkerIndexedRecord | undefined;
     let bestRank = -1;
@@ -1304,6 +1327,14 @@ class FixturesWorkerService {
       const f = rec.slimFixture;
       const dStr = normalizeDateStr(f.matchDate || '');
       if (dStr && !allowedDates.has(dStr)) continue;
+
+      const fComp: CompetitionContext = { div: f.league, leagueName: f.leagueName, stage: f.stage };
+      if (
+        resolveTeamCohort(f.homeTeam, fComp) !== sHCohort ||
+        resolveTeamCohort(f.awayTeam, fComp) !== sACohort
+      ) {
+        continue;
+      }
 
       const align = resolveFixtureAlignment(s.homeTeam, s.awayTeam, f.homeTeam, f.awayTeam);
       if (!align.matched || !align.isHomeFixture) continue;
@@ -1583,8 +1614,9 @@ class FixturesWorkerService {
 
     const livePairSet = new Set<string>();
     for (const ls of liveData.scores) {
-      const h = normTeamKey(ls.homeTeam);
-      const a = normTeamKey(ls.awayTeam);
+      const lsComp: CompetitionContext = { div: ls.league, leagueName: ls.leagueName };
+      const h = normTeamKey(ls.homeTeam, lsComp);
+      const a = normTeamKey(ls.awayTeam, lsComp);
       if (h && a) {
         livePairSet.add(`${h}__${a}`);
       }
@@ -3486,8 +3518,9 @@ class FixturesWorkerService {
         liveScoreMap.set(ls.fixtureId, ls);
         if (clean) liveScoreMap.set(clean, ls);
       }
-      const h = normTeamKey(ls.homeTeam);
-      const a = normTeamKey(ls.awayTeam);
+      const lsComp: CompetitionContext = { div: ls.league, leagueName: ls.leagueName };
+      const h = normTeamKey(ls.homeTeam, lsComp);
+      const a = normTeamKey(ls.awayTeam, lsComp);
       if (h && a && !liveScoreByPair.has(`${h}__${a}`)) {
         liveScoreByPair.set(`${h}__${a}`, ls);
       }
@@ -3542,7 +3575,8 @@ class FixturesWorkerService {
         continue;
       }
 
-      const pairKey = `${normTeamKey(f.homeTeam)}__${normTeamKey(f.awayTeam)}`;
+      const fComp: CompetitionContext = { div: f.league, leagueName: f.leagueName, stage: f.stage };
+      const pairKey = `${normTeamKey(f.homeTeam, fComp)}__${normTeamKey(f.awayTeam, fComp)}`;
       const liveScore = liveScoreMap.get(f.id) || liveScoreMap.get(rec.cleanId) || liveScoreByPair.get(pairKey);
       const isLive = Boolean(
         rec.isLiveInDb ||

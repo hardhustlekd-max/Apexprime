@@ -3,9 +3,12 @@ import { getCurrentSeason, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr,
 import { loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import {
+  CompetitionContext,
   extractTournamentMetadataFromFeed,
   FlashscoreTournamentMeta,
+  getTeamJoinKey,
   resolveFixtureAlignment,
+  resolveTeamCohort,
   teamMatchScore,
   foldLatinAccents,
   isPopulatedH2HMeasurement,
@@ -96,7 +99,7 @@ function extractTeamQueryTokens(teamName?: string): string[] {
   if (!teamName) return [];
   const folded = foldLatinAccents(teamName)
     .toLowerCase()
-    .replace(/\(\s*(?:w|women|u\d{2}|b|ii)\s*\)/gi, ' ')
+    .replace(/\(\s*(?:w|f|fem|femenino|femenina|frauen|vrouwen|ladies|women|u\d{2}|b|c|ii|iii|iv|2|3|res|reserves|youth|juv|juvenil|jong)\s*\)/gi, ' ')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -468,10 +471,8 @@ export class FootballDB {
       const predById = new Map<string, StoredPredAttachment>();
       const predByTeamDate = new Map<string, StoredPredAttachment>();
       const predByDateBucket = new Map<string, StoredPredAttachment[]>();
-      const normTeamForJoin = (name?: string) =>
-        foldLatinAccents(String(name || ''))
-          .toLowerCase()
-          .replace(/[^a-z0-9]/g, '');
+      const normTeamForJoin = (name?: string, comp?: CompetitionContext | string | null) =>
+        getTeamJoinKey(name, comp);
 
       if (needsPredRecovery) {
         try {
@@ -539,8 +540,13 @@ export class FootballDB {
               const cid = cleanFixtureId(fid);
               if (cid) predById.set(cid, entry);
             }
-            const hk = normTeamForJoin(hTeam);
-            const ak = normTeamForJoin(aTeam);
+            const predCompCtx: CompetitionContext = {
+              div: parsedFix?.league || undefined,
+              leagueName: parsedFix?.leagueName || undefined,
+              stage: parsedFix?.stage || undefined,
+            };
+            const hk = normTeamForJoin(hTeam, predCompCtx);
+            const ak = normTeamForJoin(aTeam, predCompCtx);
             if (hk && ak && dStr) {
               predByTeamDate.set(`${dStr}__${hk}__${ak}`, entry);
               const bucket = predByDateBucket.get(dStr) || [];
@@ -560,8 +566,13 @@ export class FootballDB {
         if (byId) return byId;
 
         const dStr = normalizeDateStr(f.matchDate || '');
-        const hk = normTeamForJoin(f.homeTeam);
-        const ak = normTeamForJoin(f.awayTeam);
+        const fixCompCtx: CompetitionContext = {
+          div: f.league,
+          leagueName: f.leagueName,
+          stage: f.stage,
+        };
+        const hk = normTeamForJoin(f.homeTeam, fixCompCtx);
+        const ak = normTeamForJoin(f.awayTeam, fixCompCtx);
         if (!dStr || !hk || !ak) return undefined;
 
         const baseDate = new Date(`${dStr}T12:00:00Z`);
@@ -1334,16 +1345,47 @@ export class FootballDB {
     }) as Array<Fixture & { _hasExistingPrediction?: boolean }>;
   }
 
-  getTeamHistoricalMatches(teamName: string, limit = 20): HistoricalMatch[] {
+  getTeamHistoricalMatches(
+    teamName: string,
+    limit = 20,
+    competitionContext?: CompetitionContext | string | null
+  ): HistoricalMatch[] {
     if (!isSqliteEnabled() || !teamName) return [];
     try {
       const cleanName = teamName.trim();
       const lowerName = cleanName.toLowerCase();
-      let rows = sqliteDb.prepare(`
+      const targetCohort = resolveTeamCohort(cleanName, competitionContext);
+      const matchesCohort = (
+        hName: string,
+        aName: string,
+        comp: CompetitionContext | string | null
+      ): boolean => {
+        const hScore = teamMatchScore(cleanName, hName);
+        const aScore = teamMatchScore(cleanName, aName);
+        if (hScore <= 0 && aScore <= 0) return false;
+        const matchedSide = hScore >= aScore ? hName : aName;
+        return resolveTeamCohort(matchedSide, comp) === targetCohort;
+      };
+
+      const exactCandidateLimit = Math.max(limit * 3, 60);
+      const rawExactRows = sqliteDb.prepare(`
         SELECT * FROM historical_matches 
         WHERE LOWER(home_team) = ? OR LOWER(away_team) = ? 
         ORDER BY match_date DESC LIMIT ?
-      `).all(lowerName, lowerName, limit) as any[];
+      `).all(lowerName, lowerName, exactCandidateLimit) as any[];
+
+      const rows: any[] = [];
+      const existingIds = new Set<string>();
+      for (const er of rawExactRows) {
+        const compCtx: CompetitionContext = {
+          div: String(er.div || ''),
+          leagueName: resolveDisplayCompetitionName(String(er.div || '')),
+        };
+        if (!matchesCohort(String(er.home_team || ''), String(er.away_team || ''), compCtx)) continue;
+        rows.push(er);
+        existingIds.add(String(er.id));
+        if (rows.length >= limit) break;
+      }
 
       const queryTokens = extractTeamQueryTokens(cleanName);
       const tokenPatterns = queryTokens.length > 0 ? queryTokens.map((t) => `%${t}%`) : [`%${lowerName}%`];
@@ -1357,7 +1399,7 @@ export class FootballDB {
         return { clause: parts.join(' OR '), params };
       };
 
-      // If fewer than limit matches found, use distinctive token lookup gated strictly by teamMatchScore
+      // If fewer than limit matches found, use distinctive token lookup gated strictly by teamMatchScore + cohort
       if (rows.length < limit && tokenPatterns.length > 0) {
         const candidateLimit = Math.max(limit * 6, 120);
         const histLike = buildTokenWhere('home_team', 'away_team');
@@ -1367,12 +1409,13 @@ export class FootballDB {
           ORDER BY match_date DESC LIMIT ?
         `).all(...histLike.params, candidateLimit) as any[];
 
-        const existingIds = new Set(rows.map((r) => String(r.id)));
         for (const fr of fuzzyRows) {
           if (existingIds.has(String(fr.id))) continue;
-          const homeScore = teamMatchScore(cleanName, fr.home_team);
-          const awayScore = teamMatchScore(cleanName, fr.away_team);
-          if (homeScore <= 0 && awayScore <= 0) continue;
+          const compCtx: CompetitionContext = {
+            div: String(fr.div || ''),
+            leagueName: resolveDisplayCompetitionName(String(fr.div || '')),
+          };
+          if (!matchesCohort(String(fr.home_team || ''), String(fr.away_team || ''), compCtx)) continue;
           rows.push(fr);
           existingIds.add(String(fr.id));
           if (rows.length >= limit) break;
@@ -1406,9 +1449,13 @@ export class FootballDB {
             const hName = String(sr.home_name || '').trim();
             const aName = String(sr.away_name || '').trim();
             if (!hName || !aName) continue;
-            if (teamMatchScore(cleanName, hName) <= 0 && teamMatchScore(cleanName, aName) <= 0) continue;
             const leagueLabel = resolveDisplayCompetitionName(sr.stage, sr.league_name);
             if (isSimulationLeague(undefined, leagueLabel, sr.country, undefined, sr.stage, hName, aName)) continue;
+            const compCtx: CompetitionContext = {
+              leagueName: leagueLabel,
+              stage: sr.stage ? String(sr.stage) : undefined,
+            };
+            if (!matchesCohort(hName, aName, compCtx)) continue;
 
             const mDate = normalizeDateStr(String(sr.match_date || '').slice(0, 10));
             const key = `${mDate}::${hName.toLowerCase()}::${aName.toLowerCase()}`;
@@ -1455,10 +1502,14 @@ export class FootballDB {
             const hName = String(pr.home_team || '').trim();
             const aName = String(pr.away_team || '').trim();
             if (!hName || !aName) continue;
-            if (teamMatchScore(cleanName, hName) <= 0 && teamMatchScore(cleanName, aName) <= 0) continue;
             const leagueCode = String(pr.league || pr.league_name || 'FLASHSCORE').trim();
             const leagueName = resolveDisplayCompetitionName(pr.league, pr.league_name);
             if (isSimulationLeague(leagueCode, leagueName, undefined, undefined, undefined, hName, aName)) continue;
+            const compCtx: CompetitionContext = {
+              div: leagueCode,
+              leagueName,
+            };
+            if (!matchesCohort(hName, aName, compCtx)) continue;
 
             const mDate = normalizeDateStr(String(pr.match_date || '').slice(0, 10));
             const key = `${mDate}::${hName.toLowerCase()}::${aName.toLowerCase()}`;
@@ -1578,13 +1629,30 @@ export class FootballDB {
     }
   }
 
-  getDirectH2HHistoricalMatches(homeTeam: string, awayTeam: string, limit = 15): HistoricalMatch[] {
+  getDirectH2HHistoricalMatches(
+    homeTeam: string,
+    awayTeam: string,
+    limit = 15,
+    competitionContext?: CompetitionContext | string | null
+  ): HistoricalMatch[] {
     if (!isSqliteEnabled() || !homeTeam || !awayTeam) return [];
     try {
+      const homeCohort = resolveTeamCohort(homeTeam, competitionContext);
+      const awayCohort = resolveTeamCohort(awayTeam, competitionContext);
       // Gather candidate matches for homeTeam (handles exact and club-affix variations via getTeamHistoricalMatches)
-      const candidates = this.getTeamHistoricalMatches(homeTeam, 200);
+      const candidates = this.getTeamHistoricalMatches(homeTeam, 200, competitionContext);
       return candidates
-        .filter((m) => resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam).matched)
+        .filter((m) => {
+          const align = resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam);
+          if (!align.matched) return false;
+          const mHome = align.isHomeFixture ? m.homeTeam : m.awayTeam;
+          const mAway = align.isHomeFixture ? m.awayTeam : m.homeTeam;
+          const mComp: CompetitionContext = { div: m.div, leagueName: m.leagueName };
+          return (
+            resolveTeamCohort(mHome, mComp) === homeCohort &&
+            resolveTeamCohort(mAway, mComp) === awayCohort
+          );
+        })
         .sort((a, b) => normalizeDateStr(b.matchDate).localeCompare(normalizeDateStr(a.matchDate)))
         .slice(0, limit);
     } catch (err: any) {
@@ -2129,9 +2197,16 @@ export class FootballDB {
    * Resolves a canonical Flashscore alphanumeric match ID (e.g. "hKo3V1Ia") from local SQLite tables
    * by matching both team names via category-safe resolveFixtureAlignment() and optional kickoff date window.
    */
-  findFlashscoreMatchIdByTeams(homeTeam?: string, awayTeam?: string, matchDate?: string): string | null {
+  findFlashscoreMatchIdByTeams(
+    homeTeam?: string,
+    awayTeam?: string,
+    matchDate?: string,
+    competitionContext?: CompetitionContext | string | null
+  ): string | null {
     if (!isSqliteEnabled() || !homeTeam || !awayTeam) return null;
     try {
+      const targetHomeCohort = resolveTeamCohort(homeTeam, competitionContext);
+      const targetAwayCohort = resolveTeamCohort(awayTeam, competitionContext);
       const targetNormDate = matchDate ? normalizeDateStr(matchDate) : '';
       const targetDateMs = targetNormDate ? Date.parse(`${targetNormDate}T12:00:00Z`) : NaN;
       let bestId: string | null = null;
@@ -2143,7 +2218,8 @@ export class FootballDB {
         candAway: string,
         status?: string,
         candDate?: string,
-        baseBonus = 0
+        baseBonus = 0,
+        candComp?: CompetitionContext | string | null
       ) => {
         const cleaned = cleanFixtureId(rawId);
         if (!cleaned || /^mb_/i.test(rawId)) return;
@@ -2152,6 +2228,15 @@ export class FootballDB {
 
         const align = resolveFixtureAlignment(homeTeam, awayTeam, candHome, candAway);
         if (!align.matched) return;
+
+        const matchedCandHome = align.isHomeFixture ? candHome : candAway;
+        const matchedCandAway = align.isHomeFixture ? candAway : candHome;
+        if (
+          resolveTeamCohort(matchedCandHome, candComp) !== targetHomeCohort ||
+          resolveTeamCohort(matchedCandAway, candComp) !== targetAwayCohort
+        ) {
+          return;
+        }
 
         let dateScore = 0;
         if (Number.isFinite(targetDateMs) && candDate) {
@@ -2178,18 +2263,34 @@ export class FootballDB {
       };
 
       const scrapedRows = sqliteDb
-        .prepare("SELECT match_id, home_name, away_name, status, match_date FROM flashscore_scraped_matches")
-        .all() as Array<{ match_id: string; home_name: string; away_name: string; status: string; match_date?: string }>;
+        .prepare("SELECT match_id, stage, league_name, home_name, away_name, status, match_date FROM flashscore_scraped_matches")
+        .all() as Array<{ match_id: string; stage?: string; league_name?: string; home_name: string; away_name: string; status: string; match_date?: string }>;
       for (const sr of scrapedRows) {
-        evaluateCandidate(String(sr.match_id || ''), String(sr.home_name || ''), String(sr.away_name || ''), sr.status, sr.match_date, 150);
+        evaluateCandidate(
+          String(sr.match_id || ''),
+          String(sr.home_name || ''),
+          String(sr.away_name || ''),
+          sr.status,
+          sr.match_date,
+          150,
+          { leagueName: sr.league_name, stage: sr.stage }
+        );
       }
 
       const fsUpcomingRows = sqliteDb
-        .prepare("SELECT id, flashscore_id, home_team, away_team, status, match_date FROM upcoming_fixtures WHERE UPPER(provider_id) = 'FLASHSCORE' OR id LIKE 'fs_%' OR flashscore_id IS NOT NULL")
-        .all() as Array<{ id: string; flashscore_id?: string; home_team: string; away_team: string; status: string; match_date?: string }>;
+        .prepare("SELECT id, flashscore_id, league, league_name, stage, home_team, away_team, status, match_date FROM upcoming_fixtures WHERE UPPER(provider_id) = 'FLASHSCORE' OR id LIKE 'fs_%' OR flashscore_id IS NOT NULL")
+        .all() as Array<{ id: string; flashscore_id?: string; league?: string; league_name?: string; stage?: string; home_team: string; away_team: string; status: string; match_date?: string }>;
       for (const ur of fsUpcomingRows) {
         const candidateId = ur.flashscore_id || ur.id;
-        evaluateCandidate(String(candidateId || ''), String(ur.home_team || ''), String(ur.away_team || ''), ur.status, ur.match_date, ur.flashscore_id ? 140 : 100);
+        evaluateCandidate(
+          String(candidateId || ''),
+          String(ur.home_team || ''),
+          String(ur.away_team || ''),
+          ur.status,
+          ur.match_date,
+          ur.flashscore_id ? 140 : 100,
+          { div: ur.league, leagueName: ur.league_name, stage: ur.stage }
+        );
       }
 
       return bestId;
@@ -2295,9 +2396,14 @@ export class FootballDB {
    * Recovers cached TeamFormMatch[] entries for a specific club from prediction_measurements_cache
    * when no fixture-specific row exists in SQLite.
    */
-  getTeamRecentMatchesFromCache(teamName: string, limit = 20): TeamFormMatch[] {
+  getTeamRecentMatchesFromCache(
+    teamName: string,
+    limit = 20,
+    competitionContext?: CompetitionContext | string | null
+  ): TeamFormMatch[] {
     if (!isSqliteEnabled() || !teamName) return [];
     try {
+      const targetCohort = resolveTeamCohort(teamName, competitionContext);
       const tokens = extractTeamQueryTokens(teamName);
       const pattern = tokens.length > 0 ? `%${tokens[0]}%` : `%${teamName.trim().toLowerCase()}%`;
       const rows = sqliteDb
@@ -2311,15 +2417,25 @@ export class FootballDB {
         if (!parsed || (parsed.parserVersion ?? 0) < 2) continue;
         const homeScore = parsed.homeClub ? teamMatchScore(teamName, parsed.homeClub) : 0;
         const awayScore = parsed.awayClub ? teamMatchScore(teamName, parsed.awayClub) : 0;
+        const matchedClub =
+          homeScore >= 80 && homeScore >= awayScore
+            ? parsed.homeClub
+            : awayScore >= 80
+            ? parsed.awayClub
+            : undefined;
         const list =
           homeScore >= 80 && homeScore >= awayScore
             ? parsed.homeRecentMatches
             : awayScore >= 80
             ? parsed.awayRecentMatches
             : undefined;
-        if (!Array.isArray(list) || list.length === 0) continue;
+        if (!matchedClub || !Array.isArray(list) || list.length === 0) continue;
+        if (resolveTeamCohort(matchedClub) !== targetCohort) continue;
         for (const item of list) {
           if (!item?.opponent) continue;
+          if (item.competition && resolveTeamCohort(matchedClub, item.competition) !== targetCohort) {
+            continue;
+          }
           const d = normalizeDateStr(item.date || '');
           const k = `${d}::${item.isHome ? 'H' : 'A'}::${item.goalsFor}-${item.goalsAgainst}::${item.opponent.toLowerCase()}`;
           if (seen.has(k)) continue;
@@ -2390,10 +2506,13 @@ export class FootballDB {
   getPredictionMeasurement(
     fixtureId: string,
     homeTeam?: string,
-    awayTeam?: string
+    awayTeam?: string,
+    competitionContext?: CompetitionContext | string | null
   ): HeadToHeadMeasurement | null {
     if (!isSqliteEnabled() || !fixtureId) return null;
     const cleanId = cleanFixtureId(fixtureId);
+    const homeCohort = homeTeam ? resolveTeamCohort(homeTeam, competitionContext) : undefined;
+    const awayCohort = awayTeam ? resolveTeamCohort(awayTeam, competitionContext) : undefined;
 
     const parseAndAlign = (rawJson?: string | null): HeadToHeadMeasurement | null => {
       if (!rawJson) return null;
@@ -2401,7 +2520,34 @@ export class FootballDB {
       if (!parsed || (parsed.parserVersion ?? 0) < 2 || !isPopulatedH2HMeasurement(parsed)) {
         return null;
       }
-      return alignH2HMeasurementToFixture(parsed, homeTeam, awayTeam);
+      const aligned = alignH2HMeasurementToFixture(parsed, homeTeam, awayTeam);
+      if (!aligned) return null;
+      if (homeCohort) {
+        if (aligned.homeClub && resolveTeamCohort(aligned.homeClub, competitionContext) !== homeCohort) {
+          return null;
+        }
+        if (Array.isArray(aligned.homeRecentMatches)) {
+          aligned.homeRecentMatches = aligned.homeRecentMatches.filter(
+            (m) => !m.competition || resolveTeamCohort(homeTeam || aligned.homeClub, m.competition) === homeCohort
+          );
+        }
+      }
+      if (awayCohort) {
+        if (aligned.awayClub && resolveTeamCohort(aligned.awayClub, competitionContext) !== awayCohort) {
+          return null;
+        }
+        if (Array.isArray(aligned.awayRecentMatches)) {
+          aligned.awayRecentMatches = aligned.awayRecentMatches.filter(
+            (m) => !m.competition || resolveTeamCohort(awayTeam || aligned.awayClub, m.competition) === awayCohort
+          );
+        }
+      }
+      if (homeCohort && awayCohort && Array.isArray(aligned.recentH2H)) {
+        aligned.recentH2H = aligned.recentH2H.filter(
+          (m) => !m.competition || resolveTeamCohort(homeTeam || aligned.homeClub, m.competition) === homeCohort
+        );
+      }
+      return isPopulatedH2HMeasurement(aligned) ? aligned : null;
     };
 
     try {
@@ -3699,10 +3845,8 @@ export class FootballDB {
         minute?: number;
       };
 
-      const normTeam = (name?: string): string =>
-        String(name || '')
-          .toLowerCase()
-          .replace(/[^a-z0-9]/g, '');
+      const normTeam = (name?: string, comp?: CompetitionContext | string | null): string =>
+        getTeamJoinKey(name, comp);
 
       const parseDateMs = (dateStr?: string, timestamp?: number): number => {
         if (timestamp && Number.isFinite(timestamp) && timestamp > 0) {
@@ -3723,7 +3867,8 @@ export class FootballDB {
         homeTeam?: string,
         awayTeam?: string,
         matchDate?: string,
-        timestamp?: number
+        timestamp?: number,
+        comp?: CompetitionContext | string | null
       ) => {
         for (const rawKey of keys) {
           if (!rawKey) continue;
@@ -3739,8 +3884,8 @@ export class FootballDB {
           }
         }
 
-        const hNorm = normTeam(homeTeam);
-        const aNorm = normTeam(awayTeam);
+        const hNorm = normTeam(homeTeam, comp);
+        const aNorm = normTeam(awayTeam, comp);
         if (hNorm && aNorm) {
           const pairKey = `${hNorm}__${aNorm}`;
           const dateMs = parseDateMs(matchDate, timestamp);
@@ -3763,7 +3908,7 @@ export class FootballDB {
 
       // 1. historical_matches
       const histRows = sqliteDb
-        .prepare("SELECT id, match_date, home_team, away_team, fthg, ftag FROM historical_matches WHERE fthg IS NOT NULL AND ftag IS NOT NULL")
+        .prepare("SELECT id, div, match_date, home_team, away_team, fthg, ftag FROM historical_matches WHERE fthg IS NOT NULL AND ftag IS NOT NULL")
         .all() as any[];
       for (const r of histRows) {
         registerScoreEntry(
@@ -3776,13 +3921,15 @@ export class FootballDB {
           },
           r.home_team,
           r.away_team,
-          r.match_date
+          r.match_date,
+          undefined,
+          { div: r.div, leagueName: resolveDisplayCompetitionName(r.div) }
         );
       }
 
       // 2. upcoming_fixtures
       const upcomingRows = sqliteDb
-        .prepare("SELECT id, match_date, timestamp, home_team, away_team, status, score_json FROM upcoming_fixtures WHERE score_json IS NOT NULL OR status IN ('LIVE', 'FINISHED', 'CANCELLED', 'POSTPONED')")
+        .prepare("SELECT id, league, league_name, stage, match_date, timestamp, home_team, away_team, status, score_json FROM upcoming_fixtures WHERE score_json IS NOT NULL OR status IN ('LIVE', 'FINISHED', 'CANCELLED', 'POSTPONED')")
         .all() as any[];
       for (const r of upcomingRows) {
         const rawStatus = String(r.status || '').toUpperCase();
@@ -3805,13 +3952,14 @@ export class FootballDB {
           r.home_team,
           r.away_team,
           r.match_date,
-          r.timestamp ? Number(r.timestamp) : undefined
+          r.timestamp ? Number(r.timestamp) : undefined,
+          { div: r.league, leagueName: r.league_name, stage: r.stage }
         );
       }
 
       // 3. predictions
       const predRows = sqliteDb
-        .prepare("SELECT fixture_id, match_date, home_team, away_team, home_score, away_score, status, match_state, full_fixture_json FROM predictions WHERE (home_score IS NOT NULL AND away_score IS NOT NULL) OR UPPER(status) IN ('LIVE', 'FINISHED', 'CANCELLED', 'POSTPONED') OR LOWER(match_state) = 'completed'")
+        .prepare("SELECT fixture_id, league, league_name, match_date, home_team, away_team, home_score, away_score, status, match_state, full_fixture_json FROM predictions WHERE (home_score IS NOT NULL AND away_score IS NOT NULL) OR UPPER(status) IN ('LIVE', 'FINISHED', 'CANCELLED', 'POSTPONED') OR LOWER(match_state) = 'completed'")
         .all() as any[];
       for (const r of predRows) {
         const rawStatus = String(r.status || '').toUpperCase();
@@ -3843,13 +3991,15 @@ export class FootballDB {
           },
           r.home_team,
           r.away_team,
-          r.match_date
+          r.match_date,
+          undefined,
+          { div: r.league, leagueName: r.league_name }
         );
       }
 
       // 4. flashscore_scraped_matches
       const scrapedRows = sqliteDb
-        .prepare("SELECT match_id, match_date, home_name, away_name, home_score, away_score, status FROM flashscore_scraped_matches WHERE (home_score IS NOT NULL AND away_score IS NOT NULL) OR UPPER(status) IN ('LIVE', 'FINISHED', 'CANCELLED', 'POSTPONED')")
+        .prepare("SELECT match_id, stage, league_name, match_date, home_name, away_name, home_score, away_score, status FROM flashscore_scraped_matches WHERE (home_score IS NOT NULL AND away_score IS NOT NULL) OR UPPER(status) IN ('LIVE', 'FINISHED', 'CANCELLED', 'POSTPONED')")
         .all() as any[];
       for (const r of scrapedRows) {
         const rawStatus = String(r.status || '').toUpperCase();
@@ -3870,7 +4020,9 @@ export class FootballDB {
           },
           r.home_name,
           r.away_name,
-          r.match_date
+          r.match_date,
+          undefined,
+          { leagueName: r.league_name, stage: r.stage }
         );
       }
 
@@ -3914,9 +4066,10 @@ export class FootballDB {
           return directHit;
         }
 
-        // Secondary team + date lookup (within +/- 2 days to prevent colliding with prior seasons)
-        const hNorm = normTeam(sel.homeTeam);
-        const aNorm = normTeam(sel.awayTeam);
+        // Secondary team + date lookup (within +/- 2 days to prevent colliding with prior seasons or wrong squad tiers)
+        const selComp: CompetitionContext = { leagueName: sel.leagueName };
+        const hNorm = normTeam(sel.homeTeam, selComp);
+        const aNorm = normTeam(sel.awayTeam, selComp);
         if (hNorm && aNorm) {
           const bucket = teamPairIndex.get(`${hNorm}__${aNorm}`);
           if (bucket && bucket.length > 0) {

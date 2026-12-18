@@ -51,7 +51,12 @@ export class OnDemandParser {
     if (!existingScraped) {
       const fixtureForPairing = db.getFixtureById(fixtureId) || db.getFixtureById(cleanId);
       if (fixtureForPairing) {
-        const fsId = db.findFlashscoreMatchIdByTeams(fixtureForPairing.homeTeam, fixtureForPairing.awayTeam);
+        const fsId = db.findFlashscoreMatchIdByTeams(
+          fixtureForPairing.homeTeam,
+          fixtureForPairing.awayTeam,
+          fixtureForPairing.matchDate,
+          { div: fixtureForPairing.league, leagueName: fixtureForPairing.leagueName, stage: fixtureForPairing.stage }
+        );
         if (fsId) {
           existingScraped = db.getFlashscoreScrapedMatchById(fsId);
         }
@@ -119,15 +124,17 @@ export class OnDemandParser {
   public static async getParsedH2H(
     fixtureId: string,
     fixtureHomeTeam?: string,
-    fixtureAwayTeam?: string
+    fixtureAwayTeam?: string,
+    competitionContext?: { div?: string | null; leagueName?: string | null; stage?: string | null }
   ): Promise<HeadToHeadMeasurement | null> {
     if (!isSqliteEnabled() || !fixtureId) return null;
     const cleanId = cleanFixtureId(fixtureId);
 
-    // Resolve homeTeam / awayTeam early so team-pair SQLite lookups work even when caller only passed an ID
+    // Resolve homeTeam / awayTeam + competition context early so cohort-isolated lookups work even when caller only passed an ID
     let homeTeam = fixtureHomeTeam || '';
     let awayTeam = fixtureAwayTeam || '';
-    if (!homeTeam || !awayTeam) {
+    let resolvedComp = competitionContext ? { ...competitionContext } : undefined;
+    if (!homeTeam || !awayTeam || !resolvedComp?.leagueName) {
       const f =
         db.getFixtureById(fixtureId) ||
         db.getFixtureById(cleanId) ||
@@ -136,6 +143,11 @@ export class OnDemandParser {
       if (f) {
         homeTeam = homeTeam || (f as any).homeTeam || (f as any).home?.name || '';
         awayTeam = awayTeam || (f as any).awayTeam || (f as any).away?.name || '';
+        resolvedComp = {
+          div: resolvedComp?.div || (f as any).league || undefined,
+          leagueName: resolvedComp?.leagueName || (f as any).leagueName || undefined,
+          stage: resolvedComp?.stage || (f as any).stage || undefined,
+        };
       }
     }
 
@@ -148,8 +160,8 @@ export class OnDemandParser {
 
     // 1. Check if complete measurement is already saved in local SQLite cache (supports paired IDs + team pairs)
     const storedMeasurement =
-      db.getPredictionMeasurement(fixtureId, homeTeam, awayTeam) ||
-      db.getPredictionMeasurement(cleanId, homeTeam, awayTeam);
+      db.getPredictionMeasurement(fixtureId, homeTeam, awayTeam, resolvedComp) ||
+      db.getPredictionMeasurement(cleanId, homeTeam, awayTeam, resolvedComp);
     if (
       storedMeasurement &&
       isPopulatedH2HMeasurement(storedMeasurement) &&
@@ -161,7 +173,7 @@ export class OnDemandParser {
     }
 
     // Resolve paired Flashscore match ID so raw feed lookups work for mb_* and paired fixtures too
-    const fsId = homeTeam || awayTeam ? db.findFlashscoreMatchIdByTeams(homeTeam, awayTeam) : null;
+    const fsId = homeTeam || awayTeam ? db.findFlashscoreMatchIdByTeams(homeTeam, awayTeam, undefined, resolvedComp) : null;
     const extraFeedIds = fsId ? [fsId] : undefined;
 
     // 2. Check local raw feed text in SQLite, or fetch from Flashscore when scraping is enabled
@@ -170,7 +182,7 @@ export class OnDemandParser {
       isScrapingEnabled() &&
       (!rawData || !rawData.rawText || (!rawData.rawText.includes('KB÷') && !rawData.rawText.includes('KC÷')))
     ) {
-      const scraped = await flashscoreScraperService.getMatchHeadToHead(fixtureId, homeTeam, awayTeam);
+      const scraped = await flashscoreScraperService.getMatchHeadToHead(fixtureId, homeTeam, awayTeam, resolvedComp);
       if (isPopulatedH2HMeasurement(scraped) && hasTenEach(scraped) && (scraped?.recentH2H?.length ?? 0) > 0) {
         return scraped;
       }
@@ -179,7 +191,7 @@ export class OnDemandParser {
 
     let parsedMeasurement: HeadToHeadMeasurement | null = null;
     if (rawData && rawData.rawText && (rawData.rawText.includes('KB÷') || rawData.rawText.includes('KC÷'))) {
-      parsedMeasurement = parseHeadToHeadFeedText(rawData.rawText, fsId || cleanId, homeTeam, awayTeam);
+      parsedMeasurement = parseHeadToHeadFeedText(rawData.rawText, fsId || cleanId, homeTeam, awayTeam, resolvedComp);
     }
 
     const baseMeasurement = mergeH2HMeasurements(parsedMeasurement, storedMeasurement, homeTeam, awayTeam);
@@ -198,9 +210,9 @@ export class OnDemandParser {
 
     // 3. Fallback / Top-up: Calculate H2H directly from local SQLite historical, scraped, finished predictions, & team cache
     if (homeTeam || awayTeam) {
-      const homeHist = homeTeam ? db.getTeamHistoricalMatches(homeTeam, 20) : [];
-      const awayHist = awayTeam ? db.getTeamHistoricalMatches(awayTeam, 20) : [];
-      const directH2H = homeTeam && awayTeam ? db.getDirectH2HHistoricalMatches(homeTeam, awayTeam, 15) : [];
+      const homeHist = homeTeam ? db.getTeamHistoricalMatches(homeTeam, 20, resolvedComp) : [];
+      const awayHist = awayTeam ? db.getTeamHistoricalMatches(awayTeam, 20, resolvedComp) : [];
+      const directH2H = homeTeam && awayTeam ? db.getDirectH2HHistoricalMatches(homeTeam, awayTeam, 15, resolvedComp) : [];
 
       const fallbackMeasurement = buildFallbackH2HFromHistoricalDb(
         homeTeam,
@@ -208,18 +220,18 @@ export class OnDemandParser {
         homeHist,
         awayHist,
         directH2H,
-        { computeSwingMultipliers: false }
+        { computeSwingMultipliers: false, competitionContext: resolvedComp }
       );
 
       // Supplement from cached team form entries across prediction_measurements_cache if historical DB has < 15 rows
       let cacheSupplement: HeadToHeadMeasurement | null = null;
       const homeCachedForm: TeamFormMatch[] =
         homeTeam && (fallbackMeasurement.homeRecentMatches?.length ?? 0) < 15
-          ? db.getTeamRecentMatchesFromCache(homeTeam, 20)
+          ? db.getTeamRecentMatchesFromCache(homeTeam, 20, resolvedComp)
           : [];
       const awayCachedForm: TeamFormMatch[] =
         awayTeam && (fallbackMeasurement.awayRecentMatches?.length ?? 0) < 15
-          ? db.getTeamRecentMatchesFromCache(awayTeam, 20)
+          ? db.getTeamRecentMatchesFromCache(awayTeam, 20, resolvedComp)
           : [];
       if (homeCachedForm.length > 0 || awayCachedForm.length > 0) {
         cacheSupplement = {

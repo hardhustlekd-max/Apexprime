@@ -198,8 +198,14 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
     }
   }
 
+  const fixtureCompCtx = {
+    div: stored.league,
+    leagueName: stored.leagueName,
+    stage: stored.stage,
+  };
+
   // Hydrate initial H2H from stored prediction/fixture + SQLite measurements cache + team stats/h2hMatches
-  const dbCachedH2H = db.getPredictionMeasurement(fixtureId, stored.homeTeam, stored.awayTeam);
+  const dbCachedH2H = db.getPredictionMeasurement(fixtureId, stored.homeTeam, stored.awayTeam, fixtureCompCtx);
   const statsFormH2H: HeadToHeadMeasurement | null =
     stored.homeStats?.recentMatches?.length ||
     stored.awayStats?.recentMatches?.length ||
@@ -274,7 +280,8 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
             h2hData = await flashscoreScraperService.getMatchHeadToHead(
               fixtureId,
               stored!.homeTeam,
-              stored!.awayTeam
+              stored!.awayTeam,
+              fixtureCompCtx
             );
           } catch {
             h2hData = null;
@@ -288,7 +295,8 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
             const onDemand = await OnDemandParser.getParsedH2H(
               fixtureId,
               stored!.homeTeam,
-              stored!.awayTeam
+              stored!.awayTeam,
+              fixtureCompCtx
             );
             h2hData = mergeH2HMeasurements(h2hData, onDemand, stored!.homeTeam, stored!.awayTeam);
           }

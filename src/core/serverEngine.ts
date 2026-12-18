@@ -21,6 +21,7 @@ import { matchesLeague, getLeagueAliases, cleanStr, isSimulationLeague, isExclud
 import { getRelativeDateStr, getCurrentSeason, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
 import { OnDemandParser } from './onDemandParser.js';
 import {
+  CompetitionContext,
   parseHeadToHeadFeedText,
   getTeamHistoricalMatches,
   teamMatchScore,
@@ -213,7 +214,8 @@ export class ServerEngine {
     teamName: string,
     fixtureDateStr: string,
     allMatches: HistoricalMatch[],
-    recentFormMatches?: TeamFormMatch[]
+    recentFormMatches?: TeamFormMatch[],
+    competitionContext?: CompetitionContext | string | null
   ): number {
     if (!fixtureDateStr || !teamName) return undefined as any;
     const fixtureTime = parseDateMsNoon(fixtureDateStr);
@@ -240,7 +242,7 @@ export class ServerEngine {
 
     // 2. Fallback to unified historical universe (O(1) WeakMap-indexed lookup)
     let latestPriorTime = 0;
-    const teamHistory = getTeamHistoricalMatches(teamName, allMatches);
+    const teamHistory = getTeamHistoricalMatches(teamName, allMatches, competitionContext);
 
     for (const m of teamHistory) {
       if (m.matchDate) {
@@ -470,17 +472,24 @@ export class ServerEngine {
     }
 
     // Dynamically calculate rest days if not already provided
+    const fixtureCompCtx: CompetitionContext = {
+      div: f.league,
+      leagueName: f.leagueName,
+      stage: f.stage,
+    };
     const restDaysHome = tacticalInput?.restDaysHome ?? f.restDaysHome ?? this.calculateDynamicRestDays(
       f.homeTeam,
       f.matchDate,
       allMatches,
-      cachedH2H?.homeRecentMatches
+      cachedH2H?.homeRecentMatches,
+      fixtureCompCtx
     );
     const restDaysAway = tacticalInput?.restDaysAway ?? f.restDaysAway ?? this.calculateDynamicRestDays(
       f.awayTeam,
       f.matchDate,
       allMatches,
-      cachedH2H?.awayRecentMatches
+      cachedH2H?.awayRecentMatches,
+      fixtureCompCtx
     );
 
     const infoItems = tacticalInput?.information || f.information;
@@ -735,9 +744,15 @@ export class ServerEngine {
     const homeStandingsPlayed = standingsPair.homeMatch?.entry?.played || 0;
     const awayStandingsPlayed = standingsPair.awayMatch?.entry?.played || 0;
 
+    const fixtureCompCtx = {
+      div: fixture.league,
+      leagueName: fixture.leagueName,
+      stage: fixture.stage,
+    };
+
     // 2. Home Team Historical Depth (Weight: 25% = 0.25) - O(1) WeakMap-indexed lookup
     const homeClean = (fixture.homeTeam || '').toLowerCase().trim();
-    const homeMatchesCount = fixture.homeTeam ? getTeamHistoricalMatches(fixture.homeTeam, allMatches).length : 0;
+    const homeMatchesCount = fixture.homeTeam ? getTeamHistoricalMatches(fixture.homeTeam, allMatches, fixtureCompCtx).length : 0;
 
     const scrapedHome = scrapedMap ? (scrapedMap.get(homeClean) || scrapedMap.get(fixture.id)) : null;
     const homeRecentCount = Math.max(
@@ -749,7 +764,7 @@ export class ServerEngine {
 
     // 3. Away Team Historical Depth (Weight: 25% = 0.25) - O(1) WeakMap-indexed lookup
     const awayClean = (fixture.awayTeam || '').toLowerCase().trim();
-    const awayMatchesCount = fixture.awayTeam ? getTeamHistoricalMatches(fixture.awayTeam, allMatches).length : 0;
+    const awayMatchesCount = fixture.awayTeam ? getTeamHistoricalMatches(fixture.awayTeam, allMatches, fixtureCompCtx).length : 0;
 
     const scrapedAway = scrapedMap ? (scrapedMap.get(awayClean) || scrapedMap.get(fixture.id)) : null;
     const awayRecentCount = Math.max(
@@ -1014,8 +1029,14 @@ export class ServerEngine {
             cachedH2HMap.get(f.id) ||
             (isPopulatedH2HMeasurement(predH2H) ? predH2H! : null);
 
+          const loopCompCtx: CompetitionContext = {
+            div: f.league,
+            leagueName: f.leagueName,
+            stage: f.stage,
+          };
+
           if (!cachedH2H) {
-            const pairedH2H = db.getPredictionMeasurement(f.id, f.homeTeam, f.awayTeam);
+            const pairedH2H = db.getPredictionMeasurement(f.id, f.homeTeam, f.awayTeam, loopCompCtx);
             if (isPopulatedH2HMeasurement(pairedH2H)) {
               cachedH2H = pairedH2H;
               cachedH2HMap.set(cleanId, pairedH2H!);
@@ -1026,7 +1047,7 @@ export class ServerEngine {
             const fsPairedId =
               f.providerId === 'FLASHSCORE' || f.id.startsWith('fs_')
                 ? cleanId
-                : db.findFlashscoreMatchIdByTeams(f.homeTeam, f.awayTeam);
+                : db.findFlashscoreMatchIdByTeams(f.homeTeam, f.awayTeam, f.matchDate, loopCompCtx);
             const rawCandidates = [cleanId, ...(fsPairedId && fsPairedId !== cleanId ? [fsPairedId] : [])];
             const hasRaw = rawCandidates.some(
               (cid) => rawFeedPaths.has(cid) || rawFeedPaths.has(`df_hh_1_${cid}`)
@@ -1038,7 +1059,8 @@ export class ServerEngine {
                   rawStored.rawText,
                   fsPairedId || cleanId,
                   f.homeTeam,
-                  f.awayTeam
+                  f.awayTeam,
+                  { div: f.league, leagueName: f.leagueName, stage: f.stage }
                 );
                 if (isPopulatedH2HMeasurement(parsedLocal)) {
                   cachedH2H = parsedLocal;
@@ -1054,7 +1076,12 @@ export class ServerEngine {
 
           if (!cachedH2H && !skipRemoteH2H) {
             try {
-              cachedH2H = await flashscoreScraperService.getMatchHeadToHead(f.id, f.homeTeam, f.awayTeam);
+              cachedH2H = await flashscoreScraperService.getMatchHeadToHead(
+                f.id,
+                f.homeTeam,
+                f.awayTeam,
+                { div: f.league, leagueName: f.leagueName, stage: f.stage }
+              );
               if (isPopulatedH2HMeasurement(cachedH2H)) {
                 cachedH2HMap.set(cleanId, cachedH2H!);
               } else {

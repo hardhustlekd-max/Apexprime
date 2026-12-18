@@ -819,11 +819,11 @@ export type LeagueScoringTier =
   | 'NOVELTY_SMALL_SIDED';
 
 const NOVELTY_SMALL_SIDED_PATTERN =
-  /\b(?:kings?\s*(?:league|cup|world)|baller\s*league|icon\s*league|7v7|6v6|futsal|indoor)\b/i;
+  /\b(?:kings?\s*(?:league|cup|world)|baller\s*league|icon\s*league|7v7|6v6|futsal|indoor|beach\s*soccer)\b/i;
 const YOUTH_ACADEMY_PATTERN =
-  /\b(?:u\s*1[4-9]|u\s*2[0-3]|under\s*1[4-9]|under\s*2[0-3]|youth|junior|academy|reserve(?:s|\s+league)?|primavera|next\s*gen|development\s+league|elite\s+league\s+u20)\b/i;
+  /\b(?:u\s*-?\s*(?:1[0-9]|2[0-3])|under\s*-?\s*(?:1[0-9]|2[0-3])|youth|juvenil|junior|academy|reserve(?:s|\s+league)?|primavera|next\s*gen|development\s+league|elite\s+league\s+u\d+|premier\s+league\s+2|pl2)\b/i;
 const WOMEN_SENIOR_PATTERN =
-  /\b(?:women|woman|femenina|feminin[ae]?|frauen|vrouwen|damer|kvinner|nwsl|wsl|sznl\s+women|liga\s*f|we\s+league)\b/i;
+  /\b(?:women(?:'?s)?|woman|femenin[oa]|femenil|feminin[ae]?|frauen|vrouwen|damer|kvinner|donne|femminile|ladies|girls|nwsl|wsl|uwcl|sznl\s+women|liga\s*f|we\s+league)\b/i;
 
 /**
  * Segregates high-variance novelty small-sided leagues, youth/reserve tiers,
@@ -845,7 +845,7 @@ export function classifyLeagueTier(
   if (!text) return 'SENIOR_11V11';
   if (NOVELTY_SMALL_SIDED_PATTERN.test(text)) return 'NOVELTY_SMALL_SIDED';
   if (YOUTH_ACADEMY_PATTERN.test(text)) return 'YOUTH_ACADEMY';
-  if (WOMEN_SENIOR_PATTERN.test(text) || /\bw$/i.test(text)) return 'WOMEN_SENIOR';
+  if (WOMEN_SENIOR_PATTERN.test(text) || /\(\s*[wf]\s*\)/i.test(text) || /\s[wf]$/i.test(text)) return 'WOMEN_SENIOR';
   return 'SENIOR_11V11';
 }
 
