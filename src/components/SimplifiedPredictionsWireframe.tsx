@@ -2,6 +2,7 @@ import React, { useMemo, useEffect, useRef, useCallback } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { BetSelection, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
+import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
   isFavoriteLeagueMatch,
@@ -74,30 +75,38 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
       ? selectedMarketKey === marketKey
       : selectedSelections.some((s) => s.fixtureId === fixture.id && s.marketKey === marketKey);
 
-  const getOddsForMarket = (marketKey: string, probability: number): number => {
+  const getMelbetOddsOnly = (marketKey: string): number | undefined => {
     const mOdds = fixture.marketOdds;
-    if (mOdds && mOdds.provider === 'MELBET') {
-      const mapped = mOdds.marketOddsByKey?.[marketKey as keyof typeof mOdds.marketOddsByKey];
-      if (mapped && mapped > 1.0) return mapped;
-      if (marketKey === 'HOME_WIN' && mOdds.homeOdds && mOdds.homeOdds > 1.0) return mOdds.homeOdds;
-      if (marketKey === 'DRAW' && mOdds.drawOdds && mOdds.drawOdds > 1.0) return mOdds.drawOdds;
-      if (marketKey === 'AWAY_WIN' && mOdds.awayOdds && mOdds.awayOdds > 1.0) return mOdds.awayOdds;
-      if (marketKey === 'DOUBLE_CHANCE_1X' && mOdds.dc1XOdds && mOdds.dc1XOdds > 1.0) return mOdds.dc1XOdds;
-      if (marketKey === 'DOUBLE_CHANCE_X2' && mOdds.dcX2Odds && mOdds.dcX2Odds > 1.0) return mOdds.dcX2Odds;
-      if (marketKey === 'DOUBLE_CHANCE_12' && mOdds.dc12Odds && mOdds.dc12Odds > 1.0) return mOdds.dc12Odds;
-      if (marketKey === 'DNB_HOME' && mOdds.dnbHomeOdds && mOdds.dnbHomeOdds > 1.0) return mOdds.dnbHomeOdds;
-      if (marketKey === 'DNB_AWAY' && mOdds.dnbAwayOdds && mOdds.dnbAwayOdds > 1.0) return mOdds.dnbAwayOdds;
-      if (marketKey === 'OVER_15' && mOdds.over15Odds && mOdds.over15Odds > 1.0) return mOdds.over15Odds;
-      if (marketKey === 'UNDER_15' && mOdds.under15Odds && mOdds.under15Odds > 1.0) return mOdds.under15Odds;
-      if (marketKey === 'OVER_25' && mOdds.over25Odds && mOdds.over25Odds > 1.0) return mOdds.over25Odds;
-      if (marketKey === 'UNDER_25' && mOdds.under25Odds && mOdds.under25Odds > 1.0) return mOdds.under25Odds;
-      if (marketKey === 'OVER_35' && mOdds.over35Odds && mOdds.over35Odds > 1.0) return mOdds.over35Odds;
-      if (marketKey === 'UNDER_35' && mOdds.under35Odds && mOdds.under35Odds > 1.0) return mOdds.under35Odds;
-      if (marketKey === 'OVER_45' && mOdds.over45Odds && mOdds.over45Odds > 1.0) return mOdds.over45Odds;
-      if (marketKey === 'UNDER_45' && mOdds.under45Odds && mOdds.under45Odds > 1.0) return mOdds.under45Odds;
-      if (marketKey === 'BTTS_YES' && mOdds.bttsYesOdds && mOdds.bttsYesOdds > 1.0) return mOdds.bttsYesOdds;
-      if (marketKey === 'BTTS_NO' && mOdds.bttsNoOdds && mOdds.bttsNoOdds > 1.0) return mOdds.bttsNoOdds;
-    }
+    if (!mOdds || mOdds.provider !== 'MELBET') return undefined;
+    const mapped = mOdds.marketOddsByKey?.[marketKey as keyof typeof mOdds.marketOddsByKey];
+    if (mapped && mapped > 1.01) return mapped;
+    if (marketKey === 'HOME_WIN' && mOdds.homeOdds && mOdds.homeOdds > 1.01) return mOdds.homeOdds;
+    if (marketKey === 'DRAW' && mOdds.drawOdds && mOdds.drawOdds > 1.01) return mOdds.drawOdds;
+    if (marketKey === 'AWAY_WIN' && mOdds.awayOdds && mOdds.awayOdds > 1.01) return mOdds.awayOdds;
+    if (marketKey === 'DOUBLE_CHANCE_1X' && mOdds.dc1XOdds && mOdds.dc1XOdds > 1.01) return mOdds.dc1XOdds;
+    if (marketKey === 'DOUBLE_CHANCE_X2' && mOdds.dcX2Odds && mOdds.dcX2Odds > 1.01) return mOdds.dcX2Odds;
+    if (marketKey === 'DOUBLE_CHANCE_12' && mOdds.dc12Odds && mOdds.dc12Odds > 1.01) return mOdds.dc12Odds;
+    if (marketKey === 'DNB_HOME' && mOdds.dnbHomeOdds && mOdds.dnbHomeOdds > 1.01) return mOdds.dnbHomeOdds;
+    if (marketKey === 'DNB_AWAY' && mOdds.dnbAwayOdds && mOdds.dnbAwayOdds > 1.01) return mOdds.dnbAwayOdds;
+    if (marketKey === 'OVER_15' && mOdds.over15Odds && mOdds.over15Odds > 1.01) return mOdds.over15Odds;
+    if (marketKey === 'UNDER_15' && mOdds.under15Odds && mOdds.under15Odds > 1.01) return mOdds.under15Odds;
+    if (marketKey === 'OVER_25' && mOdds.over25Odds && mOdds.over25Odds > 1.01) return mOdds.over25Odds;
+    if (marketKey === 'UNDER_25' && mOdds.under25Odds && mOdds.under25Odds > 1.01) return mOdds.under25Odds;
+    if (marketKey === 'OVER_35' && mOdds.over35Odds && mOdds.over35Odds > 1.01) return mOdds.over35Odds;
+    if (marketKey === 'UNDER_35' && mOdds.under35Odds && mOdds.under35Odds > 1.01) return mOdds.under35Odds;
+    if (marketKey === 'OVER_45' && mOdds.over45Odds && mOdds.over45Odds > 1.01) return mOdds.over45Odds;
+    if (marketKey === 'UNDER_45' && mOdds.under45Odds && mOdds.under45Odds > 1.01) return mOdds.under45Odds;
+    if (marketKey === 'BTTS_YES' && mOdds.bttsYesOdds && mOdds.bttsYesOdds > 1.01) return mOdds.bttsYesOdds;
+    if (marketKey === 'BTTS_NO' && mOdds.bttsNoOdds && mOdds.bttsNoOdds > 1.01) return mOdds.bttsNoOdds;
+    return undefined;
+  };
+
+  const passesRowMinOdds = (marketKey: string, probability: number): boolean =>
+    isAboveMinRecommendationOdds(probability, getMelbetOddsOnly(marketKey));
+
+  const getOddsForMarket = (marketKey: string, probability: number): number => {
+    const melbetOdd = getMelbetOddsOnly(marketKey);
+    if (melbetOdd && melbetOdd > 1.01) return melbetOdd;
     const rawFair = probability > 0 ? 1 / probability : 1.5;
     return Number(Math.max(1.02, Math.min(50, rawFair)).toFixed(2));
   };
@@ -124,6 +133,9 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
   const pick = (() => {
     if (!hasPred) return null;
     if (marketFilter !== 'MOST_LIKELY' && fixture.activeMarketPick) {
+      if (!passesRowMinOdds(fixture.activeMarketPick.key, fixture.activeMarketPick.probability)) {
+        return null;
+      }
       return {
         key: fixture.activeMarketPick.key,
         type: 'MARKET',
@@ -133,18 +145,21 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         probabilityFormatted: fixture.activeMarketPick.probabilityFormatted,
       };
     }
-    if (marketFilter === 'COMBOS' && fixture.comboPick) {
-      return {
-        key: fixture.comboPick.key,
-        type: 'COMBO',
-        shortLabel: fixture.comboPick.shortLabel,
-        label: fixture.comboPick.label,
-        probabilityPercent: fixture.comboPick.probabilityPercent,
-        probabilityFormatted: fixture.comboPick.probabilityFormatted,
-      };
+    if (marketFilter === 'COMBOS') {
+      if (fixture.comboPick && passesRowMinOdds(fixture.comboPick.key, fixture.comboPick.probability)) {
+        return {
+          key: fixture.comboPick.key,
+          type: 'COMBO',
+          shortLabel: fixture.comboPick.shortLabel,
+          label: fixture.comboPick.label,
+          probabilityPercent: fixture.comboPick.probabilityPercent,
+          probabilityFormatted: fixture.comboPick.probabilityFormatted,
+        };
+      }
+      return null;
     }
     if (marketFilter === 'DOUBLE_CHANCE') {
-      if (fixture.dcPick) {
+      if (fixture.dcPick && passesRowMinOdds(fixture.dcPick.key, fixture.dcPick.probability)) {
         return {
           key: fixture.dcPick.key,
           type: fixture.dcPick.shortLabel,
@@ -160,7 +175,10 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         const bestDc = [
           { key: 'DOUBLE_CHANCE_1X' as const, sl: '1X', label: `${fixture.homeTeam} or Draw (1X)`, pct: dc1X },
           { key: 'DOUBLE_CHANCE_X2' as const, sl: 'X2', label: `Draw or ${fixture.awayTeam} (X2)`, pct: dcX2 },
-        ].sort((a, b) => b.pct - a.pct)[0];
+        ]
+          .filter((c) => passesRowMinOdds(c.key, c.pct / 100))
+          .sort((a, b) => b.pct - a.pct)[0];
+        if (!bestDc) return null;
         return {
           key: bestDc.key,
           type: bestDc.sl,
@@ -170,44 +188,63 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
           probabilityFormatted: `${(bestDc.pct ?? 0).toFixed(1)}%`,
         };
       }
+      return null;
     }
     if (marketFilter === 'OVER_UNDER' && over25 !== null && under25 !== null) {
-      const isOver = over25 >= under25;
-      const pct = isOver ? over25 : under25;
+      const bestOu = [
+        { key: 'OVER_25' as const, sl: 'O2.5', label: 'Over 2.5 Goals', pct: over25 },
+        { key: 'UNDER_25' as const, sl: 'U2.5', label: 'Under 2.5 Goals', pct: under25 },
+      ]
+        .filter((c) => passesRowMinOdds(c.key, c.pct / 100))
+        .sort((a, b) => b.pct - a.pct)[0];
+      if (!bestOu) return null;
       return {
-        key: isOver ? ('OVER_25' as const) : ('UNDER_25' as const),
-        type: isOver ? 'O2.5' : 'U2.5',
-        shortLabel: isOver ? 'O2.5' : 'U2.5',
-        label: isOver ? 'Over 2.5 Goals' : 'Under 2.5 Goals',
-        probabilityPercent: pct,
-        probabilityFormatted: `${(pct ?? 0).toFixed(1)}%`,
+        key: bestOu.key,
+        type: bestOu.sl,
+        shortLabel: bestOu.sl,
+        label: bestOu.label,
+        probabilityPercent: bestOu.pct,
+        probabilityFormatted: `${(bestOu.pct ?? 0).toFixed(1)}%`,
       };
     }
     if (marketFilter === 'BTTS' && bttsYes !== null && bttsNo !== null) {
-      const isYes = bttsYes >= bttsNo;
-      const pct = isYes ? bttsYes : bttsNo;
+      const bestBtts = [
+        { key: 'BTTS_YES' as const, t: 'BTTS_Y', sl: 'GG', label: 'Both Teams To Score (Yes)', pct: bttsYes },
+        { key: 'BTTS_NO' as const, t: 'BTTS_N', sl: 'NG', label: 'Both Teams To Score (No)', pct: bttsNo },
+      ]
+        .filter((c) => passesRowMinOdds(c.key, c.pct / 100))
+        .sort((a, b) => b.pct - a.pct)[0];
+      if (!bestBtts) return null;
       return {
-        key: isYes ? ('BTTS_YES' as const) : ('BTTS_NO' as const),
-        type: isYes ? 'BTTS_Y' : 'BTTS_N',
-        shortLabel: isYes ? 'GG' : 'NG',
-        label: isYes ? 'Both Teams To Score (Yes)' : 'Both Teams To Score (No)',
-        probabilityPercent: pct,
-        probabilityFormatted: `${(pct ?? 0).toFixed(1)}%`,
+        key: bestBtts.key,
+        type: bestBtts.t,
+        shortLabel: bestBtts.sl,
+        label: bestBtts.label,
+        probabilityPercent: bestBtts.pct,
+        probabilityFormatted: `${(bestBtts.pct ?? 0).toFixed(1)}%`,
       };
     }
     if (marketFilter === 'MOST_LIKELY' && fixture.highestPick) {
-      const sl =
-        fixture.highestPick.type === 'BTTS_Y'
-          ? 'GG'
-          : fixture.highestPick.type === 'BTTS_N'
-          ? 'NG'
-          : fixture.highestPick.shortLabel;
-      return {
-        ...fixture.highestPick,
-        shortLabel: sl,
-      };
+      if (!fixture.highestPick.key || passesRowMinOdds(fixture.highestPick.key, fixture.highestPick.probability)) {
+        const sl =
+          fixture.highestPick.type === 'BTTS_Y'
+            ? 'GG'
+            : fixture.highestPick.type === 'BTTS_N'
+            ? 'NG'
+            : fixture.highestPick.shortLabel;
+        return {
+          ...fixture.highestPick,
+          shortLabel: sl,
+        };
+      }
     }
-    return fixture.authoritativePick || null;
+    if (
+      fixture.authoritativePick &&
+      passesRowMinOdds(fixture.authoritativePick.key, fixture.authoritativePick.probability)
+    ) {
+      return fixture.authoritativePick;
+    }
+    return null;
   })();
 
   const resolvePickKey = (p: typeof pick): string => {

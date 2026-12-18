@@ -20,6 +20,7 @@ import {
   isDisallowedMarketKey,
   normalizeMarketKey,
 } from '../core/marketEvaluator.js';
+import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { isSqliteEnabled, sqliteDb } from '../core/sqliteClient.js';
 import {
@@ -1226,6 +1227,7 @@ function enrichFixtureIntoExportMatch(
       bestValueBet:
         pred?.bestValueBet &&
         !isDisallowedMarketKey(pred.bestValueBet.key) &&
+        isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds) &&
         mlo?.convictionTier !== 'SKIP'
           ? pred.bestValueBet
           : null,

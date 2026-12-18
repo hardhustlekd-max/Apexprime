@@ -10,6 +10,7 @@ import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from './fee
 import { featuredTipsDb } from './featuredTipsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import { ApexEngine } from './poisson.js';
+import { isAboveMinRecommendationOdds } from './oddsMath.js';
 import { leaguePerformanceDb } from './leaguePerformanceDb.js';
 import type { MostLosingLeagueRef, TopWinningLeagueRef } from './topWinningLeagues.js';
 
@@ -265,6 +266,7 @@ export class PredictionsDB {
     try {
       this.backfillPredictionsFromUpcomingAndHistoryIfNeeded();
       await this.reconcileStaleMatches();
+      this.enforceMinOddsFloorOnUpcomingPredictions();
       console.log('[PredictionsDB] Initialized unified SQLite prediction store and reconciled local match states.');
     } catch (err: any) {
       console.warn('[PredictionsDB] SQLite predictions initialization notice:', err?.message);
@@ -281,6 +283,198 @@ export class PredictionsDB {
 
     // Keep background FT reconciliation automated while Load Data & Scraping are active
     this.startAutoReconciliationScheduler();
+  }
+
+  public enforceMinOddsFloorOnUpcomingPredictions(): number {
+    if (!isSqliteEnabled()) return 0;
+    let updatedCount = 0;
+    try {
+      const activeSettings = getPersistedEngineSettings();
+      const predRows = sqliteDb
+        .prepare(`
+          SELECT fixture_id, home_team, away_team, status, tip_key, tip_prob, full_fixture_json
+          FROM predictions
+          WHERE (match_state IS NULL OR LOWER(match_state) != 'completed')
+            AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'POSTPONED', 'CANCELLED', 'CANCELED')
+        `)
+        .all() as any[];
+
+      const updatePredStmt = sqliteDb.prepare(`
+        UPDATE predictions
+        SET tip_key = ?, tip_name = ?, tip_prob = ?, full_fixture_json = ?
+        WHERE fixture_id = ?
+      `);
+
+      const updatedFixturesForVe: Fixture[] = [];
+      const applyPredUpdates = sqliteDb.transaction(() => {
+        for (const r of predRows) {
+          if (!r.full_fixture_json) continue;
+          let f: Fixture;
+          try {
+            f = JSON.parse(r.full_fixture_json);
+          } catch {
+            continue;
+          }
+          const pred = f.prediction;
+          if (!pred) continue;
+
+          const oddsRef = f.marketOdds || pred.marketOdds;
+          const mlo = f.mostLikelyOutcome || pred.mostLikelyOutcome;
+          const mloKey = mlo?.marketKey || r.tip_key || '';
+          const mloProb = Number(mlo?.probability ?? r.tip_prob ?? 0);
+          const mloOdd = mloKey
+            ? (extractMelbetOddFromScraped(mloKey, oddsRef) ??
+               f.markets?.find((m) => m.key === mloKey)?.marketOdds)
+            : undefined;
+
+          const violatesMlo = Boolean(mloKey && !isAboveMinRecommendationOdds(mloProb, mloOdd));
+          const violatesVb = Boolean(
+            pred.bestValueBet &&
+              !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
+          );
+          const violatesMarketFlags = Boolean(
+            Array.isArray(f.markets) &&
+              f.markets.some(
+                (m) =>
+                  (m.isMostLikely || m.isPositiveEV) &&
+                  !isAboveMinRecommendationOdds(
+                    m.probability,
+                    extractMelbetOddFromScraped(m.key, oddsRef) ?? m.marketOdds
+                  )
+              )
+          );
+
+          if (!violatesMlo && !violatesVb && !violatesMarketFlags) continue;
+
+          const calc = ApexEngine.calculateMarkets(
+            pred,
+            activeSettings,
+            f.homeTeam || r.home_team,
+            f.awayTeam || r.away_team,
+            oddsRef
+          );
+          const nextTip = calc.mostLikelyOutcome;
+          const nextFixture: Fixture = {
+            ...f,
+            markets: calc.markets,
+            mostLikelyOutcome: nextTip,
+            prediction: {
+              ...pred,
+              mostLikelyOutcome: nextTip,
+              bestValueBet: calc.bestValueBet,
+            },
+          };
+          const nextTipKey = nextTip?.marketKey || '';
+          const nextTipName = nextTip?.selection || 'No Bet (>1.20)';
+          const nextTipProb = Number(nextTip?.probability ?? 0);
+
+          updatePredStmt.run(
+            nextTipKey,
+            nextTipName,
+            nextTipProb,
+            this.sanitizeFixtureForStorage(nextFixture),
+            r.fixture_id
+          );
+          updatedFixturesForVe.push(nextFixture);
+          updatedCount++;
+        }
+      });
+      applyPredUpdates();
+
+      const upcomingRows = sqliteDb
+        .prepare(`
+          SELECT id, home_team, away_team, status, prediction_json, markets_json, best_value_market_json, market_odds_json
+          FROM upcoming_fixtures
+          WHERE prediction_json IS NOT NULL
+            AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'POSTPONED', 'CANCELLED', 'CANCELED')
+        `)
+        .all() as any[];
+
+      const updateUpcomingStmt = sqliteDb.prepare(`
+        UPDATE upcoming_fixtures
+        SET prediction_json = ?, markets_json = ?, best_value_market_json = ?
+        WHERE id = ?
+      `);
+
+      const applyUpcomingUpdates = sqliteDb.transaction(() => {
+        for (const ur of upcomingRows) {
+          let pred: any;
+          let markets: MarketOption[] | undefined;
+          let bestMarket: any;
+          let marketOdds: ScrapedMarketOdds | undefined;
+          try {
+            pred = ur.prediction_json ? JSON.parse(ur.prediction_json) : null;
+            markets = ur.markets_json ? JSON.parse(ur.markets_json) : undefined;
+            bestMarket = ur.best_value_market_json ? JSON.parse(ur.best_value_market_json) : undefined;
+            marketOdds = ur.market_odds_json ? JSON.parse(ur.market_odds_json) : undefined;
+          } catch {
+            continue;
+          }
+          if (!pred) continue;
+
+          const oddsRef = marketOdds || pred.marketOdds;
+          const mlo = bestMarket || pred.mostLikelyOutcome;
+          const mloKey = mlo?.marketKey || '';
+          const mloProb = Number(mlo?.probability ?? 0);
+          const mloOdd = mloKey
+            ? (extractMelbetOddFromScraped(mloKey, oddsRef) ??
+               markets?.find((m) => m.key === mloKey)?.marketOdds)
+            : undefined;
+
+          const violatesMlo = Boolean(mloKey && !isAboveMinRecommendationOdds(mloProb, mloOdd));
+          const violatesVb = Boolean(
+            pred.bestValueBet &&
+              !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
+          );
+          const violatesMarketFlags = Boolean(
+            Array.isArray(markets) &&
+              markets.some(
+                (m) =>
+                  (m.isMostLikely || m.isPositiveEV) &&
+                  !isAboveMinRecommendationOdds(
+                    m.probability,
+                    extractMelbetOddFromScraped(m.key, oddsRef) ?? m.marketOdds
+                  )
+              )
+          );
+
+          if (!violatesMlo && !violatesVb && !violatesMarketFlags) continue;
+
+          const calc = ApexEngine.calculateMarkets(
+            pred,
+            activeSettings,
+            ur.home_team,
+            ur.away_team,
+            oddsRef
+          );
+          const { measurements: _pm, marketOdds: _pmo, mostLikelyOutcome: _pml, ...restPred } = {
+            ...pred,
+            bestValueBet: calc.bestValueBet,
+          };
+          updateUpcomingStmt.run(
+            JSON.stringify(restPred),
+            JSON.stringify(calc.markets),
+            calc.mostLikelyOutcome ? JSON.stringify(calc.mostLikelyOutcome) : null,
+            ur.id
+          );
+          updatedCount++;
+        }
+      });
+      applyUpcomingUpdates();
+
+      if (updatedFixturesForVe.length > 0) {
+        try {
+          valueEdgeDb.saveValueEdgeRecommendations(updatedFixturesForVe);
+        } catch {}
+      }
+      if (updatedCount > 0) {
+        notifyDbMutation();
+        console.log(`[PredictionsDB] Enforced > 1.20 minimum odds floor across ${updatedCount} cached upcoming prediction record(s).`);
+      }
+    } catch (err: any) {
+      console.warn('[PredictionsDB] Non-fatal notice enforcing >1.20 odds floor:', err?.message);
+    }
+    return updatedCount;
   }
 
   public hasPendingReconciliationCandidates(): boolean {
@@ -599,23 +793,66 @@ export class PredictionsDB {
               continue;
             }
 
+            const statusUpper = String(f.status || 'SCHEDULED').toUpperCase();
+            const isFin =
+              statusUpper === 'FINISHED' ||
+              statusUpper === 'POSTPONED' ||
+              statusUpper === 'CANCELLED' ||
+              (f as any).match_state === 'completed' ||
+              f.kickOffTime === 'FT';
+            const state = isFin ? 'completed' : 'upcoming';
+            if (state === 'completed') {
+              hasCompletedSaved = true;
+            }
+
             const pred = f.prediction;
             let resolvedMarkets = f.markets;
             let bestTip = f.mostLikelyOutcome || pred.mostLikelyOutcome;
+            const oddsRef = f.marketOdds || pred.marketOdds;
+            const bestTipOdd = bestTip?.marketKey
+              ? (extractMelbetOddFromScraped(bestTip.marketKey, oddsRef) ??
+                 resolvedMarkets?.find((m) => m.key === bestTip!.marketKey)?.marketOdds)
+              : undefined;
+            const violatesTipFloor = Boolean(
+              state !== 'completed' &&
+                bestTip?.marketKey &&
+                !isAboveMinRecommendationOdds(Number(bestTip.probability ?? 0), bestTipOdd)
+            );
+            const violatesVbFloor = Boolean(
+              state !== 'completed' &&
+                pred.bestValueBet &&
+                !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
+            );
+            const violatesMarketFlags = Boolean(
+              state !== 'completed' &&
+                Array.isArray(resolvedMarkets) &&
+                resolvedMarkets.some(
+                  (m) =>
+                    (m.isMostLikely || m.isPositiveEV) &&
+                    !isAboveMinRecommendationOdds(
+                      m.probability,
+                      extractMelbetOddFromScraped(m.key, oddsRef) ?? m.marketOdds
+                    )
+                )
+            );
 
-            if (!resolvedMarkets || resolvedMarkets.length === 0 || !bestTip) {
+            let effectiveBestValueBet = pred.bestValueBet;
+            if (!resolvedMarkets || resolvedMarkets.length === 0 || !bestTip || violatesTipFloor || violatesVbFloor || violatesMarketFlags) {
               const calc = ApexEngine.calculateMarkets(
                 pred,
                 activeSettings,
                 f.homeTeam,
                 f.awayTeam,
-                f.marketOdds || pred.marketOdds
+                oddsRef
               );
-              if (!resolvedMarkets || resolvedMarkets.length === 0) {
+              if (!resolvedMarkets || resolvedMarkets.length === 0 || violatesTipFloor || violatesVbFloor || violatesMarketFlags) {
                 resolvedMarkets = calc.markets;
               }
-              if (!bestTip) {
+              if (!bestTip || violatesTipFloor) {
                 bestTip = calc.mostLikelyOutcome;
+              }
+              if (violatesVbFloor || violatesTipFloor || violatesMarketFlags) {
+                effectiveBestValueBet = calc.bestValueBet;
               }
             }
 
@@ -629,24 +866,23 @@ export class PredictionsDB {
             let tipProb = Number(bestTip?.probability ?? 0);
 
             if (!tipKey && (hw > 0 || dr > 0 || aw > 0)) {
-              if (hw >= dr && hw >= aw) {
-                tipKey = 'HOME_WIN';
-                tipName = `${f.homeTeam} Win`;
-                tipProb = hw;
-              } else if (aw >= hw && aw >= dr) {
-                tipKey = 'AWAY_WIN';
-                tipName = `${f.awayTeam} Win`;
-                tipProb = aw;
-              } else {
-                tipKey = 'DRAW';
-                tipName = 'Draw';
-                tipProb = dr;
+              const oneX2Cands = [
+                { key: 'HOME_WIN', name: `${f.homeTeam} Win`, prob: hw },
+                { key: 'AWAY_WIN', name: `${f.awayTeam} Win`, prob: aw },
+                { key: 'DRAW', name: 'Draw', prob: dr },
+              ]
+                .filter((c) => c.prob > 0 && (state === 'completed' || isAboveMinRecommendationOdds(c.prob, extractMelbetOddFromScraped(c.key, oddsRef))))
+                .sort((a, b) => b.prob - a.prob);
+              if (oneX2Cands.length > 0) {
+                tipKey = oneX2Cands[0].key;
+                tipName = oneX2Cands[0].name;
+                tipProb = oneX2Cands[0].prob;
               }
             }
             if (!tipKey) {
-              tipKey = 'HOME_WIN';
-              tipName = `${f.homeTeam} Win`;
-              tipProb = hw;
+              tipKey = '';
+              tipName = 'No Bet (>1.20)';
+              tipProb = 0;
             }
 
             const fixtureToStore: Fixture = {
@@ -655,22 +891,10 @@ export class PredictionsDB {
               mostLikelyOutcome: bestTip,
               prediction: {
                 ...pred,
-                mostLikelyOutcome: bestTip || pred.mostLikelyOutcome,
+                mostLikelyOutcome: bestTip || undefined,
+                bestValueBet: effectiveBestValueBet,
               },
             };
-
-            // Determine match state: only mark as completed if status is FINISHED/POSTPONED/CANCELLED or FT
-            const statusUpper = String(f.status || 'SCHEDULED').toUpperCase();
-            const isFin =
-              statusUpper === 'FINISHED' ||
-              statusUpper === 'POSTPONED' ||
-              statusUpper === 'CANCELLED' ||
-              (f as any).match_state === 'completed' ||
-              f.kickOffTime === 'FT';
-            const state = isFin ? 'completed' : 'upcoming';
-            if (state === 'completed') {
-              hasCompletedSaved = true;
-            }
 
             stmt.run(
               f.id,

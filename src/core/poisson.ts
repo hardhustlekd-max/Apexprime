@@ -43,7 +43,7 @@ import {
   toLeagueRuleContext,
 } from './leagueRules.js';
 import { getLeaguePopularityScore } from './leaguePriority.js';
-import { powerDevig2Way, powerDevig3Way, powerDevigOdds } from './oddsMath.js';
+import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds } from './oddsMath.js';
 import {
   applyCalibrationToOneX2,
   applyPlattCalibration,
@@ -3239,13 +3239,14 @@ export class ApexEngine {
 
       const isBanker = prob >= (settings.safeWinThreshold || 0.70);
       const decOdds = lookupMarketDecimalOdds(key);
+      const passesMinOdds = isAboveMinRecommendationOdds(prob, decOdds);
       let evEdge: number | undefined;
       let isPositiveEV: boolean | undefined;
       let kellyStakeFraction: number | undefined;
 
       if (decOdds && decOdds > 1.01) {
         evEdge = Number((prob * decOdds - 1).toFixed(4));
-        isPositiveEV = evEdge >= minEvEffective;
+        isPositiveEV = passesMinOdds && evEdge >= minEvEffective;
         const b = decOdds - 1;
         const fullKelly = Math.max(0, (prob * b - (1 - prob)) / b);
         kellyStakeFraction = isPositiveEV
@@ -3264,6 +3265,7 @@ export class ApexEngine {
 
         if (
           isPositiveEV &&
+          passesMinOdds &&
           !EXCLUDED_TIP_KEYS.has(key) &&
           passesCoinFlipFloor &&
           (!bestValueBet || evEdge > bestValueBet.evEdge)
@@ -3548,7 +3550,8 @@ export class ApexEngine {
     const outcomeCandidates = markets.filter(
       (m) =>
         !EXCLUDED_TIP_KEYS.has(m.key) &&
-        !/(?:^|_)05(?:_|$)/.test(String(m.key).toUpperCase())
+        !/(?:^|_)05(?:_|$)/.test(String(m.key).toUpperCase()) &&
+        isAboveMinRecommendationOdds(m.probability, m.marketOdds)
     );
 
     const hasXgMatchCounts =
@@ -3729,9 +3732,17 @@ export class ApexEngine {
       return score;
     };
 
-    let mostLikelyMarket = outcomeCandidates[0] || markets[0];
+    const fallbackQualifyingMarkets =
+      outcomeCandidates.length > 0
+        ? outcomeCandidates
+        : markets
+            .filter((m) => isAboveMinRecommendationOdds(m.probability, m.marketOdds))
+            .slice()
+            .sort((a, b) => b.probability - a.probability);
+
+    let mostLikelyMarket = fallbackQualifyingMarkets[0];
     let bestConvictionScore = mostLikelyMarket ? scoreCandidateTip(mostLikelyMarket) : 0;
-    for (const m of outcomeCandidates) {
+    for (const m of fallbackQualifyingMarkets) {
       const s = scoreCandidateTip(m);
       if (s > bestConvictionScore || (Math.abs(s - bestConvictionScore) < 1e-6 && m.probability > (mostLikelyMarket?.probability || 0))) {
         mostLikelyMarket = m;
@@ -3791,7 +3802,7 @@ export class ApexEngine {
       const passesMarketForElite =
         selectedDeviggedProb !== undefined
           ? selectedDeviggedProb >= 0.72 && marketDivergenceGap <= 0.10
-          : p >= Math.max(0.83, minMediumProb + 0.14) && inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
+          : p >= Math.max(0.80, minMediumProb + 0.12) && inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
       const passesMarketForHigh =
         selectedDeviggedProb === undefined ||
         (selectedDeviggedProb >= 0.64 && marketDivergenceGap <= 0.12);

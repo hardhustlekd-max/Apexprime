@@ -60,6 +60,7 @@ import {
   normalizeMarketKey,
   parseUpcomingMarketFilter,
 } from '../core/marketEvaluator.js';
+import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { DEFAULT_POPULAR_MARKET_KEYS } from '../core/marketActivity.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
@@ -117,11 +118,9 @@ export function extractMelbetOddsServer(
   return extractMelbetOddFromScraped(marketKey, marketOdds) ?? null;
 }
 
-const MIN_RECOMMENDED_ODD = 1.30;
 function satisfiesOddsStandard(marketKey: string, prob: number, marketOdds?: ScrapedMarketOdds): boolean {
   const melbet = extractMelbetOddsServer(marketKey, marketOdds);
-  const effectiveOdds = melbet !== null && melbet > 1.0 ? melbet : (prob > 0 ? 1 / prob : 1.5);
-  return effectiveOdds >= MIN_RECOMMENDED_ODD;
+  return isAboveMinRecommendationOdds(prob, melbet);
 }
 
 function getFeaturedMarketCategory(key: MarketOption['key']): string {
@@ -292,33 +291,27 @@ function computePrecomputedFields(
   const bttsY = safeProb(pred.bttsProb);
   const bttsN = Math.max(0, 1 - bttsY);
 
-  let authKey: 'HOME_WIN' | 'DRAW' | 'AWAY_WIN' = 'HOME_WIN';
-  let authType: '1' | 'X' | '2' = '1';
-  let authLabel = `${f.homeTeam} Win`;
-  let authProb = hw;
+  const oddsRef = f.marketOdds || pred?.marketOdds;
+  const oneX2Candidates = [
+    { key: 'HOME_WIN' as const, type: '1' as const, label: `${f.homeTeam} Win`, prob: hw },
+    { key: 'DRAW' as const, type: 'X' as const, label: 'Draw', prob: dr },
+    { key: 'AWAY_WIN' as const, type: '2' as const, label: `${f.awayTeam} Win`, prob: aw },
+  ]
+    .filter((c) => c.prob > 0 && satisfiesOddsStandard(c.key, c.prob, oddsRef))
+    .sort((a, b) => b.prob - a.prob);
 
-  if (aw >= hw && aw >= dr) {
-    authKey = 'AWAY_WIN';
-    authType = '2';
-    authLabel = `${f.awayTeam} Win`;
-    authProb = aw;
-  } else if (dr >= hw && dr >= aw) {
-    authKey = 'DRAW';
-    authType = 'X';
-    authLabel = 'Draw';
-    authProb = dr;
-  }
-
-  const authPercent = round1(authProb);
-  const authoritativePick: Fixture['authoritativePick'] = {
-    key: authKey,
-    type: authType,
-    label: authLabel,
-    shortLabel: authType,
-    probability: authProb,
-    probabilityPercent: authPercent,
-    probabilityFormatted: format1(authProb),
-  };
+  const authCandidate = oneX2Candidates[0];
+  const authoritativePick: Fixture['authoritativePick'] = authCandidate
+    ? {
+        key: authCandidate.key,
+        type: authCandidate.type,
+        label: authCandidate.label,
+        shortLabel: authCandidate.type,
+        probability: authCandidate.prob,
+        probabilityPercent: round1(authCandidate.prob),
+        probabilityFormatted: format1(authCandidate.prob),
+      }
+    : undefined;
 
   let resolvedMarkets: MarketOption[];
   let calcMostLikely = f.mostLikelyOutcome || pred.mostLikelyOutcome;
@@ -330,8 +323,33 @@ function computePrecomputedFields(
     Array.isArray(f.markets) && f.markets.some((m) => m.key.startsWith('COMBO_'));
   const hasStoredTotals =
     Array.isArray(f.markets) && f.markets.some((m) => m.key === 'OVER_25');
+  const storedMloViolatesFloor = Boolean(
+    calcMostLikely?.marketKey &&
+      !satisfiesOddsStandard(calcMostLikely.marketKey, calcMostLikely.probability, oddsRef)
+  );
+  const storedVbViolatesFloor = Boolean(
+    pred.bestValueBet &&
+      !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
+  );
+  const storedMarketFlagsViolateFloor = Boolean(
+    Array.isArray(f.markets) &&
+      f.markets.some(
+        (m) =>
+          (m.isMostLikely || m.isPositiveEV) &&
+          !satisfiesOddsStandard(m.key, m.probability, oddsRef)
+      )
+  );
 
-  if (hasStoredCombos && hasStoredTotals && f.markets) {
+  let effectivePredBestValueBet = pred.bestValueBet;
+
+  if (
+    hasStoredCombos &&
+    hasStoredTotals &&
+    f.markets &&
+    !storedMloViolatesFloor &&
+    !storedVbViolatesFloor &&
+    !storedMarketFlagsViolateFloor
+  ) {
     resolvedMarkets = f.markets.filter((m) => !isDisallowedMarketKey(m.key) && m.key !== 'DOUBLE_CHANCE_12');
   } else {
     const resolvedSettings = activeSettings || db.getSettings() || DEFAULT_ENGINE_SETTINGS;
@@ -340,15 +358,13 @@ function computePrecomputedFields(
       resolvedSettings,
       f.homeTeam,
       f.awayTeam,
-      f.marketOdds || pred.marketOdds
+      oddsRef
     );
     resolvedMarkets = (calc.markets || []).filter((m) => !isDisallowedMarketKey(m.key) && m.key !== 'DOUBLE_CHANCE_12');
-    if (!calcMostLikely) {
-      calcMostLikely = calc.mostLikelyOutcome;
-    }
+    calcMostLikely = calc.mostLikelyOutcome;
+    effectivePredBestValueBet = calc.bestValueBet;
   }
 
-  const oddsRef = f.marketOdds || pred?.marketOdds;
   if (calcMostLikely?.marketKey && (!satisfiesOddsStandard(calcMostLikely.marketKey, calcMostLikely.probability, oddsRef) || isDisallowedMarketKey(calcMostLikely.marketKey))) {
     calcMostLikely = undefined;
   }
@@ -362,32 +378,36 @@ function computePrecomputedFields(
   const useCalcMostLikely = Boolean(
     calcMostLikely?.marketKey &&
       !isDisallowedMarketKey(calcMostLikely.marketKey) &&
-      !WORKER_TRIVIAL_EXTREME_KEYS.has(calcMostLikely.marketKey)
+      !WORKER_TRIVIAL_EXTREME_KEYS.has(calcMostLikely.marketKey) &&
+      satisfiesOddsStandard(calcMostLikely.marketKey, calcMostLikely.probability, oddsRef)
   );
   const mlMarketMatch = useCalcMostLikely
     ? resolvedMarkets.find((m) => m.key === calcMostLikely!.marketKey)
     : undefined;
 
-  const highestProb = useCalcMostLikely
-    ? (mlMarketMatch?.probability ?? calcMostLikely!.probability)
-    : (bestMarket ? bestMarket.probability : authProb);
-  const highestPercent = round1(highestProb);
-  const highestKey = useCalcMostLikely
+  const selectedHighestKey = useCalcMostLikely
     ? calcMostLikely!.marketKey
-    : (bestMarket ? bestMarket.key : authKey);
-  const highestLabel = useCalcMostLikely
+    : bestMarket?.key;
+  const selectedHighestProb = useCalcMostLikely
+    ? (mlMarketMatch?.probability ?? calcMostLikely!.probability)
+    : bestMarket?.probability;
+  const selectedHighestLabel = useCalcMostLikely
     ? (mlMarketMatch?.name || calcMostLikely!.selection)
-    : (bestMarket ? bestMarket.name : authLabel);
+    : bestMarket?.name;
 
-  const highestPick: Fixture['highestPick'] = {
-    key: highestKey,
-    type: mapMarketToPickType(highestKey),
-    label: highestLabel,
-    shortLabel: getShortMarketLabel(highestKey, highestLabel),
-    probability: highestProb,
-    probabilityPercent: highestPercent,
-    probabilityFormatted: format1(highestProb),
-  };
+  const highestPercent = selectedHighestProb !== undefined ? round1(selectedHighestProb) : undefined;
+  const highestPick: Fixture['highestPick'] =
+    selectedHighestKey && selectedHighestProb !== undefined && selectedHighestLabel
+      ? {
+          key: selectedHighestKey,
+          type: mapMarketToPickType(selectedHighestKey),
+          label: selectedHighestLabel,
+          shortLabel: getShortMarketLabel(selectedHighestKey, selectedHighestLabel),
+          probability: selectedHighestProb,
+          probabilityPercent: highestPercent!,
+          probabilityFormatted: format1(selectedHighestProb),
+        }
+      : undefined;
 
   const bestCombo = resolvedMarkets
     .filter((m) => (m.key.startsWith('COMBO_') || m.key === 'HOME_WIN_TO_NIL' || m.key === 'AWAY_WIN_TO_NIL') && satisfiesOddsStandard(m.key, m.probability, oddsRef))
@@ -406,7 +426,11 @@ function computePrecomputedFields(
     : undefined;
 
   const bestDc = resolvedMarkets
-    .filter((m) => m.key === 'DOUBLE_CHANCE_1X' || m.key === 'DOUBLE_CHANCE_X2')
+    .filter(
+      (m) =>
+        (m.key === 'DOUBLE_CHANCE_1X' || m.key === 'DOUBLE_CHANCE_X2') &&
+        satisfiesOddsStandard(m.key, m.probability, oddsRef)
+    )
     .slice()
     .sort((a, b) => b.probability - a.probability)[0];
 
@@ -426,6 +450,13 @@ function computePrecomputedFields(
   const bttsYesPct = round1(bttsY);
   const bttsNoPct = Number((100 - bttsYesPct).toFixed(1));
 
+  const tipProbOverUnderCandidates: number[] = [];
+  if (satisfiesOddsStandard('OVER_25', o25, oddsRef)) tipProbOverUnderCandidates.push(over25Pct);
+  if (satisfiesOddsStandard('UNDER_25', u25, oddsRef)) tipProbOverUnderCandidates.push(under25Pct);
+  const tipProbBttsCandidates: number[] = [];
+  if (satisfiesOddsStandard('BTTS_YES', bttsY, oddsRef)) tipProbBttsCandidates.push(bttsYesPct);
+  if (satisfiesOddsStandard('BTTS_NO', bttsN, oddsRef)) tipProbBttsCandidates.push(bttsNoPct);
+
   const probs: Fixture['probs'] = {
     home: round1(hw),
     draw: round1(dr),
@@ -435,19 +466,22 @@ function computePrecomputedFields(
     bttsYes: bttsYesPct,
     bttsNo: bttsNoPct,
     tipProbMostLikely: highestPercent,
-    tipProbOverUnder: Math.max(over25Pct, under25Pct),
-    tipProbBtts: Math.max(bttsYesPct, bttsNoPct),
-    tipProb1X2: authoritativePick.probabilityPercent,
+    tipProbOverUnder:
+      tipProbOverUnderCandidates.length > 0 ? Math.max(...tipProbOverUnderCandidates) : undefined,
+    tipProbBtts:
+      tipProbBttsCandidates.length > 0 ? Math.max(...tipProbBttsCandidates) : undefined,
+    tipProb1X2: authoritativePick?.probabilityPercent,
     tipProbCombo: comboPick?.probabilityPercent,
     tipProbDoubleChance: dcPick?.probabilityPercent,
   };
 
   const sanitizedBestValueBet =
-    pred.bestValueBet &&
-    !isDisallowedMarketKey(pred.bestValueBet.key) &&
-    !WORKER_TRIVIAL_EXTREME_KEYS.has(pred.bestValueBet.key) &&
+    effectivePredBestValueBet &&
+    !isDisallowedMarketKey(effectivePredBestValueBet.key) &&
+    !WORKER_TRIVIAL_EXTREME_KEYS.has(effectivePredBestValueBet.key) &&
+    isAboveMinRecommendationOdds(effectivePredBestValueBet.probability, effectivePredBestValueBet.marketOdds) &&
     calcMostLikely?.convictionTier !== 'SKIP'
-      ? pred.bestValueBet
+      ? effectivePredBestValueBet
       : undefined;
 
   // Minimal prediction summary for list views (eliminates heavy 6x6 matrix, H2H, elo, stats blobs)
@@ -601,7 +635,10 @@ function resolveMarketPickForMarkets(
   const validMarkets = markets.filter(
     (m) => !isDisallowedMarketKey(m.key) && satisfiesOddsStandard(m.key, m.probability, marketOdds)
   );
-  const poolMarkets = validMarkets.length > 0 ? validMarkets : markets.filter((m) => !isDisallowedMarketKey(m.key));
+  if (validMarkets.length === 0) {
+    return null;
+  }
+  const poolMarkets = validMarkets;
 
   let matched: MarketOption | undefined;
 

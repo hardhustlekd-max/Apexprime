@@ -15,7 +15,8 @@ import {
 import { ApexEngine } from '../core/poisson.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
-import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
+import { extractMelbetOddFromScraped, isDisallowedMarketKey } from '../core/marketEvaluator.js';
+import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { resolveTierRuleFallback, toLeagueRuleContext } from '../core/leagueRules.js';
 import { loggerService } from './loggerService.js';
 
@@ -521,6 +522,31 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
           (stored.marketOdds.provider === 'MELBET' &&
             stored.prediction?.marketOdds?.provider !== 'MELBET'))
     );
+    const mloKey = stored.prediction.mostLikelyOutcome?.marketKey || stored.mostLikelyOutcome?.marketKey;
+    const mloProb = Number(stored.prediction.mostLikelyOutcome?.probability ?? stored.mostLikelyOutcome?.probability ?? 0);
+    const mloOdds =
+      (mloKey ? extractMelbetOddFromScraped(mloKey, stored.marketOdds || stored.prediction.marketOdds) : undefined) ??
+      (mloKey ? stored.markets?.find((m) => m.key === mloKey)?.marketOdds : undefined);
+    const violatesMinOddsFloor =
+      Boolean(mloKey && !isAboveMinRecommendationOdds(mloProb, mloOdds)) ||
+      Boolean(
+        stored.prediction.bestValueBet &&
+          !isAboveMinRecommendationOdds(
+            stored.prediction.bestValueBet.probability,
+            stored.prediction.bestValueBet.marketOdds
+          )
+      ) ||
+      Boolean(
+        Array.isArray(stored.markets) &&
+          stored.markets.some(
+            (m) =>
+              (m.isMostLikely || m.isPositiveEV) &&
+              !isAboveMinRecommendationOdds(
+                m.probability,
+                extractMelbetOddFromScraped(m.key, stored.marketOdds || stored.prediction?.marketOdds) ?? m.marketOdds
+              )
+          )
+      );
 
     if (stored.prediction && !stored.prediction.leagueRuleContext) {
       const dbRule = isSqliteEnabled() ? db.getLeagueRule(stored.league, stored.leagueName) : null;
@@ -532,7 +558,7 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
       };
     }
 
-    if (!has1x2Markets || !hasComprehensiveMarkets || !hasOverUnderMarkets || hasDisallowedMarket || needsEvPopulation) {
+    if (!has1x2Markets || !hasComprehensiveMarkets || !hasOverUnderMarkets || hasDisallowedMarket || needsEvPopulation || violatesMinOddsFloor) {
       const settings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
       const updatedPrediction = {
         ...stored.prediction,
@@ -552,6 +578,14 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
       };
       stored.markets = recalc.markets.filter((m) => !isDisallowedMarketKey(m.key));
       stored.mostLikelyOutcome = recalc.mostLikelyOutcome;
+      if (violatesMinOddsFloor && String(stored.status || '').toUpperCase() !== 'FINISHED') {
+        try {
+          db.saveUpcomingFixturesSync([stored]);
+          predictionsDb.savePredictionsSync([stored], { quiet: true });
+        } catch {
+          // Non-fatal persistence safeguard
+        }
+      }
     } else if (Array.isArray(stored.markets)) {
       stored.markets = stored.markets.filter((m) => !isDisallowedMarketKey(m.key));
       if (stored.prediction.mostLikelyOutcome?.convictionTier === 'SKIP') {

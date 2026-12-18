@@ -51,3 +51,28 @@ export function powerDevig3Way(
   const [p1, p2, p3] = powerDevigOdds([o1, o2, o3]);
   return p1 > 0 && p2 > 0 && p3 > 0 ? [p1, p2, p3] : [undefined, undefined, undefined];
 }
+
+export const MIN_RECOMMENDATION_ODDS = 1.20;
+
+export function resolveEffectiveRecommendationOdds(
+  prob: number,
+  marketOdds?: number | null
+): number | undefined {
+  if (typeof marketOdds === 'number' && Number.isFinite(marketOdds) && marketOdds > 1.01) {
+    return marketOdds;
+  }
+  if (Number.isFinite(prob) && prob > 0 && prob < 1) {
+    return 1 / prob;
+  }
+  return undefined;
+}
+
+export function isAboveMinRecommendationOdds(
+  prob: number,
+  marketOdds?: number | null
+): boolean {
+  const effective = resolveEffectiveRecommendationOdds(prob, marketOdds);
+  if (effective === undefined || !Number.isFinite(effective)) return false;
+  return Number(effective.toFixed(2)) > MIN_RECOMMENDATION_ODDS;
+}
+

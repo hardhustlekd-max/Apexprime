@@ -6,6 +6,7 @@ import {
   ScrapedMarketOdds,
 } from './types.js';
 import { ApexEngine } from './poisson.js';
+import { isAboveMinRecommendationOdds } from './oddsMath.js';
 
 export type HistoryMarketCategory =
   | 'ALL'
@@ -686,12 +687,17 @@ export function evaluateFixtureForMarketFilter(
     };
   });
 
+  const isSettledRecord = hasScore && String(f.status || '').toUpperCase() === 'FINISHED';
   const authoritativeTip = f.mostLikelyOutcome || f.prediction?.mostLikelyOutcome;
   const authKey = authoritativeTip?.marketKey ? normalizeMarketKey(authoritativeTip.marketKey) : '';
+  const authProb = Number(authoritativeTip?.probability ?? 0);
+  const authOdd = authKey ? resolveMelbetMarketOdds(f, authKey) : undefined;
+  const passesAuthOdds = isSettledRecord || isAboveMinRecommendationOdds(authProb, authOdd);
   const canHonorAuthoritativeTip = Boolean(
     authKey &&
       !MODEL_EXCLUDED_TIP_KEYS.has(authKey) &&
-      !isDisallowedMarketKey(authKey)
+      !isDisallowedMarketKey(authKey) &&
+      passesAuthOdds
   );
 
   if (allEvaluatedMarkets.length === 0) {
@@ -699,13 +705,12 @@ export function evaluateFixtureForMarketFilter(
       const outcome: MarketOutcomeState | 'PENDING' = hasScore
         ? evaluateMarketOutcome(authKey, hG, aG)
         : 'PENDING';
-      const tipOdd = resolveMelbetMarketOdds(f, authKey);
       const detail: EvaluatedMarketDetail = {
         key: authKey,
         name: authoritativeTip.selection || getGenericMarketLabel(authKey, f.homeTeam, f.awayTeam),
         category: getHistoryMarketCategory(authKey),
-        probability: Number(authoritativeTip.probability ?? 0),
-        ...(tipOdd !== undefined ? { marketOdds: tipOdd } : {}),
+        probability: authProb,
+        ...(authOdd !== undefined ? { marketOdds: authOdd } : {}),
         outcome,
         isCorrect: outcome === 'WON',
       };
@@ -718,7 +723,7 @@ export function evaluateFixtureForMarketFilter(
         predictedLabel: detail.name,
         pickCategory: detail.category,
         topProb: detail.probability,
-        ...(tipOdd !== undefined ? { melbetOdds: tipOdd } : {}),
+        ...(authOdd !== undefined ? { melbetOdds: authOdd } : {}),
         outcome,
         isCorrect: outcome === 'WON',
         allEvaluatedMarkets: [detail],
@@ -748,16 +753,18 @@ export function evaluateFixtureForMarketFilter(
   } else if (category === 'ALL') {
     if (canHonorAuthoritativeTip && authoritativeTip) {
       selected = allEvaluatedMarkets.find((m) => m.key === authKey);
-      if (!selected) {
+      if (selected && !isSettledRecord && !isAboveMinRecommendationOdds(selected.probability, selected.marketOdds)) {
+        selected = undefined;
+      }
+      if (!selected && (isSettledRecord || isAboveMinRecommendationOdds(authProb, authOdd))) {
         const outcome: MarketOutcomeState | 'PENDING' = hasScore
           ? evaluateMarketOutcome(authKey, hG, aG)
           : 'PENDING';
-        const authOdd = resolveMelbetMarketOdds(f, authKey);
         selected = {
           key: authKey,
           name: authoritativeTip.selection || getGenericMarketLabel(authKey, f.homeTeam, f.awayTeam),
           category: getHistoryMarketCategory(authKey),
-          probability: Number(authoritativeTip.probability ?? 0),
+          probability: authProb,
           ...(authOdd !== undefined ? { marketOdds: authOdd } : {}),
           outcome,
           isCorrect: outcome === 'WON',
@@ -767,13 +774,25 @@ export function evaluateFixtureForMarketFilter(
 
     if (!selected) {
       let pool = allEvaluatedMarkets.filter(
-        (m) => !MODEL_EXCLUDED_TIP_KEYS.has(String(m.key)) && !isDisallowedMarketKey(String(m.key))
+        (m) =>
+          !MODEL_EXCLUDED_TIP_KEYS.has(String(m.key)) &&
+          !isDisallowedMarketKey(String(m.key)) &&
+          isAboveMinRecommendationOdds(m.probability, m.marketOdds)
       );
       if (pool.length === 0) {
-        pool = allEvaluatedMarkets.filter((m) => !TRIVIAL_EXTREME_LINES.has(String(m.key)) && !isDisallowedMarketKey(String(m.key)));
+        pool = allEvaluatedMarkets.filter(
+          (m) =>
+            !TRIVIAL_EXTREME_LINES.has(String(m.key)) &&
+            !isDisallowedMarketKey(String(m.key)) &&
+            isAboveMinRecommendationOdds(m.probability, m.marketOdds)
+        );
       }
       if (pool.length === 0) {
-        pool = allEvaluatedMarkets.filter((m) => !isDisallowedMarketKey(String(m.key)));
+        pool = allEvaluatedMarkets.filter(
+          (m) =>
+            !isDisallowedMarketKey(String(m.key)) &&
+            isAboveMinRecommendationOdds(m.probability, m.marketOdds)
+        );
       }
       if (pool.length > 0) {
         selected = pool.reduce((best, cur) =>
@@ -783,13 +802,18 @@ export function evaluateFixtureForMarketFilter(
     }
   } else if (category === 'DOUBLE_CHANCE') {
     const dcCore = allEvaluatedMarkets.filter(
-      (m) => m.key === 'DOUBLE_CHANCE_1X' || m.key === 'DOUBLE_CHANCE_X2'
+      (m) =>
+        (m.key === 'DOUBLE_CHANCE_1X' || m.key === 'DOUBLE_CHANCE_X2') &&
+        isAboveMinRecommendationOdds(m.probability, m.marketOdds)
     );
     const pool =
       dcCore.length > 0
         ? dcCore
         : allEvaluatedMarkets.filter(
-            (m) => m.category === 'DOUBLE_CHANCE' && m.key !== 'DOUBLE_CHANCE_12'
+            (m) =>
+              m.category === 'DOUBLE_CHANCE' &&
+              m.key !== 'DOUBLE_CHANCE_12' &&
+              isAboveMinRecommendationOdds(m.probability, m.marketOdds)
           );
     if (pool.length > 0) {
       selected = pool.reduce((best, cur) =>
@@ -801,12 +825,18 @@ export function evaluateFixtureForMarketFilter(
       (m) =>
         m.category === category &&
         !MODEL_EXCLUDED_TIP_KEYS.has(String(m.key)) &&
-        !isDisallowedMarketKey(String(m.key))
+        !isDisallowedMarketKey(String(m.key)) &&
+        isAboveMinRecommendationOdds(m.probability, m.marketOdds)
     );
     const pool =
       cleanPool.length > 0
         ? cleanPool
-        : allEvaluatedMarkets.filter((m) => m.category === category && !isDisallowedMarketKey(String(m.key)));
+        : allEvaluatedMarkets.filter(
+            (m) =>
+              m.category === category &&
+              !isDisallowedMarketKey(String(m.key)) &&
+              isAboveMinRecommendationOdds(m.probability, m.marketOdds)
+          );
 
     if (pool.length > 0) {
       selected = pool.reduce((best, cur) =>

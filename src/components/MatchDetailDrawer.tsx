@@ -21,6 +21,7 @@ import {
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
+import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import {
   Badge,
   Card,
@@ -1201,7 +1202,15 @@ const MatchDetailDrawerContent: React.FC<{
   }, [allMarketsList]);
 
   const recommendedPick = useMemo(() => {
-    if (currentFixture.highestPick?.key) {
+    const passesDetailMinOdds = (key: string, probability: number, marketOdds?: number) => {
+      const { odds, isMelbet } = getOddsForMarket(key, probability);
+      return isAboveMinRecommendationOdds(probability, isMelbet ? odds : marketOdds);
+    };
+
+    if (
+      currentFixture.highestPick?.key &&
+      passesDetailMinOdds(currentFixture.highestPick.key, currentFixture.highestPick.probability)
+    ) {
       const ml = currentFixture.mostLikelyOutcome || pred?.mostLikelyOutcome;
       return {
         key: currentFixture.highestPick.key,
@@ -1218,34 +1227,44 @@ const MatchDetailDrawerContent: React.FC<{
     if (ml?.marketKey && !isDisallowedMarketKey(ml.marketKey)) {
       const matchedMarket = allMarketsList.find((m) => m.key === ml.marketKey);
       const resolvedProb = matchedMarket?.probability ?? ml.probability;
-      const pct = getProbValue(resolvedProb, 1);
-      return {
-        key: ml.marketKey,
-        label: matchedMarket?.name || ml.selection,
-        probability: resolvedProb,
-        probabilityPercent: pct,
-        probabilityFormatted: `${pct.toFixed(1)}%`,
-        convictionTier: ml.convictionTier,
-        convictionScore: ml.convictionScore,
-        selectionReason: ml.selectionReason,
-      };
+      if (passesDetailMinOdds(ml.marketKey, resolvedProb, matchedMarket?.marketOdds)) {
+        const pct = getProbValue(resolvedProb, 1);
+        return {
+          key: ml.marketKey,
+          label: matchedMarket?.name || ml.selection,
+          probability: resolvedProb,
+          probabilityPercent: pct,
+          probabilityFormatted: `${pct.toFixed(1)}%`,
+          convictionTier: ml.convictionTier,
+          convictionScore: ml.convictionScore,
+          selectionReason: ml.selectionReason,
+        };
+      }
     }
     if (bestMarketsPerGroup.length > 0) {
-      const sorted = bestMarketsPerGroup.slice().sort((a, b) => b.probability - a.probability);
+      const sorted = bestMarketsPerGroup
+        .filter((m) => passesDetailMinOdds(m.key, m.probability, m.marketOdds))
+        .slice()
+        .sort((a, b) => b.probability - a.probability);
       const top = sorted[0];
-      const pct = getProbValue(top.probability, 1);
-      return {
-        key: top.key,
-        label: top.name,
-        probability: top.probability,
-        probabilityPercent: pct,
-        probabilityFormatted: `${pct.toFixed(1)}%`,
-        convictionTier: undefined,
-        convictionScore: undefined,
-        selectionReason: undefined,
-      };
+      if (top) {
+        const pct = getProbValue(top.probability, 1);
+        return {
+          key: top.key,
+          label: top.name,
+          probability: top.probability,
+          probabilityPercent: pct,
+          probabilityFormatted: `${pct.toFixed(1)}%`,
+          convictionTier: undefined,
+          convictionScore: undefined,
+          selectionReason: undefined,
+        };
+      }
     }
-    if (currentFixture.authoritativePick) {
+    if (
+      currentFixture.authoritativePick &&
+      passesDetailMinOdds(currentFixture.authoritativePick.key, currentFixture.authoritativePick.probability)
+    ) {
       return {
         ...currentFixture.authoritativePick,
         convictionTier: undefined,
@@ -1254,7 +1273,7 @@ const MatchDetailDrawerContent: React.FC<{
       };
     }
     return null;
-  }, [bestMarketsPerGroup, currentFixture.mostLikelyOutcome, pred?.mostLikelyOutcome, currentFixture.highestPick, currentFixture.authoritativePick, allMarketsList]);
+  }, [bestMarketsPerGroup, currentFixture.mostLikelyOutcome, pred?.mostLikelyOutcome, currentFixture.highestPick, currentFixture.authoritativePick, allMarketsList, getOddsForMarket]);
 
   const rawH2H: HeadToHeadMeasurement = useMemo(() => (
     scrapedH2H ||
@@ -3066,6 +3085,7 @@ const MatchDetailDrawerContent: React.FC<{
               {pred?.bestValueBet &&
                 pred.bestValueBet.evEdge > 0 &&
                 !isDisallowedMarketKey(pred.bestValueBet.key) &&
+                isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds) &&
                 recommendedPick?.convictionTier !== 'SKIP' && (() => {
                 const vb = pred.bestValueBet;
                 const isVbSelected = isSel(vb.key);

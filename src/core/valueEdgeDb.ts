@@ -22,10 +22,11 @@ import {
   TRIVIAL_EXTREME_LINES,
 } from './marketEvaluator.js';
 import { ApexEngine } from './poisson.js';
+import { isAboveMinRecommendationOdds } from './oddsMath.js';
 import { isSqliteEnabled, notifyDbMutation, sqliteDb } from './sqliteClient.js';
 
 const DEFAULT_MIN_EV_THRESHOLD = 0.03;
-const MIN_ALLOWED_MELBET_ODD = 1.05;
+const MIN_ALLOWED_MELBET_ODD = 1.21;
 const MAX_ALLOWED_MELBET_ODD = 50.0;
 
 export function determineValueEdgeTier(evEdge: number): ValueEdgeTier {
@@ -245,7 +246,8 @@ class ValueEdgeDatabase {
       if (
         melbetOdd === undefined ||
         melbetOdd < MIN_ALLOWED_MELBET_ODD ||
-        melbetOdd > MAX_ALLOWED_MELBET_ODD
+        melbetOdd > MAX_ALLOWED_MELBET_ODD ||
+        !isAboveMinRecommendationOdds(modelProb, melbetOdd)
       ) {
         continue;
       }
@@ -421,6 +423,18 @@ class ValueEdgeDatabase {
   public seedFromExistingUpcomingFixtures(): number {
     if (!isSqliteEnabled()) return 0;
     try {
+      const pruned = sqliteDb
+        .prepare(
+          `DELETE FROM melbet_value_edge_recommendations
+           WHERE status = 'PENDING'
+             AND snapshot_locked = 0
+             AND ROUND(melbet_odds, 2) <= 1.20`
+        )
+        .run();
+      if (pruned.changes > 0) {
+        notifyDbMutation();
+      }
+
       const rows = sqliteDb
         .prepare(
           `SELECT full_fixture_json, status, kick_off_time, home_score, away_score
