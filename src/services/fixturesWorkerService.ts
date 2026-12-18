@@ -56,6 +56,7 @@ import {
 import {
   extractMelbetOddFromScraped,
   getHistoryMarketCategory,
+  hasMinOddsFloorViolation,
   isDisallowedMarketKey,
   normalizeMarketKey,
   parseUpcomingMarketFilter,
@@ -109,6 +110,12 @@ function round1(val: number): number {
 
 function format1(val: number): string {
   return `${round1(val).toFixed(1)}%`;
+}
+
+function normTeamKey(name?: string): string {
+  return foldLatinAccents(String(name || ''))
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
 }
 
 export function extractMelbetOddsServer(
@@ -323,33 +330,16 @@ function computePrecomputedFields(
     Array.isArray(f.markets) && f.markets.some((m) => m.key.startsWith('COMBO_'));
   const hasStoredTotals =
     Array.isArray(f.markets) && f.markets.some((m) => m.key === 'OVER_25');
-  const storedMloViolatesFloor = Boolean(
-    calcMostLikely?.marketKey &&
-      !satisfiesOddsStandard(calcMostLikely.marketKey, calcMostLikely.probability, oddsRef)
-  );
-  const storedVbViolatesFloor = Boolean(
-    pred.bestValueBet &&
-      !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
-  );
-  const storedMarketFlagsViolateFloor = Boolean(
-    Array.isArray(f.markets) &&
-      f.markets.some(
-        (m) =>
-          (m.isMostLikely || m.isPositiveEV) &&
-          !satisfiesOddsStandard(m.key, m.probability, oddsRef)
-      )
-  );
+  const violatesMinOddsFloor = hasMinOddsFloorViolation({
+    mostLikelyOutcome: calcMostLikely,
+    bestValueBet: pred.bestValueBet,
+    markets: f.markets,
+    oddsRef,
+  });
 
   let effectivePredBestValueBet = pred.bestValueBet;
 
-  if (
-    hasStoredCombos &&
-    hasStoredTotals &&
-    f.markets &&
-    !storedMloViolatesFloor &&
-    !storedVbViolatesFloor &&
-    !storedMarketFlagsViolateFloor
-  ) {
+  if (hasStoredCombos && hasStoredTotals && f.markets && !violatesMinOddsFloor) {
     resolvedMarkets = f.markets.filter((m) => !isDisallowedMarketKey(m.key) && m.key !== 'DOUBLE_CHANCE_12');
   } else {
     const resolvedSettings = activeSettings || db.getSettings() || DEFAULT_ENGINE_SETTINGS;
@@ -911,11 +901,6 @@ class FixturesWorkerService {
         if (isScrapingEnabled() && isSqliteEnabled()) {
           void melbetOddsService.ensureUpcomingMultiDayCoverage().catch(() => {});
         }
-
-        const normTeamKey = (name?: string) =>
-          foldLatinAccents(String(name || ''))
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, '');
 
         const getDateWindow = (dateStr?: string): string[] => {
           const dStr = normalizeDateStr(dateStr || '');
@@ -1595,11 +1580,6 @@ class FixturesWorkerService {
         count: cached.count ?? 0,
       };
     }
-
-    const normTeamKey = (name?: string) =>
-      foldLatinAccents(String(name || ''))
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, '');
 
     const livePairSet = new Set<string>();
     for (const ls of liveData.scores) {
@@ -2385,12 +2365,6 @@ class FixturesWorkerService {
       }
     }
 
-    // Collect full upcoming Top Winning league pool so high-odds Mega tiers (50-200x .. 800-2000x)
-    // can draw across all scheduled upcoming Top Winning fixtures when today's slate alone is too small.
-    const allUpcomingScan =
-      topWinningLeaguesCount > 0
-        ? collectStrictCandidates(resolveDateFilter('ALL'))
-        : { entries: [] as CandidateTipEntry[], totalUpcomingWithMelbetOdds: 0 };
     const sortEntriesByQuality = (list: CandidateTipEntry[]) =>
       list.slice().sort((a, b) => {
         const compDiff = b.compositeScore - a.compositeScore;
@@ -2401,7 +2375,6 @@ class FixturesWorkerService {
       });
 
     const sortedPrimaryEntries = sortEntriesByQuality(primaryEntries);
-    const sortedFullEntries = sortEntriesByQuality(allUpcomingScan.entries);
 
     const toCandidateFixture = (entry: CandidateTipEntry): FeaturedCandidateFixture => ({
       fixture: entry.record.slimFixture,
@@ -2428,17 +2401,14 @@ class FixturesWorkerService {
     });
 
     const primaryPool = sortedPrimaryEntries.map(toCandidateFixture);
-    const fullPool: FeaturedCandidateFixture[] = [];
 
-    const { accumulators, extraUsedCandidates } = buildFeaturedAccumulators({
+    const { accumulators } = buildFeaturedAccumulators({
       batchDate,
       primaryPool,
-      fullPool,
+      fullPool: [],
     });
 
-    const extraFixtureIds = new Set(extraUsedCandidates.map((c) => c.fixture.id));
-    const extraEntries = sortedFullEntries.filter((e) => extraFixtureIds.has(e.record.slimFixture.id));
-    const qualifyingEntries: CandidateTipEntry[] = [...sortedPrimaryEntries, ...extraEntries];
+    const qualifyingEntries: CandidateTipEntry[] = sortedPrimaryEntries;
 
     let maxLeagueAccuracy = 0;
     for (const entry of qualifyingEntries) {
@@ -2479,48 +2449,27 @@ class FixturesWorkerService {
       };
     });
 
-    // Populate strict 60%+ combo options per qualifying fixture (no EV+ restriction)
+    // Reuse already-qualified picks from collectStrictCandidates to avoid re-scanning fullMarkets
     const comboMarketsByFixture: Record<string, FeaturedTipComboOptionDTO[]> = {};
     for (const entry of qualifyingEntries) {
       const f = entry.record.slimFixture;
       if (!comboMarketsByFixture[f.id]) {
-        const strictCombos: FeaturedTipComboOptionDTO[] = [];
-        for (const m of entry.record.fullMarkets || []) {
-          if (!m.key.startsWith('COMBO_') || isDisallowedMarketKey(m.key)) continue;
-          const prob = Number(m.probability ?? 0);
-          if (!Number.isFinite(prob) || prob < MIN_FEATURED_PROB || prob >= MAX_FEATURED_PROB) continue;
-          const melbetOdd = extractMelbetOddsServer(m.key, entry.record.marketOdds);
-          if (melbetOdd === null || melbetOdd < MIN_MELBET_ODD || melbetOdd > MAX_MELBET_ODD) continue;
-          const evEdge = Number((prob * melbetOdd - 1).toFixed(4));
-          const isPositiveEV = Number.isFinite(evEdge) && evEdge >= entry.minEvRequired;
-
-          const b = melbetOdd - 1;
-          const fullKelly = b > 0 ? Math.max(0, (prob * b - (1 - prob)) / b) : 0;
-          const kellyStakeFraction = Number(Math.min(0.25, fullKelly * entry.kellyScale).toFixed(4));
-          const fairOdds = Number(Math.max(1.01, Math.min(100, 1 / prob)).toFixed(2));
-
-          strictCombos.push({
-            market: {
-              ...m,
-              marketOdds: melbetOdd,
-              evEdge,
-              minEvThreshold: entry.minEvRequired,
-              isPositiveEV,
-              kellyStakeFraction,
-            },
-            odds: melbetOdd,
+        const strictCombos: FeaturedTipComboOptionDTO[] = entry.qualifiedPicks
+          .filter((qp) => qp.market.key.startsWith('COMBO_') && !isDisallowedMarketKey(qp.market.key))
+          .map((qp) => ({
+            market: qp.market,
+            odds: qp.odds,
             hasScrapedOdds: true,
-            evEdge,
-            fairOdds,
-            isPositiveEV,
-            kellyStakeFraction,
-          });
-        }
-        strictCombos.sort(
-          (a, b) =>
-            b.market.probability - a.market.probability ||
-            b.odds - a.odds
-        );
+            evEdge: qp.evEdge,
+            fairOdds: qp.fairOdds,
+            isPositiveEV: Boolean(qp.market.isPositiveEV),
+            kellyStakeFraction: qp.kellyStakeFraction,
+          }))
+          .sort(
+            (a, b) =>
+              b.market.probability - a.market.probability ||
+              b.odds - a.odds
+          );
         comboMarketsByFixture[f.id] = strictCombos;
       }
     }
@@ -3047,17 +2996,8 @@ class FixturesWorkerService {
     };
 
     const map = new Map<string, { code: string; name: string; country?: string }>();
-    for (const l of GLOBAL_LEAGUES_DATASET) {
-      if (isAllowedOnLeagueList(l.code, l.name, l.country)) {
-        map.set(l.code.toLowerCase(), {
-          code: l.code,
-          name: l.name,
-          country: l.country,
-        });
-      }
-    }
-
     if (melbetLoaded) {
+      // Single canonical league list: Melbet active championships only
       for (const ml of melbetOddsService.getCachedMelbetLeagues()) {
         const key = String(ml.code || '').toLowerCase().trim();
         if (!key || key === 'all') continue;
@@ -3070,18 +3010,52 @@ class FixturesWorkerService {
           });
         }
       }
-    }
+    } else {
+      // Cold-start fallback before first Melbet league list load
+      for (const l of GLOBAL_LEAGUES_DATASET) {
+        if (isAllowedOnLeagueList(l.code, l.name, l.country)) {
+          map.set(l.code.toLowerCase(), {
+            code: l.code,
+            name: l.name,
+            country: l.country,
+          });
+        }
+      }
 
-    if (sqliteActive) {
-      try {
-        const dbLeagues = db.getAllUpcomingLeagues ? db.getAllUpcomingLeagues() : [];
-        for (const dl of dbLeagues) {
-          if (dl.league && dl.leagueName) {
-            const code = String(dl.league).trim();
-            const rawName = String(dl.leagueName).trim();
+      if (sqliteActive) {
+        try {
+          const dbLeagues = db.getAllUpcomingLeagues ? db.getAllUpcomingLeagues() : [];
+          for (const dl of dbLeagues) {
+            if (dl.league && dl.leagueName) {
+              const code = String(dl.league).trim();
+              const rawName = String(dl.leagueName).trim();
+              const key = code.toLowerCase();
+              const parsed = parseCountryAndName(rawName, dl.stage);
+              if (isAllowedOnLeagueList(code, rawName, parsed.country, undefined, dl.stage)) {
+                if (!map.has(key)) {
+                  map.set(key, {
+                    code,
+                    name: parsed.name,
+                    country: parsed.country,
+                  });
+                }
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('[FixturesWorker] Error loading db leagues catalog:', e);
+        }
+      }
+
+      if (this.records.length > 0) {
+        for (const r of this.records) {
+          const f = r.slimFixture;
+          if (f.league && f.leagueName) {
+            const code = String(f.league).trim();
+            const rawName = String(f.leagueName).trim();
             const key = code.toLowerCase();
-            const parsed = parseCountryAndName(rawName, dl.stage);
-            if (isAllowedOnLeagueList(code, rawName, parsed.country, undefined, dl.stage)) {
+            const parsed = parseCountryAndName(rawName, f.stage);
+            if (isAllowedOnLeagueList(code, rawName, parsed.country, f.leagueUrl, f.stage)) {
               if (!map.has(key)) {
                 map.set(key, {
                   code,
@@ -3089,29 +3063,6 @@ class FixturesWorkerService {
                   country: parsed.country,
                 });
               }
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('[FixturesWorker] Error loading db leagues catalog:', e);
-      }
-    }
-
-    if (this.records.length > 0) {
-      for (const r of this.records) {
-        const f = r.slimFixture;
-        if (f.league && f.leagueName) {
-          const code = String(f.league).trim();
-          const rawName = String(f.leagueName).trim();
-          const key = code.toLowerCase();
-          const parsed = parseCountryAndName(rawName, f.stage);
-          if (isAllowedOnLeagueList(code, rawName, parsed.country, f.leagueUrl, f.stage)) {
-            if (!map.has(key)) {
-              map.set(key, {
-                code,
-                name: parsed.name,
-                country: parsed.country,
-              });
             }
           }
         }
@@ -3165,7 +3116,11 @@ class FixturesWorkerService {
         for (const entry of list) {
           if (seen.has(entry)) continue;
           seen.add(entry);
-          if (isFavoriteLeagueMatch({ code: code || name || '', name: name || code || '', country }, entry.code, entry.name, entry.country)) {
+          if (
+            (cCode && cleanStr(entry.code) === cCode) ||
+            (cCode && getLeagueAliases(entry.code).some((a) => cleanStr(a) === cCode)) ||
+            isFavoriteLeagueMatch({ code: code || name || '', name: name || code || '', country }, entry.code, entry.name, entry.country)
+          ) {
             hits.push(entry);
           }
         }
@@ -3177,17 +3132,19 @@ class FixturesWorkerService {
       addCatalogToBuckets(entry);
     }
 
-    // Ensure every evaluated Melbet-supported league from prediction history appears in the catalog
-    for (const hist of rankedHistory) {
-      const existingMatches = findCatalogMatches(hist.code, hist.name, hist.country);
-      if (existingMatches.length === 0 && isAllowedOnLeagueList(hist.code, hist.name, hist.country)) {
-        const newEntry: LeagueOptionDTO = {
-          code: hist.code || hist.name,
-          name: hist.name,
-          country: hist.country || 'Global',
-        };
-        catalogList.push(newEntry);
-        addCatalogToBuckets(newEntry);
+    // Only append historical-only entries during cold-start before the canonical Melbet list is loaded
+    if (!melbetLoaded) {
+      for (const hist of rankedHistory) {
+        const existingMatches = findCatalogMatches(hist.code, hist.name, hist.country);
+        if (existingMatches.length === 0 && isAllowedOnLeagueList(hist.code, hist.name, hist.country)) {
+          const newEntry: LeagueOptionDTO = {
+            code: hist.code || hist.name,
+            name: hist.name,
+            country: hist.country || 'Global',
+          };
+          catalogList.push(newEntry);
+          addCatalogToBuckets(newEntry);
+        }
       }
     }
 
@@ -3345,7 +3302,33 @@ class FixturesWorkerService {
     }
     const melbetLoaded = melbetOddsService.hasActiveMelbetLeaguesLoaded();
 
-    // 1. Register all synced leagues already stored in league_standings
+    if (melbetLoaded) {
+      // 0. Seed strictly from the canonical Melbet league list
+      for (const ml of melbetOddsService.getCachedMelbetLeagues()) {
+        const country = (ml.country || 'International').trim();
+        const name = cleanDisplayName(ml.name, country);
+        if (
+          isSimulationLeague(ml.code, name, country) ||
+          isExcludedLeague(ml.code, name, country, undefined, ml.rawTitle)
+        ) {
+          continue;
+        }
+        const existing = findExisting(ml.code, name, country);
+        if (existing) continue;
+
+        registerItem({
+          code: ml.code,
+          name,
+          country,
+          hasStandings: false,
+          teamCount: 0,
+          groupCount: 0,
+          popularityScore: getLeaguePopularityScore(ml.code, name, `${country}: ${name}`),
+        });
+      }
+    }
+
+    // 1. Attach synced standings stored in league_standings (enrich-only when Melbet list is loaded)
     for (const s of summaries) {
       const country = (s.country || 'International').trim();
       const name = cleanDisplayName(s.leagueName, country);
@@ -3370,6 +3353,7 @@ class FixturesWorkerService {
         }
         continue;
       }
+      if (melbetLoaded) continue;
 
       const item: StandingsCatalogItem = {
         code: s.leagueCode,
@@ -3385,7 +3369,7 @@ class FixturesWorkerService {
       registerItem(item);
     }
 
-    // 2. Merge discovered competitions from Flashscore raw daily feeds & upcoming_fixtures
+    // 2. Attach discovered league URLs from Flashscore raw daily feeds & upcoming_fixtures
     for (const d of discovered) {
       const country = (d.country || 'International').trim();
       const name = cleanDisplayName(d.tournament, country);
@@ -3406,6 +3390,7 @@ class FixturesWorkerService {
         }
         continue;
       }
+      if (melbetLoaded) continue;
 
       registerItem({
         code,
@@ -3419,28 +3404,29 @@ class FixturesWorkerService {
       });
     }
 
-    // 3. Merge Global Leagues Dataset entries if not already present
-    for (const g of GLOBAL_LEAGUES_DATASET) {
-      const country = (g.country || 'International').trim();
-      if (
-        isSimulationLeague(g.code, g.name, country) ||
-        isExcludedLeague(g.code, g.name, country) ||
-        (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(g.code, g.name, country))
-      ) {
-        continue;
-      }
-      const existing = findExisting(g.code, g.name, country);
-      if (existing) continue;
+    // 3. Cold-start fallback only when Melbet league list is not yet loaded
+    if (!melbetLoaded) {
+      for (const g of GLOBAL_LEAGUES_DATASET) {
+        const country = (g.country || 'International').trim();
+        if (
+          isSimulationLeague(g.code, g.name, country) ||
+          isExcludedLeague(g.code, g.name, country)
+        ) {
+          continue;
+        }
+        const existing = findExisting(g.code, g.name, country);
+        if (existing) continue;
 
-      registerItem({
-        code: g.code.toLowerCase(),
-        name: g.name,
-        country,
-        hasStandings: false,
-        teamCount: 0,
-        groupCount: 0,
-        popularityScore: getLeaguePopularityScore(g.code, g.name, `${country}: ${g.name}`),
-      });
+        registerItem({
+          code: g.code.toLowerCase(),
+          name: g.name,
+          country,
+          hasStandings: false,
+          teamCount: 0,
+          groupCount: 0,
+          popularityScore: getLeaguePopularityScore(g.code, g.name, `${country}: ${g.name}`),
+        });
+      }
     }
 
     items.sort((a, b) => {
@@ -3492,7 +3478,6 @@ class FixturesWorkerService {
     await this.ensureIndexReady(false);
     const liveData = await this.getCachedLiveScores(false);
 
-    const normTeamKey = (name?: string) => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const liveScoreMap = new Map<string, LiveScore>();
     const liveScoreByPair = new Map<string, LiveScore>();
     for (const ls of liveData.scores || []) {

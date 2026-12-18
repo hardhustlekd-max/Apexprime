@@ -2,6 +2,11 @@ import React, { useMemo, useEffect, useRef, useCallback } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { BetSelection, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
+import {
+  extractMelbetOddFromScraped,
+  resolveDisplayMarketOdds,
+  resolvePickMarketKey,
+} from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
@@ -75,41 +80,11 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
       ? selectedMarketKey === marketKey
       : selectedSelections.some((s) => s.fixtureId === fixture.id && s.marketKey === marketKey);
 
-  const getMelbetOddsOnly = (marketKey: string): number | undefined => {
-    const mOdds = fixture.marketOdds;
-    if (!mOdds || mOdds.provider !== 'MELBET') return undefined;
-    const mapped = mOdds.marketOddsByKey?.[marketKey as keyof typeof mOdds.marketOddsByKey];
-    if (mapped && mapped > 1.01) return mapped;
-    if (marketKey === 'HOME_WIN' && mOdds.homeOdds && mOdds.homeOdds > 1.01) return mOdds.homeOdds;
-    if (marketKey === 'DRAW' && mOdds.drawOdds && mOdds.drawOdds > 1.01) return mOdds.drawOdds;
-    if (marketKey === 'AWAY_WIN' && mOdds.awayOdds && mOdds.awayOdds > 1.01) return mOdds.awayOdds;
-    if (marketKey === 'DOUBLE_CHANCE_1X' && mOdds.dc1XOdds && mOdds.dc1XOdds > 1.01) return mOdds.dc1XOdds;
-    if (marketKey === 'DOUBLE_CHANCE_X2' && mOdds.dcX2Odds && mOdds.dcX2Odds > 1.01) return mOdds.dcX2Odds;
-    if (marketKey === 'DOUBLE_CHANCE_12' && mOdds.dc12Odds && mOdds.dc12Odds > 1.01) return mOdds.dc12Odds;
-    if (marketKey === 'DNB_HOME' && mOdds.dnbHomeOdds && mOdds.dnbHomeOdds > 1.01) return mOdds.dnbHomeOdds;
-    if (marketKey === 'DNB_AWAY' && mOdds.dnbAwayOdds && mOdds.dnbAwayOdds > 1.01) return mOdds.dnbAwayOdds;
-    if (marketKey === 'OVER_15' && mOdds.over15Odds && mOdds.over15Odds > 1.01) return mOdds.over15Odds;
-    if (marketKey === 'UNDER_15' && mOdds.under15Odds && mOdds.under15Odds > 1.01) return mOdds.under15Odds;
-    if (marketKey === 'OVER_25' && mOdds.over25Odds && mOdds.over25Odds > 1.01) return mOdds.over25Odds;
-    if (marketKey === 'UNDER_25' && mOdds.under25Odds && mOdds.under25Odds > 1.01) return mOdds.under25Odds;
-    if (marketKey === 'OVER_35' && mOdds.over35Odds && mOdds.over35Odds > 1.01) return mOdds.over35Odds;
-    if (marketKey === 'UNDER_35' && mOdds.under35Odds && mOdds.under35Odds > 1.01) return mOdds.under35Odds;
-    if (marketKey === 'OVER_45' && mOdds.over45Odds && mOdds.over45Odds > 1.01) return mOdds.over45Odds;
-    if (marketKey === 'UNDER_45' && mOdds.under45Odds && mOdds.under45Odds > 1.01) return mOdds.under45Odds;
-    if (marketKey === 'BTTS_YES' && mOdds.bttsYesOdds && mOdds.bttsYesOdds > 1.01) return mOdds.bttsYesOdds;
-    if (marketKey === 'BTTS_NO' && mOdds.bttsNoOdds && mOdds.bttsNoOdds > 1.01) return mOdds.bttsNoOdds;
-    return undefined;
-  };
-
   const passesRowMinOdds = (marketKey: string, probability: number): boolean =>
-    isAboveMinRecommendationOdds(probability, getMelbetOddsOnly(marketKey));
+    isAboveMinRecommendationOdds(probability, extractMelbetOddFromScraped(marketKey, fixture.marketOdds));
 
-  const getOddsForMarket = (marketKey: string, probability: number): number => {
-    const melbetOdd = getMelbetOddsOnly(marketKey);
-    if (melbetOdd && melbetOdd > 1.01) return melbetOdd;
-    const rawFair = probability > 0 ? 1 / probability : 1.5;
-    return Number(Math.max(1.02, Math.min(50, rawFair)).toFixed(2));
-  };
+  const getOddsForMarket = (marketKey: string, probability: number): number =>
+    resolveDisplayMarketOdds(marketKey, probability, fixture.marketOdds).odds;
 
   const handleAddBet = (e: React.MouseEvent, marketKey: string, marketName: string, prob: number) => {
     e.stopPropagation();
@@ -247,23 +222,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
     return null;
   })();
 
-  const resolvePickKey = (p: typeof pick): string => {
-    if (!p) return 'HOME_WIN';
-    if ('key' in p && p.key) return p.key;
-    const t = 'type' in p ? p.type : undefined;
-    if (t === '1') return 'HOME_WIN';
-    if (t === 'X') return 'DRAW';
-    if (t === '2') return 'AWAY_WIN';
-    if (t === 'O2.5') return 'OVER_25';
-    if (t === 'U2.5') return 'UNDER_25';
-    if (t === 'BTTS_Y') return 'BTTS_YES';
-    if (t === 'BTTS_N') return 'BTTS_NO';
-    if (t === '1X') return 'DOUBLE_CHANCE_1X';
-    if (t === 'X2') return 'DOUBLE_CHANCE_X2';
-    return marketFilter === '1X2' ? 'HOME_WIN' : 'OVER_25';
-  };
-
-  const pickKey = resolvePickKey(pick);
+  const pickKey = resolvePickMarketKey(pick, marketFilter);
   const isPickSelected = Boolean(pick && isSel(pickKey));
 
   const tier = marketFilter === 'MOST_LIKELY' ? fixture.mostLikelyOutcome?.convictionTier : undefined;

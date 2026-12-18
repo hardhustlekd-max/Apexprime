@@ -17,8 +17,7 @@ import {
 import { ApexEngine, StandingsStrengthIndex } from './poisson.js';
 import { loggerService } from '../services/loggerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
-import { matchesLeague, getLeagueAliases, cleanStr, isSimulationLeague, isExcludedLeague } from './leagueMapper.js';
-import { GLOBAL_LEAGUES_DATASET } from './globalLeaguesDataset.js';
+import { matchesLeague, getLeagueAliases, cleanStr, isSimulationLeague, isExcludedLeague, mapTournamentToLeagueCode } from './leagueMapper.js';
 import { getRelativeDateStr, getCurrentSeason, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
 import { OnDemandParser } from './onDemandParser.js';
 import {
@@ -118,12 +117,10 @@ export class ServerEngine {
           canonicalDiv = mapped.code || rawLeagueLabel;
           canonicalLeagueName = mapped.name || rawLeagueLabel;
         } else {
-          const exactMatches = GLOBAL_LEAGUES_DATASET.filter(
-            (l) => l.name.toLowerCase() === rawLeagueLabel.toLowerCase()
-          );
-          if (exactMatches.length === 1) {
-            canonicalDiv = exactMatches[0].code;
-            canonicalLeagueName = exactMatches[0].name;
+          const mapped = mapTournamentToLeagueCode(rawLeagueLabel, '');
+          if (mapped.code && mapped.code !== 'all') {
+            canonicalDiv = mapped.code;
+            canonicalLeagueName = mapped.name || rawLeagueLabel;
           }
         }
       }

@@ -3,11 +3,14 @@ import { getUtcDateStr, matchesDateFilter } from '../core/dateUtils.js';
 import { foldLatinAccents, teamMatchScore } from '../core/feedParser.js';
 import {
   cleanStr,
+  compactLeagueName,
+  extractCountryAndTitle,
   getLeagueAliases,
   isExcludedLeague,
   isSimulationLeague,
   isSpecialOrFakeMatch,
   mapTournamentToLeagueCode,
+  registerMelbetLeagues,
 } from '../core/leagueMapper.js';
 import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { db } from '../core/db.js';
@@ -184,91 +187,6 @@ export interface ActiveMelbetLeague {
 const ACTIVE_MELBET_LEAGUES_SETTING_KEY = 'active_melbet_leagues';
 const ACTIVE_LEAGUES_CACHE_TTL_MS = 15 * 60 * 1000;
 
-const KNOWN_TITLE_COUNTRIES: Array<{ pattern: RegExp; country: string }> = [
-  { pattern: /^spain\b/i, country: 'Spain' },
-  { pattern: /^germany\b/i, country: 'Germany' },
-  { pattern: /^greek\b/i, country: 'Greece' },
-  { pattern: /\bcoupe de france\b/i, country: 'France' },
-  { pattern: /^russian\b/i, country: 'Russia' },
-  { pattern: /\bcopa colombia\b/i, country: 'Colombia' },
-  { pattern: /^bahrain\b/i, country: 'Bahrain' },
-  { pattern: /^sultan qaboos cup\b/i, country: 'Oman' },
-  { pattern: /^qatar\s*-\s*uae\b/i, country: 'Asia' },
-  { pattern: /^uefa\b/i, country: 'Europe' },
-  { pattern: /^afc\b|^asean\b/i, country: 'Asia' },
-  { pattern: /^caf\b|^africa\b/i, country: 'Africa' },
-  { pattern: /^copa libertadores\b|^copa sudamericana\b/i, country: 'South America' },
-  { pattern: /^friendlies\b|^club friendlies\b/i, country: 'World' },
-  { pattern: /^ukraine\b/i, country: 'Ukraine' },
-  { pattern: /^thailand\b/i, country: 'Thailand' },
-  { pattern: /^switzerland\b/i, country: 'Switzerland' },
-  { pattern: /^burkina faso\b/i, country: 'Burkina Faso' },
-  { pattern: /^angola\b/i, country: 'Angola' },
-  { pattern: /^botswana\b/i, country: 'Botswana' },
-  { pattern: /^gibraltar\b/i, country: 'Gibraltar' },
-  { pattern: /^seychelles\b/i, country: 'Seychelles' },
-  { pattern: /^niger\b/i, country: 'Niger' },
-  { pattern: /^nicaragua\b/i, country: 'Nicaragua' },
-  { pattern: /^zambia\b/i, country: 'Zambia' },
-];
-
-function extractCountryAndTitle(rawTitle: string, explicitCountry?: string): { country: string; tournament: string } {
-  let title = String(rawTitle || '').trim();
-  let country = String(explicitCountry || '').trim();
-
-  if (!country) {
-    const colonOrDot = title.match(/^([A-Za-zÀ-ÿ&.\-\s]{2,34}?)[.:]\s+(.+)$/);
-    if (colonOrDot) {
-      const candCountry = colonOrDot[1].trim();
-      const candTitle = colonOrDot[2].trim();
-      if (
-        candTitle.length > 0 &&
-        !/^\d+$/.test(candCountry) &&
-        !/^(?:friendlies(?:\s+u\d+)?|friendly|fc|afc|caf|uefa|concacaf|asean|copa|coppa|coupe|liga|super|cup|u\d{2})$/i.test(
-          candCountry
-        )
-      ) {
-        country = candCountry;
-        title = candTitle;
-      }
-    }
-  }
-
-  if (!country) {
-    for (const rule of KNOWN_TITLE_COUNTRIES) {
-      if (rule.pattern.test(title)) {
-        country = rule.country;
-        break;
-      }
-    }
-  }
-
-  if (country) {
-    const esc = country.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const stripped = title
-      .replace(new RegExp(`^${esc}\\.\\s*`, 'i'), '')
-      .replace(new RegExp(`^${esc}:\\s*`, 'i'), '')
-      .trim();
-    if (stripped) {
-      title = stripped;
-    }
-  }
-
-  return { country: country || 'International', tournament: title };
-}
-
-function compactLeagueName(raw?: string): string {
-  return String(raw || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\b(primera|segunda|tercera)\s+division\s+(rfef)\b/gi, '$1 $2')
-    .replace(/\bsuper\s*league\b|\bsuperliga\b/gi, 'superleague')
-    .replace(/\bla\s*liga\b/gi, 'laliga')
-    .replace(/\bprimeira\s+liga\b|\bliga\s+portugal\b/gi, 'primeiraliga')
-    .replace(/[^a-z0-9]+/g, '');
-}
-
 const AMBIGUOUS_BARE_LEAGUE_ALIASES = new Set<string>([
   'premier_league',
   'english_premier_league',
@@ -392,6 +310,7 @@ export class MelbetOddsService {
     this.melbetAliasSet = aliasSet;
     this.melbetCountryTitleSet = countryTitleSet;
     this.melbetGlobalTitleSet = globalTitleSet;
+    registerMelbetLeagues(leagues);
   }
 
   private hydrateActiveLeaguesFromDbIfNeeded(): void {

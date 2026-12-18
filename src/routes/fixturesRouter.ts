@@ -2,7 +2,6 @@ import { Router } from 'express';
 import { requireAuth } from '../core/auth.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
-import { valueEdgeDb } from '../core/valueEdgeDb.js';
 import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanFixtureId, HeadToHeadMeasurement } from '../core/types.js';
@@ -183,11 +182,10 @@ fixturesRouter.get('/value-bets/evaluation', async (req, res) => {
   }
 });
 
-fixturesRouter.post('/value-bets/reconcile', async (req, res) => {
+fixturesRouter.post('/value-bets/reconcile', async (_req, res) => {
   try {
-    await predictionsDb.reconcileStaleMatches();
-    const { updatedCount, lockedCount } = valueEdgeDb.reconcileValueEdgeOutcomes();
-    return res.status(200).json({ success: true, updatedCount, lockedCount });
+    const result = await fixturesWorkerService.reconcileValueEdgeEvaluation();
+    return res.status(200).json({ success: true, ...result });
   } catch (err: any) {
     res.status(500).json({
       success: false,

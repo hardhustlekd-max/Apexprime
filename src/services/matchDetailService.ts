@@ -15,8 +15,7 @@ import {
 import { ApexEngine } from '../core/poisson.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
-import { extractMelbetOddFromScraped, isDisallowedMarketKey } from '../core/marketEvaluator.js';
-import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
+import { hasMinOddsFloorViolation, isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { resolveTierRuleFallback, toLeagueRuleContext } from '../core/leagueRules.js';
 import { loggerService } from './loggerService.js';
 
@@ -522,31 +521,12 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
           (stored.marketOdds.provider === 'MELBET' &&
             stored.prediction?.marketOdds?.provider !== 'MELBET'))
     );
-    const mloKey = stored.prediction.mostLikelyOutcome?.marketKey || stored.mostLikelyOutcome?.marketKey;
-    const mloProb = Number(stored.prediction.mostLikelyOutcome?.probability ?? stored.mostLikelyOutcome?.probability ?? 0);
-    const mloOdds =
-      (mloKey ? extractMelbetOddFromScraped(mloKey, stored.marketOdds || stored.prediction.marketOdds) : undefined) ??
-      (mloKey ? stored.markets?.find((m) => m.key === mloKey)?.marketOdds : undefined);
-    const violatesMinOddsFloor =
-      Boolean(mloKey && !isAboveMinRecommendationOdds(mloProb, mloOdds)) ||
-      Boolean(
-        stored.prediction.bestValueBet &&
-          !isAboveMinRecommendationOdds(
-            stored.prediction.bestValueBet.probability,
-            stored.prediction.bestValueBet.marketOdds
-          )
-      ) ||
-      Boolean(
-        Array.isArray(stored.markets) &&
-          stored.markets.some(
-            (m) =>
-              (m.isMostLikely || m.isPositiveEV) &&
-              !isAboveMinRecommendationOdds(
-                m.probability,
-                extractMelbetOddFromScraped(m.key, stored.marketOdds || stored.prediction?.marketOdds) ?? m.marketOdds
-              )
-          )
-      );
+    const violatesMinOddsFloor = hasMinOddsFloorViolation({
+      mostLikelyOutcome: stored.prediction.mostLikelyOutcome || stored.mostLikelyOutcome,
+      bestValueBet: stored.prediction.bestValueBet,
+      markets: stored.markets,
+      oddsRef: stored.marketOdds || stored.prediction.marketOdds,
+    });
 
     if (stored.prediction && !stored.prediction.leagueRuleContext) {
       const dbRule = isSqliteEnabled() ? db.getLeagueRule(stored.league, stored.leagueName) : null;

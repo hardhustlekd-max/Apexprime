@@ -4330,7 +4330,8 @@ export class FootballDB {
   }
 
   purgeNonMelbetLeagues(
-    isLeagueOnMelbet: (code?: string, leagueName?: string, country?: string, stage?: string) => boolean
+    isLeagueOnMelbet: (code?: string, leagueName?: string, country?: string, stage?: string) => boolean,
+    canonicalRegistryKeys?: Set<string>
   ): { upcomingRemoved: number; registryRemoved: number } {
     if (!isSqliteEnabled()) return { upcomingRemoved: 0, registryRemoved: 0 };
     let upcomingRemoved = 0;
@@ -4341,7 +4342,12 @@ export class FootballDB {
         .prepare('SELECT league_key, league_code, league_name, country FROM league_registry')
         .all() as Array<{ league_key: string; league_code: string; league_name: string; country?: string }>;
       const badKeys = regRows
-        .filter((r) => !isLeagueOnMelbet(r.league_code, r.league_name, r.country || undefined))
+        .filter((r) => {
+          if (canonicalRegistryKeys && canonicalRegistryKeys.size > 0) {
+            return !canonicalRegistryKeys.has(String(r.league_key || '').toLowerCase().trim());
+          }
+          return !isLeagueOnMelbet(r.league_code, r.league_name, r.country || undefined);
+        })
         .map((r) => r.league_key);
 
       if (badKeys.length > 0) {

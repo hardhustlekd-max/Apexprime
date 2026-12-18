@@ -20,7 +20,7 @@ import {
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
-import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
+import { isDisallowedMarketKey, resolveDisplayMarketOdds } from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import {
   Badge,
@@ -682,46 +682,8 @@ const MatchDetailDrawerContent: React.FC<{
   const [, setIsParsing] = useState<boolean>(false);
 
   const getOddsForMarket = useCallback(
-    (marketKey: string, probability: number): { odds: number; isMelbet: boolean } => {
-      const mOdds = enrichedFixture.marketOdds;
-      if (mOdds && mOdds.provider === 'MELBET') {
-        const mapped = mOdds.marketOddsByKey?.[marketKey as keyof typeof mOdds.marketOddsByKey];
-        if (mapped && mapped > 1.0) return { odds: mapped, isMelbet: true };
-        if (marketKey === 'HOME_WIN' && mOdds.homeOdds && mOdds.homeOdds > 1.0) return { odds: mOdds.homeOdds, isMelbet: true };
-        if (marketKey === 'DRAW' && mOdds.drawOdds && mOdds.drawOdds > 1.0) return { odds: mOdds.drawOdds, isMelbet: true };
-        if (marketKey === 'AWAY_WIN' && mOdds.awayOdds && mOdds.awayOdds > 1.0) return { odds: mOdds.awayOdds, isMelbet: true };
-        if (marketKey === 'DOUBLE_CHANCE_1X' && mOdds.dc1XOdds && mOdds.dc1XOdds > 1.0) return { odds: mOdds.dc1XOdds, isMelbet: true };
-        if (marketKey === 'DOUBLE_CHANCE_X2' && mOdds.dcX2Odds && mOdds.dcX2Odds > 1.0) return { odds: mOdds.dcX2Odds, isMelbet: true };
-        if (marketKey === 'DNB_HOME' && mOdds.dnbHomeOdds && mOdds.dnbHomeOdds > 1.0) return { odds: mOdds.dnbHomeOdds, isMelbet: true };
-        if (marketKey === 'DNB_AWAY' && mOdds.dnbAwayOdds && mOdds.dnbAwayOdds > 1.0) return { odds: mOdds.dnbAwayOdds, isMelbet: true };
-        if (marketKey === 'OVER_15' && mOdds.over15Odds && mOdds.over15Odds > 1.0) return { odds: mOdds.over15Odds, isMelbet: true };
-        if (marketKey === 'UNDER_15' && mOdds.under15Odds && mOdds.under15Odds > 1.0) return { odds: mOdds.under15Odds, isMelbet: true };
-        if (marketKey === 'OVER_25' && mOdds.over25Odds && mOdds.over25Odds > 1.0) return { odds: mOdds.over25Odds, isMelbet: true };
-        if (marketKey === 'UNDER_25' && mOdds.under25Odds && mOdds.under25Odds > 1.0) return { odds: mOdds.under25Odds, isMelbet: true };
-        if (marketKey === 'OVER_35' && mOdds.over35Odds && mOdds.over35Odds > 1.0) return { odds: mOdds.over35Odds, isMelbet: true };
-        if (marketKey === 'UNDER_35' && mOdds.under35Odds && mOdds.under35Odds > 1.0) return { odds: mOdds.under35Odds, isMelbet: true };
-        if (marketKey === 'OVER_45' && mOdds.over45Odds && mOdds.over45Odds > 1.0) return { odds: mOdds.over45Odds, isMelbet: true };
-        if (marketKey === 'UNDER_45' && mOdds.under45Odds && mOdds.under45Odds > 1.0) return { odds: mOdds.under45Odds, isMelbet: true };
-        if (marketKey === 'BTTS_YES' && mOdds.bttsYesOdds && mOdds.bttsYesOdds > 1.0) return { odds: mOdds.bttsYesOdds, isMelbet: true };
-        if (marketKey === 'BTTS_NO' && mOdds.bttsNoOdds && mOdds.bttsNoOdds > 1.0) return { odds: mOdds.bttsNoOdds, isMelbet: true };
-        if (marketKey.startsWith('CORRECT_SCORE_')) {
-          const csMatch = /^CORRECT_SCORE_(\d+)_(\d+)$/.exec(marketKey);
-          if (csMatch) {
-            const targetColon = `${csMatch[1]}:${csMatch[2]}`;
-            const targetDash = `${csMatch[1]}-${csMatch[2]}`;
-            const fullMapVal = mOdds.correctScores?.[targetDash] || mOdds.correctScores?.[targetColon];
-            if (fullMapVal && fullMapVal > 1.0) return { odds: fullMapVal, isMelbet: true };
-            if (Array.isArray(mOdds.topCorrectScores)) {
-              const found = mOdds.topCorrectScores.find((c) => c.score === targetColon || c.score === targetDash);
-              if (found && found.odds > 1.0) return { odds: found.odds, isMelbet: true };
-            }
-          }
-        }
-      }
-      const rawFair = probability > 0 ? 1 / probability : 1.5;
-      const clampedFair = Math.max(1.02, Math.min(50, rawFair));
-      return { odds: Number(clampedFair.toFixed(2)), isMelbet: false };
-    },
+    (marketKey: string, probability: number): { odds: number; isMelbet: boolean } =>
+      resolveDisplayMarketOdds(marketKey, probability, enrichedFixture.marketOdds),
     [enrichedFixture.marketOdds]
   );
 

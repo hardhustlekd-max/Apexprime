@@ -5,7 +5,7 @@ import { getRelativeDateStr, getUtcDateStr, isMatchStarted, normalizeDateStr, no
 import { sqliteDb, notifyDbMutation, isSqliteEnabled, registerSqliteCloseHook } from './sqliteClient.js';
 import { isScrapingEnabled } from './scrapingGate.js';
 import { loggerService } from '../services/loggerService.js';
-import { evaluateFixtureForMarketFilter, evaluateMarketOutcome, extractMelbetOddFromScraped, normalizeMarketKey } from './marketEvaluator.js';
+import { evaluateFixtureForMarketFilter, evaluateMarketOutcome, extractMelbetOddFromScraped, hasMinOddsFloorViolation, normalizeMarketKey } from './marketEvaluator.js';
 import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from './feedParser.js';
 import { featuredTipsDb } from './featuredTipsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
@@ -44,16 +44,6 @@ export interface PredictionEvaluationSummary {
   livePredictions: number;
   completedWithScore: number;
   completedAwaitingScore: number;
-}
-
-function getCleanId(id: string): string {
-  return String(id || '')
-    .replace(/^fs_hist_/, '')
-    .replace(/^fs_/, '')
-    .replace(/^mb_/, '')
-    .replace(/^hist_/, '')
-    .replace(/^scraped_/, '')
-    .trim();
 }
 
 function parseMatchTimestampMs(matchDate: string, kickOffTime: string, fixture?: Fixture): number | null {
@@ -320,31 +310,18 @@ export class PredictionsDB {
 
           const oddsRef = f.marketOdds || pred.marketOdds;
           const mlo = f.mostLikelyOutcome || pred.mostLikelyOutcome;
-          const mloKey = mlo?.marketKey || r.tip_key || '';
-          const mloProb = Number(mlo?.probability ?? r.tip_prob ?? 0);
-          const mloOdd = mloKey
-            ? (extractMelbetOddFromScraped(mloKey, oddsRef) ??
-               f.markets?.find((m) => m.key === mloKey)?.marketOdds)
-            : undefined;
-
-          const violatesMlo = Boolean(mloKey && !isAboveMinRecommendationOdds(mloProb, mloOdd));
-          const violatesVb = Boolean(
-            pred.bestValueBet &&
-              !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
-          );
-          const violatesMarketFlags = Boolean(
-            Array.isArray(f.markets) &&
-              f.markets.some(
-                (m) =>
-                  (m.isMostLikely || m.isPositiveEV) &&
-                  !isAboveMinRecommendationOdds(
-                    m.probability,
-                    extractMelbetOddFromScraped(m.key, oddsRef) ?? m.marketOdds
-                  )
-              )
-          );
-
-          if (!violatesMlo && !violatesVb && !violatesMarketFlags) continue;
+          if (
+            !hasMinOddsFloorViolation({
+              mostLikelyOutcome: mlo,
+              bestValueBet: pred.bestValueBet,
+              markets: f.markets,
+              oddsRef,
+              fallbackTipKey: r.tip_key,
+              fallbackTipProb: r.tip_prob,
+            })
+          ) {
+            continue;
+          }
 
           const calc = ApexEngine.calculateMarkets(
             pred,
@@ -414,31 +391,16 @@ export class PredictionsDB {
 
           const oddsRef = marketOdds || pred.marketOdds;
           const mlo = bestMarket || pred.mostLikelyOutcome;
-          const mloKey = mlo?.marketKey || '';
-          const mloProb = Number(mlo?.probability ?? 0);
-          const mloOdd = mloKey
-            ? (extractMelbetOddFromScraped(mloKey, oddsRef) ??
-               markets?.find((m) => m.key === mloKey)?.marketOdds)
-            : undefined;
-
-          const violatesMlo = Boolean(mloKey && !isAboveMinRecommendationOdds(mloProb, mloOdd));
-          const violatesVb = Boolean(
-            pred.bestValueBet &&
-              !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
-          );
-          const violatesMarketFlags = Boolean(
-            Array.isArray(markets) &&
-              markets.some(
-                (m) =>
-                  (m.isMostLikely || m.isPositiveEV) &&
-                  !isAboveMinRecommendationOdds(
-                    m.probability,
-                    extractMelbetOddFromScraped(m.key, oddsRef) ?? m.marketOdds
-                  )
-              )
-          );
-
-          if (!violatesMlo && !violatesVb && !violatesMarketFlags) continue;
+          if (
+            !hasMinOddsFloorViolation({
+              mostLikelyOutcome: mlo,
+              bestValueBet: pred.bestValueBet,
+              markets,
+              oddsRef,
+            })
+          ) {
+            continue;
+          }
 
           const calc = ApexEngine.calculateMarkets(
             pred,
@@ -809,35 +771,17 @@ export class PredictionsDB {
             let resolvedMarkets = f.markets;
             let bestTip = f.mostLikelyOutcome || pred.mostLikelyOutcome;
             const oddsRef = f.marketOdds || pred.marketOdds;
-            const bestTipOdd = bestTip?.marketKey
-              ? (extractMelbetOddFromScraped(bestTip.marketKey, oddsRef) ??
-                 resolvedMarkets?.find((m) => m.key === bestTip!.marketKey)?.marketOdds)
-              : undefined;
-            const violatesTipFloor = Boolean(
+            const violatesFloor =
               state !== 'completed' &&
-                bestTip?.marketKey &&
-                !isAboveMinRecommendationOdds(Number(bestTip.probability ?? 0), bestTipOdd)
-            );
-            const violatesVbFloor = Boolean(
-              state !== 'completed' &&
-                pred.bestValueBet &&
-                !isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
-            );
-            const violatesMarketFlags = Boolean(
-              state !== 'completed' &&
-                Array.isArray(resolvedMarkets) &&
-                resolvedMarkets.some(
-                  (m) =>
-                    (m.isMostLikely || m.isPositiveEV) &&
-                    !isAboveMinRecommendationOdds(
-                      m.probability,
-                      extractMelbetOddFromScraped(m.key, oddsRef) ?? m.marketOdds
-                    )
-                )
-            );
+              hasMinOddsFloorViolation({
+                mostLikelyOutcome: bestTip,
+                bestValueBet: pred.bestValueBet,
+                markets: resolvedMarkets,
+                oddsRef,
+              });
 
             let effectiveBestValueBet = pred.bestValueBet;
-            if (!resolvedMarkets || resolvedMarkets.length === 0 || !bestTip || violatesTipFloor || violatesVbFloor || violatesMarketFlags) {
+            if (!resolvedMarkets || resolvedMarkets.length === 0 || !bestTip || violatesFloor) {
               const calc = ApexEngine.calculateMarkets(
                 pred,
                 activeSettings,
@@ -845,13 +789,13 @@ export class PredictionsDB {
                 f.awayTeam,
                 oddsRef
               );
-              if (!resolvedMarkets || resolvedMarkets.length === 0 || violatesTipFloor || violatesVbFloor || violatesMarketFlags) {
+              if (!resolvedMarkets || resolvedMarkets.length === 0 || violatesFloor) {
                 resolvedMarkets = calc.markets;
               }
-              if (!bestTip || violatesTipFloor) {
+              if (!bestTip || violatesFloor) {
                 bestTip = calc.mostLikelyOutcome;
               }
-              if (violatesVbFloor || violatesTipFloor || violatesMarketFlags) {
+              if (violatesFloor) {
                 effectiveBestValueBet = calc.bestValueBet;
               }
             }
@@ -1110,13 +1054,11 @@ export class PredictionsDB {
 
   getPredictionById(fixtureId: string): Fixture | null {
     if (!isSqliteEnabled() || !fixtureId) return null;
-    const cleanId = getCleanId(fixtureId);
     const universalCleanId = cleanFixtureId(fixtureId);
     const idVariants = Array.from(
       new Set(
         [
           fixtureId,
-          cleanId,
           universalCleanId,
           `fs_${universalCleanId}`,
           `mb_${universalCleanId}`,
@@ -1532,7 +1474,7 @@ export class PredictionsDB {
       const deleteMany = sqliteDb.transaction((ids: string[]) => {
         for (const id of ids) {
           stmt.run(id);
-          const cleanId = getCleanId(id);
+          const cleanId = cleanFixtureId(id);
           if (cleanId) {
             if (cleanId !== id) stmt.run(cleanId);
             stmt.run(`fs_${cleanId}`);
@@ -1864,7 +1806,7 @@ export class PredictionsDB {
           continue;
         }
 
-        const cId = getCleanId(String(f.id || r.fixture_id || ''));
+        const cId = cleanFixtureId(String(f.id || r.fixture_id || ''));
         if (cId) dbCleanIds.add(cId);
         const mDate = normalizeDateStr(f.matchDate || '');
         const hClean = cleanStr(f.homeTeam || '');
@@ -1980,10 +1922,11 @@ export class PredictionsDB {
     },
     status: 'FINISHED' | 'LIVE' | 'SCHEDULED' | 'POSTPONED' | 'CANCELLED',
     homeScore?: number,
-    awayScore?: number
+    awayScore?: number,
+    skipCascadeReconcile = false
   ): void {
     if (!isSqliteEnabled()) return;
-    const cleanId = getCleanId(row.fixture_id);
+    const cleanId = cleanFixtureId(row.fixture_id);
     let fixture: Fixture;
     try {
       fixture = JSON.parse(row.full_fixture_json) as Fixture;
@@ -2061,9 +2004,11 @@ export class PredictionsDB {
             score_json = ?
         WHERE id IN (?, ?, ?, ?)
       `).run(JSON.stringify({ home: homeScore, away: awayScore }), row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
-      try {
-        valueEdgeDb.reconcileValueEdgeOutcomes();
-      } catch {}
+      if (!skipCascadeReconcile) {
+        try {
+          valueEdgeDb.reconcileValueEdgeOutcomes();
+        } catch {}
+      }
       return;
     }
 
@@ -2087,9 +2032,11 @@ export class PredictionsDB {
             kick_off_time = ?
         WHERE id IN (?, ?, ?, ?)
       `).run(status, status, row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
-      try {
-        valueEdgeDb.reconcileValueEdgeOutcomes();
-      } catch {}
+      if (!skipCascadeReconcile) {
+        try {
+          valueEdgeDb.reconcileValueEdgeOutcomes();
+        } catch {}
+      }
       return;
     }
 
@@ -2181,7 +2128,7 @@ export class PredictionsDB {
         `).all() as any[];
 
         for (const r of repairRows) {
-          this.applyMatchOutcomeToDb(r, 'FINISHED', Number(r.home_score), Number(r.away_score));
+          this.applyMatchOutcomeToDb(r, 'FINISHED', Number(r.home_score), Number(r.away_score), true);
           updatedCount++;
         }
 
@@ -2268,7 +2215,7 @@ export class PredictionsDB {
       };
 
       for (const row of pendingRows) {
-        const cleanId = getCleanId(row.fixture_id);
+        const cleanId = cleanFixtureId(row.fixture_id);
         const normDate = normalizeDateStr(row.match_date);
 
         // Priority 1: flashscore_scraped_matches
@@ -2283,12 +2230,12 @@ export class PredictionsDB {
         if (scrapedRow) {
           const scrapedStatus = String(scrapedRow.status || '').toUpperCase();
           if (scrapedStatus === 'FINISHED' && scrapedRow.home_score !== null && scrapedRow.away_score !== null) {
-            this.applyMatchOutcomeToDb(row, 'FINISHED', Number(scrapedRow.home_score), Number(scrapedRow.away_score));
+            this.applyMatchOutcomeToDb(row, 'FINISHED', Number(scrapedRow.home_score), Number(scrapedRow.away_score), true);
             updatedCount++;
             continue;
           }
           if (scrapedStatus === 'POSTPONED' || scrapedStatus === 'CANCELLED') {
-            this.applyMatchOutcomeToDb(row, scrapedStatus as 'POSTPONED' | 'CANCELLED');
+            this.applyMatchOutcomeToDb(row, scrapedStatus as 'POSTPONED' | 'CANCELLED', undefined, undefined, true);
             updatedCount++;
             continue;
           }
@@ -2306,7 +2253,7 @@ export class PredictionsDB {
         ) as any;
 
         if (histRow && histRow.home_score !== null && histRow.away_score !== null) {
-          this.applyMatchOutcomeToDb(row, 'FINISHED', Number(histRow.home_score), Number(histRow.away_score));
+          this.applyMatchOutcomeToDb(row, 'FINISHED', Number(histRow.home_score), Number(histRow.away_score), true);
           updatedCount++;
           continue;
         }
@@ -2319,13 +2266,13 @@ export class PredictionsDB {
             try {
               const parsedScore = JSON.parse(upRow.score_json);
               if (parsedScore?.home !== undefined && parsedScore?.away !== undefined) {
-                this.applyMatchOutcomeToDb(row, 'FINISHED', Number(parsedScore.home), Number(parsedScore.away));
+                this.applyMatchOutcomeToDb(row, 'FINISHED', Number(parsedScore.home), Number(parsedScore.away), true);
                 updatedCount++;
                 continue;
               }
             } catch {}
           } else if (upStatus === 'POSTPONED' || upStatus === 'CANCELLED') {
-            this.applyMatchOutcomeToDb(row, upStatus as 'POSTPONED' | 'CANCELLED');
+            this.applyMatchOutcomeToDb(row, upStatus as 'POSTPONED' | 'CANCELLED', undefined, undefined, true);
             updatedCount++;
             continue;
           }
@@ -2346,12 +2293,12 @@ export class PredictionsDB {
         if (fuzzyScraped) {
           const fsStatus = String(fuzzyScraped.status || '').toUpperCase();
           if (fsStatus === 'FINISHED' && fuzzyScraped.home_score !== null && fuzzyScraped.away_score !== null) {
-            this.applyMatchOutcomeToDb(row, 'FINISHED', Number(fuzzyScraped.home_score), Number(fuzzyScraped.away_score));
+            this.applyMatchOutcomeToDb(row, 'FINISHED', Number(fuzzyScraped.home_score), Number(fuzzyScraped.away_score), true);
             updatedCount++;
             continue;
           }
           if (fsStatus === 'POSTPONED' || fsStatus === 'CANCELLED') {
-            this.applyMatchOutcomeToDb(row, fsStatus as 'POSTPONED' | 'CANCELLED');
+            this.applyMatchOutcomeToDb(row, fsStatus as 'POSTPONED' | 'CANCELLED', undefined, undefined, true);
             updatedCount++;
             continue;
           }
@@ -2368,7 +2315,7 @@ export class PredictionsDB {
             teamMatchScore(row.away_team, c.away_team) >= 80
         );
         if (fuzzyHist && fuzzyHist.home_score !== null && fuzzyHist.away_score !== null) {
-          this.applyMatchOutcomeToDb(row, 'FINISHED', Number(fuzzyHist.home_score), Number(fuzzyHist.away_score));
+          this.applyMatchOutcomeToDb(row, 'FINISHED', Number(fuzzyHist.home_score), Number(fuzzyHist.away_score), true);
           updatedCount++;
         }
       }
@@ -2381,6 +2328,9 @@ export class PredictionsDB {
       }
 
         featuredTipsDb.reconcileFeaturedTipsOutcomes();
+        try {
+          valueEdgeDb.reconcileValueEdgeOutcomes();
+        } catch {}
       } catch (err: any) {
         console.error('[PredictionsDB] Error reconciling stale matches:', err?.message);
       }
@@ -2516,23 +2466,25 @@ export class PredictionsDB {
             if (!remote) return;
 
             if (remote.status === 'FINISHED' && remote.homeScore !== undefined && remote.awayScore !== undefined) {
-              this.applyMatchOutcomeToDb(row, 'FINISHED', remote.homeScore, remote.awayScore);
+              this.applyMatchOutcomeToDb(row, 'FINISHED', remote.homeScore, remote.awayScore, true);
               dcUpdatedCount++;
             } else if (remote.status === 'POSTPONED' || remote.status === 'CANCELLED') {
-              this.applyMatchOutcomeToDb(row, remote.status);
+              this.applyMatchOutcomeToDb(row, remote.status, undefined, undefined, true);
               dcUpdatedCount++;
             } else if (remote.status === 'LIVE' && remote.homeScore !== undefined && remote.awayScore !== undefined) {
-              this.applyMatchOutcomeToDb(row, 'LIVE', remote.homeScore, remote.awayScore);
+              this.applyMatchOutcomeToDb(row, 'LIVE', remote.homeScore, remote.awayScore, true);
             }
           })
         );
       }
 
-      featuredTipsDb.reconcileFeaturedTipsOutcomes();
-
       const totalResolved = feedMatchedCount + dcUpdatedCount;
       if (dcUpdatedCount > 0) {
         this.recomputeAndPersistLeagueRankings();
+        featuredTipsDb.reconcileFeaturedTipsOutcomes();
+        try {
+          valueEdgeDb.reconcileValueEdgeOutcomes();
+        } catch {}
       }
       if (totalResolved > 0) {
         loggerService.addLog({
@@ -2999,7 +2951,7 @@ export class PredictionsDB {
 
     for (const item of rawList) {
       const fixtureId = String(item.fixtureId || item.id || '').trim();
-      const cleanId = getCleanId(fixtureId);
+      const cleanId = cleanFixtureId(fixtureId);
       const homeTeam = String(item.homeTeam || item.home_team || '').trim();
       const awayTeam = String(item.awayTeam || item.away_team || '').trim();
       const matchDate = normalizeDateStr(item.matchDate || item.match_date || getRelativeDateStr(0));

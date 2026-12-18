@@ -878,3 +878,95 @@ export function evaluateFixtureForMarketFilter(
     allEvaluatedMarkets,
   };
 }
+
+export function resolveDisplayMarketOdds(
+  marketKey: string,
+  probability: number,
+  marketOdds?: ScrapedMarketOdds | null
+): { odds: number; isMelbet: boolean } {
+  const melbetOdd = extractMelbetOddFromScraped(marketKey, marketOdds);
+  if (melbetOdd !== undefined && melbetOdd > 1.01) {
+    return { odds: melbetOdd, isMelbet: true };
+  }
+  const rawFair = probability > 0 ? 1 / probability : 1.5;
+  const clampedFair = Math.max(1.02, Math.min(50, rawFair));
+  return { odds: Number(clampedFair.toFixed(2)), isMelbet: false };
+}
+
+export function resolvePickMarketKey(
+  pick: { key?: string | null; type?: string | null } | null | undefined,
+  marketFilter = 'MOST_LIKELY'
+): string {
+  if (!pick) return 'HOME_WIN';
+  if (pick.key) return pick.key;
+  switch (pick.type) {
+    case '1':
+      return 'HOME_WIN';
+    case 'X':
+      return 'DRAW';
+    case '2':
+      return 'AWAY_WIN';
+    case 'O2.5':
+      return 'OVER_25';
+    case 'U2.5':
+      return 'UNDER_25';
+    case 'BTTS_Y':
+      return 'BTTS_YES';
+    case 'BTTS_N':
+      return 'BTTS_NO';
+    case '1X':
+      return 'DOUBLE_CHANCE_1X';
+    case 'X2':
+      return 'DOUBLE_CHANCE_X2';
+    default:
+      return marketFilter === '1X2' ? 'HOME_WIN' : 'OVER_25';
+  }
+}
+
+export function hasMinOddsFloorViolation(params: {
+  mostLikelyOutcome?: { marketKey?: string | null; probability?: number | null } | null;
+  bestValueBet?: { probability?: number | null; marketOdds?: number | null } | null;
+  markets?: Array<{
+    key: string;
+    probability: number;
+    marketOdds?: number;
+    isMostLikely?: boolean;
+    isPositiveEV?: boolean;
+  }> | null;
+  oddsRef?: ScrapedMarketOdds | null;
+  fallbackTipKey?: string | null;
+  fallbackTipProb?: number | null;
+}): boolean {
+  const { mostLikelyOutcome, bestValueBet, markets, oddsRef, fallbackTipKey, fallbackTipProb } = params;
+  const mloKey = mostLikelyOutcome?.marketKey || fallbackTipKey || '';
+  const mloProb = Number(mostLikelyOutcome?.probability ?? fallbackTipProb ?? 0);
+  if (mloKey) {
+    const mloOdd =
+      extractMelbetOddFromScraped(mloKey, oddsRef) ??
+      markets?.find((m) => m.key === mloKey)?.marketOdds;
+    if (!isAboveMinRecommendationOdds(mloProb, mloOdd)) {
+      return true;
+    }
+  }
+  if (
+    bestValueBet &&
+    !isAboveMinRecommendationOdds(Number(bestValueBet.probability ?? 0), bestValueBet.marketOdds)
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(markets) &&
+    markets.some(
+      (m) =>
+        (m.isMostLikely || m.isPositiveEV) &&
+        !isAboveMinRecommendationOdds(
+          m.probability,
+          extractMelbetOddFromScraped(m.key, oddsRef) ?? m.marketOdds
+        )
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
