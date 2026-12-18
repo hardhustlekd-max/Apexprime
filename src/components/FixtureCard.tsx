@@ -196,27 +196,27 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           onSelectDetail(fixture);
         }
       }}
-      className="list-item-contain p-3 flex flex-col justify-between"
+      className="list-item-contain p-3.5 flex flex-col justify-between"
     >
       <div>
         {/* Top Metadata */}
-        <div className="flex items-center justify-between gap-2 mb-2 min-w-0">
+        <div className="flex items-center justify-between gap-2 mb-2.5 min-w-0">
           <div className="flex items-center gap-1.5 min-w-0 flex-nowrap overflow-hidden text-theme-sub">
-            <span className="font-medium text-theme-main truncate max-w-[10.5rem] text-xs">
+            <span className="font-medium text-theme-sub truncate max-w-[10.5rem] text-xs">
               {fixture.stage || fixture.leagueName}
             </span>
             <span aria-hidden="true" className="text-theme-dim shrink-0">·</span>
             {fixture.status === 'LIVE' ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-bold bg-rose-500/12 text-theme-danger whitespace-nowrap shrink-0">
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-theme-live whitespace-nowrap shrink-0 tabular-nums">
                 <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
                 <span>{fixture.minute ? `${fixture.minute}'` : 'LIVE'}</span>
               </span>
             ) : fixture.status === 'FINISHED' ? (
-              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-500/12 text-theme-success whitespace-nowrap shrink-0">
+              <span className="text-xs font-medium text-theme-dim whitespace-nowrap shrink-0">
                 FT
               </span>
             ) : (
-              <span className="text-xs font-normal tabular-nums whitespace-nowrap shrink-0 text-theme-sub">
+              <span className="text-xs font-normal tabular-nums whitespace-nowrap shrink-0 text-theme-dim">
                 {localDate} · {localTime}
               </span>
             )}
@@ -225,7 +225,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
             {convictionLabel && (
               <span
-                className={`text-xs tracking-wide ${convictionLabel.cls}`}
+                className={`text-xs ${convictionLabel.cls}`}
                 title={convictionReason || undefined}
               >
                 {convictionLabel.text}
@@ -235,26 +235,26 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
         </div>
 
         {/* Teams Display */}
-        <div className="grid grid-cols-12 items-center gap-1.5 my-2">
-          <div className="col-span-5 flex items-center gap-1.5 min-w-0">
+        <div className="grid grid-cols-12 items-center gap-1.5 my-2.5">
+          <div className="col-span-5 flex items-center gap-2 min-w-0">
             <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="sm" />
-            <span className="text-base font-semibold text-theme-main truncate whitespace-nowrap" title={fixture.homeTeam}>
+            <span className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap" title={fixture.homeTeam}>
               {fixture.homeTeam}
             </span>
           </div>
 
           <div className="col-span-2 flex items-center justify-center shrink-0">
             {fixture.score && fixture.score.home !== undefined ? (
-              <span className={`text-base tabular-nums font-bold whitespace-nowrap ${fixture.status === 'LIVE' ? 'text-theme-live' : 'text-theme-main'}`}>
+              <span className={`text-sm sm:text-[0.9375rem] tabular-nums font-bold whitespace-nowrap ${fixture.status === 'LIVE' ? 'text-theme-live' : 'text-theme-main'}`}>
                 {fixture.score.home} - {fixture.score.away}
               </span>
             ) : (
-              <span className="text-2xs font-medium text-theme-dim uppercase tracking-wider whitespace-nowrap">vs</span>
+              <span className="text-xs font-normal text-theme-dim whitespace-nowrap">vs</span>
             )}
           </div>
 
-          <div className="col-span-5 flex items-center justify-end gap-1.5 min-w-0 text-right">
-            <span className="text-base font-semibold text-theme-main truncate whitespace-nowrap" title={fixture.awayTeam}>
+          <div className="col-span-5 flex items-center justify-end gap-2 min-w-0 text-right">
+            <span className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap" title={fixture.awayTeam}>
               {fixture.awayTeam}
             </span>
             <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="sm" />
@@ -303,7 +303,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
                     </>
                   )}
                 </div>
-                <div className="h-1.5 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
+                <div className="h-1 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
                   <div
                     style={{ width: `${(dc1XPct / Math.max(1, dc1XPct + dcX2Pct)) * 100}%` }}
                     className="bg-theme-primary rounded-full transition-[width] duration-200"
@@ -355,7 +355,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
                     </>
                   )}
                 </div>
-                <div className="h-1.5 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
+                <div className="h-1 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
                   <div
                     style={{ width: `${over25Pct}%` }}
                     className="bg-theme-primary rounded-full transition-[width] duration-200"
@@ -407,7 +407,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
                     </>
                   )}
                 </div>
-                <div className="h-1.5 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
+                <div className="h-1 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
                   <div
                     style={{ width: `${bttsYesPct}%` }}
                     className="bg-theme-primary rounded-full transition-[width] duration-200"
@@ -447,7 +447,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
                     <span className="font-semibold text-theme-primary shrink-0">{pick.probabilityFormatted}</span>
                   </div>
                 )}
-                <div className="h-1.5 w-full bg-theme-subtle rounded-full overflow-hidden">
+                <div className="h-1 w-full bg-theme-subtle rounded-full overflow-hidden">
                   <div
                     style={{ width: `${Math.min(100, pick.probabilityPercent)}%` }}
                     className="h-full bg-theme-primary rounded-full transition-[width] duration-200"
@@ -508,7 +508,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
                     </>
                   )}
                 </div>
-                <div className="h-1.5 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
+                <div className="h-1 w-full bg-theme-subtle rounded-full flex overflow-hidden gap-0.5">
                   <div
                     style={{ width: `${homePct}%` }}
                     className="bg-theme-primary rounded-full transition-[width] duration-200"
@@ -532,13 +532,13 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
       </div>
 
       {/* Pick & Action Footer */}
-      <div className="mt-2 pt-1.5 flex items-center justify-between gap-2 text-xs min-w-0">
+      <div className="mt-2.5 pt-2.5 border-t border-theme-subdued flex items-center justify-between gap-2 text-xs min-w-0">
         {hasPred && isSkipPick ? (
           <span
             className="text-xs font-medium text-theme-dim truncate"
             title={convictionReason || 'Coin-flip / low-conviction match — no bet recommended'}
           >
-            Skip · No Actionable Pick
+            Skip · No actionable pick
           </span>
         ) : hasPred && topPredictionLabel && pick ? (
           canBet ? (
@@ -547,22 +547,22 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
               aria-pressed={isPickSelected}
               onClick={(e) => handleAddBet(e, pickKey, pick.label, pick.probabilityPercent / 100)}
               title="Tap to add prediction pick to Bet Builder"
-              className={`h-[2.25rem] min-h-[2.25rem] max-w-full flex items-center gap-1.5 min-w-0 truncate text-xs cursor-pointer touch-manipulation px-2.5 py-1 -mx-1 rounded-lg transition-colors duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+              className={`h-[2rem] min-h-[2rem] max-w-full flex items-center gap-1.5 min-w-0 truncate text-xs cursor-pointer touch-manipulation px-2.5 py-1 -mx-1 rounded-lg transition-colors duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                 isPickSelected
                   ? 'bg-theme-primary text-theme-primary-text'
-                  : 'bg-theme-subtle hover:bg-theme-primary/15'
+                  : 'bg-theme-subtle hover:bg-theme-primary/12'
               }`}
             >
-              <span className={`font-normal shrink-0 ${isPickSelected ? 'text-theme-primary-text/85' : 'text-theme-sub'}`}>
-                Pick:
+              <span className={`font-normal shrink-0 ${isPickSelected ? 'text-theme-primary-text/85' : 'text-theme-dim'}`}>
+                Pick
               </span>
               <span className={`font-semibold truncate tabular-nums ${isPickSelected ? 'text-theme-primary-text' : 'text-theme-model-pick'}`}>
                 {topPredictionLabel}
               </span>
             </button>
           ) : (
-            <div className="flex items-center gap-1.5 min-w-0 truncate text-sm">
-              <span className="text-theme-sub font-normal shrink-0">Pick:</span>
+            <div className="flex items-center gap-1.5 min-w-0 truncate text-xs">
+              <span className="text-theme-dim font-normal shrink-0">Pick</span>
               <span className="font-semibold text-theme-model-pick truncate tabular-nums">
                 {topPredictionLabel}
               </span>
@@ -571,8 +571,8 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
         ) : (
           <span className="text-xs font-normal text-theme-dim">Unpredicted</span>
         )}
-        <div className="text-xs font-medium text-theme-primary shrink-0">
-          <span>Analysis</span>
+        <div className="text-xs font-medium text-theme-sub shrink-0">
+          <span>Details</span>
         </div>
       </div>
     </Card>

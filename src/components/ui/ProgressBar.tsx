@@ -16,7 +16,7 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   className = '',
 }) => {
   const pct = Math.min(100, Math.max(0, (value / max) * 100));
-  const trackHeight = size === 'sm' ? 'h-1.5' : 'h-2';
+  const trackHeight = size === 'sm' ? 'h-1' : 'h-1.5';
   const trackBg = trackSurface === 'card' ? 'bg-theme-card' : 'bg-theme-subtle';
 
   return (

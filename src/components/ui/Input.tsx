@@ -19,16 +19,16 @@ export const Input: React.FC<InputProps> = ({
   value,
   ...props
 }) => {
-  const heightCls = inputSize === 'sm' ? 'h-[1.875rem] min-h-[1.875rem] text-sm' : 'h-[2.125rem] min-h-[2.125rem] text-base';
-  const bgCls = surface === 'card' ? 'bg-theme-card border border-theme-subdued' : 'bg-theme-subtle border border-transparent';
-  const padLeft = leftIcon ? (inputSize === 'sm' ? 'pl-7' : 'pl-8') : 'pl-2.5';
-  const padRight = onClear && value ? 'pr-7' : 'pr-2.5';
+  const heightCls = inputSize === 'sm' ? 'h-[1.95rem] min-h-[1.95rem] text-sm' : 'h-[2.25rem] min-h-[2.25rem] text-sm';
+  const bgCls = surface === 'card' ? 'bg-theme-card border border-theme' : 'bg-theme-subtle border border-theme-subdued';
+  const padLeft = leftIcon ? (inputSize === 'sm' ? 'pl-7' : 'pl-8') : 'pl-3';
+  const padRight = onClear && value ? 'pr-7' : 'pr-3';
 
   return (
     <div className={`relative w-full font-sans ${containerClassName}`}>
       {leftIcon && (
         <span
-          className={`absolute top-1/2 -translate-y-1/2 text-theme-sub pointer-events-none flex items-center justify-center shrink-0 ${
+          className={`absolute top-1/2 -translate-y-1/2 text-theme-dim pointer-events-none flex items-center justify-center shrink-0 ${
             inputSize === 'sm' ? 'left-2' : 'left-2.5'
           }`}
         >
@@ -37,7 +37,7 @@ export const Input: React.FC<InputProps> = ({
       )}
       <input
         value={value}
-        className={`w-full ${heightCls} ${bgCls} rounded-xl ${padLeft} ${padRight} text-theme-main placeholder:text-theme-dim font-normal focus:outline-none focus:ring-2 focus:ring-theme-accent focus:border-theme-accent focus:bg-theme-card-elevated transition-[background-color,border-color,box-shadow] duration-150 ${className}`}
+        className={`w-full ${heightCls} ${bgCls} rounded-xl ${padLeft} ${padRight} text-theme-main placeholder:text-theme-dim font-normal focus:outline-none focus:ring-1 focus:ring-theme-accent focus:border-theme-accent focus:bg-theme-card transition-[background-color,border-color,box-shadow] duration-150 ${className}`}
         {...props}
       />
       {onClear && value && (

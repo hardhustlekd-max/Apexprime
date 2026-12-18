@@ -26,17 +26,17 @@ export const Select: React.FC<SelectProps> = ({
     selectSize === 'xs'
       ? 'h-[1.625rem] min-h-[1.625rem] px-2 text-xs pr-6'
       : selectSize === 'sm'
-      ? 'h-[1.875rem] min-h-[1.875rem] px-2.5 text-sm pr-7'
-      : 'h-[2.125rem] min-h-[2.125rem] px-3 text-base pr-7';
+      ? 'h-[1.95rem] min-h-[1.95rem] px-2.5 text-sm pr-7'
+      : 'h-[2.25rem] min-h-[2.25rem] px-3 text-sm pr-7';
   const bgCls =
     surface === 'card'
-      ? 'bg-theme-card glass-surface border border-theme-subdued'
+      ? 'bg-theme-card border border-theme-subdued'
       : 'bg-theme-subtle border border-theme-subdued';
 
   return (
     <div className={`relative inline-flex items-center font-sans ${containerClassName}`}>
       <select
-        className={`w-full ${sizeCls} ${bgCls} rounded-xl font-medium text-theme-main appearance-none cursor-pointer focus:outline-none focus:ring-2 focus:ring-theme-accent focus:border-theme-accent focus:bg-theme-card-elevated transition-all ${className}`}
+        className={`w-full ${sizeCls} ${bgCls} rounded-xl font-medium text-theme-main appearance-none cursor-pointer focus:outline-none focus:ring-1 focus:ring-theme-accent focus:border-theme-accent focus:bg-theme-card transition-colors ${className}`}
         {...props}
       >
         {options

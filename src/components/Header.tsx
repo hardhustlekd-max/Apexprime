@@ -25,14 +25,6 @@ interface HeaderProps {
   onSelectTeamSuggestion?: (team: TeamSuggestionDTO) => void;
 }
 
-const TAB_TITLES: Record<HeaderProps['activeTab'], string> = {
-  FIXTURES: "Today's Matches",
-  ACCAS: 'Featured Tips',
-  STANDINGS: 'Standings Table',
-  HISTORY: 'Prediction History',
-  BETS: 'My Bet Slips',
-};
-
 function renderHighlightedTeamName(name: string, query: string): React.ReactNode {
   const cleanQuery = query.trim();
   if (!cleanQuery) return name;
@@ -65,7 +57,7 @@ function computeLocalTeamRank(teamNameLower: string, queryLower: string): number
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(({
-  activeTab,
+  activeTab: _activeTab,
   onOpenSettings,
   authUser,
   onOpenAccount,
@@ -456,20 +448,20 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       : undefined;
 
   return (
-    <header className="sticky top-0 z-40 h-[2.625rem] bg-theme-glass border-b border-theme-subdued transition-colors font-sans">
-      <div className="w-full max-w-7xl h-full mx-auto px-3 sm:px-4 flex items-center justify-between gap-2">
+    <header className="sticky top-0 z-40 h-[3.25rem] bg-theme-glass border-b border-theme-subdued transition-colors font-sans">
+      <div className="w-full max-w-7xl h-full mx-auto px-3 sm:px-5 flex items-center justify-between gap-3">
         {/* Zone 1: Brand Title */}
-        <div className="flex items-center gap-2 min-w-0 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0 shrink-0">
           <AppLogo size={28} title="Apex predictions" />
-          <span className="font-bold text-base tracking-[-0.015em] text-theme-main whitespace-nowrap truncate hidden sm:inline">
+          <span className="font-semibold text-[0.95rem] tracking-[-0.02em] text-theme-main whitespace-nowrap truncate hidden sm:inline">
             Apex predictions
           </span>
         </div>
 
         {/* Zone 2: Search Input + Auto-Suggest Team Dropdown */}
-        <div ref={containerRef} className="relative flex-1 max-w-[16.25rem] sm:max-w-[21.25rem] mx-2">
+        <div ref={containerRef} className="relative flex-1 max-w-[16.25rem] sm:max-w-[22.5rem] mx-1 sm:mx-3">
           <div className="relative flex items-center">
-            <Search className="absolute left-2.5 w-3.5 h-3.5 text-theme-sub pointer-events-none" />
+            <Search className="absolute left-3 w-3.5 h-3.5 text-theme-dim pointer-events-none" />
             <input
               ref={inputRef}
               type="text"
@@ -488,13 +480,13 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                   setIsOpen(true);
                 }
               }}
-              className="w-full h-[1.875rem] pl-8 pr-7 bg-theme-subtle rounded-xl text-xs text-theme-main placeholder:text-theme-dim focus:outline-none focus:ring-2 focus:ring-theme-accent transition-colors"
+              className="w-full h-[2.125rem] pl-8.5 pr-7 bg-theme-card border border-theme-subdued rounded-xl text-xs text-theme-main placeholder:text-theme-dim focus:outline-none focus:ring-1 focus:ring-theme-accent focus:border-theme-accent transition-colors"
             />
             {draftQuery && draftQuery.length > 0 && (
               <button
                 type="button"
                 onClick={handleClear}
-                className="absolute right-2 w-4 h-4 rounded-md text-theme-sub hover:text-theme-primary flex items-center justify-center cursor-pointer"
+                className="absolute right-2 w-4 h-4 rounded-md text-theme-dim hover:text-theme-main flex items-center justify-center cursor-pointer"
                 title="Clear search"
                 aria-label="Clear search"
               >
@@ -508,11 +500,11 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               id="team-search-suggestions-listbox"
               role="listbox"
               aria-label="Suggested teams"
-              className="fixed left-2.5 right-2.5 top-[2.875rem] sm:absolute sm:left-0 sm:right-0 sm:top-full sm:mt-1.5 sm:min-w-[22.5rem] z-50 rounded-2xl bg-theme-popover border border-theme overflow-hidden"
+              className="fixed left-2.5 right-2.5 top-[3.5rem] sm:absolute sm:left-0 sm:right-0 sm:top-full sm:mt-1.5 sm:min-w-[22.5rem] z-50 rounded-2xl bg-theme-popover border border-theme shadow-theme-md overflow-hidden"
             >
               {/* Compact Header Strip */}
-              <div className="flex items-center justify-between px-3 py-1.5 bg-theme-card-elevated border-b border-theme-subdued text-2xs font-semibold uppercase tracking-[0.06em] text-theme-dim">
-                <span>Team Suggestions</span>
+              <div className="flex items-center justify-between px-3.5 py-2 bg-theme-card border-b border-theme-subdued text-xs font-medium text-theme-dim">
+                <span>Team suggestions</span>
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   {isFetchingSuggestions && (
                     <Loader2 className="w-3 h-3 animate-spin text-theme-primary" aria-hidden="true" />
@@ -649,20 +641,17 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
         {/* Zone 3: Primary Action (PWA Install, Account & Settings) */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="text-xs font-medium text-theme-sub hidden md:inline truncate max-w-[7.5rem]">
-            {TAB_TITLES[activeTab]}
-          </span>
           <PWAInstallButton compact />
           {ACCOUNT_MANAGEMENT_ENABLED && authUser && onOpenAccount && (
             <button
               id="open-account-modal-btn"
               type="button"
               onClick={onOpenAccount}
-              className="h-[1.875rem] px-2 rounded-xl bg-theme-subtle hover:bg-theme-card-elevated border border-theme-subdued flex items-center gap-1.5 text-theme-main hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95 max-w-[8.5rem]"
+              className="h-[2rem] px-2.5 rounded-xl bg-theme-card hover:bg-theme-subtle border border-theme-subdued flex items-center gap-1.5 text-theme-main hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95 max-w-[8.5rem]"
               title={`Account (${authUser.email})`}
               aria-label="Manage account"
             >
-              <UserIcon className="w-3.5 h-3.5 text-theme-primary shrink-0" />
+              <UserIcon className="w-3.5 h-3.5 text-theme-sub shrink-0" />
               <span className="text-xs font-medium truncate hidden sm:inline">
                 {authUser.name}
               </span>
@@ -672,7 +661,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             id="open-settings-modal-btn"
             type="button"
             onClick={onOpenSettings}
-            className="w-[1.875rem] h-[1.875rem] rounded-xl hover:bg-theme-subtle flex items-center justify-center text-theme-sub hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95"
+            className="w-[2rem] h-[2rem] rounded-xl hover:bg-theme-subtle flex items-center justify-center text-theme-sub hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95"
             title="Settings"
             aria-label="Settings"
           >

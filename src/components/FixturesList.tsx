@@ -1124,10 +1124,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             const ruleBadgeVariant = cachedMeta.ruleBadgeVariant;
 
             return (
-              <div key={group.headerKey} className="bg-theme-card glass-surface border border-theme-subdued rounded-2xl overflow-hidden">
+              <div key={group.headerKey} className="bg-theme-card border border-theme-subdued rounded-2xl overflow-hidden">
                 <div
-                  className={`w-full min-h-[2.125rem] flex items-center justify-between gap-1.5 px-2.5 sm:px-3 py-1.5 transition-colors select-none ${
-                    isCollapsed ? 'bg-transparent hover:bg-theme-card-elevated' : 'bg-theme-card-elevated border-b border-theme-subdued'
+                  className={`w-full min-h-[2.5rem] flex items-center justify-between gap-2 px-3.5 py-2 transition-colors select-none ${
+                    isCollapsed ? 'bg-transparent hover:bg-theme-subtle/50' : 'bg-theme-card border-b border-theme-subdued'
                   }`}
                 >
                   <FavoriteStarButton

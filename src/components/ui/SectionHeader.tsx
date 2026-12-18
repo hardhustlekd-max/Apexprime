@@ -17,14 +17,14 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
 }) => {
   const titleCls =
     size === 'sm'
-      ? 'text-base font-semibold text-theme-main tracking-[-0.01em]'
-      : 'text-lg font-bold text-theme-main tracking-[-0.015em]';
+      ? 'text-sm font-semibold text-theme-main tracking-[-0.015em]'
+      : 'text-base sm:text-lg font-semibold text-theme-main tracking-[-0.02em]';
 
   return (
     <div className={`flex items-center justify-between gap-2 min-w-0 font-sans ${className}`}>
-      <div className="flex items-center gap-1.5 min-w-0">
+      <div className="flex items-center gap-2 min-w-0">
         {icon && (
-          <span className="flex items-center justify-center shrink-0 text-theme-primary">
+          <span className="flex items-center justify-center shrink-0 text-theme-sub">
             {icon}
           </span>
         )}

@@ -2076,7 +2076,7 @@ export default function App() {
               </div>
             }
           >
-            <main className="flex-1 w-full max-w-7xl mx-auto px-2.5 sm:px-4 lg:px-5 py-2.5 space-y-2.5 pb-20 lg:pb-5">
+            <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-5 lg:px-7 py-4 space-y-4 pb-24 lg:pb-8">
               {/* Blocking Job Overlay when Full Data Sync or Calculate Predictions is in progress */}
               {isProcessingActive && (
                 <SyncLockOverlay

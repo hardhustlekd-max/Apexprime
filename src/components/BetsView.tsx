@@ -244,30 +244,30 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
       </div>
 
       {/* Summary KPI Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-        <div className="bg-theme-card glass-surface border border-theme-subdued rounded-2xl p-3 flex flex-col justify-between">
-          <span className="text-2xs font-medium uppercase tracking-[0.06em] text-theme-sub">Total Bets</span>
-          <span className="text-xl font-bold text-theme-main tabular-nums mt-1">{stats.total}</span>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
+          <span className="text-xs font-medium text-theme-dim">Total Bets</span>
+          <span className="text-xl font-bold text-theme-main tabular-nums mt-1.5">{stats.total}</span>
         </div>
-        <div className="bg-theme-card glass-surface border border-theme-subdued rounded-2xl p-3 flex flex-col justify-between">
-          <span className="text-2xs font-medium uppercase tracking-[0.06em] text-theme-sub">Pending</span>
-          <span className="text-xl font-bold text-theme-warning tabular-nums mt-1">{stats.pending}</span>
+        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
+          <span className="text-xs font-medium text-theme-dim">Pending</span>
+          <span className="text-xl font-bold text-theme-warning tabular-nums mt-1.5">{stats.pending}</span>
         </div>
-        <div className="bg-theme-card glass-surface border border-theme-subdued rounded-2xl p-3 flex flex-col justify-between">
-          <span className="text-2xs font-medium uppercase tracking-[0.06em] text-theme-sub">Won</span>
-          <div className="mt-1">
+        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
+          <span className="text-xs font-medium text-theme-dim">Won</span>
+          <div className="mt-1.5">
             <span className="text-xl font-bold text-theme-success tabular-nums">{stats.won}</span>
             {stats.totalWon > 0 && (
-              <span className="text-2xs font-semibold text-theme-success/90 block truncate mt-0.5">
+              <span className="text-xs font-medium text-theme-success/90 block truncate mt-0.5">
                 {formatBirr(stats.totalWon, { short: true, trimZeroDecimals: true })}
               </span>
             )}
           </div>
         </div>
-        <div className="bg-theme-card glass-surface border border-theme-subdued rounded-2xl p-3 flex flex-col justify-between">
-          <span className="text-2xs font-medium uppercase tracking-[0.06em] text-theme-sub">Total Staked</span>
-          <span className="text-xl font-bold text-theme-main tabular-nums mt-1 flex items-center gap-1">
-            <Coins className="w-4 h-4 text-theme-primary shrink-0" />
+        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
+          <span className="text-xs font-medium text-theme-dim">Total Staked</span>
+          <span className="text-xl font-bold text-theme-main tabular-nums mt-1.5 flex items-center gap-1.5">
+            <Coins className="w-4 h-4 text-theme-sub shrink-0" />
             <span>{formatBirr(stats.totalStaked)}</span>
           </span>
         </div>

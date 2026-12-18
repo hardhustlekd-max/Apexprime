@@ -14,20 +14,20 @@ export interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
 }
 
 const SURFACE_CLASSES: Record<CardSurface, string> = {
-  default: 'bg-theme-card glass-surface border border-theme-subdued',
-  elevated: 'bg-theme-card-elevated glass-surface border border-theme-subdued shadow-theme-sm',
+  default: 'bg-theme-card border border-theme-subdued',
+  elevated: 'bg-theme-card-elevated border border-theme-subdued shadow-theme-sm',
   subtle: 'bg-theme-subtle border border-theme-subdued',
   interactive:
-    'bg-theme-card glass-surface border border-theme-subdued hover:bg-theme-card-elevated hover:border-theme cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150',
+    'bg-theme-card border border-theme-subdued hover:bg-theme-card-elevated hover:border-theme cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150',
   selected:
-    'bg-theme-card-elevated glass-surface border border-theme-accent cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150',
+    'bg-theme-card-elevated border border-theme-accent cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150',
 };
 
 const PADDING_CLASSES: Record<CardPadding, string> = {
   none: 'p-0',
-  sm: 'p-2.5',
-  md: 'p-3 sm:p-3.5',
-  lg: 'p-3.5 sm:p-4',
+  sm: 'p-3',
+  md: 'p-3.5 sm:p-4',
+  lg: 'p-4 sm:p-5',
 };
 
 const RADIUS_CLASSES: Record<CardRadius, string> = {

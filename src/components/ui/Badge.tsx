@@ -19,14 +19,14 @@ export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
 }
 
 const VARIANT_STYLES: Record<BadgeVariant, string> = {
-  default: 'bg-theme-subtle text-theme-main font-medium',
-  accent: 'bg-theme-primary-subtle text-theme-primary font-semibold',
+  default: 'bg-theme-subtle text-theme-sub font-medium',
+  accent: 'bg-theme-primary-subtle text-theme-primary font-medium',
   solid: 'bg-theme-primary text-theme-primary-text font-semibold',
-  success: 'bg-emerald-500/12 text-theme-success font-semibold',
-  warning: 'bg-amber-500/12 text-theme-warning font-semibold',
-  danger: 'bg-rose-500/12 text-theme-danger font-semibold',
-  info: 'bg-sky-500/12 text-theme-info font-semibold',
-  live: 'bg-theme-live text-white font-bold',
+  success: 'bg-emerald-500/10 text-theme-success font-medium',
+  warning: 'bg-amber-500/10 text-theme-warning font-medium',
+  danger: 'bg-rose-500/10 text-theme-danger font-medium',
+  info: 'bg-sky-500/10 text-theme-info font-medium',
+  live: 'bg-theme-live text-white font-semibold',
 };
 
 const SIZE_STYLES: Record<'xs' | 'sm', string> = {
@@ -46,7 +46,7 @@ export const Badge: React.FC<BadgeProps> = ({
 
   return (
     <span
-      className={`inline-flex items-center gap-1 whitespace-nowrap shrink-0 tracking-wide font-sans tabular-nums ${radiusCls} ${VARIANT_STYLES[variant]} ${SIZE_STYLES[size]} ${className}`}
+      className={`inline-flex items-center gap-1 whitespace-nowrap shrink-0 font-sans tabular-nums ${radiusCls} ${VARIANT_STYLES[variant]} ${SIZE_STYLES[size]} ${className}`}
       {...props}
     >
       {children}

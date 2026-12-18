@@ -861,14 +861,14 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
   }, [paginatedLeagues, areAllLeaguesExpanded, setExpandedLeagues]);
 
   return (
-    <div ref={listTopRef} className="w-full max-w-full space-y-2.5 text-theme-main font-sans">
+    <div ref={listTopRef} className="w-full max-w-full space-y-3 text-theme-main font-sans">
       {orderedFixtures.length === 0 ? (
-        <div className="p-6 text-center text-theme-sub bg-theme-card glass-surface border border-theme-subdued rounded-2xl font-medium text-sm">
+        <div className="p-8 text-center text-theme-sub bg-theme-card border border-theme-subdued rounded-2xl font-medium text-sm">
           No matches found
         </div>
       ) : isPercentageSortActive ? (
-        <div className="rounded-2xl overflow-hidden bg-theme-card glass-surface border border-theme-subdued transition-colors">
-          <div className="bg-theme-card-elevated border-b border-theme-subdued flex items-center justify-between px-2.5 sm:px-3 py-1.5 gap-1.5 select-none min-h-[2.375rem]">
+        <div className="rounded-2xl overflow-hidden bg-theme-card border border-theme-subdued transition-colors">
+          <div className="bg-theme-card border-b border-theme-subdued flex items-center justify-between px-3.5 py-2 gap-1.5 select-none min-h-[2.5rem]">
             <div className="flex-1 flex items-center gap-1.5 min-w-0 pr-1">
               <span className="truncate whitespace-nowrap font-semibold text-base tracking-[-0.01em] text-theme-main">Matches</span>
             </div>
@@ -1000,13 +1000,13 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
             return (
               <div
                 key={group.headerKey}
-                className="rounded-2xl overflow-hidden bg-theme-card glass-surface border border-theme-subdued transition-colors"
+                className="rounded-2xl overflow-hidden bg-theme-card border border-theme-subdued transition-colors"
               >
                 <div
-                  className={`w-full min-h-[2.125rem] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 transition-colors select-none ${
+                  className={`w-full min-h-[2.5rem] flex items-center gap-2 px-3.5 py-2 transition-colors select-none ${
                     isCollapsed
-                      ? 'bg-transparent hover:bg-theme-card-elevated'
-                      : 'bg-theme-card-elevated border-b border-theme-subdued'
+                      ? 'bg-transparent hover:bg-theme-subtle/50'
+                      : 'bg-theme-card border-b border-theme-subdued'
                   }`}
                 >
                   <FavoriteStarButton

@@ -56,35 +56,31 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
   };
 
   return (
-    <aside className="w-[12.25rem] shrink-0 hidden lg:flex flex-col h-[calc(100vh-2.625rem)] sticky top-[2.625rem] bg-theme-glass border-r border-theme-subdued z-20 select-none overflow-y-auto no-scrollbar justify-between font-sans">
-      <div className="p-2.5 space-y-4">
+    <aside className="w-[13.5rem] shrink-0 hidden lg:flex flex-col h-[calc(100vh-3.25rem)] sticky top-[3.25rem] bg-theme-bg border-r border-theme-subdued z-20 select-none overflow-y-auto no-scrollbar justify-between font-sans">
+      <div className="p-3 space-y-5">
         {/* Primary Navigation Sections */}
         <nav aria-label="Workspace navigation" className="space-y-0.5">
-          <p className="px-2.5 text-2xs font-medium uppercase tracking-[0.06em] text-theme-dim mb-1">
+          <p className="px-2.5 text-xs font-medium text-theme-dim mb-1.5">
             Navigation
           </p>
 
           <button
             type="button"
             onClick={() => onSelectTab('FIXTURES')}
-            className={`w-full h-[2rem] flex items-center justify-between px-2.5 rounded-xl text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            className={`w-full h-[2.125rem] flex items-center justify-between px-2.5 rounded-lg text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
               activeTab === 'FIXTURES'
-                ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                : 'text-theme-sub hover:bg-theme-subtle hover:text-theme-main font-medium'
+                ? 'bg-theme-subtle text-theme-main font-semibold'
+                : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
             <span className="truncate whitespace-nowrap">Predictions &amp; Live</span>
             {liveMatchesCount > 0 ? (
-              <span className={`h-[1.125rem] min-w-[1.25rem] px-1.5 rounded-md inline-flex items-center justify-center text-2xs leading-none tabular-nums font-semibold shrink-0 ${
-                activeTab === 'FIXTURES'
-                  ? 'bg-black/20 text-theme-primary-text'
-                  : 'bg-theme-primary text-theme-primary-text'
-              }`}>
+              <span className="text-xs leading-none tabular-nums font-semibold shrink-0 text-theme-live">
                 {liveMatchesCount}
               </span>
             ) : totalMatchesCount > 0 ? (
               <span className={`text-xs font-normal tabular-nums shrink-0 ${
-                activeTab === 'FIXTURES' ? 'opacity-90' : 'text-theme-dim'
+                activeTab === 'FIXTURES' ? 'text-theme-sub' : 'text-theme-dim'
               }`}>
                 {totalMatchesCount}
               </span>
@@ -94,10 +90,10 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
           <button
             type="button"
             onClick={() => onSelectTab('ACCAS')}
-            className={`w-full h-[2rem] flex items-center justify-between px-2.5 rounded-xl text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            className={`w-full h-[2.125rem] flex items-center justify-between px-2.5 rounded-lg text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
               activeTab === 'ACCAS'
-                ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                : 'text-theme-sub hover:bg-theme-subtle hover:text-theme-main font-medium'
+                ? 'bg-theme-subtle text-theme-main font-semibold'
+                : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
             <span className="truncate whitespace-nowrap">Accumulators</span>
@@ -106,10 +102,10 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
           <button
             type="button"
             onClick={() => onSelectTab('STANDINGS')}
-            className={`w-full h-[2rem] flex items-center justify-between px-2.5 rounded-xl text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            className={`w-full h-[2.125rem] flex items-center justify-between px-2.5 rounded-lg text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
               activeTab === 'STANDINGS'
-                ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                : 'text-theme-sub hover:bg-theme-subtle hover:text-theme-main font-medium'
+                ? 'bg-theme-subtle text-theme-main font-semibold'
+                : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
             <span className="truncate whitespace-nowrap">Standings Table</span>
@@ -118,10 +114,10 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
           <button
             type="button"
             onClick={() => onSelectTab('HISTORY')}
-            className={`w-full h-[2rem] flex items-center justify-between px-2.5 rounded-xl text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            className={`w-full h-[2.125rem] flex items-center justify-between px-2.5 rounded-lg text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
               activeTab === 'HISTORY'
-                ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                : 'text-theme-sub hover:bg-theme-subtle hover:text-theme-main font-medium'
+                ? 'bg-theme-subtle text-theme-main font-semibold'
+                : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
             <span className="truncate whitespace-nowrap">Prediction History</span>
@@ -130,10 +126,10 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
           <button
             type="button"
             onClick={() => onSelectTab('BETS')}
-            className={`w-full h-[2rem] flex items-center justify-between px-2.5 rounded-xl text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            className={`w-full h-[2.125rem] flex items-center justify-between px-2.5 rounded-lg text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
               activeTab === 'BETS'
-                ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                : 'text-theme-sub hover:bg-theme-subtle hover:text-theme-main font-medium'
+                ? 'bg-theme-subtle text-theme-main font-semibold'
+                : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
             <span className="truncate whitespace-nowrap">My Bets</span>
@@ -141,13 +137,13 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
         </nav>
 
         {/* Favorite Leagues Section */}
-        <div className="space-y-1 pt-2.5 border-t border-theme-subdued">
-          <div className="flex items-center justify-between px-2.5 mb-1">
-            <span className="text-2xs font-medium uppercase tracking-[0.06em] text-theme-dim">
+        <div className="space-y-1 pt-4 border-t border-theme-subdued">
+          <div className="flex items-center justify-between px-2.5 mb-1.5">
+            <span className="text-xs font-medium text-theme-dim">
               Favorites
             </span>
             {favorites.length > 0 && (
-              <span className="text-2xs tabular-nums text-theme-sub font-medium">
+              <span className="text-xs tabular-nums text-theme-dim font-medium">
                 {favorites.length}
               </span>
             )}
@@ -157,7 +153,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
             <button
               type="button"
               onClick={onOpenLeagueModal}
-              className="w-full px-2.5 py-1.5 rounded-xl text-left text-xs text-theme-sub hover:text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+              className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-theme-dim hover:text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
             >
               <Star strokeWidth={1.9} className="w-3 h-3 text-theme-dim shrink-0" />
               <span className="truncate">Star leagues to pin</span>
@@ -223,15 +219,15 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
         </div>
 
         {/* Popular Competitions Quick Selector */}
-        <div className="space-y-1 pt-2.5 border-t border-theme-subdued">
-          <div className="flex items-center justify-between px-2.5 mb-1">
-            <span className="text-2xs font-medium uppercase tracking-[0.06em] text-theme-dim">
+        <div className="space-y-1 pt-4 border-t border-theme-subdued">
+          <div className="flex items-center justify-between px-2.5 mb-1.5">
+            <span className="text-xs font-medium text-theme-dim">
               Competitions
             </span>
             <button
               type="button"
               onClick={onOpenLeagueModal}
-              className="h-[1.375rem] px-2 text-xs text-theme-primary hover:underline cursor-pointer font-medium inline-flex items-center whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent rounded-md"
+              className="h-[1.375rem] px-1.5 text-xs text-theme-sub hover:text-theme-main cursor-pointer font-medium inline-flex items-center whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent rounded-md transition-colors"
             >
               <span>All</span>
             </button>
@@ -241,16 +237,13 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
             <button
               type="button"
               onClick={() => handleChooseLeague('ALL')}
-              className={`w-full h-[1.875rem] flex items-center justify-between px-2.5 rounded-xl text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+              className={`w-full h-[1.95rem] flex items-center justify-between px-2.5 rounded-lg text-sm transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                 selectedLeague === 'ALL'
-                  ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
-                  : 'text-theme-sub hover:bg-theme-subtle hover:text-theme-main font-normal'
+                  ? 'bg-theme-subtle text-theme-main font-semibold'
+                  : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-normal'
               }`}
             >
               <span className="truncate">All Matches</span>
-              {selectedLeague === 'ALL' && (
-                <span className="w-1.5 h-1.5 rounded-full bg-theme-primary shrink-0" />
-              )}
             </button>
 
             {(topWinningCount > 0 || selectedLeague === 'TOP_WINNING') && (
@@ -343,26 +336,26 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
       </div>
 
       {/* Bottom Footer Controls */}
-      <div className="p-2.5 bg-theme-card-elevated border-t border-theme-subdued">
+      <div className="p-3 bg-theme-bg border-t border-theme-subdued">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={onToggleTheme}
-            className="flex-1 h-[2rem] flex items-center justify-center rounded-xl bg-theme-subtle text-theme-main hover:bg-theme-card hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150 text-sm font-medium cursor-pointer whitespace-nowrap"
+            className="flex-1 h-[2rem] flex items-center justify-center rounded-lg bg-theme-card border border-theme-subdued text-theme-main hover:bg-theme-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150 text-xs font-medium cursor-pointer whitespace-nowrap"
             title="Toggle Light / Dark mode"
           >
-            <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+            <span>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
           </button>
 
           {onOpenTerminal && (
             <button
               type="button"
               onClick={onOpenTerminal}
-              className="h-[2rem] w-[2rem] rounded-xl bg-theme-subtle text-theme-main hover:bg-theme-card hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150 cursor-pointer flex items-center justify-center shrink-0"
+              className="h-[2rem] w-[2rem] rounded-lg bg-theme-card border border-theme-subdued text-theme-sub hover:bg-theme-subtle hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150 cursor-pointer flex items-center justify-center shrink-0"
               title="System Terminal & Logs"
               aria-label="Open Terminal Logs"
             >
-              <Terminal className="w-4 h-4" />
+              <Terminal className="w-3.5 h-3.5" />
             </button>
           )}
         </div>

@@ -154,10 +154,10 @@ export function getActiveColorThemeId(): string {
 }
 
 const META_BG_BY_THEME: Record<string, { dark: string; light: string }> = {
-  'opta-emerald': { dark: '#060a08', light: '#f3f6f4' },
-  'champions-crimson': { dark: '#07090e', light: '#f3f5f9' },
-  'ballon-gold': { dark: '#070907', light: '#f6f3ec' },
-  'volt-lime': { dark: '#070907', light: '#f2f5f0' },
+  'opta-emerald': { dark: '#0b0d0e', light: '#f7f8f9' },
+  'champions-crimson': { dark: '#0b0c10', light: '#f7f8fa' },
+  'ballon-gold': { dark: '#0c0c0b', light: '#f8f7f4' },
+  'volt-lime': { dark: '#0b0d0a', light: '#f6f8f5' },
 };
 
 /**

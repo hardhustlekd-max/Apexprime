@@ -30,8 +30,8 @@ const ICON_TONE_MAP = {
 };
 
 const SURFACE_MAP = {
-  card: 'bg-theme-card glass-surface border border-theme-subdued',
-  elevated: 'bg-theme-card-elevated glass-surface border border-theme-subdued',
+  card: 'bg-theme-card border border-theme-subdued',
+  elevated: 'bg-theme-card-elevated border border-theme-subdued',
   subtle: 'bg-theme-subtle border border-theme-subdued',
   flat: 'bg-transparent',
 };
@@ -55,19 +55,19 @@ export const StatTile: React.FC<StatTileProps> = ({
 }) => {
   const radiusCls = surface === 'flat' ? '' : RADIUS_MAP[radius];
   return (
-    <div className={`px-2.5 py-2 min-w-0 transition-colors font-sans ${SURFACE_MAP[surface]} ${radiusCls} ${className}`}>
+    <div className={`px-3 py-2.5 min-w-0 transition-colors font-sans ${SURFACE_MAP[surface]} ${radiusCls} ${className}`}>
       <div className="flex items-center gap-1.5 min-w-0">
         {icon && (
           <span className={`shrink-0 flex items-center ${ICON_TONE_MAP[tone]}`}>
             {icon}
           </span>
         )}
-        <span className="text-2xs font-medium uppercase tracking-[0.06em] text-theme-sub truncate">
+        <span className="text-xs font-medium text-theme-dim truncate">
           {label}
         </span>
       </div>
 
-      <div className="flex items-baseline gap-1.5 flex-wrap mt-1">
+      <div className="flex items-baseline gap-1.5 flex-wrap mt-1.5">
         <span className={`text-xl font-bold tabular-nums leading-none tracking-[-0.025em] ${TONE_MAP[tone]}`}>
           {value}
         </span>

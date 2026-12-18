@@ -36,7 +36,7 @@ export const LoadDataOverlayCard: React.FC<LoadDataOverlayCardProps> = React.mem
         role="status"
         aria-live="polite"
         aria-label="Loading data"
-        className="fixed inset-0 top-[2.625rem] z-30 bg-transparent pointer-events-none flex items-center justify-center p-4 pb-20 lg:pb-4"
+        className="fixed inset-0 top-[3.25rem] z-30 bg-transparent pointer-events-none flex items-center justify-center p-4 pb-20 lg:pb-4"
       >
         <div className="inline-flex items-center gap-2.5 text-sm font-medium text-theme-main">
           <Loader2 className="w-5 h-5 animate-spin text-theme-primary stroke-[2.5]" />
@@ -51,11 +51,11 @@ export const LoadDataOverlayCard: React.FC<LoadDataOverlayCardProps> = React.mem
       role="dialog"
       aria-live="polite"
       aria-label={title}
-      className="fixed inset-0 top-[2.625rem] z-30 bg-theme-overlay flex items-center justify-center p-4 pb-20 lg:pb-4 popup-backdrop-enter"
+      className="fixed inset-0 top-[3.25rem] z-30 bg-theme-overlay flex items-center justify-center p-4 pb-20 lg:pb-4 popup-backdrop-enter"
     >
-      <div className="bg-theme-glass border border-theme-accent shadow-theme-md rounded-3xl px-7 py-6 flex flex-col items-center gap-3 text-center max-w-xs w-full font-sans popup-card-enter">
-        <div className="w-11 h-11 rounded-2xl flex items-center justify-center transition-colors duration-150 bg-theme-primary-subtle text-theme-primary border border-theme-accent">
-          <Database className="w-5 h-5 stroke-[2.25]" />
+      <div className="bg-theme-card border border-theme-subdued shadow-theme-md rounded-2xl px-7 py-6 flex flex-col items-center gap-3 text-center max-w-xs w-full font-sans popup-card-enter">
+        <div className="w-11 h-11 rounded-xl flex items-center justify-center transition-colors duration-150 bg-theme-primary-subtle text-theme-primary border border-theme-subdued">
+          <Database className="w-5 h-5 stroke-[2]" />
         </div>
 
         <div className="space-y-1">

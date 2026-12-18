@@ -55,17 +55,17 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
     <div
       className={
         embedded
-          ? 'px-3 py-2 bg-theme-card-elevated border-t border-theme-subdued flex flex-wrap items-center justify-between gap-2 text-xs font-sans'
-          : 'px-3 py-2 bg-theme-card glass-surface border border-theme-subdued flex flex-wrap items-center justify-between gap-2 text-xs rounded-2xl font-sans'
+          ? 'px-3.5 py-2.5 bg-theme-card border-t border-theme-subdued flex flex-wrap items-center justify-between gap-2 text-xs font-sans'
+          : 'px-3.5 py-2.5 bg-theme-card border border-theme-subdued flex flex-wrap items-center justify-between gap-2 text-xs rounded-2xl font-sans'
       }
     >
       <div className="flex items-center gap-2 flex-wrap min-w-0">
         <span className="text-theme-sub tabular-nums text-xs font-normal whitespace-nowrap">
-          <span className="font-semibold text-theme-primary">
+          <span className="font-semibold text-theme-main">
             {startIndex}–{endIndex}
           </span>{' '}
           of{' '}
-          <span className="font-semibold text-theme-main">{totalItems}</span>
+          <span className="font-medium text-theme-main">{totalItems}</span>
           {itemLabel ? ` ${itemLabel}` : ''}
         </span>
         <Select
@@ -122,8 +122,8 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
                 onClick={() => onPageChange(item)}
                 className={`w-[1.625rem] h-[1.625rem] flex items-center justify-center rounded-lg text-xs transition-all cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   item === currentPage
-                    ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                    : 'text-theme-sub hover:bg-theme-subtle hover:text-theme-main font-medium'
+                    ? 'bg-theme-subtle text-theme-main border border-theme-subdued font-semibold'
+                    : 'text-theme-dim hover:bg-theme-subtle hover:text-theme-main font-medium'
                 }`}
               >
                 {item}

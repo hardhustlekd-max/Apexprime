@@ -80,29 +80,29 @@ export const Modal: React.FC<ModalProps> = React.memo(({
         aria-hidden="true"
       />
       <div
-        className={`relative z-10 bg-theme-glass border border-theme-subdued text-theme-main w-full ${maxWidth} overflow-hidden shadow-theme-md flex flex-col ${
+        className={`relative z-10 bg-theme-card border border-theme-subdued text-theme-main w-full ${maxWidth} overflow-hidden shadow-theme-md flex flex-col ${
           mobileSheet
-            ? 'rounded-t-3xl sm:rounded-3xl max-h-[86vh] sheet-slide-enter'
-            : 'rounded-3xl max-h-[86vh] popup-card-enter'
+            ? 'rounded-t-2xl sm:rounded-2xl max-h-[86vh] sheet-slide-enter'
+            : 'rounded-2xl max-h-[86vh] popup-card-enter'
         }`}
       >
         {mobileSheet && (
-          <div className="w-8 h-1 bg-theme-dim/40 rounded-full mx-auto mt-1.5 mb-0.5 sm:hidden shrink-0 opacity-70" />
+          <div className="w-8 h-1 bg-theme-dim/40 rounded-full mx-auto mt-2 mb-0.5 sm:hidden shrink-0 opacity-70" />
         )}
 
         {/* Header */}
-        <div className="min-h-[2.375rem] px-3 py-1.5 bg-theme-card-elevated border-b border-theme-subdued flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="min-h-[3rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             {icon && (
-              <span className="text-theme-primary shrink-0 flex items-center justify-center">
+              <span className="text-theme-sub shrink-0 flex items-center justify-center">
                 {icon}
               </span>
             )}
             <div className="min-w-0">
-              <h3 className="font-semibold text-lg text-theme-main truncate tracking-[-0.015em]">
+              <h3 className="font-semibold text-base sm:text-lg text-theme-main truncate tracking-[-0.02em]">
                 {title}
               </h3>
-              {subtitle && <p className="text-xs font-normal text-theme-sub truncate">{subtitle}</p>}
+              {subtitle && <p className="text-xs font-normal text-theme-dim truncate">{subtitle}</p>}
             </div>
           </div>
           <div className="flex items-center gap-1 shrink-0">
@@ -110,10 +110,10 @@ export const Modal: React.FC<ModalProps> = React.memo(({
             <button
               type="button"
               onClick={onClose}
-              className="w-[1.875rem] h-[1.875rem] rounded-xl hover:bg-theme-subtle text-theme-sub hover:text-theme-main transition-colors duration-150 cursor-pointer flex items-center justify-center active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+              className="w-[2rem] h-[2rem] rounded-lg hover:bg-theme-subtle text-theme-sub hover:text-theme-main transition-colors duration-150 cursor-pointer flex items-center justify-center active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               aria-label={closeLabel}
             >
-              <X className="w-4 h-4 stroke-[2.25]" />
+              <X className="w-4 h-4 stroke-[2]" />
             </button>
           </div>
         </div>
@@ -123,7 +123,7 @@ export const Modal: React.FC<ModalProps> = React.memo(({
 
         {/* Optional Footer */}
         {footer && (
-          <div className="px-3 py-2 bg-theme-card-elevated border-t border-theme-subdued shrink-0">
+          <div className="px-4 py-3 bg-theme-card border-t border-theme-subdued shrink-0">
             {footer}
           </div>
         )}

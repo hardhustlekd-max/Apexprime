@@ -21,12 +21,12 @@
 
     <!-- Decouple browser and OS theme enforcement via explicit color-scheme -->
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#060a08" id="meta-theme-color" />
+    <meta name="theme-color" content="#0b0d0e" id="meta-theme-color" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,800;1,900&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       crossorigin="anonymous"
     />
 
@@ -111,10 +111,10 @@
           }
 
           var metaMap = {
-            'opta-emerald': { dark: '#060a08', light: '#f3f6f4' },
-            'champions-crimson': { dark: '#07090e', light: '#f3f5f9' },
-            'ballon-gold': { dark: '#070907', light: '#f6f3ec' },
-            'volt-lime': { dark: '#070907', light: '#f2f5f0' }
+            'opta-emerald': { dark: '#0b0d0e', light: '#f7f8f9' },
+            'champions-crimson': { dark: '#0b0c10', light: '#f7f8fa' },
+            'ballon-gold': { dark: '#0c0c0b', light: '#f8f7f4' },
+            'volt-lime': { dark: '#0b0d0a', light: '#f6f8f5' }
           };
           var palette = metaMap[savedColorTheme] || metaMap['opta-emerald'];
           var metaTheme = document.getElementById('meta-theme-color');

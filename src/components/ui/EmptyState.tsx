@@ -19,7 +19,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
 }) => {
   return (
     <div
-      className={`bg-theme-card glass-surface border border-theme-subdued rounded-2xl p-4 sm:p-5 flex-1 ${minHeight} flex flex-col items-center justify-center text-center space-y-2 font-sans ${className}`}
+      className={`bg-theme-card border border-theme-subdued rounded-2xl p-6 flex-1 ${minHeight} flex flex-col items-center justify-center text-center space-y-2.5 font-sans ${className}`}
     >
       {icon && (
         <div className="text-theme-sub shrink-0 flex items-center justify-center">
