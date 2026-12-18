@@ -1,7 +1,13 @@
 import { db } from '../core/db.js';
 import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { predictionsDb } from '../core/predictionsDb.js';
-import { checkpointSqliteWal, isSqliteEnabled, runSqliteStorageMaintenance } from '../core/sqliteClient.js';
+import {
+  checkpointSqliteWal,
+  getAutoOptimizeDbEnabled,
+  getDatabaseStorageReport,
+  isSqliteEnabled,
+  runSqliteStorageMaintenance,
+} from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
@@ -1123,11 +1129,17 @@ export class SyncJobService {
 
       if (isSqliteEnabled()) {
         try {
-          if (runtimeConstraints.isRailwayRuntime) {
-            runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
+          if (getAutoOptimizeDbEnabled()) {
+            runSqliteStorageMaintenance({
+              preserveAllData: true,
+              vacuumIfTight: true,
+              quiet: true,
+            });
+          } else {
+            checkpointSqliteWal('PASSIVE');
           }
-          checkpointSqliteWal('PASSIVE');
-          fixturesWorkerService.invalidate();
+          ServerEngine.invalidateHistoricalUniverseCache();
+          fixturesWorkerService.invalidate('all');
           await fixturesWorkerService.ensureIndexReady(true);
         } catch {}
       }
@@ -1527,3 +1539,27 @@ export class SyncJobService {
 }
 
 export const syncJobService = new SyncJobService();
+
+// Lightweight non-destructive background maintenance check (every 30 min, idle-gated, never deletes records)
+const AUTO_OPTIMIZE_INTERVAL_MS = 30 * 60 * 1000;
+const AUTO_OPTIMIZE_MIN_AGE_MS = 6 * 60 * 60 * 1000;
+const autoOptimizeTimer = setInterval(() => {
+  try {
+    if (!isSqliteEnabled() || !getAutoOptimizeDbEnabled()) return;
+    if (syncJobService.getActiveJob()) return;
+    const report = getDatabaseStorageReport();
+    const lastMs = report.lastMaintenance?.ranAt ? Date.parse(report.lastMaintenance.ranAt) : 0;
+    const stale = !lastMs || !Number.isFinite(lastMs) || Date.now() - lastMs >= AUTO_OPTIMIZE_MIN_AGE_MS;
+    const needsSpaceWork = report.reclaimableMB >= 12 || report.walMB >= 24;
+    if (stale || needsSpaceWork) {
+      runSqliteStorageMaintenance({
+        preserveAllData: true,
+        vacuumIfTight: true,
+        quiet: true,
+      });
+    }
+  } catch {}
+}, AUTO_OPTIMIZE_INTERVAL_MS);
+if (typeof autoOptimizeTimer.unref === 'function') {
+  autoOptimizeTimer.unref();
+}

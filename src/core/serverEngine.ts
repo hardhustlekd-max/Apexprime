@@ -52,10 +52,46 @@ interface StandingsLookupIndex {
 }
 
 export class ServerEngine {
+  private static universeCache: { signature: string; matches: HistoricalMatch[]; builtAt: number } | null = null;
+  private static lastMelbetOddsPurgeAt = 0;
+
+  private static getHistoricalUniverseSignature(): string {
+    if (!isSqliteEnabled()) return 'disabled';
+    try {
+      const histRow = sqliteDb
+        .prepare("SELECT COUNT(*) as c, COALESCE(MAX(match_date), '') as m FROM historical_matches")
+        .get() as { c?: number; m?: string } | undefined;
+      const scrapRow = sqliteDb
+        .prepare("SELECT COUNT(*) as c, COALESCE(MAX(match_date), '') as m FROM flashscore_scraped_matches WHERE UPPER(status) = 'FINISHED'")
+        .get() as { c?: number; m?: string } | undefined;
+      const h2hRow = sqliteDb
+        .prepare("SELECT COUNT(*) as c, COALESCE(MAX(calculated_at), '') as m FROM prediction_measurements_cache")
+        .get() as { c?: number; m?: string } | undefined;
+      return `${histRow?.c || 0}:${histRow?.m || ''}|${scrapRow?.c || 0}:${scrapRow?.m || ''}|${h2hRow?.c || 0}:${h2hRow?.m || ''}`;
+    } catch {
+      return `err:${Date.now()}`;
+    }
+  }
+
+  public static invalidateHistoricalUniverseCache(): void {
+    this.universeCache = null;
+  }
+
   public static getUnifiedHistoricalUniverse(
     scrapedMatchesOverride?: any[],
     h2hMapOverride?: Map<string, HeadToHeadMeasurement>
   ): HistoricalMatch[] {
+    const canUseCache = !scrapedMatchesOverride && !h2hMapOverride && isSqliteEnabled();
+    const signature = canUseCache ? this.getHistoricalUniverseSignature() : '';
+    if (
+      canUseCache &&
+      this.universeCache &&
+      this.universeCache.signature === signature &&
+      Date.now() - this.universeCache.builtAt < 10 * 60_000
+    ) {
+      return this.universeCache.matches;
+    }
+
     const rawHist = db.getAllHistoricalMatches();
     const scrapedMatches = scrapedMatchesOverride ?? db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
     const scrapedShotsMap = scrapedMatchesOverride ? null : db.getScrapedMatchShotsMap();
@@ -204,6 +240,9 @@ export class ServerEngine {
       source: 'ServerEngine',
       message: `Retrieved unified historical universe (last 2 seasons strictly enforced): ${filteredUniverse.length} matches (from ${universe.length} total)`,
     });
+    if (canUseCache && signature) {
+      this.universeCache = { signature, matches: filteredUniverse, builtAt: Date.now() };
+    }
     return filteredUniverse;
   }
 
@@ -892,11 +931,22 @@ export class ServerEngine {
       validFixtures.push(f);
     }
 
-    db.purgeNonMelbetOddsCache();
-    const cachedH2HMap = db.getAllPredictionMeasurements();
-    const cachedOddsMap = db.getAllMatchOddsCache();
-    const scrapedMatches = db.getFlashscoreScrapedMatches();
-    const allMatches = this.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
+    if (Date.now() - this.lastMelbetOddsPurgeAt > 10 * 60_000) {
+      this.lastMelbetOddsPurgeAt = Date.now();
+      db.purgeNonMelbetOddsCache();
+    }
+    const useScopedBatchLoads = validFixtures.length > 0 && validFixtures.length <= 250;
+    const validIds = useScopedBatchLoads ? validFixtures.map((f) => f.id) : [];
+    const cachedH2HMap = useScopedBatchLoads
+      ? db.getBatchPredictionMeasurements(validIds)
+      : db.getAllPredictionMeasurements();
+    const cachedOddsMap = useScopedBatchLoads
+      ? db.getBatchMatchOddsCache(validIds)
+      : db.getAllMatchOddsCache();
+    const scrapedMatches = db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
+    const allMatches = useScopedBatchLoads
+      ? this.getUnifiedHistoricalUniverse()
+      : this.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
 
     console.log(`[ServerEngine] Recalculating ${validFixtures.length} upcoming fixtures with ${allMatches.length} historical matches in universe.`);
 
@@ -1183,7 +1233,7 @@ export class ServerEngine {
 
         // Yield cooperatively during heavy CPU chunks so HTTP polling & healthchecks never stall on 1 vCPU
         if ((j & 7) === 7 && Date.now() - sliceStartMs >= yieldEveryMs) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          await new Promise<void>((resolve) => setImmediate(resolve));
           sliceStartMs = Date.now();
         }
       }
@@ -1235,7 +1285,7 @@ export class ServerEngine {
       }
 
       // Yield to the Node.js event loop between chunks so HTTP polls remain instant
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
 
     checkpointSqliteWal('PASSIVE');

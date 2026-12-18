@@ -430,7 +430,7 @@ export class PredictionsDB {
         } catch {}
       }
       if (updatedCount > 0) {
-        notifyDbMutation();
+        notifyDbMutation('predictions');
         console.log(`[PredictionsDB] Enforced > 1.20 minimum odds floor across ${updatedCount} cached upcoming prediction record(s).`);
       }
     } catch (err: any) {
@@ -889,8 +889,9 @@ export class PredictionsDB {
       this.cachedLeagueAccuracies = null;
       if (hasCompletedSaved) {
         this.recomputeAndPersistLeagueRankings();
+        notifyDbMutation('history');
       } else {
-        notifyDbMutation();
+        notifyDbMutation('predictions');
       }
     } catch (err: any) {
       console.error('[PredictionsDB] Error persisting predictions to SQLite:', err?.message);
@@ -906,17 +907,19 @@ export class PredictionsDB {
     state?: 'upcoming' | 'completed' | 'all';
     skipSort?: boolean;
     limit?: number;
+    skipFullFixtureJson?: boolean;
   }): Fixture[] {
     if (!isSqliteEnabled()) return [];
     try {
       const stateFilter = filters?.state || 'upcoming';
+      const jsonCol = filters?.skipFullFixtureJson ? '' : ', full_fixture_json';
       let query = `
         SELECT fixture_id, league, league_name, stage, match_date, kick_off_time,
                home_team, away_team, home_badge, away_badge, status, match_state,
                home_score, away_score, home_xg, away_xg,
                home_win_prob, draw_prob, away_win_prob,
                over15_prob, over25_prob, over35_prob, btts_prob,
-               tip_key, tip_name, tip_prob, full_fixture_json
+               tip_key, tip_name, tip_prob${jsonCol}
         FROM predictions
       `;
       const params: any[] = [];
@@ -989,6 +992,106 @@ export class PredictionsDB {
     }
   }
 
+  getPredictionsPaginated(filters?: {
+    league?: string;
+    date?: string;
+    dateFilter?: string;
+    search?: string;
+    state?: 'upcoming' | 'completed' | 'all';
+    page?: number;
+    pageSize?: number;
+    skipFullFixtureJson?: boolean;
+  }): { fixtures: Fixture[]; totalCount: number; page: number; pageSize: number; totalPages: number } {
+    const page = Math.max(1, Math.floor(Number(filters?.page) || 1));
+    const pageSize = Math.max(1, Math.min(200, Math.floor(Number(filters?.pageSize) || 50)));
+    if (!isSqliteEnabled()) {
+      return { fixtures: [], totalCount: 0, page, pageSize, totalPages: 1 };
+    }
+    try {
+      const stateFilter = filters?.state || 'completed';
+      const whereClauses: string[] = [];
+      const params: any[] = [];
+
+      if (stateFilter === 'upcoming') {
+        whereClauses.push(
+          "(match_state IS NULL OR LOWER(match_state) != 'completed') AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')"
+        );
+      } else if (stateFilter === 'completed') {
+        whereClauses.push("LOWER(COALESCE(match_state, '')) = 'completed'");
+      }
+
+      if (filters?.league && filters.league !== 'ALL') {
+        whereClauses.push('UPPER(league) = ?');
+        params.push(filters.league.toUpperCase());
+      }
+
+      if (filters?.date) {
+        whereClauses.push('match_date = ?');
+        params.push(normalizeDateStr(filters.date));
+      } else if (filters?.dateFilter && filters.dateFilter !== 'ALL') {
+        const resolved = resolveDateFilter(filters.dateFilter);
+        if (resolved.kind === 'SINGLE') {
+          whereClauses.push('match_date = ?');
+          params.push(resolved.targetDate);
+        } else if (resolved.kind === 'RANGE') {
+          whereClauses.push('match_date >= ? AND match_date <= ?');
+          params.push(resolved.startDate, resolved.endDate);
+        }
+      }
+
+      const trimmedSearch = String(filters?.search || '').trim().toLowerCase();
+      if (trimmedSearch) {
+        const pat = `%${trimmedSearch}%`;
+        whereClauses.push('(LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ? OR LOWER(COALESCE(league_name, \'\')) LIKE ?)');
+        params.push(pat, pat, pat);
+      }
+
+      const whereSql = whereClauses.length > 0 ? ' WHERE ' + whereClauses.join(' AND ') : '';
+      const countRow = sqliteDb
+        .prepare(`SELECT COUNT(*) AS cnt FROM predictions${whereSql}`)
+        .get(...params) as { cnt: number };
+      const totalCount = Number(countRow?.cnt || 0);
+      const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const offset = (safePage - 1) * pageSize;
+
+      const jsonCol = filters?.skipFullFixtureJson ? '' : ', full_fixture_json';
+      const orderSql =
+        stateFilter === 'completed'
+          ? ' ORDER BY match_date DESC, kick_off_time DESC'
+          : ' ORDER BY match_date ASC, kick_off_time ASC';
+      const rows = sqliteDb
+        .prepare(
+          `SELECT fixture_id, league, league_name, stage, match_date, kick_off_time,
+                  home_team, away_team, home_badge, away_badge, status, match_state,
+                  home_score, away_score, home_xg, away_xg,
+                  home_win_prob, draw_prob, away_win_prob,
+                  over15_prob, over25_prob, over35_prob, btts_prob,
+                  tip_key, tip_name, tip_prob${jsonCol}
+           FROM predictions${whereSql}${orderSql}
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params, pageSize, offset) as any[];
+
+      const fixtures: Fixture[] = [];
+      for (const r of rows) {
+        try {
+          const f = this.hydrateFixtureFromRow(r);
+          if (!f.homeTeam || !f.awayTeam) continue;
+          if (!f.prediction && (!f.markets || f.markets.length === 0)) continue;
+          if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+            continue;
+          }
+          fixtures.push(f);
+        } catch {}
+      }
+      return { fixtures, totalCount, page: safePage, pageSize, totalPages };
+    } catch (err: any) {
+      console.error('[PredictionsDB] Error paginating predictions:', err?.message);
+      return { fixtures: [], totalCount: 0, page, pageSize, totalPages: 1 };
+    }
+  }
+
   async getPredictionsAsync(filters?: {
     league?: string;
     date?: string;
@@ -997,6 +1100,7 @@ export class PredictionsDB {
     state?: 'upcoming' | 'completed' | 'all';
     skipSort?: boolean;
     limit?: number;
+    skipFullFixtureJson?: boolean;
   }): Promise<Fixture[]> {
     return this.getPredictions(filters);
   }
@@ -1453,13 +1557,14 @@ export class PredictionsDB {
           }
         });
         delTx();
-        notifyDbMutation();
+        notifyDbMutation('predictions');
       } else {
         sqliteDb.prepare('DELETE FROM predictions WHERE match_state = ?').run(effectiveState);
         if (effectiveState === 'completed') {
           leaguePerformanceDb.clearAllRankings();
+          notifyDbMutation('history');
         } else {
-          notifyDbMutation();
+          notifyDbMutation('predictions');
         }
       }
     } catch (err: any) {
@@ -1484,7 +1589,7 @@ export class PredictionsDB {
       });
       deleteMany(fixtureIds);
       this.cachedLeagueAccuracies = null;
-      notifyDbMutation();
+      notifyDbMutation('predictions');
     } catch (err: any) {
       console.error('[PredictionsDB] Error removing predictions:', err?.message);
     }

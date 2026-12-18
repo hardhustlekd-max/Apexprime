@@ -15,18 +15,30 @@ import {
   type ScrapingGateState,
 } from './scrapingGate.js';
 
-const dbMutationListeners: Array<() => void> = [];
+export type DbMutationDomain =
+  | 'all'
+  | 'upcoming'
+  | 'predictions'
+  | 'odds'
+  | 'history'
+  | 'standings'
+  | 'live'
+  | 'measurements'
+  | 'metadata'
+  | 'bets';
 
-export function registerDbMutationListener(listener: () => void): void {
+const dbMutationListeners: Array<(domain: DbMutationDomain) => void> = [];
+
+export function registerDbMutationListener(listener: (domain: DbMutationDomain) => void): void {
   if (!dbMutationListeners.includes(listener)) {
     dbMutationListeners.push(listener);
   }
 }
 
-export function notifyDbMutation(): void {
+export function notifyDbMutation(domain: DbMutationDomain = 'all'): void {
   for (const listener of dbMutationListeners) {
     try {
-      listener();
+      listener(domain);
     } catch {}
   }
 }
@@ -237,12 +249,13 @@ const RECOVERY_TABLES = [
 function applySafeDbPragmas(db: Database.Database): void {
   db.pragma('busy_timeout = 20000');
   db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = FULL');
-  db.pragma('wal_autocheckpoint = 200');
+  // NORMAL is crash-safe in WAL mode and avoids per-commit fsync stalls on large syncs/predictions
+  db.pragma('synchronous = NORMAL');
+  db.pragma('wal_autocheckpoint = 1000');
   db.pragma('temp_store = MEMORY');
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
   db.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
-  db.pragma('journal_size_limit = 4194304');
+  db.pragma(`journal_size_limit = ${runtimeConstraints.isLowMemoryMode ? 16777216 : 67108864}`);
   db.pragma('foreign_keys = ON');
 }
 
@@ -295,93 +308,224 @@ function cleanupOldCorruptBackups(): void {
   } catch {}
 }
 
+const AUTO_OPTIMIZE_SETTING_KEY = 'db_auto_optimize_enabled';
+const LAST_MAINTENANCE_SETTING_KEY = 'db_last_maintenance';
+
+export interface DbMaintenanceSnapshot {
+  ranAt: string;
+  mode: 'non_destructive' | 'prune_caches';
+  sizeBeforeMB: number;
+  sizeAfterMB: number;
+  walBeforeMB: number;
+  walAfterMB: number;
+  reclaimedMB: number;
+  vacuumed: boolean;
+  analyzed: boolean;
+  rowsDeleted: number;
+  prunedRawFeeds: number;
+  prunedOddsCache: number;
+  prunedMeasurements: number;
+  durationMs: number;
+}
+
+export function getAutoOptimizeDbEnabled(): boolean {
+  if (!sqliteManualEnabled || !rawDbInstance) return true;
+  try {
+    const row = rawDbInstance
+      .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+      .get(AUTO_OPTIMIZE_SETTING_KEY) as { value?: string } | undefined;
+    if (!row || typeof row.value !== 'string') return true;
+    return row.value !== '0' && row.value.toLowerCase() !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setAutoOptimizeDbEnabled(enabled: boolean): boolean {
+  if (!sqliteManualEnabled || !rawDbInstance) return Boolean(enabled);
+  try {
+    rawDbInstance
+      .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
+      .run(AUTO_OPTIMIZE_SETTING_KEY, enabled ? '1' : '0');
+  } catch {}
+  return Boolean(enabled);
+}
+
+function getLastMaintenanceSnapshot(): DbMaintenanceSnapshot | null {
+  if (!sqliteManualEnabled || !rawDbInstance) return null;
+  try {
+    const row = rawDbInstance
+      .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+      .get(LAST_MAINTENANCE_SETTING_KEY) as { value?: string } | undefined;
+    if (!row?.value) return null;
+    return JSON.parse(row.value) as DbMaintenanceSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+function measureDbAndWalBytes(): { dbBytes: number; walBytes: number } {
+  let dbBytes = 0;
+  let walBytes = 0;
+  try {
+    if (fs.existsSync(DB_PATH)) dbBytes = fs.statSync(DB_PATH).size;
+    const walPath = `${DB_PATH}-wal`;
+    if (fs.existsSync(walPath)) walBytes = fs.statSync(walPath).size;
+  } catch {}
+  return { dbBytes, walBytes };
+}
+
 /**
- * Reclaims space from expired transient caches (raw daily feeds >14d, stale odds >7d, stale measurements >21d)
- * without removing any predictions, historical matches, value edge picks, featured accumulators, rankings, or user bets.
+ * Ensures all non-destructive performance, composite, expression, and partial indexes exist.
+ * Safe and idempotent on any database size.
+ */
+export function ensurePerformanceIndexes(dbInstance?: Database.Database): void {
+  const target = dbInstance || rawDbInstance;
+  if (!target) return;
+  const statements = [
+    // historical_matches: fast exact case-insensitive team + date lookups
+    'CREATE INDEX IF NOT EXISTS idx_hist_date_desc ON historical_matches(match_date DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_hist_home_lower ON historical_matches(LOWER(home_team))',
+    'CREATE INDEX IF NOT EXISTS idx_hist_away_lower ON historical_matches(LOWER(away_team))',
+    'CREATE INDEX IF NOT EXISTS idx_hist_home_lower_date ON historical_matches(LOWER(home_team), match_date DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_hist_away_lower_date ON historical_matches(LOWER(away_team), match_date DESC)',
+
+    // upcoming_fixtures: active/odds partial indexes & case-insensitive team lookups
+    'CREATE INDEX IF NOT EXISTS idx_upcoming_date_ko ON upcoming_fixtures(match_date, kick_off_time)',
+    'CREATE INDEX IF NOT EXISTS idx_upcoming_home_lower ON upcoming_fixtures(LOWER(home_team))',
+    'CREATE INDEX IF NOT EXISTS idx_upcoming_away_lower ON upcoming_fixtures(LOWER(away_team))',
+    "CREATE INDEX IF NOT EXISTS idx_upcoming_active_date ON upcoming_fixtures(match_date, kick_off_time) WHERE UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')",
+    'CREATE INDEX IF NOT EXISTS idx_upcoming_has_odds ON upcoming_fixtures(id, match_date) WHERE market_odds_json IS NOT NULL',
+
+    // predictions: covering summary indexes for History tab, league filters, and team lookups
+    'CREATE INDEX IF NOT EXISTS idx_predictions_state_lower_date_desc ON predictions(LOWER(match_state), match_date DESC, kick_off_time DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_predictions_league_upper ON predictions(UPPER(league))',
+    'CREATE INDEX IF NOT EXISTS idx_predictions_home_lower ON predictions(LOWER(home_team))',
+    'CREATE INDEX IF NOT EXISTS idx_predictions_away_lower ON predictions(LOWER(away_team))',
+    'CREATE INDEX IF NOT EXISTS idx_predictions_status_upper_date ON predictions(UPPER(status), match_date DESC)',
+
+    // flashscore_scraped_matches: status + date + case-insensitive team lookups
+    'CREATE INDEX IF NOT EXISTS idx_scraped_status_upper_date ON flashscore_scraped_matches(UPPER(status), match_date DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_scraped_home_lower_date ON flashscore_scraped_matches(LOWER(home_name), match_date DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_scraped_away_lower_date ON flashscore_scraped_matches(LOWER(away_name), match_date DESC)',
+
+    // cache & archive timestamp indexes (non-destructive fast window reads)
+    'CREATE INDEX IF NOT EXISTS idx_match_odds_fetched_at ON match_odds_cache(fetched_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_pred_meas_calculated_at ON prediction_measurements_cache(calculated_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_raw_feed_scraped_at ON raw_feed_data(scraped_at DESC)',
+  ];
+  for (const sql of statements) {
+    try {
+      target.exec(sql);
+    } catch {}
+  }
+}
+
+/**
+ * Optimizes SQLite storage, indexes, query planner statistics, and WAL files.
+ * Defaults to 100% NON-DESTRUCTIVE mode (`preserveAllData: true`): zero rows are deleted
+ * from any table so all historical records remain preserved forever.
  */
 export function runSqliteStorageMaintenance(options?: {
   vacuumIfTight?: boolean;
+  forceVacuum?: boolean;
+  preserveAllData?: boolean;
   quiet?: boolean;
 }): {
   prunedRawFeeds: number;
   prunedOddsCache: number;
   prunedMeasurements: number;
+  rowsDeleted: number;
   vacuumed: boolean;
+  analyzed: boolean;
+  reclaimedMB: number;
+  sizeBeforeMB: number;
+  sizeAfterMB: number;
+  walBeforeMB: number;
+  walAfterMB: number;
+  mode: 'non_destructive' | 'prune_caches';
+  durationMs: number;
   volumeUsage: ReturnType<typeof getPersistentVolumeUsage>;
 } {
+  const startMs = Date.now();
+  const preserveAllData = options?.preserveAllData !== false;
   cleanupOldCorruptBackups();
+
   let prunedRawFeeds = 0;
   let prunedOddsCache = 0;
   let prunedMeasurements = 0;
   let vacuumed = false;
+  let analyzed = false;
+  const before = measureDbAndWalBytes();
 
   if (sqliteManualEnabled && rawDbInstance) {
-    try {
-      const r1 = rawDbInstance
-        .prepare("DELETE FROM raw_feed_data WHERE scraped_at < datetime('now', '-14 days')")
-        .run();
-      prunedRawFeeds = Number(r1.changes || 0);
-    } catch {}
+    if (!preserveAllData) {
+      try {
+        const r1 = rawDbInstance
+          .prepare("DELETE FROM raw_feed_data WHERE scraped_at < datetime('now', '-14 days')")
+          .run();
+        prunedRawFeeds = Number(r1.changes || 0);
+      } catch {}
+
+      try {
+        const r2 = rawDbInstance
+          .prepare(
+            `DELETE FROM match_odds_cache
+             WHERE fetched_at < datetime('now', '-7 days')
+               AND fixture_id NOT IN (
+                 SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
+               )
+               AND ('fs_' || fixture_id) NOT IN (
+                 SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
+               )`
+          )
+          .run();
+        prunedOddsCache = Number(r2.changes || 0);
+      } catch {}
+
+      try {
+        const r3 = rawDbInstance
+          .prepare(
+            `DELETE FROM prediction_measurements_cache
+             WHERE calculated_at < datetime('now', '-21 days')
+               AND fixture_id NOT IN (
+                 SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
+               )
+               AND ('fs_' || fixture_id) NOT IN (
+                 SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
+               )`
+          )
+          .run();
+        prunedMeasurements = Number(r3.changes || 0);
+      } catch {}
+    }
 
     try {
-      const r2 = rawDbInstance
-        .prepare(
-          `DELETE FROM match_odds_cache
-           WHERE fetched_at < datetime('now', '-7 days')
-             AND fixture_id NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )
-             AND ('fs_' || fixture_id) NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )`
-        )
-        .run();
-      prunedOddsCache = Number(r2.changes || 0);
-    } catch {}
-
-    try {
-      const r3 = rawDbInstance
-        .prepare(
-          `DELETE FROM prediction_measurements_cache
-           WHERE calculated_at < datetime('now', '-21 days')
-             AND fixture_id NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )
-             AND ('fs_' || fixture_id) NOT IN (
-               SELECT id FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'CANCELLED', 'POSTPONED')
-             )`
-        )
-        .run();
-      prunedMeasurements = Number(r3.changes || 0);
-    } catch {}
-
-    try {
+      ensurePerformanceIndexes(rawDbInstance);
+      rawDbInstance.exec('ANALYZE;');
       rawDbInstance.pragma('optimize');
+      analyzed = true;
+    } catch {}
+
+    try {
       rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
     } catch {}
 
     try {
+      const freePages = Number(rawDbInstance.pragma('freelist_count', { simple: true }) || 0);
+      const pageSize = Number(rawDbInstance.pragma('page_size', { simple: true }) || 4096);
+      const reclaimableMB = (freePages * pageSize) / (1024 * 1024);
       const volBefore = getPersistentVolumeUsage();
-      if (options?.vacuumIfTight && (volBefore.nearLimit || volBefore.totalMB >= 320)) {
-        const freePages = Number(rawDbInstance.pragma('freelist_count', { simple: true }) || 0);
-        const pageSize = Number(rawDbInstance.pragma('page_size', { simple: true }) || 4096);
-        const reclaimableMB = (freePages * pageSize) / (1024 * 1024);
-        if (reclaimableMB >= 12) {
-          rawDbInstance.exec('VACUUM;');
-          vacuumed = true;
-        }
+      const shouldVacuum =
+        Boolean(options?.forceVacuum) ||
+        (Boolean(options?.vacuumIfTight) && (reclaimableMB >= 8 || volBefore.nearLimit || volBefore.totalMB >= 320) && reclaimableMB >= 2);
+      if (shouldVacuum) {
+        rawDbInstance.exec('VACUUM;');
+        rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
+        vacuumed = true;
       }
     } catch (vacErr: any) {
       console.warn('[SQLite] Storage maintenance vacuum notice:', vacErr?.message);
-    }
-
-    if (!options?.quiet && (prunedRawFeeds > 0 || prunedOddsCache > 0 || prunedMeasurements > 0 || vacuumed)) {
-      loggerService.addLog({
-        level: 'INFO',
-        category: 'DATABASE',
-        source: 'StorageMaintenance',
-        message: `SQLite storage tidy: pruned ${prunedRawFeeds} raw feeds, ${prunedOddsCache} stale odds, ${prunedMeasurements} stale H2H caches${vacuumed ? ' + compacted DB' : ''}`,
-      });
     }
   }
 
@@ -393,11 +537,65 @@ export function runSqliteStorageMaintenance(options?: {
     }
   } catch {}
 
+  const after = measureDbAndWalBytes();
+  const sizeBeforeMB = Number(((before.dbBytes + before.walBytes) / (1024 * 1024)).toFixed(2));
+  const sizeAfterMB = Number(((after.dbBytes + after.walBytes) / (1024 * 1024)).toFixed(2));
+  const walBeforeMB = Number((before.walBytes / (1024 * 1024)).toFixed(2));
+  const walAfterMB = Number((after.walBytes / (1024 * 1024)).toFixed(2));
+  const reclaimedMB = Number(Math.max(0, sizeBeforeMB - sizeAfterMB).toFixed(2));
+  const rowsDeleted = prunedRawFeeds + prunedOddsCache + prunedMeasurements;
+  const durationMs = Math.max(0, Date.now() - startMs);
+  const mode: 'non_destructive' | 'prune_caches' = preserveAllData ? 'non_destructive' : 'prune_caches';
+
+  if (sqliteManualEnabled && rawDbInstance) {
+    const snapshot: DbMaintenanceSnapshot = {
+      ranAt: new Date().toISOString(),
+      mode,
+      sizeBeforeMB,
+      sizeAfterMB,
+      walBeforeMB,
+      walAfterMB,
+      reclaimedMB,
+      vacuumed,
+      analyzed,
+      rowsDeleted,
+      prunedRawFeeds,
+      prunedOddsCache,
+      prunedMeasurements,
+      durationMs,
+    };
+    try {
+      rawDbInstance
+        .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
+        .run(LAST_MAINTENANCE_SETTING_KEY, JSON.stringify(snapshot));
+    } catch {}
+  }
+
+  if (!options?.quiet && (analyzed || vacuumed || rowsDeleted > 0 || reclaimedMB > 0)) {
+    loggerService.addLog({
+      level: 'INFO',
+      category: 'DATABASE',
+      source: 'StorageMaintenance',
+      message: preserveAllData
+        ? `SQLite optimized (0 records deleted): ${sizeBeforeMB}MB -> ${sizeAfterMB}MB, WAL ${walAfterMB}MB${vacuumed ? ' + vacuumed' : ''} (${durationMs}ms)`
+        : `SQLite storage tidy: pruned ${rowsDeleted} transient rows${vacuumed ? ' + compacted DB' : ''} (${sizeBeforeMB}MB -> ${sizeAfterMB}MB)`,
+    });
+  }
+
   return {
     prunedRawFeeds,
     prunedOddsCache,
     prunedMeasurements,
+    rowsDeleted,
     vacuumed,
+    analyzed,
+    reclaimedMB,
+    sizeBeforeMB,
+    sizeAfterMB,
+    walBeforeMB,
+    walAfterMB,
+    mode,
+    durationMs,
     volumeUsage: getPersistentVolumeUsage(),
   };
 }
@@ -1228,6 +1426,7 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
   `);
 
   ensureUpcomingFixturesColumns(targetDb);
+  ensurePerformanceIndexes(targetDb);
 }
 
 /**
@@ -1590,6 +1789,59 @@ export function getSqliteDbStats(): {
     journalMode: actualJournalMode,
     tableCounts,
     walSizeBytes,
+  };
+}
+
+/**
+ * Returns rich health & storage metrics for the Settings Database Maintenance card.
+ */
+export function getDatabaseStorageReport() {
+  const base = getSqliteDbStats();
+  const { dbBytes, walBytes } = measureDbAndWalBytes();
+  let pageCount = 0;
+  let pageSize = 4096;
+  let freelistCount = 0;
+  let indexCount = 0;
+  let mmapBytes = 0;
+  let cacheKB: number = runtimeConstraints.sqlitePageCacheKB;
+
+  if (sqliteManualEnabled && rawDbInstance) {
+    try {
+      pageCount = Number(rawDbInstance.pragma('page_count', { simple: true }) || 0);
+      pageSize = Number(rawDbInstance.pragma('page_size', { simple: true }) || 4096);
+      freelistCount = Number(rawDbInstance.pragma('freelist_count', { simple: true }) || 0);
+      mmapBytes = Number(rawDbInstance.pragma('mmap_size', { simple: true }) || 0);
+      const rawCache = Number(rawDbInstance.pragma('cache_size', { simple: true }) || 0);
+      if (rawCache < 0) cacheKB = Math.abs(rawCache);
+      const idxRow = rawDbInstance
+        .prepare("SELECT COUNT(*) as c FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")
+        .get() as { c?: number } | undefined;
+      indexCount = Number(idxRow?.c || 0);
+    } catch {}
+  }
+
+  const totalPreservedRows = Object.values(base.tableCounts).reduce((acc, n) => acc + (Number(n) || 0), 0);
+  const reclaimableMB = Number(((freelistCount * pageSize) / (1024 * 1024)).toFixed(2));
+  const walMB = Number((walBytes / (1024 * 1024)).toFixed(2));
+  const dbMB = Number((dbBytes / (1024 * 1024)).toFixed(2));
+  const fragmentationPct = pageCount > 0 ? Number(((freelistCount / pageCount) * 100).toFixed(1)) : 0;
+
+  return {
+    ...base,
+    dbMB,
+    walMB,
+    pageCount,
+    pageSize,
+    freelistCount,
+    reclaimableMB,
+    fragmentationPct,
+    indexCount,
+    mmapMB: Number((mmapBytes / (1024 * 1024)).toFixed(0)),
+    cacheMB: Number((cacheKB / 1024).toFixed(0)),
+    totalPreservedRows,
+    autoOptimizeEnabled: getAutoOptimizeDbEnabled(),
+    lastMaintenance: getLastMaintenanceSnapshot(),
+    volumeUsage: getPersistentVolumeUsage(),
   };
 }
 

@@ -18,6 +18,7 @@ import {
   ShieldAlert,
   User as UserIcon,
   Trash2,
+  Gauge,
 } from 'lucide-react';
 import {
   EngineSettings,
@@ -147,6 +148,9 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [isCheckingStorage, setIsCheckingStorage] = useState<boolean>(false);
   const [isRefreshingMetrics, setIsRefreshingMetrics] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [storageReport, setStorageReport] = useState<any>(null);
+  const [isOptimizingDb, setIsOptimizingDb] = useState<boolean>(false);
+  const [isTogglingAutoOpt, setIsTogglingAutoOpt] = useState<boolean>(false);
 
   const [exportSort, setExportSort] = usePersistedState<'default' | 'desc' | 'asc'>('settings.exportSort', 'default');
   const [leagueVolatilities, setLeagueVolatilities] = useState<LeagueVolatilityRecord[]>([]);
@@ -258,6 +262,18 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     }
   };
 
+  const fetchStorageReport = async () => {
+    if (!isAdmin) return;
+    try {
+      const data = await EngineService.getStorageStats();
+      if (data?.success && data.report) {
+        setStorageReport(data.report);
+      }
+    } catch (err) {
+      console.error('Error loading database storage report:', err);
+    }
+  };
+
   const fetchStorageStatus = async () => {
     setIsCheckingStorage(true);
     try {
@@ -265,10 +281,61 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       if (data) {
         setStorageStatus(data);
       }
+      if (isAdmin) {
+        await fetchStorageReport();
+      }
     } catch (err) {
       console.error('Error checking database storage status:', err);
     } finally {
       setIsCheckingStorage(false);
+    }
+  };
+
+  const handleToggleAutoOptimize = async () => {
+    const nextEnabled = !(storageReport?.autoOptimizeEnabled !== false);
+    setIsTogglingAutoOpt(true);
+    try {
+      const res = await EngineService.setAutoOptimizeDb(nextEnabled);
+      if (res.success && res.report) {
+        setStorageReport(res.report);
+        onShowToast?.(
+          nextEnabled
+            ? 'Automatic non-destructive DB optimization enabled.'
+            : 'Automatic DB optimization paused.',
+          'success'
+        );
+      } else {
+        onShowToast?.(res.error || 'Failed to update auto-optimize setting.', 'danger');
+      }
+    } finally {
+      setIsTogglingAutoOpt(false);
+    }
+  };
+
+  const handleOptimizeDatabase = async () => {
+    setIsOptimizingDb(true);
+    try {
+      const res = await EngineService.optimizeDatabase({ forceVacuum: false });
+      if (res.success) {
+        if (res.report) {
+          setStorageReport(res.report);
+        } else {
+          await fetchStorageReport();
+        }
+        const reclaimed = Number(res.reclaimedMB ?? 0).toFixed(2);
+        const rowsDel = Number(res.rowsDeleted ?? 0);
+        const duration = Number(res.durationMs ?? 0);
+        onShowToast?.(
+          `Database optimized in ${duration} ms (${rowsDel} records deleted, ${reclaimed} MB reclaimed).`,
+          'success'
+        );
+      } else {
+        onShowToast?.(res.error || 'Database optimization failed.', 'danger');
+      }
+    } catch (err: any) {
+      onShowToast?.(err?.message || 'Database optimization failed.', 'danger');
+    } finally {
+      setIsOptimizingDb(false);
     }
   };
 
@@ -756,6 +823,105 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 )}
               </div>
             </Card>
+
+            {/* Database Performance & Maintenance Card (Admin Only, Non-Destructive) */}
+            {isAdmin && (
+              <Card surface="elevated" padding="none" radius="2xl" className="overflow-hidden">
+                <div className="min-h-[2.125rem] px-3.5 pt-2.5 pb-1.5 flex items-center justify-between gap-2 flex-wrap">
+                  <SectionHeader
+                    title="Database Performance & Maintenance"
+                    icon={<Gauge className="w-3.5 h-3.5 text-theme-primary" />}
+                    size="sm"
+                  />
+                  <Badge variant="success" size="xs">0 ROWS DELETED</Badge>
+                </div>
+
+                <div className="px-3.5 pb-3.5 pt-1 space-y-2.5 text-xs text-theme-sub tabular-nums">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                    <div className="p-2 rounded-xl bg-theme-subtle border border-theme-subdued">
+                      <div className="text-2xs text-theme-sub">DB Size</div>
+                      <div className="text-xs font-semibold text-theme-main">
+                        {storageReport ? `${storageReport.dbMB} MB` : '—'}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-xl bg-theme-subtle border border-theme-subdued">
+                      <div className="text-2xs text-theme-sub">WAL Size</div>
+                      <div className="text-xs font-semibold text-theme-main">
+                        {storageReport ? `${storageReport.walMB} MB` : '—'}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-xl bg-theme-subtle border border-theme-subdued">
+                      <div className="text-2xs text-theme-sub">Reclaimable</div>
+                      <div className="text-xs font-semibold text-theme-main">
+                        {storageReport ? `${storageReport.reclaimableMB} MB (${storageReport.fragmentationPct}%)` : '—'}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-xl bg-theme-subtle border border-theme-subdued">
+                      <div className="text-2xs text-theme-sub">Preserved Rows</div>
+                      <div className="text-xs font-semibold text-theme-primary">
+                        {storageReport ? Number(storageReport.totalPreservedRows || 0).toLocaleString() : '—'}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-xl bg-theme-subtle border border-theme-subdued">
+                      <div className="text-2xs text-theme-sub">Indexes</div>
+                      <div className="text-xs font-semibold text-theme-main">
+                        {storageReport ? storageReport.indexCount : '—'}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-xl bg-theme-subtle border border-theme-subdued">
+                      <div className="text-2xs text-theme-sub">Cache / mmap</div>
+                      <div className="text-xs font-semibold text-theme-main">
+                        {storageReport ? `${storageReport.cacheMB} / ${storageReport.mmapMB} MB` : '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-theme-subtle border border-theme-subdued">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-theme-main">
+                        Auto-Optimize (Non-Destructive)
+                      </div>
+                      <div className="text-2xs text-theme-sub">
+                        Updates query statistics, truncates WAL, and reclaims free pages automatically while keeping all records forever.
+                      </div>
+                    </div>
+                    <Button
+                      variant={storageReport?.autoOptimizeEnabled !== false ? 'primary' : 'secondary'}
+                      size="xs"
+                      onClick={handleToggleAutoOptimize}
+                      disabled={isTogglingAutoOpt || !isSqliteActive}
+                    >
+                      <span>{storageReport?.autoOptimizeEnabled !== false ? 'ON' : 'OFF'}</span>
+                    </Button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="text-2xs text-theme-sub">
+                      Last Optimized:{' '}
+                      <span className="text-theme-main font-medium">
+                        {storageReport?.lastMaintenance?.ranAt
+                          ? new Date(storageReport.lastMaintenance.ranAt).toLocaleString()
+                          : 'Not yet run'}
+                      </span>
+                      {storageReport?.lastMaintenance && (
+                        <span>
+                          {' '}({storageReport.lastMaintenance.durationMs} ms · {storageReport.lastMaintenance.reclaimedMB} MB reclaimed)
+                        </span>
+                      )}
+                    </div>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      onClick={handleOptimizeDatabase}
+                      disabled={isOptimizingDb || !isSqliteActive}
+                    >
+                      <RefreshCw className={`w-3 h-3 shrink-0 ${isOptimizingDb ? 'animate-spin' : ''}`} />
+                      <span>{isOptimizingDb ? 'Optimizing...' : 'Optimize Database'}</span>
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            )}
 
             {/* Wipe Railway Volume & Browser Cache Card (Admin Only) */}
             {isAdmin && (

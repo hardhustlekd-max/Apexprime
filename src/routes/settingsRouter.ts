@@ -17,6 +17,8 @@ import {
   disableLoadDataManually,
   enableLoadDataManually,
   factoryResetSqliteDb,
+  getAutoOptimizeDbEnabled,
+  getDatabaseStorageReport,
   getLoadDataGateState,
   getSqliteDbStats,
   getSqliteGateState,
@@ -24,6 +26,7 @@ import {
   isSqliteEnabled,
   replaceSqliteDbFromFile,
   runSqliteStorageMaintenance,
+  setAutoOptimizeDbEnabled,
 } from '../core/sqliteClient.js';
 import { getPersistentStorageInfo, getPersistentVolumeUsage } from '../core/dataDir.js';
 import { getRuntimeMemoryStats } from '../core/runtimeProfile.js';
@@ -267,19 +270,60 @@ settingsRouter.post('/browser-db-restore', requireAdmin, async (req, res) => {
   }
 });
 
-settingsRouter.post('/storage-compact', requireAdmin, (_req, res) => {
+settingsRouter.get('/storage-stats', requireAdmin, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   try {
-    pruneAndCheckpointAuthDb();
-    const result = runSqliteStorageMaintenance({ vacuumIfTight: true, quiet: false });
     return res.json({
       success: true,
-      ...result,
+      report: getDatabaseStorageReport(),
       runtime: getRuntimeMemoryStats(),
     });
   } catch (err: any) {
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to compact persistent storage',
+      error: err?.message || 'Failed to read database storage report',
+    });
+  }
+});
+
+settingsRouter.post('/storage-auto-optimize', requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  try {
+    const enabled = Boolean(req.body?.enabled);
+    setAutoOptimizeDbEnabled(enabled);
+    return res.json({
+      success: true,
+      autoOptimizeEnabled: getAutoOptimizeDbEnabled(),
+      report: getDatabaseStorageReport(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to update auto-optimize setting',
+    });
+  }
+});
+
+settingsRouter.post('/storage-compact', requireAdmin, (req, res) => {
+  try {
+    pruneAndCheckpointAuthDb();
+    const forceVacuum = Boolean(req.body?.forceVacuum);
+    const result = runSqliteStorageMaintenance({
+      preserveAllData: true,
+      vacuumIfTight: true,
+      forceVacuum,
+      quiet: false,
+    });
+    return res.json({
+      success: true,
+      ...result,
+      report: getDatabaseStorageReport(),
+      runtime: getRuntimeMemoryStats(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to optimize persistent storage',
     });
   }
 });

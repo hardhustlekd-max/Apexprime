@@ -59,6 +59,10 @@ fixturesRouter.get('/', async (req, res) => {
     const popularMarkets = popularMarketsRaw
       ? popularMarketsRaw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 3)
       : undefined;
+    const rawPage = req.query.page !== undefined ? parseInt(String(req.query.page), 10) : undefined;
+    const rawPageSize = req.query.pageSize !== undefined ? parseInt(String(req.query.pageSize), 10) : undefined;
+    const page = rawPage !== undefined && Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : undefined;
+    const pageSize = rawPageSize !== undefined && Number.isFinite(rawPageSize) && rawPageSize >= 1 ? Math.min(250, rawPageSize) : undefined;
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
 
     const result = await fixturesWorkerService.queryUpcomingFixtures({
@@ -72,6 +76,8 @@ fixturesRouter.get('/', async (req, res) => {
       sortBy,
       marketFilter,
       popularMarkets,
+      page,
+      pageSize,
       forceRefresh,
     });
 
@@ -247,6 +253,10 @@ fixturesRouter.get('/history', async (req, res) => {
     const rawLimit = req.query.limit;
     const parsedLimit = rawLimit !== undefined ? parseInt(String(rawLimit), 10) : 300;
     const limit = !isNaN(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 300;
+    const rawPage = req.query.page !== undefined ? parseInt(String(req.query.page), 10) : undefined;
+    const rawPageSize = req.query.pageSize !== undefined ? parseInt(String(req.query.pageSize), 10) : undefined;
+    const page = rawPage !== undefined && Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : undefined;
+    const pageSize = rawPageSize !== undefined && Number.isFinite(rawPageSize) && rawPageSize >= 1 ? Math.min(200, rawPageSize) : undefined;
     const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
 
     const result = await fixturesWorkerService.queryHistoryFixtures({
@@ -258,6 +268,8 @@ fixturesRouter.get('/history', async (req, res) => {
       popularMarkets,
       dateFilter,
       limit,
+      page,
+      pageSize,
       forceRefresh,
     });
 

@@ -4,7 +4,7 @@ import { LeagueModelAccuracyRecord, predictionsDb } from '../core/predictionsDb.
 import { createEmptyFeaturedEvaluationSummary, featuredTipsDb } from '../core/featuredTipsDb.js';
 import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { createEmptyValueEdgeSummary, valueEdgeDb } from '../core/valueEdgeDb.js';
-import { getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from '../core/sqliteClient.js';
+import { DbMutationDomain, getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 import {
@@ -88,6 +88,8 @@ export interface WorkerQueryParams {
   sortBy?: string;
   marketFilter?: string;
   popularMarkets?: string[];
+  page?: number;
+  pageSize?: number;
   forceRefresh?: boolean;
 }
 
@@ -794,10 +796,63 @@ class FixturesWorkerService {
     this.liveScoresCache = null;
   }
 
+  private lruGet(map: Map<string, CachedSerializedResponse>, key: string): CachedSerializedResponse | undefined {
+    const val = map.get(key);
+    if (val === undefined) return undefined;
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  private lruSet(map: Map<string, CachedSerializedResponse>, key: string, value: CachedSerializedResponse, maxSize: number): void {
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= maxSize) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
+    map.set(key, value);
+  }
+
   /**
-   * Invalidates all materialized server projections & response caches immediately on DB mutation.
+   * Invalidates only the server projections & response caches affected by the mutated DB domain.
    */
-  public invalidate(): void {
+  public invalidate(domain: DbMutationDomain = 'all'): void {
+    if (domain === 'measurements' || domain === 'bets' || domain === 'metadata') {
+      // Non-index metadata updates should not flush warm upcoming/history/standings caches
+      return;
+    }
+
+    if (domain === 'standings') {
+      this.standingsCatalogCache = null;
+      return;
+    }
+
+    if (domain === 'live') {
+      this.liveScoresCache = null;
+      this.liveQueryCache.clear();
+      this.queryCache.clear();
+      return;
+    }
+
+    if (domain === 'odds') {
+      this.indexBuiltAt = 0;
+      this.indexVersion++;
+      this.queryCache.clear();
+      this.featuredTipsCache = null;
+      this.valueEdgeEvaluationCache = null;
+      this.liveQueryCache.clear();
+      return;
+    }
+
+    if (domain === 'history') {
+      this.historyQueryCache.clear();
+      this.featuredEvaluationCache = null;
+      this.valueEdgeEvaluationCache = null;
+      return;
+    }
+
+    // 'upcoming', 'predictions', 'all'
     this.indexBuiltAt = 0;
     this.indexVersion++;
     if (!isSqliteEnabled()) {
@@ -806,13 +861,16 @@ class FixturesWorkerService {
       this.byTeamPair.clear();
     }
     this.queryCache.clear();
-    this.historyQueryCache.clear();
     this.featuredTipsCache = null;
     this.featuredEvaluationCache = null;
     this.valueEdgeEvaluationCache = null;
     this.leaguesCatalogCache = null;
-    this.standingsCatalogCache = null;
     this.liveQueryCache.clear();
+    if (domain === 'all') {
+      this.historyQueryCache.clear();
+      this.standingsCatalogCache = null;
+      this.liveScoresCache = null;
+    }
   }
 
   public clearLiveCache(): void {
@@ -1582,7 +1640,15 @@ class FixturesWorkerService {
         : undefined;
 
     const excludeVolatile = db.getSettings()?.excludeVolatileLeagues !== false;
-    const timeBucket = Math.floor(Date.now() / 30_000);
+    const rawPage = params.page !== undefined ? Math.floor(Number(params.page)) : undefined;
+    const rawPageSize = params.pageSize !== undefined ? Math.floor(Number(params.pageSize)) : undefined;
+    const usePagination = Boolean(
+      rawPage !== undefined && Number.isFinite(rawPage) && rawPage >= 1 &&
+      rawPageSize !== undefined && Number.isFinite(rawPageSize) && rawPageSize >= 1
+    );
+    const reqPage = usePagination ? rawPage! : undefined;
+    const reqPageSize = usePagination ? Math.min(250, Math.max(1, rawPageSize!)) : undefined;
+    const timeBucket = Math.floor(Date.now() / 60_000);
     const cacheKey = JSON.stringify({
       v: this.indexVersion,
       tb: timeBucket,
@@ -1600,9 +1666,11 @@ class FixturesWorkerService {
       marketFilter,
       popularMarkets,
       excludeVolatile,
+      page: reqPage,
+      pageSize: reqPageSize,
     });
 
-    const cached = this.queryCache.get(cacheKey);
+    const cached = this.lruGet(this.queryCache, cacheKey);
     if (cached && !params.forceRefresh) {
       return {
         jsonPayload: cached.jsonPayload,
@@ -1724,38 +1792,52 @@ class FixturesWorkerService {
       }
     }
 
-    const groups = buildGroupsForFixtures(sorted);
+    const totalCount = sorted.length;
+    const pagedFixtures =
+      usePagination && reqPage && reqPageSize
+        ? sorted.slice((reqPage - 1) * reqPageSize, reqPage * reqPageSize)
+        : sorted;
+    const groups = buildGroupsForFixtures(pagedFixtures);
+    const totalPages = usePagination && reqPageSize ? Math.max(1, Math.ceil(totalCount / reqPageSize)) : 1;
 
-    const payloadObj = {
+    const payloadObj: Record<string, any> = {
       success: true,
       provider: 'MELBET',
-      count: sorted.length,
+      count: totalCount,
       totalDatabaseCount: nonLiveRecords.length,
       resolvedDateFilter,
-      fixtures: sorted,
+      fixtures: pagedFixtures,
       groups,
     };
+    if (usePagination && reqPage && reqPageSize) {
+      payloadObj.totalCount = totalCount;
+      payloadObj.page = reqPage;
+      payloadObj.pageSize = reqPageSize;
+      payloadObj.totalPages = totalPages;
+      payloadObj.hasMore = reqPage < totalPages;
+    }
 
     const jsonPayload = JSON.stringify(payloadObj);
     const etag = makeEtag(jsonPayload);
 
-    if (this.queryCache.size >= this.QUERY_CACHE_MAX) {
-      const firstKey = this.queryCache.keys().next().value;
-      if (firstKey !== undefined) this.queryCache.delete(firstKey);
-    }
-    this.queryCache.set(cacheKey, {
-      jsonPayload,
-      etag,
-      timestamp: Date.now(),
-      resolvedDateFilter,
-      count: sorted.length,
-    });
+    this.lruSet(
+      this.queryCache,
+      cacheKey,
+      {
+        jsonPayload,
+        etag,
+        timestamp: Date.now(),
+        resolvedDateFilter,
+        count: totalCount,
+      },
+      this.QUERY_CACHE_MAX
+    );
 
     return {
       jsonPayload,
       etag,
       resolvedDateFilter,
-      count: sorted.length,
+      count: totalCount,
     };
   }
 
@@ -1828,7 +1910,7 @@ class FixturesWorkerService {
       excludeVolatile,
     });
 
-    const cached = this.liveQueryCache.get(cacheKey);
+    const cached = this.lruGet(this.liveQueryCache, cacheKey);
     if (cached && Date.now() - cached.timestamp < this.LIVE_SCORES_TTL_MS) {
       return { jsonPayload: cached.jsonPayload, etag: cached.etag };
     }
@@ -2011,15 +2093,16 @@ class FixturesWorkerService {
     const jsonPayload = JSON.stringify(payloadObj);
     const etag = makeEtag(jsonPayload);
 
-    if (this.liveQueryCache.size >= this.LIVE_QUERY_CACHE_MAX) {
-      const firstKey = this.liveQueryCache.keys().next().value;
-      if (firstKey !== undefined) this.liveQueryCache.delete(firstKey);
-    }
-    this.liveQueryCache.set(cacheKey, {
-      jsonPayload,
-      etag,
-      timestamp: Date.now(),
-    });
+    this.lruSet(
+      this.liveQueryCache,
+      cacheKey,
+      {
+        jsonPayload,
+        etag,
+        timestamp: Date.now(),
+      },
+      this.LIVE_QUERY_CACHE_MAX
+    );
 
     return { jsonPayload, etag };
   }
@@ -2739,6 +2822,8 @@ class FixturesWorkerService {
     popularMarkets?: string[];
     dateFilter?: string;
     limit?: number;
+    page?: number;
+    pageSize?: number;
     forceRefresh?: boolean;
   }): Promise<{ jsonPayload: string; etag: string }> {
     if (!isSqliteEnabled()) {
@@ -2766,6 +2851,15 @@ class FixturesWorkerService {
     await predictionsDb.init();
     await predictionsDb.reconcileAndSyncResults({ force: Boolean(params?.forceRefresh) });
 
+    const rawPage = params?.page !== undefined ? Math.floor(Number(params.page)) : undefined;
+    const rawPageSize = params?.pageSize !== undefined ? Math.floor(Number(params.pageSize)) : undefined;
+    const usePagination = Boolean(
+      rawPage !== undefined && Number.isFinite(rawPage) && rawPage >= 1 &&
+      rawPageSize !== undefined && Number.isFinite(rawPageSize) && rawPageSize >= 1
+    );
+    const reqPage = usePagination ? rawPage! : undefined;
+    const reqPageSize = usePagination ? Math.min(200, Math.max(1, rawPageSize!)) : undefined;
+
     const historyCacheKey = JSON.stringify({
       v: this.indexVersion,
       league: params?.league || 'ALL',
@@ -2776,9 +2870,11 @@ class FixturesWorkerService {
       popularMarkets: params?.popularMarkets,
       dateFilter: params?.dateFilter || 'ALL',
       limit: params?.limit ?? 300,
+      page: reqPage,
+      pageSize: reqPageSize,
     });
     if (!params?.forceRefresh) {
-      const cachedHistory = this.historyQueryCache.get(historyCacheKey);
+      const cachedHistory = this.lruGet(this.historyQueryCache, historyCacheKey);
       if (cachedHistory) {
         return {
           jsonPayload: cachedHistory.jsonPayload,
@@ -2809,7 +2905,7 @@ class FixturesWorkerService {
       league: fetchAllForFilter ? undefined : params?.league,
       limit: fetchAllForFilter ? 0 : effectiveLimit,
     });
-    const cachedOddsMap = db.getAllMatchOddsCache();
+    const cachedOddsMap = db.getBatchMatchOddsCache(rawMatches.map((m) => m.id));
     const upcomingTeamDatePool = db.getUpcomingMelbetTeamDatePool();
     const exactTeamDateOdds = new Map<string, ScrapedMarketOdds>();
     for (const entry of upcomingTeamDatePool) {
@@ -2930,26 +3026,42 @@ class FixturesWorkerService {
     }
 
     const sorted = sortFixturesForQuery(slimmed, sortBy, marketFilter);
-    const groups = buildGroupsForFixtures(sorted);
+    const totalCount = sorted.length;
+    const pagedMatches =
+      usePagination && reqPage && reqPageSize
+        ? sorted.slice((reqPage - 1) * reqPageSize, reqPage * reqPageSize)
+        : sorted;
+    const groups = buildGroupsForFixtures(pagedMatches);
+    const totalPages = usePagination && reqPageSize ? Math.max(1, Math.ceil(totalCount / reqPageSize)) : 1;
 
-    const jsonPayload = JSON.stringify({
+    const payloadObj: Record<string, any> = {
       success: true,
       provider: 'PREDICTIONS_DB',
-      count: sorted.length,
-      matches: sorted,
+      count: totalCount,
+      matches: pagedMatches,
       groups,
       summary,
-    });
-    const etag = makeEtag(jsonPayload);
-    if (this.historyQueryCache.size >= this.HISTORY_QUERY_CACHE_MAX) {
-      const oldestKey = this.historyQueryCache.keys().next().value;
-      if (oldestKey) this.historyQueryCache.delete(oldestKey);
+    };
+    if (usePagination && reqPage && reqPageSize) {
+      payloadObj.totalCount = totalCount;
+      payloadObj.page = reqPage;
+      payloadObj.pageSize = reqPageSize;
+      payloadObj.totalPages = totalPages;
+      payloadObj.hasMore = reqPage < totalPages;
     }
-    this.historyQueryCache.set(historyCacheKey, {
-      jsonPayload,
-      etag,
-      timestamp: Date.now(),
-    });
+
+    const jsonPayload = JSON.stringify(payloadObj);
+    const etag = makeEtag(jsonPayload);
+    this.lruSet(
+      this.historyQueryCache,
+      historyCacheKey,
+      {
+        jsonPayload,
+        etag,
+        timestamp: Date.now(),
+      },
+      this.HISTORY_QUERY_CACHE_MAX
+    );
     return { jsonPayload, etag };
   }
 
@@ -3733,4 +3845,4 @@ class FixturesWorkerService {
 }
 
 export const fixturesWorkerService = new FixturesWorkerService();
-registerDbMutationListener(() => fixturesWorkerService.invalidate());
+registerDbMutationListener((domain) => fixturesWorkerService.invalidate(domain));
