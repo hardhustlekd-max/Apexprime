@@ -5,6 +5,7 @@ import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanStr, findRegisteredMelbetLeague, isExcludedLeague, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
 import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
+import { runtimeConstraints } from '../core/runtimeProfile.js';
 import { melbetOddsService } from './melbetOddsService.js';
 
 export function extractShotsFromStatsArray(
@@ -1681,6 +1682,13 @@ export class FlashscoreScraperService {
               seenPaths.add(p);
               links.push({ path: p, slug, text: slug.replace(/-/g, ' ') });
             }
+          }
+          const maxCountryHubEntries = runtimeConstraints.isLowMemoryMode ? 12 : 40;
+          if (this.countryHubLinksCache.has(countrySlug)) {
+            this.countryHubLinksCache.delete(countrySlug);
+          } else if (this.countryHubLinksCache.size >= maxCountryHubEntries) {
+            const oldest = this.countryHubLinksCache.keys().next().value;
+            if (oldest !== undefined) this.countryHubLinksCache.delete(oldest);
           }
           this.countryHubLinksCache.set(countrySlug, { fetchedAt: Date.now(), links });
         }

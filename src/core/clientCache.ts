@@ -149,10 +149,10 @@ export interface CacheEntry<T> {
   timestamp: number;
 }
 
-const MAX_QUERY_CACHE_ENTRIES = 24;
-const MAX_LIVE_CACHE_ENTRIES = 12;
-const MAX_GENERIC_CACHE_ENTRIES = 24;
-const MAX_STANDINGS_CACHE_ENTRIES = 20;
+const MAX_QUERY_CACHE_ENTRIES = 16;
+const MAX_LIVE_CACHE_ENTRIES = 8;
+const MAX_GENERIC_CACHE_ENTRIES = 16;
+const MAX_STANDINGS_CACHE_ENTRIES = 12;
 
 function lruGet<T>(map: Map<string, CacheEntry<T>>, key: string): CacheEntry<T> | null {
   const entry = map.get(key);

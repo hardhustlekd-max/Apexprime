@@ -87,7 +87,7 @@ export class ServerEngine {
       canUseCache &&
       this.universeCache &&
       this.universeCache.signature === signature &&
-      Date.now() - this.universeCache.builtAt < 10 * 60_000
+      Date.now() - this.universeCache.builtAt < runtimeConstraints.historicalUniverseTtlMs
     ) {
       return this.universeCache.matches;
     }

@@ -22,6 +22,7 @@ import {
 } from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { predictionsDb } from '../core/predictionsDb.js';
+import { runtimeConstraints } from '../core/runtimeProfile.js';
 import { isSqliteEnabled, sqliteDb } from '../core/sqliteClient.js';
 import {
   cleanFixtureId,
@@ -1483,7 +1484,7 @@ export function buildHistoryJsonExport(hydrated: HydratedHistoryExport): string 
     summary: hydrated.summary,
     predictions: hydrated.predictions,
   };
-  return JSON.stringify(payload, null, 2);
+  return runtimeConstraints.isLowMemoryMode ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
 }
 
 /**
@@ -1779,7 +1780,13 @@ export function buildHistoryCsvExport(hydrated: HydratedHistoryExport): string {
   return `\uFEFF${lines.join('\r\n')}`;
 }
 
-export function buildHistorySqliteBufferExport(hydrated: HydratedHistoryExport): Buffer {
+export interface HistorySqliteTempFileExport {
+  tmpPath: string;
+  sizeBytes: number;
+  cleanup: () => void;
+}
+
+export function buildHistorySqliteTempFileExport(hydrated: HydratedHistoryExport): HistorySqliteTempFileExport {
   const realTmpDir = fs.realpathSync(os.tmpdir());
   const fileName = `apex_history_export_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.db`;
   const tmpPath = path.resolve(realTmpDir, fileName);
@@ -1787,11 +1794,26 @@ export function buildHistorySqliteBufferExport(hydrated: HydratedHistoryExport):
     throw new Error('Invalid temporary export path');
   }
 
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    for (const candidate of [tmpPath, `${tmpPath}-wal`, `${tmpPath}-shm`, `${tmpPath}-journal`]) {
+      try {
+        if (fs.existsSync(candidate)) {
+          fs.unlinkSync(candidate);
+        }
+      } catch {}
+    }
+  };
+
   let exportDb: Database.Database | null = null;
   try {
     exportDb = new Database(tmpPath);
     // Single-file portable SQLite format without WAL sidecar dependency
     exportDb.pragma('journal_mode = DELETE');
+    exportDb.pragma(`temp_store = ${runtimeConstraints.sqliteTempStore}`);
+    exportDb.pragma('cache_size = -4096');
     exportDb.pragma('foreign_keys = ON');
 
     exportDb.exec(`
@@ -2002,7 +2024,7 @@ export function buildHistorySqliteBufferExport(hydrated: HydratedHistoryExport):
         market_key TEXT NOT NULL,
         market_name TEXT NOT NULL,
         category TEXT NOT NULL,
-        probability REAL NOT NULL,
+        probability REAL,
         is_banker INTEGER NOT NULL,
         is_most_likely INTEGER NOT NULL,
         market_odds REAL,
@@ -2440,7 +2462,7 @@ export function buildHistorySqliteBufferExport(hydrated: HydratedHistoryExport):
             mkt.key,
             mkt.name,
             mkt.category,
-            mkt.probability,
+            Number.isFinite(mkt.probability) ? mkt.probability : null,
             mkt.isBanker ? 1 : 0,
             mkt.isMostLikely ? 1 : 0,
             mkt.marketOdds ?? null,
@@ -2516,19 +2538,24 @@ export function buildHistorySqliteBufferExport(hydrated: HydratedHistoryExport):
     exportDb.close();
     exportDb = null;
 
-    return fs.readFileSync(tmpPath);
-  } finally {
+    const sizeBytes = fs.statSync(tmpPath).size;
+    return { tmpPath, sizeBytes, cleanup };
+  } catch (err) {
     if (exportDb) {
       try {
         exportDb.close();
       } catch {}
     }
-    for (const candidate of [tmpPath, `${tmpPath}-wal`, `${tmpPath}-shm`, `${tmpPath}-journal`]) {
-      try {
-        if (fs.existsSync(candidate)) {
-          fs.unlinkSync(candidate);
-        }
-      } catch {}
-    }
+    cleanup();
+    throw err;
+  }
+}
+
+export function buildHistorySqliteBufferExport(hydrated: HydratedHistoryExport): Buffer {
+  const exported = buildHistorySqliteTempFileExport(hydrated);
+  try {
+    return fs.readFileSync(exported.tmpPath);
+  } finally {
+    exported.cleanup();
   }
 }

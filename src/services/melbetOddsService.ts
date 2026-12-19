@@ -257,10 +257,16 @@ export class MelbetOddsService {
   private melbetCountryTitleSet = new Set<string>();
   private melbetGlobalTitleSet = new Set<string>();
 
-  public trimIdleCaches(): void {
+  public trimIdleCaches(aggressive = false): void {
     this.listingCache = null;
     this.searchCache.clear();
     this.gameMatchCache.clear();
+    if (aggressive) {
+      this.activeLeaguesCache = null;
+      this.melbetAliasSet.clear();
+      this.melbetCountryTitleSet.clear();
+      this.melbetGlobalTitleSet.clear();
+    }
   }
 
   private rebuildActiveLeaguesIndex(leagues: ActiveMelbetLeague[]): void {
@@ -717,7 +723,7 @@ export class MelbetOddsService {
           }
         }
 
-        const maxSearchEntries = runtimeConstraints.isLowMemoryMode ? 120 : 300;
+        const maxSearchEntries = runtimeConstraints.isLowMemoryMode ? 60 : 250;
         if (this.searchCache.size >= maxSearchEntries) {
           const oldest = this.searchCache.keys().next().value;
           if (oldest !== undefined) this.searchCache.delete(oldest);
@@ -1175,7 +1181,7 @@ export class MelbetOddsService {
       }
     }
 
-    const maxMatchEntries = runtimeConstraints.isLowMemoryMode ? 300 : 1200;
+    const maxMatchEntries = runtimeConstraints.isLowMemoryMode ? 150 : 800;
     if (this.gameMatchCache.size >= maxMatchEntries) {
       const oldest = this.gameMatchCache.keys().next().value;
       if (oldest !== undefined) this.gameMatchCache.delete(oldest);

@@ -22,6 +22,7 @@ function initializeAuthTables(db: Database.Database, isInMemory = false): void {
     }
     db.pragma('foreign_keys = ON');
     db.pragma(`cache_size = -${runtimeConstraints.authSqlitePageCacheKB}`);
+    db.pragma(`temp_store = ${runtimeConstraints.sqliteTempStore}`);
     db.pragma('mmap_size = 0');
   } catch (err: any) {
     console.warn('[AuthDB] Notice applying SQLite pragmas:', err?.message);

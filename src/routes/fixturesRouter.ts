@@ -1,7 +1,9 @@
-import { Router } from 'express';
+import fs from 'fs';
+import express, { Router } from 'express';
 import { requireAuth } from '../core/auth.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
+import { runtimeConstraints } from '../core/runtimeProfile.js';
 import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanFixtureId, HeadToHeadMeasurement } from '../core/types.js';
@@ -14,7 +16,7 @@ import { getMatchDetailById } from '../services/matchDetailService.js';
 import {
   buildHistoryCsvExport,
   buildHistoryJsonExport,
-  buildHistorySqliteBufferExport,
+  buildHistorySqliteTempFileExport,
   HistoryExportFormat,
   HistoryExportMode,
   HistoryExportScope,
@@ -23,6 +25,8 @@ import {
 
 export const fixturesRouter = Router();
 fixturesRouter.use(requireAuth);
+
+const largeJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '25mb' : '50mb' });
 
 function isEtagMatch(clientEtag: string | undefined, serverEtag: string): boolean {
   if (!clientEtag) return false;
@@ -287,7 +291,7 @@ fixturesRouter.get('/history', async (req, res) => {
   }
 });
 
-fixturesRouter.post('/history/export', async (req, res) => {
+fixturesRouter.post('/history/export', largeJsonParser, async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const rawFormat = typeof body.format === 'string' ? body.format.trim().toLowerCase() : 'json';
@@ -386,11 +390,34 @@ fixturesRouter.post('/history/export', async (req, res) => {
       return res.status(200).send(csvText);
     }
 
-    const sqliteBuffer = buildHistorySqliteBufferExport(hydrated);
+    const sqliteExport = buildHistorySqliteTempFileExport(hydrated);
     const filename = `apex_${modePrefix}_${scopeSuffix}_${dateStamp}.db`;
     res.setHeader('Content-Type', 'application/vnd.sqlite3');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    return res.status(200).send(sqliteBuffer);
+    res.setHeader('Content-Length', String(sqliteExport.sizeBytes));
+
+    const stream = fs.createReadStream(sqliteExport.tmpPath);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        stream.destroy();
+      } catch {}
+      sqliteExport.cleanup();
+    };
+
+    stream.on('error', (streamErr) => {
+      cleanup();
+      console.error('Error streaming SQLite history export:', streamErr);
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, error: 'Failed to stream SQLite export' });
+      }
+    });
+
+    res.on('finish', cleanup);
+    res.on('close', cleanup);
+    return stream.pipe(res);
   } catch (err: any) {
     console.error('Error exporting historical prediction evaluation:', err);
     return res.status(500).json({
@@ -432,7 +459,7 @@ fixturesRouter.get('/predictions/export', async (req, res) => {
   }
 });
 
-fixturesRouter.post('/predictions/evaluate-imported', async (req, res) => {
+fixturesRouter.post('/predictions/evaluate-imported', largeJsonParser, async (req, res) => {
   try {
     if (!isSqliteEnabled()) {
       return res.status(409).json({

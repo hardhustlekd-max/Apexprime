@@ -446,7 +446,7 @@ export class HydrationWorkerService {
     let nextDelayMs = runtimeConstraints.isLowMemoryMode ? 2400 : 1400;
 
     try {
-      const batchLimit = runtimeConstraints.isLowMemoryMode ? 4 : 6;
+      const batchLimit = runtimeConstraints.hydrationBatchLimit;
       const tasks = db.claimNextHydrationTasks(batchLimit);
       this.lastRunAt = new Date().toISOString();
 

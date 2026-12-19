@@ -927,6 +927,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     'SAMPLES_DESC' | 'HIT_DESC' | 'PENALTY_DESC' | 'GOAL_SCALE_ASC' | 'LEAGUE_ASC'
   >('history.leagueRuleSortBy', 'SAMPLES_DESC');
   const [isRecomputingRules, setIsRecomputingRules] = useState<boolean>(false);
+  const [showAllLeagueRules, setShowAllLeagueRules] = useState<boolean>(false);
   const [persistedRankings, setPersistedRankings] =
     useState<LeaguePerformanceRankingsResponse | null>(
       () => EngineService.getCachedLeaguePerformanceRankingsSnapshotSync()
@@ -944,6 +945,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   );
   const [isRecomputingWinLoss, setIsRecomputingWinLoss] = useState<boolean>(false);
   const [isClearingImportedWinLoss, setIsClearingImportedWinLoss] = useState<boolean>(false);
+  const [showAllPersistedRankings, setShowAllPersistedRankings] = useState<boolean>(false);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const deferredLeagueRuleSearch = useDeferredValue(leagueRuleSearch);
   const deferredWinLossSearch = useDeferredValue(winLossPanelSearch);
@@ -3028,13 +3030,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
             </div>
           </div>
 
-          <div
-            data-open={showLeagueRulesPanel ? 'true' : 'false'}
-            aria-hidden={!showLeagueRulesPanel}
-            className="accordion-grid"
-          >
-            <div className="accordion-inner">
-              <Card radius="2xl" className="overflow-hidden">
+          {showLeagueRulesPanel && (
+            <Card radius="2xl" className="overflow-hidden">
                   <div className="px-3 py-2.5 bg-theme-card-elevated border-b border-theme-subdued flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -3139,7 +3136,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[var(--border-subdued)]">
-                          {filteredLeagueRules.slice(0, 80).map((rule) => {
+                          {(showAllLeagueRules ? filteredLeagueRules : filteredLeagueRules.slice(0, 20)).map((rule) => {
                             const badge = formatLeagueRuleBadge(toLeagueRuleContext(rule));
                             const badgeVariant = badge.variant === 'neutral' ? 'default' : badge.variant;
                             return (
@@ -3208,16 +3205,24 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                           })}
                         </tbody>
                       </table>
-                      {filteredLeagueRules.length > 80 && (
-                        <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated">
-                          Showing top 80 of {filteredLeagueRules.length} leagues. Use search or tier filter to narrow.
+                      {filteredLeagueRules.length > 20 && (
+                        <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
+                          <span>
+                            Showing {showAllLeagueRules ? filteredLeagueRules.length : 20} of {filteredLeagueRules.length} leagues.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowAllLeagueRules((v) => !v)}
+                            className="text-theme-main hover:underline font-medium cursor-pointer"
+                          >
+                            {showAllLeagueRules ? 'Show top 20' : `Show all ${filteredLeagueRules.length}`}
+                          </button>
                         </div>
                       )}
                     </div>
                   )}
                 </Card>
-            </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -3249,13 +3254,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
             </div>
           )}
 
-          <div
-            data-open={showWinLossPanel ? 'true' : 'false'}
-            aria-hidden={!showWinLossPanel}
-            className="accordion-grid"
-          >
-            <div className="accordion-inner">
-              <Card radius="2xl" className="overflow-hidden">
+          {showWinLossPanel && (
+            <Card radius="2xl" className="overflow-hidden">
                 <div className="px-3 py-2.5 bg-theme-card-elevated border-b border-theme-subdued flex flex-col gap-2">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -3355,7 +3355,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subdued)]">
-                        {filteredPersistedRankings.slice(0, 80).map((row) => {
+                        {(showAllPersistedRankings ? filteredPersistedRankings : filteredPersistedRankings.slice(0, 20)).map((row) => {
                           const matchingOption = leagueOptions.find(
                             (opt) =>
                               opt.value === row.leagueName.toLowerCase() ||
@@ -3442,16 +3442,24 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         })}
                       </tbody>
                     </table>
-                    {filteredPersistedRankings.length > 80 && (
-                      <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated">
-                        Showing top 80 of {filteredPersistedRankings.length} leagues. Use search or tier tabs to narrow.
+                    {filteredPersistedRankings.length > 20 && (
+                      <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
+                        <span>
+                          Showing {showAllPersistedRankings ? filteredPersistedRankings.length : 20} of {filteredPersistedRankings.length} leagues.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowAllPersistedRankings((v) => !v)}
+                          className="text-theme-main hover:underline font-medium cursor-pointer"
+                        >
+                          {showAllPersistedRankings ? 'Show top 20' : `Show all ${filteredPersistedRankings.length}`}
+                        </button>
                       </div>
                     )}
                   </div>
                 )}
               </Card>
-            </div>
-          </div>
+          )}
         </div>
       )}
 

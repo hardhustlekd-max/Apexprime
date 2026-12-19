@@ -252,7 +252,7 @@ function applySafeDbPragmas(db: Database.Database): void {
   // NORMAL is crash-safe in WAL mode and avoids per-commit fsync stalls on large syncs/predictions
   db.pragma('synchronous = NORMAL');
   db.pragma('wal_autocheckpoint = 1000');
-  db.pragma('temp_store = MEMORY');
+  db.pragma(`temp_store = ${runtimeConstraints.sqliteTempStore}`);
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
   db.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
   db.pragma(`journal_size_limit = ${runtimeConstraints.isLowMemoryMode ? 16777216 : 67108864}`);

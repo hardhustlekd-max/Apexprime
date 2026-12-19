@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
-import { Router } from 'express';
+import { Transform } from 'stream';
+import express, { Router } from 'express';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../core/auth.js';
 import { pruneAndCheckpointAuthDb, resetAuthDbToDefaults, saveUserPreferences } from '../core/authDb.js';
 import { setActiveCalibrationProfile } from '../core/calibration.js';
@@ -29,7 +30,7 @@ import {
   setAutoOptimizeDbEnabled,
 } from '../core/sqliteClient.js';
 import { getPersistentStorageInfo, getPersistentVolumeUsage } from '../core/dataDir.js';
-import { getRuntimeMemoryStats } from '../core/runtimeProfile.js';
+import { getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
 import { getScrapingGateState } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { melbetOddsService } from '../services/melbetOddsService.js';
@@ -194,81 +195,238 @@ settingsRouter.get('/browser-db-export', async (req, res) => {
   }
 });
 
-settingsRouter.post('/browser-db-restore', requireAdmin, async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  let tempRestorePath = '';
-  try {
-    let fileBuffer: Buffer | null = null;
-    if (Buffer.isBuffer(req.body)) {
-      fileBuffer = req.body;
-    } else if (req.body?.data && typeof req.body.data === 'string') {
-      fileBuffer = Buffer.from(req.body.data, 'base64');
-    }
+const MAX_DB_RESTORE_BYTES = 100 * 1024 * 1024;
+const restoreLegacyJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '40mb' : '80mb' });
 
-    if (!fileBuffer || fileBuffer.length < 100) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid or empty database payload received from browser.',
-      });
-    }
+function streamRequestToTempSqliteFile(
+  req: express.Request,
+  destPath: string,
+  forceGzip: boolean
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let rawBytes = 0;
+    let outBytes = 0;
+    let headerChecked = false;
+    let gunzip: zlib.Gunzip | null = null;
+    const writeStream = fs.createWriteStream(destPath);
 
-    // Check if payload is gzipped
-    if (fileBuffer[0] === 0x1f && fileBuffer[1] === 0x8b) {
-      fileBuffer = zlib.gunzipSync(fileBuffer);
-    }
-
-    // Validate SQLite magic header
-    const magic = fileBuffer.subarray(0, 15).toString('utf-8');
-    if (!magic.startsWith('SQLite format 3')) {
-      return res.status(400).json({
-        success: false,
-        error: 'Uploaded file is not a valid SQLite database (header mismatch).',
-      });
-    }
-
-    tempRestorePath = path.join(DATA_DIR, `.browser_restore_${Date.now()}.db`);
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(tempRestorePath, fileBuffer);
-
-    const restoreResult = await replaceSqliteDbFromFile(tempRestorePath);
-    await db.init();
-    await predictionsDb.init().catch(() => {});
-    leaguePerformanceDb.recomputeAndPersistRankings();
-    fixturesWorkerService.invalidate();
-    await fixturesWorkerService.ensureIndexReady(true).catch(() => {});
-    flashscoreScraperService.clearCaches();
-    invalidatePublicPerformanceCache();
-
-    loggerService.addLog({
-      level: 'SUCCESS',
-      category: 'DATABASE',
-      source: 'BrowserDbSync',
-      message: `Restored SQLite database from browser storage (${(restoreResult.sizeBytes / (1024 * 1024)).toFixed(2)} MB, ${restoreResult.tableCounts['predictions'] || 0} predictions)`,
-    });
-
-    return res.json({
-      success: true,
-      message: 'Database successfully restored from browser storage.',
-      stats: getSqliteDbStats(),
-      gate: getLoadDataGateState(),
-    });
-  } catch (err: any) {
-    console.error('[BrowserDbRestore] Error:', err);
-    return res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to restore database from browser storage',
-    });
-  } finally {
-    if (tempRestorePath && fs.existsSync(tempRestorePath)) {
+    const fail = (err: Error & { statusCode?: number }) => {
+      if (settled) return;
+      settled = true;
       try {
-        fs.unlinkSync(tempRestorePath);
+        if (gunzip) gunzip.destroy();
       } catch {}
+      try {
+        writeStream.destroy();
+      } catch {}
+      try {
+        req.unpipe();
+      } catch {}
+      reject(err);
+    };
+
+    const byteLimitTransform = new Transform({
+      transform(chunk, _enc, cb) {
+        outBytes += chunk.length;
+        if (outBytes > MAX_DB_RESTORE_BYTES) {
+          const err = new Error('Uploaded database exceeds maximum allowed size (100 MB).') as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = 413;
+          return cb(err);
+        }
+        return cb(null, chunk);
+      },
+    });
+
+    byteLimitTransform.on('error', fail);
+    writeStream.on('error', fail);
+    writeStream.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      resolve(outBytes);
+    });
+    byteLimitTransform.pipe(writeStream);
+
+    const attachGunzip = () => {
+      if (gunzip) return gunzip;
+      gunzip = zlib.createGunzip();
+      gunzip.on('error', () => {
+        const err = new Error('Invalid gzip-compressed database upload.') as Error & { statusCode?: number };
+        err.statusCode = 400;
+        fail(err);
+      });
+      gunzip.pipe(byteLimitTransform);
+      return gunzip;
+    };
+
+    let target: NodeJS.WritableStream = byteLimitTransform;
+    if (forceGzip) {
+      headerChecked = true;
+      target = attachGunzip();
+    }
+
+    let firstChunkBuffer: Buffer | null = null;
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      rawBytes += chunk.length;
+      if (rawBytes > MAX_DB_RESTORE_BYTES) {
+        const err = new Error('Uploaded database payload exceeds maximum allowed size (100 MB).') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 413;
+        req.resume();
+        return fail(err);
+      }
+
+      if (!headerChecked) {
+        firstChunkBuffer = firstChunkBuffer ? Buffer.concat([firstChunkBuffer, chunk]) : chunk;
+        if (firstChunkBuffer.length < 2) {
+          return;
+        }
+        headerChecked = true;
+        const isGzip = firstChunkBuffer[0] === 0x1f && firstChunkBuffer[1] === 0x8b;
+        target = isGzip ? attachGunzip() : byteLimitTransform;
+        if (!target.write(firstChunkBuffer)) {
+          req.pause();
+          target.once('drain', () => req.resume());
+        }
+        firstChunkBuffer = null;
+        return;
+      }
+
+      if (!target.write(chunk)) {
+        req.pause();
+        target.once('drain', () => req.resume());
+      }
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      if (firstChunkBuffer && firstChunkBuffer.length > 0) {
+        target.write(firstChunkBuffer);
+        firstChunkBuffer = null;
+      }
+      target.end();
+    });
+
+    req.on('error', (err) => fail(err));
+    req.on('aborted', () => fail(new Error('Upload aborted before completion.')));
+  });
+}
+
+function validateSqliteFileHeader(filePath: string): { valid: boolean; sizeBytes: number } {
+  const sizeBytes = fs.statSync(filePath).size;
+  if (sizeBytes < 100) return { valid: false, sizeBytes };
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const header = Buffer.alloc(16);
+    const bytesRead = fs.readSync(fd, header, 0, 16, 0);
+    if (bytesRead < 15) return { valid: false, sizeBytes };
+    const magic = header.subarray(0, 15).toString('utf-8');
+    return { valid: magic.startsWith('SQLite format 3'), sizeBytes };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+settingsRouter.post(
+  '/browser-db-restore',
+  requireAdmin,
+  (req, res, next) => {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      return restoreLegacyJsonParser(req, res, next);
+    }
+    return next();
+  },
+  async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    let tempRestorePath = '';
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      tempRestorePath = path.join(DATA_DIR, `.browser_restore_${Date.now()}.db`);
+
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        let fileBuffer: Buffer | null = null;
+        if (req.body?.data && typeof req.body.data === 'string') {
+          fileBuffer = Buffer.from(req.body.data, 'base64');
+        }
+        if (!fileBuffer || fileBuffer.length < 100) {
+          return res.status(400).json({
+            success: false,
+            error: 'Invalid or empty database payload received from browser.',
+          });
+        }
+        if (fileBuffer[0] === 0x1f && fileBuffer[1] === 0x8b) {
+          fileBuffer = zlib.gunzipSync(fileBuffer, { maxOutputLength: MAX_DB_RESTORE_BYTES });
+        }
+        fs.writeFileSync(tempRestorePath, fileBuffer);
+        fileBuffer = null;
+      } else {
+        const forceGzip = contentType.includes('application/gzip');
+        await streamRequestToTempSqliteFile(req, tempRestorePath, forceGzip);
+      }
+
+      const { valid, sizeBytes } = validateSqliteFileHeader(tempRestorePath);
+      if (sizeBytes < 100) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid or empty database payload received from browser.',
+        });
+      }
+      if (!valid) {
+        return res.status(400).json({
+          success: false,
+          error: 'Uploaded file is not a valid SQLite database (header mismatch).',
+        });
+      }
+
+      const restoreResult = await replaceSqliteDbFromFile(tempRestorePath);
+      await db.init();
+      await predictionsDb.init().catch(() => {});
+      leaguePerformanceDb.recomputeAndPersistRankings();
+      fixturesWorkerService.invalidate();
+      await fixturesWorkerService.ensureIndexReady(true).catch(() => {});
+      flashscoreScraperService.clearCaches();
+      invalidatePublicPerformanceCache();
+
+      loggerService.addLog({
+        level: 'SUCCESS',
+        category: 'DATABASE',
+        source: 'BrowserDbSync',
+        message: `Restored SQLite database from browser storage (${(restoreResult.sizeBytes / (1024 * 1024)).toFixed(2)} MB, ${restoreResult.tableCounts['predictions'] || 0} predictions)`,
+      });
+
+      return res.json({
+        success: true,
+        message: 'Database successfully restored from browser storage.',
+        stats: getSqliteDbStats(),
+        gate: getLoadDataGateState(),
+      });
+    } catch (err: any) {
+      console.error('[BrowserDbRestore] Error:', err);
+      const status = typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || 'Failed to restore database from browser storage',
+      });
+    } finally {
+      if (tempRestorePath && fs.existsSync(tempRestorePath)) {
+        try {
+          fs.unlinkSync(tempRestorePath);
+        } catch {}
+      }
     }
   }
-});
+);
 
 settingsRouter.get('/storage-stats', requireAdmin, (_req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');

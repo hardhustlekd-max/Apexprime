@@ -12,7 +12,16 @@ import { betsRouter } from './routes/betsRouter.js';
 import { publicRouter } from './routes/publicRouter.js';
 import { accountRouter } from './routes/accountRouter.js';
 import { getPersistentStorageInfo, getPersistentVolumeUsage } from './core/dataDir.js';
-import { getRuntimeMemoryStats, recordInboundActivity } from './core/runtimeProfile.js';
+import { getRuntimeMemoryStats, recordInboundActivity, runtimeConstraints } from './core/runtimeProfile.js';
+
+const LARGE_PAYLOAD_PATHS = new Set([
+  '/api/fixtures/history/export',
+  '/fixtures/history/export',
+  '/api/fixtures/predictions/evaluate-imported',
+  '/fixtures/predictions/evaluate-imported',
+  '/api/settings/browser-db-restore',
+  '/settings/browser-db-restore',
+]);
 
 export function createApp(): Express {
   const app = express();
@@ -28,7 +37,13 @@ export function createApp(): Express {
     next();
   });
 
-  app.use(compression({ threshold: 1024 }));
+  app.use(
+    compression({
+      threshold: 1024,
+      memLevel: runtimeConstraints.zlibMemLevel,
+      level: runtimeConstraints.zlibLevel,
+    })
+  );
 
   // Record user/API traffic (ignore health probes) so background outbound tasks pause during idle for Railway sleep
   app.use((req, _res, next) => {
@@ -61,9 +76,19 @@ export function createApp(): Express {
   app.all('/api/auth/*', handleAuthRequest);
   app.all('/auth/*', handleAuthRequest);
 
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '50mb' }));
-  app.use(express.raw({ type: ['application/octet-stream', 'application/x-sqlite3', 'application/gzip'], limit: '100mb' }));
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  const defaultUrlencodedParser = express.urlencoded({ extended: true, limit: '2mb' });
+
+  app.use((req, res, next) => {
+    const normalizedPath = req.path.length > 1 ? req.path.replace(/\/+$/, '') : req.path;
+    if (LARGE_PAYLOAD_PATHS.has(normalizedPath)) {
+      return next();
+    }
+    return defaultJsonParser(req, res, (err) => {
+      if (err) return next(err);
+      return defaultUrlencodedParser(req, res, next);
+    });
+  });
 
   const healthHandler = (_req: express.Request, res: express.Response) => {
     const storage = getPersistentStorageInfo();
@@ -106,9 +131,20 @@ export function createApp(): Express {
 
   // Express global error handler
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    console.error('[App Server Error]', err);
+    const status =
+      typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+        ? err.status
+        : typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+    if (status >= 500) {
+      console.error('[App Server Error]', err);
+    }
     if (!res.headersSent) {
-      res.status(500).json({ success: false, error: 'Internal server error' });
+      res.status(status).json({
+        success: false,
+        error: status === 413 ? 'Request payload too large' : status < 500 ? err?.message || 'Bad request' : 'Internal server error',
+      });
     }
   });
 

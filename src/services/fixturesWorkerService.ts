@@ -771,10 +771,12 @@ class FixturesWorkerService {
   private liveScoresPromise: Promise<LiveScore[]> | null = null;
   private prewarmPromise: Promise<void> | null = null;
 
-  private readonly INDEX_TTL_MS = 5 * 60 * 1000; // Warm 5m index, auto-invalidated on DB writes
+  private readonly INDEX_TTL_MS = runtimeConstraints.isLowMemoryMode ? 2 * 60 * 1000 : 5 * 60 * 1000;
   private readonly QUERY_CACHE_MAX = runtimeConstraints.workerQueryCacheMax;
-  private readonly HISTORY_QUERY_CACHE_MAX = 16;
+  private readonly HISTORY_QUERY_CACHE_MAX = runtimeConstraints.workerHistoryQueryCacheMax;
   private readonly LIVE_QUERY_CACHE_MAX = runtimeConstraints.workerLiveQueryCacheMax;
+  private readonly RESPONSE_CACHE_MAX_BYTES = runtimeConstraints.workerResponseCacheMaxBytes;
+  private readonly MAX_SINGLE_CACHE_ENTRY_BYTES = runtimeConstraints.workerMaxSingleEntryBytes;
   private readonly LIVE_SCORES_TTL_MS = 8 * 1000; // 8s live cache deduplicates concurrent pollers while keeping 10s polls fresh
 
   /**
@@ -806,12 +808,32 @@ class FixturesWorkerService {
   }
 
   private lruSet(map: Map<string, CachedSerializedResponse>, key: string, value: CachedSerializedResponse, maxSize: number): void {
+    const entryBytes = value.jsonPayload.length * 2; // UTF-16 JS string footprint estimate
+    if (entryBytes > this.MAX_SINGLE_CACHE_ENTRY_BYTES) {
+      // Skip caching oversized responses to prevent sudden heap spikes on 512MB plans
+      map.delete(key);
+      return;
+    }
+
     if (map.has(key)) {
       map.delete(key);
-    } else if (map.size >= maxSize) {
-      const oldestKey = map.keys().next().value;
-      if (oldestKey !== undefined) map.delete(oldestKey);
     }
+
+    let totalBytes = entryBytes;
+    for (const entry of map.values()) {
+      totalBytes += entry.jsonPayload.length * 2;
+    }
+
+    while (map.size > 0 && (map.size >= maxSize || totalBytes > this.RESPONSE_CACHE_MAX_BYTES)) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestVal = map.get(oldestKey);
+      if (oldestVal) {
+        totalBytes -= oldestVal.jsonPayload.length * 2;
+      }
+      map.delete(oldestKey);
+    }
+
     map.set(key, value);
   }
 
@@ -1337,6 +1359,7 @@ class FixturesWorkerService {
         mergedByTeamDate.clear();
         mergedMap.clear();
         recByObj.clear();
+        oddsMap.clear();
       } finally {
         if (this.indexPromise === activePromise) {
           this.indexPromise = null;

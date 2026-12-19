@@ -18,6 +18,7 @@ import { db } from './src/core/db.js';
 import { predictionsDb } from './src/core/predictionsDb.js';
 import { ServerEngine } from './src/core/serverEngine.js';
 import { fixturesWorkerService } from './src/services/fixturesWorkerService.js';
+import { flashscoreScraperService } from './src/services/flashscoreScraperService.js';
 import { loggerService } from './src/services/loggerService.js';
 import { melbetOddsService } from './src/services/melbetOddsService.js';
 import { hydrationWorkerService } from './src/services/hydrationWorkerService.js';
@@ -191,28 +192,56 @@ async function startServer() {
   server.headersTimeout = 66000;
   server.requestTimeout = 60000;
 
-  // Zero-outbound idle memory & storage housekeeper: frees transient RAM caches after 3m of inactivity
+  // Pressure-aware + idle memory governor: releases transient caches during idle periods
+  // OR whenever RSS crosses soft (65%) / hard (78%) budget thresholds even under active polling.
   let lastIdleTrimmedAt = 0;
-  const idleHousekeeper = setInterval(() => {
-    const idleMs = getIdleMs();
-    if (idleMs >= runtimeConstraints.idleCacheTrimMs && Date.now() - lastIdleTrimmedAt >= runtimeConstraints.idleCacheTrimMs) {
-      lastIdleTrimmedAt = Date.now();
-      fixturesWorkerService.trimIdleMemory();
-      melbetOddsService.trimIdleCaches();
-      pruneAndCheckpointAuthDb();
-      if (isSqliteEnabled()) {
-        runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
-      }
-      const mem = getRuntimeMemoryStats();
-      if (mem.rssMB > mem.ramBudgetMB * 0.72 && typeof global.gc === 'function') {
-        try {
-          global.gc();
-        } catch {}
-      }
+  let lastPressureTrimAt = 0;
+  const runMemoryTrim = (aggressive: boolean) => {
+    fixturesWorkerService.trimIdleMemory();
+    melbetOddsService.trimIdleCaches(aggressive);
+    ServerEngine.invalidateHistoricalUniverseCache();
+    predictionsDb.trimMemoryCache();
+    syncJobService.trimCompletedJobs(aggressive ? 0 : 2);
+    if (aggressive) {
+      flashscoreScraperService.clearCaches();
     }
-  }, 90_000);
-  if (typeof idleHousekeeper.unref === 'function') {
-    idleHousekeeper.unref();
+    pruneAndCheckpointAuthDb();
+    if (isSqliteEnabled()) {
+      runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
+    }
+    if (aggressive && typeof global.gc === 'function') {
+      try {
+        global.gc();
+      } catch {}
+    }
+  };
+
+  const memoryGovernor = setInterval(() => {
+    const now = Date.now();
+    const idleMs = getIdleMs();
+    const mem = getRuntimeMemoryStats();
+    const isHardPressure = mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.hardTrimRssRatio;
+    const isSoftPressure = mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio;
+
+    if (isHardPressure && now - lastPressureTrimAt >= 30_000) {
+      lastPressureTrimAt = now;
+      runMemoryTrim(true);
+      return;
+    }
+
+    if (isSoftPressure && now - lastPressureTrimAt >= 60_000) {
+      lastPressureTrimAt = now;
+      runMemoryTrim(false);
+      return;
+    }
+
+    if (idleMs >= runtimeConstraints.idleCacheTrimMs && now - lastIdleTrimmedAt >= runtimeConstraints.idleCacheTrimMs) {
+      lastIdleTrimmedAt = now;
+      runMemoryTrim(runtimeConstraints.isLowMemoryMode);
+    }
+  }, runtimeConstraints.pressureCheckIntervalMs);
+  if (typeof memoryGovernor.unref === 'function') {
+    memoryGovernor.unref();
   }
 
   // Defer SQLite schema checks, DB init, and auth migrations until after server is listening,
@@ -237,10 +266,14 @@ async function startServer() {
             console.warn('[SQLite] Deferred predictionsDb.init notice:', err?.message || err);
           });
           await yieldEventLoop();
-          void fixturesWorkerService.prewarmCachesOnBoot().catch((err) => {
-            console.warn('[FixturesWorker] Boot pre-warm error:', err?.message || err);
-          });
-          await yieldEventLoop();
+          if (!runtimeConstraints.isLowMemoryMode) {
+            void fixturesWorkerService.prewarmCachesOnBoot().catch((err) => {
+              console.warn('[FixturesWorker] Boot pre-warm error:', err?.message || err);
+            });
+            await yieldEventLoop();
+          } else {
+            console.log('[FixturesWorker] Low-memory mode: deferring fixture index pre-warm until first request.');
+          }
           pruneAndCheckpointAuthDb();
           await yieldEventLoop();
           runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
@@ -271,7 +304,7 @@ async function startServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Server] Received ${signal}; checkpointing SQLite & closing server cleanly...`);
-    clearInterval(idleHousekeeper);
+    clearInterval(memoryGovernor);
     try {
       hydrationWorkerService.stop();
     } catch {}

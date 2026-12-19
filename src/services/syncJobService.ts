@@ -382,6 +382,24 @@ export class SyncJobService {
     this.stopWatchdogIfEmpty();
   }
 
+  public trimCompletedJobs(keepRecent = 1): void {
+    const completed: Array<[string, number]> = [];
+    for (const [id, job] of this.jobs.entries()) {
+      if (job.status !== 'RUNNING' && job.status !== 'PENDING') {
+        completed.push([id, job.endTime || job.lastUpdatedAt || job.startTime || 0]);
+      }
+    }
+    completed.sort((a, b) => b[1] - a[1]);
+    for (let i = keepRecent; i < completed.length; i++) {
+      const id = completed[i][0];
+      this.jobs.delete(id);
+      this.abortControllers.delete(id);
+      this.lastDbPersistAt.delete(id);
+      this.lastDbPersistedStep.delete(id);
+    }
+    this.stopWatchdogIfEmpty();
+  }
+
   public getJob(jobId: string): SyncJobState | null {
     if (!this.bootRecoveryChecked && isSqliteEnabled()) {
       this.resumeInterruptedJobsOnBoot();
@@ -1552,9 +1570,12 @@ const autoOptimizeTimer = setInterval(() => {
     const stale = !lastMs || !Number.isFinite(lastMs) || Date.now() - lastMs >= AUTO_OPTIMIZE_MIN_AGE_MS;
     const needsSpaceWork = report.reclaimableMB >= 12 || report.walMB >= 24;
     if (stale || needsSpaceWork) {
+      const mem = getRuntimeMemoryStats();
+      const allowVacuum =
+        !runtimeConstraints.isLowMemoryMode && mem.rssMB < mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio;
       runSqliteStorageMaintenance({
         preserveAllData: true,
-        vacuumIfTight: true,
+        vacuumIfTight: allowVacuum,
         quiet: true,
       });
     }

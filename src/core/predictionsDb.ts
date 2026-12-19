@@ -94,6 +94,10 @@ export class PredictionsDB {
     this.lastLocalReconcileAt = 0;
   }
 
+  public trimMemoryCache(): void {
+    this.cachedLeagueAccuracies = null;
+  }
+
   public syncMissingUpcomingPredictionsFromUpcomingTable(): number {
     if (!isSqliteEnabled()) return 0;
     try {
