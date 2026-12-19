@@ -36,6 +36,7 @@ import {
   PaginationBar,
   SectionHeader,
   Select,
+  TeamName,
 } from './ui/index.js';
 import { CalibrationCurveChart } from './CalibrationCurveChart.js';
 
@@ -561,7 +562,21 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
                   <>
                     <div className="min-w-0 flex-1">
                       <div className="text-sm font-medium text-theme-main truncate">
-                        <span>{pred.homeTeam} vs {pred.awayTeam}</span>
+                        <span>
+                          <TeamName
+                            name={pred.homeTeam}
+                            leagueCode={pred.fixture?.league}
+                            leagueName={pred.leagueName}
+                            fixtureId={pred.fixture?.id}
+                          />{' '}
+                          <span className="text-theme-sub font-normal">vs</span>{' '}
+                          <TeamName
+                            name={pred.awayTeam}
+                            leagueCode={pred.fixture?.league}
+                            leagueName={pred.leagueName}
+                            fixtureId={pred.fixture?.id}
+                          />
+                        </span>
                         <span className="ml-2 text-xs font-semibold text-theme-sub tabular-nums">
                           {pred.homeScore}–{pred.awayScore}
                         </span>
@@ -590,14 +605,21 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
                 );
 
                 return onSelectDetail ? (
-                  <button
+                  <div
                     key={pred.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => onSelectDetail(pred.fixture)}
-                    className="w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-theme-card/60 transition-colors cursor-pointer rounded-md px-1.5 -mx-1.5 min-w-0"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectDetail(pred.fixture);
+                      }
+                    }}
+                    className="w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-theme-card/60 transition-colors cursor-pointer rounded-md px-1.5 -mx-1.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                   >
                     {rowContent}
-                  </button>
+                  </div>
                 ) : (
                   <div
                     key={pred.id}

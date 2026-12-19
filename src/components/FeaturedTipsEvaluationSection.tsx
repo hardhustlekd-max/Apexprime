@@ -37,6 +37,7 @@ import {
   SegmentedTabs,
   Select,
   StatTile,
+  TeamName,
 } from './ui/index.js';
 
 interface FeaturedTipsEvaluationSectionProps {
@@ -664,7 +665,17 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
                               >
                                 <td className="py-2 pr-3 min-w-[11rem]">
                                   <div className="font-semibold text-theme-main">
-                                    {leg.homeTeam} vs {leg.awayTeam}
+                                    <TeamName
+                                      name={leg.homeTeam}
+                                      leagueName={leg.leagueName}
+                                      fixtureId={leg.fixtureId}
+                                    />{' '}
+                                    <span className="text-theme-sub font-normal">vs</span>{' '}
+                                    <TeamName
+                                      name={leg.awayTeam}
+                                      leagueName={leg.leagueName}
+                                      fixtureId={leg.fixtureId}
+                                    />
                                   </div>
                                   <div className="text-2xs text-theme-sub">
                                     {leg.leagueName} · {dateStr} {timeStr}
@@ -771,8 +782,19 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
 
                     <div className="text-sm font-semibold text-theme-main mt-0.5 flex items-center gap-2 flex-wrap">
                       <span>
-                        {leg.homeTeam} <span className="text-theme-sub font-normal">vs</span>{' '}
-                        {leg.awayTeam}
+                        <TeamName
+                          name={leg.homeTeam}
+                          leagueCode={leg.league}
+                          leagueName={leg.leagueName}
+                          fixtureId={leg.fixtureId}
+                        />{' '}
+                        <span className="text-theme-sub font-normal">vs</span>{' '}
+                        <TeamName
+                          name={leg.awayTeam}
+                          leagueCode={leg.league}
+                          leagueName={leg.leagueName}
+                          fixtureId={leg.fixtureId}
+                        />
                       </span>
                       {hasScore && (
                         <span className="text-xs font-bold text-theme-primary tabular-nums">

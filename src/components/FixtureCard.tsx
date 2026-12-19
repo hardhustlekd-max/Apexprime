@@ -7,7 +7,7 @@ import {
   resolvePickMarketKey,
 } from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
-import { Card, TeamAvatar } from './ui/index.js';
+import { Card, TeamAvatar, TeamName } from './ui/index.js';
 
 interface FixtureCardProps {
   fixture: Fixture;
@@ -246,9 +246,15 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
         <div className="grid grid-cols-12 items-center gap-1.5 my-2.5">
           <div className="col-span-5 flex items-center gap-2 min-w-0">
             <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="sm" />
-            <span className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap" title={fixture.homeTeam}>
-              {fixture.homeTeam}
-            </span>
+            <TeamName
+              name={fixture.homeTeam}
+              badge={fixture.homeBadge}
+              leagueCode={fixture.league}
+              leagueName={fixture.leagueName || fixture.stage}
+              fixtureId={fixture.id}
+              className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap"
+              title={fixture.homeTeam}
+            />
           </div>
 
           <div className="col-span-2 flex items-center justify-center shrink-0">
@@ -262,9 +268,15 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           </div>
 
           <div className="col-span-5 flex items-center justify-end gap-2 min-w-0 text-right">
-            <span className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap" title={fixture.awayTeam}>
-              {fixture.awayTeam}
-            </span>
+            <TeamName
+              name={fixture.awayTeam}
+              badge={fixture.awayBadge}
+              leagueCode={fixture.league}
+              leagueName={fixture.leagueName || fixture.stage}
+              fixtureId={fixture.id}
+              className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap"
+              title={fixture.awayTeam}
+            />
             <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="sm" />
           </div>
         </div>

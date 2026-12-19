@@ -32,6 +32,7 @@ import {
   SegmentedTabItem,
   StatTile,
   TeamAvatar,
+  TeamName,
 } from './ui/index.js';
 import {
   formatLeagueRuleBadge,
@@ -550,12 +551,16 @@ export const MatchDetailDrawer: React.FC<{
   onAddSelection?: (selection: BetSelection) => void;
   selectedSelections?: BetSelection[];
   isLoadDataEnabled?: boolean;
+  zIndex?: number;
+  isTopLayer?: boolean;
 }> = React.memo(({
   fixture,
   onClose,
   onAddSelection,
   selectedSelections = [],
   isLoadDataEnabled = true,
+  zIndex = 100,
+  isTopLayer = true,
 }) => {
   const lastFixtureRef = React.useRef(fixture);
   useEffect(() => {
@@ -567,20 +572,23 @@ export const MatchDetailDrawer: React.FC<{
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && isTopLayer) onClose();
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.body.style.overflow = prevOverflow;
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [fixture, onClose]);
+  }, [fixture, onClose, isTopLayer]);
 
   const displayFixture = fixture || lastFixtureRef.current;
   if (!displayFixture) return null;
 
   const drawerNode = (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center sm:p-4 pointer-events-auto">
+    <div
+      style={{ zIndex }}
+      className="fixed inset-0 flex items-center justify-center sm:p-4 pointer-events-auto"
+    >
       <div
         className="absolute inset-0 bg-theme-overlay cursor-pointer popup-backdrop-enter"
         onClick={onClose}
@@ -1480,9 +1488,14 @@ const MatchDetailDrawerContent: React.FC<{
           <div className="flex flex-col items-center gap-0.5 min-w-0 flex-1">
             <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="sm" />
             <div className="inline-flex items-center justify-center gap-1 max-w-full min-w-0">
-              <span className="text-sm sm:text-base font-semibold text-theme-main truncate tracking-[-0.01em]">
-                {fixture.homeTeam}
-              </span>
+              <TeamName
+                name={fixture.homeTeam}
+                badge={fixture.homeBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+                className="text-sm sm:text-base font-semibold text-theme-main truncate tracking-[-0.01em]"
+              />
               <button
                 type="button"
                 onClick={() => void handleCopyText(fixture.homeTeam, 'HOME')}
@@ -1540,9 +1553,14 @@ const MatchDetailDrawerContent: React.FC<{
           <div className="flex flex-col items-center gap-0.5 min-w-0 flex-1">
             <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="sm" />
             <div className="inline-flex items-center justify-center gap-1 max-w-full min-w-0">
-              <span className="text-sm sm:text-base font-semibold text-theme-main truncate tracking-[-0.01em]">
-                {fixture.awayTeam}
-              </span>
+              <TeamName
+                name={fixture.awayTeam}
+                badge={fixture.awayBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+                className="text-sm sm:text-base font-semibold text-theme-main truncate tracking-[-0.01em]"
+              />
               <button
                 type="button"
                 onClick={() => void handleCopyText(fixture.awayTeam, 'AWAY')}
@@ -2244,7 +2262,12 @@ const MatchDetailDrawerContent: React.FC<{
                   ].map((side) => (
                     <div key={side.key} className="p-2.5 rounded-xl bg-theme-card space-y-1.5 min-w-0">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-theme-main truncate">{side.teamName}</span>
+                        <TeamName
+                          name={side.teamName}
+                          leagueCode={fixture.league}
+                          leagueName={fixture.leagueName || fixture.stage}
+                          className="text-sm font-semibold text-theme-main truncate"
+                        />
                         {side.info ? (
                           <span className={`text-sm font-bold tabular-nums shrink-0 ${side.accentClass}`}>
                             #{side.info.entry.rank} / {side.info.totalTeams}
@@ -2491,7 +2514,15 @@ const MatchDetailDrawerContent: React.FC<{
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-xs font-normal text-theme-sub shrink-0">{enc.date}</span>
                               <span className="font-medium text-theme-main truncate text-sm">
-                                {enc.homeTeam} <span className="text-theme-sub font-normal">vs</span> {enc.awayTeam}
+                                <TeamName
+                                  name={enc.homeTeam}
+                                  leagueName={compLabel !== 'Other Competitions' ? compLabel : fixture.leagueName}
+                                />{' '}
+                                <span className="text-theme-sub font-normal">vs</span>{' '}
+                                <TeamName
+                                  name={enc.awayTeam}
+                                  leagueName={compLabel !== 'Other Competitions' ? compLabel : fixture.leagueName}
+                                />
                               </span>
                             </div>
                             {compLabel !== 'Other Competitions' && (
@@ -2620,7 +2651,12 @@ const MatchDetailDrawerContent: React.FC<{
                 return (
                   <Card key={side.sideLabel} surface="elevated" padding="none" radius="2xl" className="overflow-hidden min-w-0">
                     <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
-                      <span className="font-semibold text-base text-theme-main truncate block tracking-[-0.01em]">{side.teamName}</span>
+                      <TeamName
+                        name={side.teamName}
+                        leagueCode={fixture.league}
+                        leagueName={fixture.leagueName || fixture.stage}
+                        className="font-semibold text-base text-theme-main truncate block tracking-[-0.01em]"
+                      />
                       <span className="text-2xs text-theme-sub uppercase tracking-[0.06em] font-medium shrink-0">{side.sideLabel}</span>
                     </div>
 
@@ -2757,7 +2793,13 @@ const MatchDetailDrawerContent: React.FC<{
                                         >
                                           {m.isHome ? 'H' : 'A'}
                                         </span>
-                                        <span className="font-medium text-theme-main truncate">vs {m.opponent}</span>
+                                        <span className="font-medium text-theme-main truncate">
+                                          vs{' '}
+                                          <TeamName
+                                            name={m.opponent}
+                                            leagueName={group.competition}
+                                          />
+                                        </span>
                                       </div>
 
                                       <div className="flex items-center gap-1.5 shrink-0">
@@ -2798,7 +2840,13 @@ const MatchDetailDrawerContent: React.FC<{
                                       >
                                         {m.isHome ? 'H' : 'A'}
                                       </span>
-                                      <span className="font-medium text-theme-main truncate">vs {m.opponent}</span>
+                                      <span className="font-medium text-theme-main truncate">
+                                        vs{' '}
+                                        <TeamName
+                                          name={m.opponent}
+                                          leagueName={compTag !== 'Other Competitions' ? compTag : fixture.leagueName}
+                                        />
+                                      </span>
                                     </div>
                                     {compTag !== 'Other Competitions' && (
                                       <div className="text-[11px] text-theme-dim truncate mt-0.5">

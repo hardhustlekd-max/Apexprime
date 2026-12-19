@@ -19,7 +19,7 @@ import {
   formatLeagueRuleBadge,
   resolveTierRuleFallback,
 } from '../core/leagueRules.js';
-import { Badge, FavoriteStarButton, PaginationBar, TeamAvatar } from './ui/index.js';
+import { Badge, FavoriteStarButton, PaginationBar, TeamAvatar, TeamName } from './ui/index.js';
 
 interface SimplifiedPredictionsWireframeProps {
   fixtures: Fixture[];
@@ -258,12 +258,15 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         <div className="flex items-center justify-between gap-1.5 min-w-0">
           <div className="flex items-center gap-1.5 min-w-0">
             <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="xs" />
-            <span
+            <TeamName
+              name={fixture.homeTeam}
+              badge={fixture.homeBadge}
+              leagueCode={fixture.league}
+              leagueName={fixture.leagueName || fixture.stage}
+              fixtureId={fixture.id}
               className="font-semibold text-sm truncate whitespace-nowrap text-theme-main"
               title={fixture.homeTeam}
-            >
-              {fixture.homeTeam}
-            </span>
+            />
           </div>
           {fixture.score && fixture.score.home !== undefined && (
             <span
@@ -282,12 +285,15 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         <div className="flex items-center justify-between gap-1.5 min-w-0 mt-0.5">
           <div className="flex items-center gap-1.5 min-w-0">
             <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="xs" />
-            <span
+            <TeamName
+              name={fixture.awayTeam}
+              badge={fixture.awayBadge}
+              leagueCode={fixture.league}
+              leagueName={fixture.leagueName || fixture.stage}
+              fixtureId={fixture.id}
               className="font-normal text-sm truncate whitespace-nowrap text-theme-sub"
               title={fixture.awayTeam}
-            >
-              {fixture.awayTeam}
-            </span>
+            />
           </div>
           {fixture.score && fixture.score.away !== undefined && (
             <span

@@ -19,6 +19,8 @@ import {
   LeagueVolatilityRecord,
   LeagueRuleProfile,
   TeamSuggestionsResponse,
+  TeamProfileDTO,
+  TeamProfileResponse,
   PublicPerformanceSummary,
   FavoriteLeagueEntry,
   ValueEdgeEvaluationResponse,
@@ -2611,6 +2613,91 @@ export class EngineService {
     }
 
     return { success: false, teams: [] };
+  }
+
+  private static teamProfileCache = new Map<string, { ts: number; profile: TeamProfileDTO }>();
+  private static readonly MAX_TEAM_PROFILE_CACHE = 6;
+  private static readonly TEAM_PROFILE_CACHE_TTL_MS = 90_000;
+
+  public static clearTeamProfileCache(): void {
+    this.teamProfileCache.clear();
+  }
+
+  public static async getTeamProfile(
+    params: {
+      name: string;
+      leagueCode?: string;
+      leagueName?: string;
+      fixtureId?: string;
+      badge?: string;
+      force?: boolean;
+    },
+    options?: { signal?: AbortSignal }
+  ): Promise<TeamProfileResponse> {
+    if (this.isClientLoadDataBlocked()) {
+      return { success: true, sqliteBlocked: true, profile: null };
+    }
+
+    const cleanName = (params.name || '').trim();
+    if (!cleanName) {
+      return { success: false, profile: null, error: 'Team name is required' };
+    }
+
+    const cacheKey = `${cleanName.toLowerCase()}::${(params.leagueCode || params.leagueName || '').toLowerCase()}`;
+    if (!params.force) {
+      const cached = this.teamProfileCache.get(cacheKey);
+      if (cached && Date.now() - cached.ts < this.TEAM_PROFILE_CACHE_TTL_MS) {
+        this.teamProfileCache.delete(cacheKey);
+        this.teamProfileCache.set(cacheKey, cached);
+        return { success: true, profile: cached.profile };
+      }
+    }
+
+    const qs = new URLSearchParams();
+    qs.set('name', cleanName);
+    if (params.leagueCode) qs.set('leagueCode', params.leagueCode);
+    if (params.leagueName) qs.set('leagueName', params.leagueName);
+    if (params.fixtureId) qs.set('fixtureId', params.fixtureId);
+    if (params.badge) qs.set('badge', params.badge);
+
+    try {
+      const res = await fetch(`/api/fixtures/teams/profile?${qs.toString()}`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: buildClientAuthHeaders({ Accept: 'application/json' }),
+        signal: options?.signal,
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as TeamProfileResponse;
+        if (data?.sqliteBlocked) {
+          return { success: true, sqliteBlocked: true, profile: null };
+        }
+        if (data?.success && data.profile) {
+          if (this.teamProfileCache.size >= this.MAX_TEAM_PROFILE_CACHE) {
+            const oldest = this.teamProfileCache.keys().next().value;
+            if (oldest !== undefined) this.teamProfileCache.delete(oldest);
+          }
+          this.teamProfileCache.set(cacheKey, { ts: Date.now(), profile: data.profile });
+        }
+        return data;
+      }
+
+      return {
+        success: false,
+        profile: null,
+        error: `Request failed (${res.status})`,
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { success: false, profile: null };
+      }
+      return {
+        success: false,
+        profile: null,
+        error: err?.message || 'Failed to load team profile',
+      };
+    }
   }
 
   public static getCachedCalibrationStatsSnapshotSync(): any | null {

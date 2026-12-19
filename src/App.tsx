@@ -15,6 +15,8 @@ import { BetsView } from './components/BetsView.js';
 import { BetSlipDrawer } from './components/BetSlipDrawer.js';
 import { PublicLandingPage } from './components/PublicLandingPage.js';
 import { AccountManagementModal } from './components/AccountManagementModal.js';
+import { TeamProfileDrawer } from './components/TeamProfileDrawer.js';
+import { TeamProfileProvider } from './core/teamProfileContext.js';
 import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
 import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
 import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, Toast } from './components/ui/index.js';
@@ -456,6 +458,8 @@ export default function App() {
     showNotification(`Added ${items.length}-Fold Combo to Bet Slip`, 'success');
   }, [showNotification]);
 
+  const [overlayTopLayer, setOverlayTopLayer] = useState<'MATCH' | 'TEAM'>('MATCH');
+
   const handleSelectFixture = useCallback((f: Fixture, options?: { openModal?: boolean }) => {
     hasUserSelectedDetailRef.current = true;
     const cleanId = cleanFixtureId(f.id);
@@ -471,6 +475,7 @@ export default function App() {
     const isSmallScreen = typeof window !== 'undefined' && window.innerWidth < 1024;
     if (isSmallScreen || activeTabRef.current !== 'FIXTURES' || options?.openModal) {
       setIsMobileDetailOpen(true);
+      setOverlayTopLayer('MATCH');
     }
   }, []);
 
@@ -576,6 +581,7 @@ export default function App() {
   const clearAllUiData = useCallback(() => {
     upcomingAbortRef.current?.abort();
     clearMatchDetailMemoryCache();
+    EngineService.clearTeamProfileCache();
     lastLiveScoresSigRef.current = '';
     setFixtures([]);
     setFixtureGroups([]);
@@ -1755,6 +1761,7 @@ export default function App() {
     }
 
     clearMatchDetailMemoryCache();
+    EngineService.clearTeamProfileCache();
 
     await Promise.all([
       fetchFixtures({ forceRefresh: true }),
@@ -1812,6 +1819,7 @@ export default function App() {
       } else {
         EngineService.setClientLoadDataEnabled(false, true);
         clearMatchDetailMemoryCache();
+        EngineService.clearTeamProfileCache();
         lastLiveScoresSigRef.current = '';
         setFixtures([]);
         setFixtureGroups([]);
@@ -1939,7 +1947,10 @@ export default function App() {
   const handleCloseTerminal = useCallback(() => setIsTerminalOpen(false), []);
   const handleOpenLeagueModal = useCallback(() => setIsLeagueModalOpen(true), []);
   const handleRefreshErrorLogs = useCallback(() => void checkForNewErrorLogs(false), [checkForNewErrorLogs]);
-  const handleCloseMobileDetail = useCallback(() => setIsMobileDetailOpen(false), []);
+  const handleCloseMobileDetail = useCallback(() => {
+    setIsMobileDetailOpen(false);
+    setOverlayTopLayer('TEAM');
+  }, []);
   const handleOpenAccount = useCallback(() => setIsAccountModalOpen(true), []);
   const handleCloseAccount = useCallback(() => setIsAccountModalOpen(false), []);
 
@@ -1994,7 +2005,11 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
+    <TeamProfileProvider
+      onOpen={() => setOverlayTopLayer('TEAM')}
+      onClose={() => setOverlayTopLayer('MATCH')}
+    >
+      <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
       {/* Toast Notification */}
       <Toast
         message={notification?.message ?? null}
@@ -2243,8 +2258,18 @@ export default function App() {
           onAddSelection={handleToggleSelection}
           selectedSelections={betSelections}
           isLoadDataEnabled={isDataInteractive}
+          zIndex={overlayTopLayer === 'MATCH' ? 120 : 100}
+          isTopLayer={overlayTopLayer === 'MATCH'}
         />
       )}
+
+      {/* Full-Screen Team Information Drawer */}
+      <TeamProfileDrawer
+        onSelectDetail={handleOpenDetailModal}
+        isLoadDataEnabled={isDataInteractive}
+        zIndex={overlayTopLayer === 'TEAM' ? 125 : 115}
+        isTopLayer={overlayTopLayer === 'TEAM'}
+      />
 
       {/* Floating Bet Slip Builder Tray */}
       {betSelections.length > 0 && (
@@ -2358,6 +2383,7 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
       />
-    </div>
+      </div>
+    </TeamProfileProvider>
   );
 }

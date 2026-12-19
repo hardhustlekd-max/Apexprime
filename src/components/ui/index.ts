@@ -25,6 +25,9 @@ export type { StatTileProps } from './StatTile.js';
 export { TeamAvatar } from './TeamAvatar.js';
 export type { TeamAvatarProps } from './TeamAvatar.js';
 
+export { TeamName } from './TeamName.js';
+export type { TeamNameProps } from './TeamName.js';
+
 export { ProgressBar } from './ProgressBar.js';
 export type { ProgressBarProps } from './ProgressBar.js';
 

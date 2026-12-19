@@ -36,6 +36,7 @@ import {
   SegmentedTabs,
   SegmentedTabItem,
   Select,
+  TeamName,
 } from './ui/index.js';
 
 interface DailyFeaturedTipProps {
@@ -288,9 +289,21 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
             </div>
 
             <div className="text-base font-semibold text-theme-main truncate mt-0.5 tracking-[-0.01em] group-hover:text-theme-primary transition-colors">
-              {fixture.homeTeam}{' '}
+              <TeamName
+                name={fixture.homeTeam}
+                badge={fixture.homeBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+              />{' '}
               <span className="text-theme-sub font-normal">vs</span>{' '}
-              {fixture.awayTeam}
+              <TeamName
+                name={fixture.awayTeam}
+                badge={fixture.awayBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+              />
             </div>
 
             <div className="flex items-center gap-1.5 mt-1 text-sm tabular-nums flex-wrap">
@@ -997,7 +1010,17 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                     className="flex items-center justify-between gap-2 truncate tabular-nums"
                   >
                     <span className="truncate text-theme-main">
-                      {leg.homeTeam} vs {leg.awayTeam}
+                      <TeamName
+                        name={leg.homeTeam}
+                        leagueName={leg.leagueName}
+                        fixtureId={leg.fixtureId}
+                      />{' '}
+                      <span className="text-theme-sub font-normal">vs</span>{' '}
+                      <TeamName
+                        name={leg.awayTeam}
+                        leagueName={leg.leagueName}
+                        fixtureId={leg.fixtureId}
+                      />
                     </span>
                     <span className="shrink-0 font-semibold text-theme-primary">
                       @{leg.melbetOdds.toFixed(2)}

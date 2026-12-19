@@ -1,7 +1,7 @@
 import React, { useMemo, useState, useId } from 'react';
 import { TrendingUp } from 'lucide-react';
 import { TeamEloTrendPoint } from '../core/types.js';
-import { Card, SectionHeader } from './ui/index.js';
+import { Card, SectionHeader, TeamName } from './ui/index.js';
 
 export interface EloTrendChartCardProps {
   homeTeam: string;
@@ -271,7 +271,10 @@ export const EloTrendChartCard: React.FC<EloTrendChartCardProps> = ({
                 aria-hidden="true"
                 className="w-2.5 h-[2.5px] rounded-full bg-theme-primary shrink-0"
               />
-              <span className="text-xs font-semibold text-theme-main truncate">{homeTeam}</span>
+              <TeamName
+                name={homeTeam}
+                className="text-xs font-semibold text-theme-main truncate"
+              />
             </div>
             <span className="text-sm font-bold text-theme-primary shrink-0">{homeElo}</span>
           </div>
@@ -303,7 +306,10 @@ export const EloTrendChartCard: React.FC<EloTrendChartCardProps> = ({
                 aria-hidden="true"
                 className="w-2.5 h-[2.5px] rounded-full bg-[var(--status-info)] shrink-0"
               />
-              <span className="text-xs font-semibold text-theme-main truncate">{awayTeam}</span>
+              <TeamName
+                name={awayTeam}
+                className="text-xs font-semibold text-theme-main truncate"
+              />
             </div>
             <span className="text-sm font-bold text-theme-info shrink-0">{awayElo}</span>
           </div>
@@ -549,7 +555,7 @@ export const EloTrendChartCard: React.FC<EloTrendChartCardProps> = ({
                       {homeCoordAtSlot.point.isHome ? 'H' : 'A'}
                     </span>
                     <span className="text-theme-main font-medium truncate">
-                      vs {homeCoordAtSlot.point.opponent}
+                      vs <TeamName name={homeCoordAtSlot.point.opponent} />
                     </span>
                     <span className="text-theme-dim shrink-0 hidden sm:inline">
                       ({homeCoordAtSlot.point.opponentElo})
@@ -603,7 +609,7 @@ export const EloTrendChartCard: React.FC<EloTrendChartCardProps> = ({
                       {awayCoordAtSlot.point.isHome ? 'H' : 'A'}
                     </span>
                     <span className="text-theme-main font-medium truncate">
-                      vs {awayCoordAtSlot.point.opponent}
+                      vs <TeamName name={awayCoordAtSlot.point.opponent} />
                     </span>
                     <span className="text-theme-dim shrink-0 hidden sm:inline">
                       ({awayCoordAtSlot.point.opponentElo})

@@ -1175,6 +1175,182 @@ export interface TeamSuggestionsResponse {
   teams: TeamSuggestionDTO[];
 }
 
+export interface TeamProfileMatchRecord {
+  id: string;
+  fixtureId?: string;
+  date: string;
+  kickOffTime?: string;
+  competition: string;
+  leagueCode?: string;
+  isHome: boolean;
+  homeTeam: string;
+  awayTeam: string;
+  opponent: string;
+  homeScore: number;
+  awayScore: number;
+  goalsFor: number;
+  goalsAgainst: number;
+  result: 'W' | 'D' | 'L';
+  htHomeScore?: number;
+  htAwayScore?: number;
+  shotsFor?: number;
+  shotsAgainst?: number;
+  shotsOnTargetFor?: number;
+  shotsOnTargetAgainst?: number;
+  cornersFor?: number;
+  cornersAgainst?: number;
+  possessionPct?: number;
+  opponentElo?: number;
+  prediction?: {
+    tipName: string;
+    tipProb: number;
+    outcomeState?: 'WON' | 'LOST' | 'VOID' | 'PENDING';
+    homeXG?: number;
+    awayXG?: number;
+  };
+}
+
+export interface TeamProfileSplitsStats {
+  matchesPlayed: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  winRatePct: number;
+  drawRatePct: number;
+  lossRatePct: number;
+  points: number;
+  ppg: number;
+  goalsFor: number;
+  goalsAgainst: number;
+  goalDiff: number;
+  avgGoalsFor: number;
+  avgGoalsAgainst: number;
+  cleanSheets: number;
+  cleanSheetPct: number;
+  failedToScore: number;
+  failedToScorePct: number;
+  bttsCount: number;
+  bttsPct: number;
+  over15Pct: number;
+  over25Pct: number;
+  over35Pct: number;
+  avgShotsFor?: number;
+  avgShotsAgainst?: number;
+  avgShotsOnTargetFor?: number;
+  avgShotsOnTargetAgainst?: number;
+  avgCornersFor?: number;
+  avgCornersAgainst?: number;
+  avgPossessionPct?: number;
+  statsSampleCount: number;
+}
+
+export interface TeamProfileCompetitionBreakdown {
+  leagueCode: string;
+  leagueName: string;
+  matchesPlayed: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  goalsFor: number;
+  goalsAgainst: number;
+  ppg: number;
+}
+
+export interface TeamProfileStandingAppearance {
+  leagueCode: string;
+  leagueName: string;
+  country: string;
+  season?: string;
+  groupName?: string;
+  rank: number;
+  totalTeams: number;
+  played: number;
+  won: number;
+  drawn: number;
+  lost: number;
+  goalsFor: number;
+  goalsAgainst: number;
+  goalDifference: number;
+  points: number;
+  ppg: number;
+  form?: ('W' | 'D' | 'L')[];
+  zoneCode?: string;
+  zoneLabel?: string;
+  table: LeagueStandingTable;
+}
+
+export interface TeamProfileModelRecord {
+  totalTracked: number;
+  settledCount: number;
+  wonCount: number;
+  lostCount: number;
+  voidCount: number;
+  primaryHitRatePct: number;
+  homePickSettled: number;
+  homePickWon: number;
+  awayPickSettled: number;
+  awayPickWon: number;
+  bttsSettled: number;
+  bttsWon: number;
+  ou25Settled: number;
+  ou25Won: number;
+  activeValueEdges: Array<{
+    id: string;
+    fixtureId: string;
+    opponent: string;
+    isHome: boolean;
+    matchDate: string;
+    kickOffTime: string;
+    marketName: string;
+    melbetOdds: number;
+    fairOdds: number;
+    evEdge: number;
+    modelProb: number;
+    tier: ValueEdgeTier;
+  }>;
+  userBetCount: number;
+}
+
+export interface TeamProfileDTO {
+  teamName: string;
+  aliases: string[];
+  badge?: string;
+  cohort: string;
+  primaryLeagueCode?: string;
+  primaryLeagueName?: string;
+  country?: string;
+  competitions: string[];
+  eloRating: number;
+  eloTrend: TeamEloTrendPoint[];
+  formTrend?: TeamFormTrendSummary;
+  attackStrength: number;
+  defenseStrength: number;
+  homeAttackStrength?: number;
+  homeDefenseStrength?: number;
+  awayAttackStrength?: number;
+  awayDefenseStrength?: number;
+  restDays?: number;
+  lastMatchDate?: string;
+  standings: TeamProfileStandingAppearance[];
+  splits: {
+    overall: TeamProfileSplitsStats;
+    home: TeamProfileSplitsStats;
+    away: TeamProfileSplitsStats;
+  };
+  competitionsBreakdown: TeamProfileCompetitionBreakdown[];
+  liveAndUpcoming: Fixture[];
+  recentMatches: TeamProfileMatchRecord[];
+  modelTrackRecord: TeamProfileModelRecord;
+  generatedAt: string;
+}
+
+export interface TeamProfileResponse {
+  success: boolean;
+  sqliteBlocked?: boolean;
+  profile: TeamProfileDTO | null;
+  error?: string;
+}
+
 export interface PersistedLeaguePerformanceRecord {
   leagueKey: string;
   leagueCode: string;

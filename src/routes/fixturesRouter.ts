@@ -13,6 +13,7 @@ import { OnDemandParser } from '../core/onDemandParser.js';
 import { isPopulatedH2HMeasurement, mergeH2HMeasurements } from '../core/feedParser.js';
 import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
 import { getMatchDetailById } from '../services/matchDetailService.js';
+import { getTeamFullProfile } from '../services/teamProfileService.js';
 import {
   buildHistoryCsvExport,
   buildHistoryJsonExport,
@@ -649,6 +650,54 @@ fixturesRouter.get('/teams/suggest', async (req, res) => {
   } catch (err: any) {
     console.error('Error suggesting teams:', err);
     res.status(500).json({ success: false, error: err?.message || 'Failed to suggest teams' });
+  }
+});
+
+fixturesRouter.get('/teams/profile', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isSqliteEnabled()) {
+      return res.json({
+        success: true,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        profile: null,
+      });
+    }
+
+    const name = typeof req.query.name === 'string' ? req.query.name.trim() : '';
+    if (!name) {
+      return res.status(400).json({
+        success: false,
+        profile: null,
+        error: 'Team name is required',
+      });
+    }
+
+    const leagueCode = typeof req.query.leagueCode === 'string' ? req.query.leagueCode.trim() : undefined;
+    const leagueName = typeof req.query.leagueName === 'string' ? req.query.leagueName.trim() : undefined;
+    const fixtureId = typeof req.query.fixtureId === 'string' ? req.query.fixtureId.trim() : undefined;
+    const badge = typeof req.query.badge === 'string' ? req.query.badge.trim() : undefined;
+
+    const profile = getTeamFullProfile({
+      name,
+      leagueCode,
+      leagueName,
+      fixtureId,
+      badge,
+    });
+
+    return res.json({
+      success: true,
+      profile,
+    });
+  } catch (err: any) {
+    console.error('Error fetching team profile:', err);
+    res.status(500).json({
+      success: false,
+      profile: null,
+      error: err?.message || 'Failed to fetch team profile',
+    });
   }
 });
 

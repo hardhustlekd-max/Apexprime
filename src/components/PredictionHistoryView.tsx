@@ -87,6 +87,7 @@ import {
   SegmentedTabs,
   Select,
   StatTile,
+  TeamName,
 } from './ui/index.js';
 import { FeaturedTipsEvaluationSection } from './FeaturedTipsEvaluationSection.js';
 import { ValueBetsEvaluationSection } from './ValueBetsEvaluationSection.js';
@@ -495,7 +496,21 @@ const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
         >
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="font-semibold text-theme-main text-base tracking-[-0.01em]">
-              {row.homeTeam} <span className="text-theme-sub font-normal">vs</span> {row.awayTeam}
+              <TeamName
+                name={row.homeTeam}
+                badge={row.fixture.homeBadge}
+                leagueCode={row.fixture.league}
+                leagueName={row.leagueLabel}
+                fixtureId={row.fixture.id}
+              />{' '}
+              <span className="text-theme-sub font-normal">vs</span>{' '}
+              <TeamName
+                name={row.awayTeam}
+                badge={row.fixture.awayBadge}
+                leagueCode={row.fixture.league}
+                leagueName={row.leagueLabel}
+                fixtureId={row.fixture.id}
+              />
             </span>
           </div>
 

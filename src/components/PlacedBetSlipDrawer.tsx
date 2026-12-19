@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { Fixture, SlipBet } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { formatBirr } from '../core/formatters.js';
-import { Badge, Button } from './ui/index.js';
+import { Badge, Button, TeamName } from './ui/index.js';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -506,7 +506,17 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
                             onSelectDetail ? 'group-hover:text-theme-primary transition-colors' : ''
                           }`}
                         >
-                          {sel.homeTeam} vs {sel.awayTeam}
+                          <TeamName
+                            name={sel.homeTeam}
+                            leagueName={sel.leagueName}
+                            fixtureId={sel.fixtureId}
+                          />{' '}
+                          <span className="text-theme-sub font-normal">vs</span>{' '}
+                          <TeamName
+                            name={sel.awayTeam}
+                            leagueName={sel.leagueName}
+                            fixtureId={sel.fixtureId}
+                          />
                         </div>
 
                         <div className="text-xs text-theme-primary font-medium mt-1">

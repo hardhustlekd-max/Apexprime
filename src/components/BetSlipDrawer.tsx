@@ -3,7 +3,7 @@ import { BetSelection, Fixture, SlipBet } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import { formatBirr } from '../core/formatters.js';
-import { AppLogo, Button } from './ui/index.js';
+import { AppLogo, Button, TeamName } from './ui/index.js';
 import { Ticket, Trash2, ChevronUp, ChevronDown } from 'lucide-react';
 import { toPng } from 'html-to-image';
 
@@ -355,7 +355,17 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                           onSelectDetail ? 'group-hover:text-theme-primary transition-colors' : ''
                         }`}
                       >
-                        {sel.homeTeam} vs {sel.awayTeam}
+                        <TeamName
+                          name={sel.homeTeam}
+                          leagueName={sel.leagueName}
+                          fixtureId={sel.fixtureId}
+                        />{' '}
+                        <span className="text-theme-sub font-normal">vs</span>{' '}
+                        <TeamName
+                          name={sel.awayTeam}
+                          leagueName={sel.leagueName}
+                          fixtureId={sel.fixtureId}
+                        />
                       </div>
                       <div className="text-theme-primary font-medium">{sel.marketName}</div>
                     </div>

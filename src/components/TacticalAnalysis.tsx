@@ -6,7 +6,7 @@ import {
   StandingsPredictionContext,
   TeamStandingsSnapshot,
 } from '../core/types.js';
-import { Card, SectionHeader, TeamAvatar } from './ui/index.js';
+import { Card, SectionHeader, TeamAvatar, TeamName } from './ui/index.js';
 import { Compass, ShieldAlert, CheckCircle2, Trophy } from 'lucide-react';
 
 export interface TacticalStandingInfo {
@@ -597,7 +597,12 @@ export const TacticalAnalysis: React.FC<TacticalAnalysisProps> = React.memo(({
               ].map((side) => (
                 <div key={side.key} className="p-2.5 rounded-xl bg-theme-card space-y-2 min-w-0">
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="text-sm font-semibold text-theme-main truncate">{side.teamName}</span>
+                    <TeamName
+                      name={side.teamName}
+                      leagueCode={fixture.league}
+                      leagueName={fixture.leagueName}
+                      className="text-sm font-semibold text-theme-main truncate"
+                    />
                     {side.snap ? (
                       <span className={`text-sm font-bold tabular-nums shrink-0 ${side.accentClass}`}>
                         #{side.snap.rank} / {side.snap.totalTeams}
@@ -730,12 +735,22 @@ export const TacticalAnalysis: React.FC<TacticalAnalysisProps> = React.memo(({
 
         <div className="px-3 pb-3 pt-1 grid grid-cols-[1fr_auto_1fr] items-center gap-2 text-sm tabular-nums">
           <div className="min-w-0">
-            <span className="text-2xs text-theme-sub uppercase block truncate">{fixture.homeTeam}</span>
+            <TeamName
+              name={fixture.homeTeam}
+              leagueCode={fixture.league}
+              leagueName={fixture.leagueName}
+              className="text-2xs text-theme-sub uppercase block truncate"
+            />
             <span className="font-semibold text-theme-main block truncate">{homeProfile.styleName}</span>
           </div>
           <span className="text-xs text-theme-dim font-medium">vs</span>
           <div className="min-w-0 text-right">
-            <span className="text-2xs text-theme-sub uppercase block truncate">{fixture.awayTeam}</span>
+            <TeamName
+              name={fixture.awayTeam}
+              leagueCode={fixture.league}
+              leagueName={fixture.leagueName}
+              className="text-2xs text-theme-sub uppercase block truncate"
+            />
             <span className="font-semibold text-theme-main block truncate">{awayProfile.styleName}</span>
           </div>
         </div>
@@ -764,9 +779,13 @@ export const TacticalAnalysis: React.FC<TacticalAnalysisProps> = React.memo(({
               <div className="flex items-center gap-2 min-w-0">
                 <TeamAvatar src={side.badge} name={side.teamName} size="sm" />
                 <div className="min-w-0">
-                  <span className="text-base font-semibold text-theme-main truncate block tracking-[-0.01em]">
-                    {side.teamName}
-                  </span>
+                  <TeamName
+                    name={side.teamName}
+                    badge={side.badge}
+                    leagueCode={fixture.league}
+                    leagueName={fixture.leagueName}
+                    className="text-base font-semibold text-theme-main truncate block tracking-[-0.01em]"
+                  />
                   <span className="text-2xs text-theme-sub uppercase font-medium tracking-[0.06em] tabular-nums">
                     {side.identityLabel}
                     {side.profile.formRecord ? ` · ${side.profile.formRecord}` : ''}

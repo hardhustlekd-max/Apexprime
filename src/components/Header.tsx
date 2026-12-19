@@ -6,6 +6,7 @@ import { Fixture, TeamSuggestionDTO, cleanFixtureId } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import { EngineService } from '../services/engineService.js';
 import { ACCOUNT_MANAGEMENT_ENABLED } from '../core/accessConfig.js';
+import { useTeamProfile } from '../core/teamProfileContext.js';
 
 interface HeaderProps {
   activeTab: 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS';
@@ -69,6 +70,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   isLoadDataEnabled = true,
   onSelectTeamSuggestion,
 }) => {
+  const { openTeamProfile } = useTeamProfile();
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const [serverSuggestions, setServerSuggestions] = useState<{
@@ -535,17 +537,23 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                         : null;
 
                     return (
-                      <button
+                      <div
                         key={`${team.name.toLowerCase()}_${idx}`}
                         ref={(el) => {
-                          optionRefs.current[idx] = el;
+                          optionRefs.current[idx] = el as unknown as HTMLButtonElement | null;
                         }}
                         id={`team-search-option-${idx}`}
-                        type="button"
                         role="option"
+                        tabIndex={0}
                         aria-selected={isHighlighted}
                         onMouseEnter={() => setHighlightedIndex(idx)}
                         onClick={() => handleSelectTeam(team)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSelectTeam(team);
+                          }
+                        }}
                         className={`w-full min-h-[2.75rem] px-3 py-2 flex items-center justify-between gap-2.5 text-left transition-colors duration-150 cursor-pointer focus-visible:outline-none ${
                           isHighlighted
                             ? 'bg-theme-primary-subtle'
@@ -556,7 +564,41 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                           <TeamAvatar src={team.badge} name={team.name} size="sm" />
                           <div className="min-w-0 flex-1">
                             <div className="text-sm font-semibold text-theme-main truncate leading-tight">
-                              {renderHighlightedTeamName(team.name, trimmedQuery)}
+                              <span
+                                role="button"
+                                tabIndex={0}
+                                aria-label={`View ${team.name} team information`}
+                                title={`View ${team.name} full team information`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setIsOpen(false);
+                                  setHighlightedIndex(-1);
+                                  openTeamProfile({
+                                    teamName: team.name,
+                                    badge: team.badge,
+                                    leagueCode: team.leagueCode,
+                                    leagueName: team.leagueName,
+                                    fixtureId: nm?.fixtureId,
+                                  });
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setIsOpen(false);
+                                    openTeamProfile({
+                                      teamName: team.name,
+                                      badge: team.badge,
+                                      leagueCode: team.leagueCode,
+                                      leagueName: team.leagueName,
+                                      fixtureId: nm?.fixtureId,
+                                    });
+                                  }
+                                }}
+                                className="hover:text-theme-primary hover:underline decoration-theme-primary/50 underline-offset-2 cursor-pointer transition-colors"
+                              >
+                                {renderHighlightedTeamName(team.name, trimmedQuery)}
+                              </span>
                             </div>
                             <div className="text-2xs text-theme-dim truncate mt-0.5 flex items-center gap-1.5">
                               {team.leagueName && (
@@ -598,7 +640,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                             aria-hidden="true"
                           />
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>

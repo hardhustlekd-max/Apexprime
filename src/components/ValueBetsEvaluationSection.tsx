@@ -32,6 +32,7 @@ import {
   SectionHeader,
   Select,
   StatTile,
+  TeamName,
 } from './ui/index.js';
 
 interface ValueBetsEvaluationSectionProps {
@@ -571,8 +572,19 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
 
                     <div className="text-sm font-semibold text-theme-main mt-0.5 flex items-center gap-2 flex-wrap">
                       <span>
-                        {rec.homeTeam} <span className="text-theme-sub font-normal">vs</span>{' '}
-                        {rec.awayTeam}
+                        <TeamName
+                          name={rec.homeTeam}
+                          leagueCode={rec.league}
+                          leagueName={rec.leagueName}
+                          fixtureId={rec.fixtureId}
+                        />{' '}
+                        <span className="text-theme-sub font-normal">vs</span>{' '}
+                        <TeamName
+                          name={rec.awayTeam}
+                          leagueCode={rec.league}
+                          leagueName={rec.leagueName}
+                          fixtureId={rec.fixtureId}
+                        />
                       </span>
                       {hasScore && (
                         <span className="text-xs font-bold text-theme-primary tabular-nums">

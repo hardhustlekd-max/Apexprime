@@ -20,6 +20,7 @@ import {
   SegmentedTabs,
   Select,
   TeamAvatar,
+  TeamName,
 } from './ui/index.js';
 
 interface LeagueStandingsProps {
@@ -459,9 +460,13 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
                   <td className={`py-1 px-2 ${compact ? 'min-w-[5.5rem] max-w-[11rem]' : 'min-w-[7.8125rem] max-w-[13.75rem]'}`}>
                     <div className="flex items-center gap-1.5 min-w-0">
                       <TeamAvatar src={row.badge} name={row.teamName} size="xs" />
-                      <span className="truncate text-theme-main font-medium text-sm">
-                        {row.teamName}
-                      </span>
+                      <TeamName
+                        name={row.teamName}
+                        badge={row.badge}
+                        leagueCode={standingsData?.leagueCode}
+                        leagueName={standingsData?.leagueName}
+                        className="truncate text-theme-main font-medium text-sm"
+                      />
                       {highlightRole && (
                         <span
                           className={`text-2xs font-bold shrink-0 ${
