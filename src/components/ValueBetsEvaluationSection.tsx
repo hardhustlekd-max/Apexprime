@@ -20,6 +20,7 @@ import {
 } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { EngineService } from '../services/engineService.js';
+import { PROBABILITY_RANGE_OPTIONS, matchesProbabilityRange } from '../core/marketEvaluator.js';
 import {
   Badge,
   Button,
@@ -133,6 +134,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
   const [tierFilter, setTierFilter] = useState<'ALL' | ValueEdgeTier>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | ValueEdgeRecommendationStatus>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [probabilityRange, setProbabilityRange] = useState<string>('ALL');
   const [sortBy, setSortBy] = useState<'DATE_DESC' | 'EV_DESC' | 'ODDS_DESC' | 'PROB_DESC'>('DATE_DESC');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -210,7 +212,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
       return;
     }
     setCurrentPage(1);
-  }, [tierFilter, statusFilter, categoryFilter, sortBy, searchQuery]);
+  }, [tierFilter, statusFilter, categoryFilter, sortBy, searchQuery, probabilityRange]);
 
   const summary = report?.summary;
   const recommendations = report?.recommendations || [];
@@ -229,6 +231,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
       if (tierFilter !== 'ALL' && rec.tier !== tierFilter) return false;
       if (statusFilter !== 'ALL' && rec.status !== statusFilter) return false;
       if (categoryFilter !== 'ALL' && rec.category !== categoryFilter) return false;
+      if (probabilityRange !== 'ALL' && !matchesProbabilityRange(rec.modelProb, probabilityRange)) return false;
       if (q) {
         const hay = `${rec.matchDate} ${rec.homeTeam} ${rec.awayTeam} ${rec.leagueName} ${rec.marketName} ${rec.category}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -454,6 +457,18 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
               label: cat.replace(/_/g, ' '),
             })),
           ]}
+        />
+
+        <Select
+          selectSize="sm"
+          surface="card"
+          value={probabilityRange}
+          onChange={(e) => setProbabilityRange(e.target.value)}
+          aria-label="Filter by probability range"
+          options={PROBABILITY_RANGE_OPTIONS.map((opt) => ({
+            value: opt.key,
+            label: opt.label,
+          }))}
         />
 
         <Select

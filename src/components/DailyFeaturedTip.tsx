@@ -26,7 +26,7 @@ import {
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
-import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
+import { isDisallowedMarketKey, PROBABILITY_RANGE_OPTIONS, matchesProbabilityRange } from '../core/marketEvaluator.js';
 import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import {
   Card,
@@ -35,6 +35,7 @@ import {
   SectionHeader,
   SegmentedTabs,
   SegmentedTabItem,
+  Select,
 } from './ui/index.js';
 
 interface DailyFeaturedTipProps {
@@ -575,6 +576,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [favoritesOnly, setFavoritesOnly] = usePersistedState<boolean>('featured.favoritesOnly', false);
   const [topWinningOnly, setTopWinningOnly] = usePersistedState<boolean>('featured.topWinningOnly', false);
   const [excludeMostLosing, setExcludeMostLosing] = usePersistedState<boolean>('featured.excludeMostLosing', false);
+  const [probabilityRange, setProbabilityRange] = usePersistedState<string>('featured.probabilityRange', 'ALL');
   const favorites = useFavoriteLeagues();
   const hasLoadedRef = useRef<boolean>(Boolean(initialTipsSnap));
   const tipsCountRef = useRef<number>(tips.length);
@@ -834,6 +836,10 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       base = base.filter((tip) =>
         isLeagueFavorited(tip.fixture.league, tip.fixture.leagueName, favorites)
       );
+    }
+
+    if (probabilityRange !== 'ALL') {
+      base = base.filter((tip) => matchesProbabilityRange(tip.market.probability, probabilityRange));
     }
 
     if (favorites.length === 0) return base;
@@ -1226,6 +1232,20 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               <span className="tabular-nums opacity-75">({favoriteTipsCount})</span>
             </button>
           )}
+
+          <div className="w-full sm:w-44">
+            <Select
+              selectSize="sm"
+              surface="card"
+              value={probabilityRange}
+              onChange={(e) => setProbabilityRange(e.target.value)}
+              aria-label="Filter featured tips by probability range"
+              options={PROBABILITY_RANGE_OPTIONS.map((opt) => ({
+                value: opt.key,
+                label: opt.label,
+              }))}
+            />
+          </div>
         </div>
       </div>
 

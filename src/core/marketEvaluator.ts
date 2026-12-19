@@ -970,3 +970,70 @@ export function hasMinOddsFloorViolation(params: {
   return false;
 }
 
+export type ProbabilityRangeFilter =
+  | 'ALL'
+  | 'GE_50'
+  | 'GE_60'
+  | 'GE_70'
+  | 'GE_80'
+  | 'GE_90'
+  | 'RANGE_50_70'
+  | 'RANGE_70_90'
+  | 'RANGE_90_100';
+
+export const PROBABILITY_RANGE_OPTIONS: Array<{ key: ProbabilityRangeFilter; label: string }> = [
+  { key: 'ALL', label: 'Any Probability Range' },
+  { key: 'GE_50', label: '≥ 50% Probability' },
+  { key: 'GE_60', label: '≥ 60% Probability' },
+  { key: 'GE_70', label: '≥ 70% Probability' },
+  { key: 'GE_80', label: '≥ 80% Probability' },
+  { key: 'GE_90', label: '≥ 90% Probability' },
+  { key: 'RANGE_50_70', label: '50% – 70% Range' },
+  { key: 'RANGE_70_90', label: '70% – 90% Range' },
+  { key: 'RANGE_90_100', label: '90% – 100% Range' },
+];
+
+export function matchesProbabilityRange(probability: number, range: string | undefined | null): boolean {
+  if (!range || range === 'ALL') return true;
+  const p = probability > 1 ? probability : probability * 100;
+  switch (range) {
+    case 'GE_50':
+      return p >= 50;
+    case 'GE_60':
+      return p >= 60;
+    case 'GE_70':
+      return p >= 70;
+    case 'GE_80':
+      return p >= 80;
+    case 'GE_90':
+      return p >= 90;
+    case 'RANGE_50_70':
+      return p >= 50 && p < 70;
+    case 'RANGE_70_90':
+      return p >= 70 && p < 90;
+    case 'RANGE_90_100':
+      return p >= 90;
+    default:
+      return true;
+  }
+}
+
+export function getFixtureProbabilityForFilter(fixture: Fixture, marketFilter?: string): number {
+  if (!fixture.prediction) return 0;
+  const p = fixture.prediction;
+  if (marketFilter === 'OVER_UNDER') {
+    return p.over25Prob ?? 0;
+  }
+  if (marketFilter === 'BTTS') {
+    return p.bttsProb ?? 0;
+  }
+  if (marketFilter === 'DOUBLE_CHANCE') {
+    return Math.max(p.homeWinProb + p.drawProb, p.awayWinProb + p.drawProb);
+  }
+  if (marketFilter === '1X2') {
+    return Math.max(p.homeWinProb, p.drawProb, p.awayWinProb);
+  }
+  return fixture.highestPick?.probability ?? Math.max(p.homeWinProb, p.drawProb, p.awayWinProb);
+}
+
+

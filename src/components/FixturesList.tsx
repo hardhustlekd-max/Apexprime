@@ -19,6 +19,8 @@ import { usePersistedState, useVisibilityPausedInterval } from '../core/workspac
 import {
   UPCOMING_MARKET_CATEGORIES,
   parseUpcomingMarketFilter,
+  getFixtureProbabilityForFilter,
+  matchesProbabilityRange,
 } from '../core/marketEvaluator.js';
 import {
   PopularMarketEntry,
@@ -173,6 +175,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   );
   const [debouncedHistorySearch, setDebouncedHistorySearch] = useState<string>(searchQuery);
   const [isFilterOpen, setIsFilterOpen] = usePersistedState<boolean>('fixtures.isFilterOpen', false);
+  const [probabilityRange, setProbabilityRange] = usePersistedState<string>('fixtures.probabilityRange', 'ALL');
   const cardsListTopRef = useRef<HTMLDivElement>(null);
   const [expandedLeagues, setExpandedLeagues] = usePersistedState<Record<string, boolean>>(
     'fixtures.expandedLeagues',
@@ -575,6 +578,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       list = list.filter((f) => matchesAnyFavoriteLeague(f.league, f.leagueName, favorites));
     }
 
+    if (probabilityRange !== 'ALL') {
+      list = list.filter((f) => matchesProbabilityRange(getFixtureProbabilityForFilter(f, marketChoiceFilter), probabilityRange));
+    }
+
     return list;
   }, [
     activeScope,
@@ -590,6 +597,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     mostLosingLeagues,
     topWinningLeagues,
     favorites,
+    probabilityRange,
+    marketChoiceFilter,
   ]);
 
   const activeGroups = useMemo(() => {
@@ -772,8 +781,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     if (searchQuery.trim().length > 0) count++;
     if (marketChoiceFilter !== 'MOST_LIKELY') count++;
     if (sortBy && sortBy !== 'DEFAULT') count++;
+    if (probabilityRange !== 'ALL') count++;
     return count;
-  }, [selectedLeague, canonicalDateFilter, searchQuery, marketChoiceFilter, sortBy]);
+  }, [selectedLeague, canonicalDateFilter, searchQuery, marketChoiceFilter, sortBy, probabilityRange]);
 
   const handleResetAllFilters = () => {
     onSelectLeague('ALL');
@@ -781,6 +791,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     setMarketChoiceFilter('MOST_LIKELY');
     setSearchQuery('');
     onSelectSortBy?.('DEFAULT');
+    setProbabilityRange('ALL');
   };
 
   const calendarDays = useMemo(() => getCalendarStripDays(7), [utcToday]);
@@ -888,6 +899,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           setDateFilter={handleSelectDateFilter}
           marketChoiceFilter={marketChoiceFilter}
           setMarketChoiceFilter={setMarketChoiceFilter}
+          probabilityRange={probabilityRange}
+          setProbabilityRange={setProbabilityRange}
           viewMode={viewMode}
           sortBy={sortBy}
           onSelectSortBy={onSelectSortBy}

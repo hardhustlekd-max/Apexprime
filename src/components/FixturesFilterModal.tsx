@@ -1,9 +1,10 @@
 import React, { useMemo } from 'react';
-import { Ban, Filter, Layers, RotateCcw, Star, Trophy } from 'lucide-react';
+import { Ban, Filter, Layers, Percent, RotateCcw, Star, Trophy } from 'lucide-react';
 import { getDateFilterDisplayLabel, resolveDateFilter } from '../core/dateUtils.js';
 import {
   HISTORY_MARKET_CATEGORIES,
   HistoryMarketCategory,
+  PROBABILITY_RANGE_OPTIONS,
   SPECIFIC_MARKET_OPTIONS_BY_CATEGORY,
   UPCOMING_MARKET_CATEGORIES,
   parseUpcomingMarketFilter,
@@ -21,6 +22,8 @@ interface FixturesFilterModalProps {
   setDateFilter: (d: string) => void;
   marketChoiceFilter: string;
   setMarketChoiceFilter: (m: string) => void;
+  probabilityRange: string;
+  setProbabilityRange: (r: string) => void;
   viewMode?: string;
   sortBy?: string;
   onSelectSortBy?: (s: string) => void;
@@ -45,6 +48,8 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
   setDateFilter,
   marketChoiceFilter,
   setMarketChoiceFilter,
+  probabilityRange,
+  setProbabilityRange,
   sortBy,
   onSelectSortBy,
   setIsLeagueModalOpen,
@@ -344,6 +349,40 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
               </option>
             ))
           )}
+        </Select>
+      </div>
+
+      {/* Probability Range Filter */}
+      <div className="relative min-w-0">
+        <div className="flex items-center justify-between mb-1.5">
+          <label
+            htmlFor="upcoming-probability-range-filter"
+            className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
+          >
+            <Percent className="w-3.5 h-3.5 text-theme-sub" />
+            <span>Probability range</span>
+          </label>
+          {probabilityRange !== 'ALL' && (
+            <button
+              type="button"
+              onClick={() => setProbabilityRange('ALL')}
+              className="text-xs font-medium text-theme-danger hover:underline cursor-pointer rounded-md px-2 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+            >
+              Reset Range
+            </button>
+          )}
+        </div>
+        <Select
+          id="upcoming-probability-range-filter"
+          value={probabilityRange}
+          onChange={(e) => setProbabilityRange(e.target.value)}
+          containerClassName="w-full"
+        >
+          {PROBABILITY_RANGE_OPTIONS.map((opt) => (
+            <option key={opt.key} value={opt.key} className="bg-theme-card text-theme-main">
+              {opt.label}
+            </option>
+          ))}
         </Select>
       </div>
 
