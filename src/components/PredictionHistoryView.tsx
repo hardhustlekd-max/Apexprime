@@ -1005,6 +1005,10 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       }
       if (error) {
         setLoadError(error);
+        if (historyCountRef.current > 0 && (!matches || matches.length === 0)) {
+          onShowToast?.(error, 'danger');
+          return;
+        }
       }
       setSummary(evalSummary);
 

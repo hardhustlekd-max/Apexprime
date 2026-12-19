@@ -1772,37 +1772,27 @@ export class PredictionsDB {
       const upcomingFixturesRow = sqliteDb
         .prepare("SELECT COUNT(*) as count FROM upcoming_fixtures WHERE UPPER(status) NOT IN ('FINISHED', 'POSTPONED', 'CANCELLED')")
         .get() as any;
-      const totalPredRow = sqliteDb.prepare('SELECT COUNT(*) as count FROM predictions').get() as any;
-      const completedWithScoreRow = sqliteDb.prepare(`
-        SELECT COUNT(*) as count FROM predictions
-        WHERE UPPER(status) = 'FINISHED'
-          AND home_score IS NOT NULL
-          AND away_score IS NOT NULL
-      `).get() as any;
-      const livePredRow = sqliteDb.prepare(`
-        SELECT COUNT(*) as count FROM predictions
-        WHERE UPPER(status) = 'LIVE'
-      `).get() as any;
-      const awaitingScoreRow = sqliteDb.prepare(`
-        SELECT COUNT(*) as count FROM predictions
-        WHERE (home_score IS NULL OR away_score IS NULL)
-          AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED', 'LIVE')
-          AND (match_date < ? OR match_state = 'completed' OR UPPER(status) = 'FINISHED')
-      `).get(todayStr) as any;
-      const upcomingPredRow = sqliteDb.prepare(`
-        SELECT COUNT(*) as count FROM predictions
-        WHERE match_state = 'upcoming'
-          AND UPPER(status) NOT IN ('FINISHED', 'LIVE', 'POSTPONED', 'CANCELLED')
-          AND match_date >= ?
-      `).get(todayStr) as any;
+      const summaryRow = sqliteDb.prepare(`
+        SELECT
+          COUNT(*) as totalPredictions,
+          SUM(CASE WHEN UPPER(status) = 'FINISHED' AND home_score IS NOT NULL AND away_score IS NOT NULL THEN 1 ELSE 0 END) as completedWithScore,
+          SUM(CASE WHEN UPPER(status) = 'LIVE' THEN 1 ELSE 0 END) as livePredictions,
+          SUM(CASE WHEN (home_score IS NULL OR away_score IS NULL)
+                    AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED', 'LIVE')
+                    AND (match_date < ? OR match_state = 'completed' OR UPPER(status) = 'FINISHED') THEN 1 ELSE 0 END) as completedAwaitingScore,
+          SUM(CASE WHEN match_state = 'upcoming'
+                    AND UPPER(status) NOT IN ('FINISHED', 'LIVE', 'POSTPONED', 'CANCELLED')
+                    AND match_date >= ? THEN 1 ELSE 0 END) as upcomingPredictions
+        FROM predictions
+      `).get(todayStr, todayStr) as any;
 
       return {
         upcomingFixturesInDb: upcomingFixturesRow ? Number(upcomingFixturesRow.count) : 0,
-        totalPredictions: totalPredRow ? Number(totalPredRow.count) : 0,
-        upcomingPredictions: upcomingPredRow ? Number(upcomingPredRow.count) : 0,
-        livePredictions: livePredRow ? Number(livePredRow.count) : 0,
-        completedWithScore: completedWithScoreRow ? Number(completedWithScoreRow.count) : 0,
-        completedAwaitingScore: awaitingScoreRow ? Number(awaitingScoreRow.count) : 0,
+        totalPredictions: summaryRow?.totalPredictions ? Number(summaryRow.totalPredictions) : 0,
+        upcomingPredictions: summaryRow?.upcomingPredictions ? Number(summaryRow.upcomingPredictions) : 0,
+        livePredictions: summaryRow?.livePredictions ? Number(summaryRow.livePredictions) : 0,
+        completedWithScore: summaryRow?.completedWithScore ? Number(summaryRow.completedWithScore) : 0,
+        completedAwaitingScore: summaryRow?.completedAwaitingScore ? Number(summaryRow.completedAwaitingScore) : 0,
       };
     } catch (err: any) {
       console.warn('[PredictionsDB] Error computing evaluation summary:', err?.message);
@@ -2232,9 +2222,14 @@ export class PredictionsDB {
             AND (match_state != 'completed' OR kick_off_time != 'FT')
         `).all() as any[];
 
-        for (const r of repairRows) {
-          this.applyMatchOutcomeToDb(r, 'FINISHED', Number(r.home_score), Number(r.away_score), true);
-          updatedCount++;
+        if (repairRows.length > 0) {
+          const repairTx = sqliteDb.transaction((rows: any[]) => {
+            for (const r of rows) {
+              this.applyMatchOutcomeToDb(r, 'FINISHED', Number(r.home_score), Number(r.away_score), true);
+              updatedCount++;
+            }
+          });
+          repairTx(repairRows);
         }
 
         // 2. Reconcile predictions within the active/past date window (or marked live/finished/FT) against local DB tables

@@ -759,6 +759,7 @@ class FixturesWorkerService {
 
   private queryCache = new Map<string, CachedSerializedResponse>();
   private historyQueryCache = new Map<string, CachedSerializedResponse>();
+  private historyQueryInFlight = new Map<string, Promise<{ jsonPayload: string; etag: string }>>();
   private featuredTipsCache: CachedSerializedResponse | null = null;
   private featuredEvaluationCache: CachedSerializedResponse | null = null;
   private valueEdgeEvaluationCache: CachedSerializedResponse | null = null;
@@ -2729,18 +2730,24 @@ class FixturesWorkerService {
       this.featuredEvaluationCache = null;
     }
 
-    if (
-      this.featuredEvaluationCache &&
-      !forceRefresh &&
-      Date.now() - this.featuredEvaluationCache.timestamp < 20_000
-    ) {
-      return {
-        jsonPayload: this.featuredEvaluationCache.jsonPayload,
-        etag: this.featuredEvaluationCache.etag,
-      };
+    if (this.featuredEvaluationCache && !forceRefresh) {
+      void predictionsDb.reconcileStaleMatches(false).catch(() => {});
+      if (Date.now() - this.featuredEvaluationCache.timestamp < 20_000) {
+        return {
+          jsonPayload: this.featuredEvaluationCache.jsonPayload,
+          etag: this.featuredEvaluationCache.etag,
+        };
+      }
     }
 
-    await predictionsDb.reconcileStaleMatches();
+    if (forceRefresh) {
+      await Promise.race([
+        predictionsDb.reconcileStaleMatches(false).catch(() => 0),
+        new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    } else {
+      void predictionsDb.reconcileStaleMatches(false).catch(() => {});
+    }
     const report = featuredTipsDb.getEvaluationReport();
     const jsonPayload = JSON.stringify(report);
     const etag = makeEtag(jsonPayload);
@@ -2770,18 +2777,24 @@ class FixturesWorkerService {
       this.valueEdgeEvaluationCache = null;
     }
 
-    if (
-      this.valueEdgeEvaluationCache &&
-      !forceRefresh &&
-      Date.now() - this.valueEdgeEvaluationCache.timestamp < 20_000
-    ) {
-      return {
-        jsonPayload: this.valueEdgeEvaluationCache.jsonPayload,
-        etag: this.valueEdgeEvaluationCache.etag,
-      };
+    if (this.valueEdgeEvaluationCache && !forceRefresh) {
+      void predictionsDb.reconcileStaleMatches(false).catch(() => {});
+      if (Date.now() - this.valueEdgeEvaluationCache.timestamp < 20_000) {
+        return {
+          jsonPayload: this.valueEdgeEvaluationCache.jsonPayload,
+          etag: this.valueEdgeEvaluationCache.etag,
+        };
+      }
     }
 
-    await predictionsDb.reconcileStaleMatches();
+    if (forceRefresh) {
+      await Promise.race([
+        predictionsDb.reconcileStaleMatches(false).catch(() => 0),
+        new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    } else {
+      void predictionsDb.reconcileStaleMatches(false).catch(() => {});
+    }
     const report = valueEdgeDb.getEvaluationReport();
     const jsonPayload = JSON.stringify(report);
     const etag = makeEtag(jsonPayload);
@@ -2847,20 +2860,6 @@ class FixturesWorkerService {
       return { jsonPayload, etag: makeEtag(jsonPayload) };
     }
 
-    await db.init();
-    await predictionsDb.init();
-    await predictionsDb.reconcileStaleMatches(false);
-    if (params?.forceRefresh) {
-      await Promise.race([
-        predictionsDb.reconcileAndSyncResults({ force: true }).catch((err) => {
-          console.warn('[FixturesWorker] Forced remote history sync notice:', err?.message || err);
-        }),
-        new Promise<void>((resolve) => setTimeout(resolve, 8000)),
-      ]);
-    } else {
-      void predictionsDb.syncPendingPredictionResultsFromRemote(false).catch(() => {});
-    }
-
     const rawPage = params?.page !== undefined ? Math.floor(Number(params.page)) : undefined;
     const rawPageSize = params?.pageSize !== undefined ? Math.floor(Number(params.pageSize)) : undefined;
     const usePagination = Boolean(
@@ -2883,196 +2882,262 @@ class FixturesWorkerService {
       page: reqPage,
       pageSize: reqPageSize,
     });
+
+    // Fast path: return cached history immediately without waiting on reconciliation
     if (!params?.forceRefresh) {
       const cachedHistory = this.lruGet(this.historyQueryCache, historyCacheKey);
       if (cachedHistory) {
+        void predictionsDb.reconcileStaleMatches(false).catch(() => {});
+        void predictionsDb.syncPendingPredictionResultsFromRemote(false).catch(() => {});
         return {
           jsonPayload: cachedHistory.jsonPayload,
           etag: cachedHistory.etag,
         };
       }
+      const inFlight = this.historyQueryInFlight.get(historyCacheKey);
+      if (inFlight) {
+        return inFlight;
+      }
     }
 
-    const upperLeague = String(params?.league || '').toUpperCase();
-    const isFavoritesFilter = upperLeague === 'FAVORITES';
-    const isTopWinningFilter = upperLeague === 'TOP_WINNING';
-    const isExcludeLosingFilter = upperLeague === 'EXCLUDE_LOSING';
-    const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
-    const resolvedFavoriteLeagues = isFavoritesFilter
-      ? (params?.favoriteLeagues && params.favoriteLeagues.length > 0
-          ? params.favoriteLeagues
-          : activeSettings.favoriteLeagues || [])
-      : [];
-    const resolvedTopWinningLeagues = isTopWinningFilter
-      ? this.getTopWinningLeagueRefs()
-      : [];
-    const resolvedMostLosingLeagues = isExcludeLosingFilter
-      ? this.getMostLosingLeagueRefs()
-      : [];
-    const fetchAllForFilter = isFavoritesFilter || isTopWinningFilter || isExcludeLosingFilter;
-    const effectiveLimit = params?.limit === 0 ? 0 : (params?.limit || 300);
-    const rawMatches = await predictionsDb.getHistoricalPredictionsAsync({
-      league: fetchAllForFilter ? undefined : params?.league,
-      limit: fetchAllForFilter ? 0 : effectiveLimit,
+    const buildTask = async (): Promise<{ jsonPayload: string; etag: string }> => {
+      await db.init();
+      await predictionsDb.init();
+      if (params?.forceRefresh) {
+        await Promise.race([
+          (async () => {
+            await predictionsDb.reconcileStaleMatches(false);
+            await predictionsDb.reconcileAndSyncResults({ force: true });
+          })().catch((err) => {
+            console.warn('[FixturesWorker] Forced remote history sync notice:', err?.message || err);
+          }),
+          new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+        ]);
+      } else {
+        // Trigger local & remote reconciliation non-blocking so history reads never stall
+        void predictionsDb.reconcileStaleMatches(false).catch(() => {});
+        void predictionsDb.syncPendingPredictionResultsFromRemote(false).catch(() => {});
+      }
+
+      const upperLeague = String(params?.league || '').toUpperCase();
+      const isFavoritesFilter = upperLeague === 'FAVORITES';
+      const isTopWinningFilter = upperLeague === 'TOP_WINNING';
+      const isExcludeLosingFilter = upperLeague === 'EXCLUDE_LOSING';
+      const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
+      const resolvedFavoriteLeagues = isFavoritesFilter
+        ? (params?.favoriteLeagues && params.favoriteLeagues.length > 0
+            ? params.favoriteLeagues
+            : activeSettings.favoriteLeagues || [])
+        : [];
+      const resolvedTopWinningLeagues = isTopWinningFilter
+        ? this.getTopWinningLeagueRefs()
+        : [];
+      const resolvedMostLosingLeagues = isExcludeLosingFilter
+        ? this.getMostLosingLeagueRefs()
+        : [];
+      const fetchAllForFilter = isFavoritesFilter || isTopWinningFilter || isExcludeLosingFilter;
+      const effectiveLimit = params?.limit === 0 ? 0 : (params?.limit || 300);
+      const rawMatches = await predictionsDb.getHistoricalPredictionsAsync({
+        league: fetchAllForFilter ? undefined : params?.league,
+        limit: fetchAllForFilter ? 0 : effectiveLimit,
+      });
+      const cachedOddsMap = db.getBatchMatchOddsCache(rawMatches.map((m) => m.id));
+
+      // Lazy, date-bucketed upcoming Melbet odds pool (only loaded if a match actually needs fallback)
+      let upcomingPoolLoaded = false;
+      let upcomingPoolCount = 0;
+      const exactTeamDateOdds = new Map<string, ScrapedMarketOdds>();
+      const upcomingByDate = new Map<string, Array<{ homeTeam: string; awayTeam: string; matchDate: string; odds: ScrapedMarketOdds }>>();
+      const ensureUpcomingOddsPool = () => {
+        if (upcomingPoolLoaded) return;
+        upcomingPoolLoaded = true;
+        const pool = db.getUpcomingMelbetTeamDatePool();
+        upcomingPoolCount = pool.length;
+        for (const entry of pool) {
+          const key = `${entry.homeTeam.trim().toLowerCase()}|${entry.awayTeam.trim().toLowerCase()}|${entry.matchDate}`;
+          if (!exactTeamDateOdds.has(key)) exactTeamDateOdds.set(key, entry.odds);
+          if (entry.matchDate) {
+            let bucket = upcomingByDate.get(entry.matchDate);
+            if (!bucket) {
+              bucket = [];
+              upcomingByDate.set(entry.matchDate, bucket);
+            }
+            bucket.push(entry);
+          }
+        }
+      };
+      const resolveTeamDateMelbetOdds = (homeTeam: string, awayTeam: string, matchDate: string): ScrapedMarketOdds | undefined => {
+        if (!homeTeam || !awayTeam) return undefined;
+        ensureUpcomingOddsPool();
+        if (upcomingPoolCount === 0) return undefined;
+        const normDate = normalizeDateStr(matchDate || '');
+        const exactKey = `${homeTeam.trim().toLowerCase()}|${awayTeam.trim().toLowerCase()}|${normDate}`;
+        const exact = exactTeamDateOdds.get(exactKey);
+        if (exact) return exact;
+        if (!normDate) return undefined;
+        const base = new Date(`${normDate}T12:00:00Z`);
+        if (isNaN(base.getTime())) return undefined;
+        const dates = [getUtcDateStr(-1, base), normDate, getUtcDateStr(1, base)];
+        let best: { score: number; odds: ScrapedMarketOdds } | null = null;
+        for (const d of dates) {
+          const bucket = upcomingByDate.get(d);
+          if (!bucket) continue;
+          for (const cand of bucket) {
+            const hScore = teamMatchScore(homeTeam, cand.homeTeam);
+            if (hScore < 80) continue;
+            const aScore = teamMatchScore(awayTeam, cand.awayTeam);
+            if (aScore < 80) continue;
+            const combined = hScore + aScore;
+            if (!best || combined > best.score) {
+              best = { score: combined, odds: cand.odds };
+            }
+          }
+        }
+        return best?.odds;
+      };
+      const summary = predictionsDb.getEvaluationSummary();
+
+      const search = (params?.search || '').trim().toLowerCase();
+      const sortBy = (params?.sortBy || 'DEFAULT').toUpperCase();
+      const marketFilter = (params?.marketFilter || 'MOST_LIKELY').toUpperCase();
+      const popularMarkets =
+        marketFilter === 'POPULAR' && Array.isArray(params?.popularMarkets)
+          ? params.popularMarkets.slice(0, 3)
+          : undefined;
+      const resolvedDate = params?.dateFilter && params.dateFilter !== 'ALL' ? resolveDateFilter(params.dateFilter) : null;
+
+      const slimmed: Fixture[] = [];
+      let loopIdx = 0;
+      for (const m of rawMatches) {
+        loopIdx++;
+        if ((loopIdx & 31) === 31) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        if (!m.prediction) continue;
+        if (isSimulationLeague(m.league, m.leagueName, undefined, m.leagueUrl, m.stage, m.homeTeam, m.awayTeam)) continue;
+        if (isFavoritesFilter && !matchesAnyFavoriteLeague(m.league, m.leagueName, resolvedFavoriteLeagues)) continue;
+        if (isTopWinningFilter && !matchesTopWinningLeagueRefs(m.league, m.leagueName, resolvedTopWinningLeagues)) continue;
+        if (isExcludeLosingFilter && matchesMostLosingLeagueRefs(m.league, m.leagueName, resolvedMostLosingLeagues)) continue;
+        if (resolvedDate && !matchesResolvedDateFilter(m, resolvedDate)) continue;
+        if (search.length > 0) {
+          const blob = `${m.homeTeam || ''} ${m.awayTeam || ''} ${m.leagueName || ''}`.toLowerCase();
+          if (!blob.includes(search)) continue;
+        }
+        const cleanId = cleanFixtureId(m.id);
+        const resolvedMelbetOdds =
+          (m.marketOdds?.provider === 'MELBET' ? m.marketOdds : undefined) ||
+          (m.prediction?.marketOdds?.provider === 'MELBET' ? m.prediction.marketOdds : undefined) ||
+          cachedOddsMap.get(cleanId) ||
+          cachedOddsMap.get(m.id) ||
+          cachedOddsMap.get(`fs_${cleanId}`) ||
+          cachedOddsMap.get(`mb_${cleanId}`) ||
+          cachedOddsMap.get(`hist_${cleanId}`) ||
+          cachedOddsMap.get(`fs_hist_${cleanId}`) ||
+          cachedOddsMap.get(`scraped_${cleanId}`) ||
+          resolveTeamDateMelbetOdds(m.homeTeam, m.awayTeam, m.matchDate);
+
+        const { slimFixture } = buildSlimFixture(m, m.timestamp, activeSettings);
+        if (resolvedMelbetOdds?.provider === 'MELBET') {
+          slimFixture.marketOdds = resolvedMelbetOdds;
+        }
+        const hasStoredOverUnder = Array.isArray(m.markets) && m.markets.some((mk) => mk.key === 'OVER_25');
+        const hasStoredCombos = Array.isArray(m.markets) && m.markets.some((mk) => String(mk.key || '').startsWith('COMBO_'));
+        const rawMarketsSource =
+          m.markets && m.markets.length > 0 && hasStoredOverUnder && hasStoredCombos
+            ? m.markets
+            : ApexEngine.calculateMarkets(
+                m.prediction,
+                activeSettings,
+                m.homeTeam,
+                m.awayTeam,
+                resolvedMelbetOdds
+              ).markets;
+        const rawMarkets = (rawMarketsSource || []).filter((mk) => !isDisallowedMarketKey(mk.key) && mk.key !== 'DOUBLE_CHANCE_12');
+        const hasTrustedMelbetSource =
+          resolvedMelbetOdds?.provider === 'MELBET' ||
+          m.marketOdds?.provider === 'MELBET' ||
+          m.prediction?.marketOdds?.provider === 'MELBET';
+        if (rawMarkets.length > 0) {
+          slimFixture.markets = rawMarkets.map((mk) => {
+            const melbetExtracted = extractMelbetOddsServer(mk.key, resolvedMelbetOdds) ?? undefined;
+            const storedTrustedOdd =
+              hasTrustedMelbetSource &&
+              typeof mk.marketOdds === 'number' &&
+              Number.isFinite(mk.marketOdds) &&
+              mk.marketOdds > 1.01 &&
+              mk.marketOdds <= 100
+                ? Number(mk.marketOdds.toFixed(2))
+                : undefined;
+            const marketOdd = melbetExtracted ?? storedTrustedOdd;
+            return {
+              key: mk.key,
+              name: mk.name,
+              probability: Number(Number(mk.probability ?? 0).toFixed(3)),
+              isBanker: Boolean(mk.isBanker),
+              ...(marketOdd !== undefined ? { marketOdds: marketOdd } : {}),
+            };
+          });
+        }
+        const activeMarketPick = resolveMarketPickForMarkets(slimFixture.markets || rawMarkets, marketFilter, popularMarkets);
+        if (activeMarketPick === null) continue;
+        if (activeMarketPick) {
+          slimFixture.activeMarketPick = activeMarketPick;
+        }
+        slimmed.push(slimFixture);
+        if (fetchAllForFilter && effectiveLimit > 0 && slimmed.length >= effectiveLimit) {
+          break;
+        }
+      }
+
+      const sorted = sortFixturesForQuery(slimmed, sortBy, marketFilter);
+      const totalCount = sorted.length;
+      const pagedMatches =
+        usePagination && reqPage && reqPageSize
+          ? sorted.slice((reqPage - 1) * reqPageSize, reqPage * reqPageSize)
+          : sorted;
+      const groups = buildGroupsForFixtures(pagedMatches);
+      const totalPages = usePagination && reqPageSize ? Math.max(1, Math.ceil(totalCount / reqPageSize)) : 1;
+
+      const payloadObj: Record<string, any> = {
+        success: true,
+        provider: 'PREDICTIONS_DB',
+        count: totalCount,
+        matches: pagedMatches,
+        groups,
+        summary,
+      };
+      if (usePagination && reqPage && reqPageSize) {
+        payloadObj.totalCount = totalCount;
+        payloadObj.page = reqPage;
+        payloadObj.pageSize = reqPageSize;
+        payloadObj.totalPages = totalPages;
+        payloadObj.hasMore = reqPage < totalPages;
+      }
+
+      const jsonPayload = JSON.stringify(payloadObj);
+      const etag = makeEtag(jsonPayload);
+      this.lruSet(
+        this.historyQueryCache,
+        historyCacheKey,
+        {
+          jsonPayload,
+          etag,
+          timestamp: Date.now(),
+        },
+        this.HISTORY_QUERY_CACHE_MAX
+      );
+      return { jsonPayload, etag };
+    };
+
+    const taskPromise = buildTask().finally(() => {
+      if (this.historyQueryInFlight.get(historyCacheKey) === taskPromise) {
+        this.historyQueryInFlight.delete(historyCacheKey);
+      }
     });
-    const cachedOddsMap = db.getBatchMatchOddsCache(rawMatches.map((m) => m.id));
-    const upcomingTeamDatePool = db.getUpcomingMelbetTeamDatePool();
-    const exactTeamDateOdds = new Map<string, ScrapedMarketOdds>();
-    for (const entry of upcomingTeamDatePool) {
-      const key = `${entry.homeTeam.trim().toLowerCase()}|${entry.awayTeam.trim().toLowerCase()}|${entry.matchDate}`;
-      if (!exactTeamDateOdds.has(key)) exactTeamDateOdds.set(key, entry.odds);
+    if (!params?.forceRefresh) {
+      this.historyQueryInFlight.set(historyCacheKey, taskPromise);
     }
-    const resolveTeamDateMelbetOdds = (homeTeam: string, awayTeam: string, matchDate: string): ScrapedMarketOdds | undefined => {
-      if (!homeTeam || !awayTeam || upcomingTeamDatePool.length === 0) return undefined;
-      const normDate = normalizeDateStr(matchDate || '');
-      const exactKey = `${homeTeam.trim().toLowerCase()}|${awayTeam.trim().toLowerCase()}|${normDate}`;
-      const exact = exactTeamDateOdds.get(exactKey);
-      if (exact) return exact;
-      const targetMs = normDate ? Date.parse(`${normDate}T12:00:00Z`) : NaN;
-      let best: { score: number; odds: ScrapedMarketOdds } | null = null;
-      for (const cand of upcomingTeamDatePool) {
-        if (Number.isFinite(targetMs) && cand.matchDate) {
-          const candMs = Date.parse(`${cand.matchDate}T12:00:00Z`);
-          if (Number.isFinite(candMs) && Math.abs(candMs - targetMs) > 86_400_000) continue;
-        }
-        const hScore = teamMatchScore(homeTeam, cand.homeTeam);
-        if (hScore < 80) continue;
-        const aScore = teamMatchScore(awayTeam, cand.awayTeam);
-        if (aScore < 80) continue;
-        const combined = hScore + aScore;
-        if (!best || combined > best.score) {
-          best = { score: combined, odds: cand.odds };
-        }
-      }
-      return best?.odds;
-    };
-    const summary = predictionsDb.getEvaluationSummary();
-
-    const search = (params?.search || '').trim().toLowerCase();
-    const sortBy = (params?.sortBy || 'DEFAULT').toUpperCase();
-    const marketFilter = (params?.marketFilter || 'MOST_LIKELY').toUpperCase();
-    const popularMarkets =
-      marketFilter === 'POPULAR' && Array.isArray(params?.popularMarkets)
-        ? params.popularMarkets.slice(0, 3)
-        : undefined;
-    const resolvedDate = params?.dateFilter && params.dateFilter !== 'ALL' ? resolveDateFilter(params.dateFilter) : null;
-
-    const slimmed: Fixture[] = [];
-    for (const m of rawMatches) {
-      if (!m.prediction) continue;
-      if (isSimulationLeague(m.league, m.leagueName, undefined, m.leagueUrl, m.stage, m.homeTeam, m.awayTeam)) continue;
-      if (isFavoritesFilter && !matchesAnyFavoriteLeague(m.league, m.leagueName, resolvedFavoriteLeagues)) continue;
-      if (isTopWinningFilter && !matchesTopWinningLeagueRefs(m.league, m.leagueName, resolvedTopWinningLeagues)) continue;
-      if (isExcludeLosingFilter && matchesMostLosingLeagueRefs(m.league, m.leagueName, resolvedMostLosingLeagues)) continue;
-      if (resolvedDate && !matchesResolvedDateFilter(m, resolvedDate)) continue;
-      if (search.length > 0) {
-        const blob = `${m.homeTeam || ''} ${m.awayTeam || ''} ${m.leagueName || ''}`.toLowerCase();
-        if (!blob.includes(search)) continue;
-      }
-      const cleanId = cleanFixtureId(m.id);
-      const resolvedMelbetOdds =
-        (m.marketOdds?.provider === 'MELBET' ? m.marketOdds : undefined) ||
-        (m.prediction?.marketOdds?.provider === 'MELBET' ? m.prediction.marketOdds : undefined) ||
-        cachedOddsMap.get(cleanId) ||
-        cachedOddsMap.get(m.id) ||
-        cachedOddsMap.get(`fs_${cleanId}`) ||
-        cachedOddsMap.get(`mb_${cleanId}`) ||
-        cachedOddsMap.get(`hist_${cleanId}`) ||
-        cachedOddsMap.get(`fs_hist_${cleanId}`) ||
-        cachedOddsMap.get(`scraped_${cleanId}`) ||
-        resolveTeamDateMelbetOdds(m.homeTeam, m.awayTeam, m.matchDate);
-
-      const { slimFixture } = buildSlimFixture(m, m.timestamp, activeSettings);
-      if (resolvedMelbetOdds?.provider === 'MELBET') {
-        slimFixture.marketOdds = resolvedMelbetOdds;
-      }
-      const hasStoredOverUnder = Array.isArray(m.markets) && m.markets.some((mk) => mk.key === 'OVER_25');
-      const hasStoredCombos = Array.isArray(m.markets) && m.markets.some((mk) => String(mk.key || '').startsWith('COMBO_'));
-      const rawMarketsSource =
-        m.markets && m.markets.length > 0 && hasStoredOverUnder && hasStoredCombos
-          ? m.markets
-          : ApexEngine.calculateMarkets(
-              m.prediction,
-              activeSettings,
-              m.homeTeam,
-              m.awayTeam,
-              resolvedMelbetOdds
-            ).markets;
-      const rawMarkets = (rawMarketsSource || []).filter((mk) => !isDisallowedMarketKey(mk.key) && mk.key !== 'DOUBLE_CHANCE_12');
-      const hasTrustedMelbetSource =
-        resolvedMelbetOdds?.provider === 'MELBET' ||
-        m.marketOdds?.provider === 'MELBET' ||
-        m.prediction?.marketOdds?.provider === 'MELBET';
-      if (rawMarkets.length > 0) {
-        slimFixture.markets = rawMarkets.map((mk) => {
-          const melbetExtracted = extractMelbetOddsServer(mk.key, resolvedMelbetOdds) ?? undefined;
-          const storedTrustedOdd =
-            hasTrustedMelbetSource &&
-            typeof mk.marketOdds === 'number' &&
-            Number.isFinite(mk.marketOdds) &&
-            mk.marketOdds > 1.01 &&
-            mk.marketOdds <= 100
-              ? Number(mk.marketOdds.toFixed(2))
-              : undefined;
-          const marketOdd = melbetExtracted ?? storedTrustedOdd;
-          return {
-            key: mk.key,
-            name: mk.name,
-            probability: Number(Number(mk.probability ?? 0).toFixed(3)),
-            isBanker: Boolean(mk.isBanker),
-            ...(marketOdd !== undefined ? { marketOdds: marketOdd } : {}),
-          };
-        });
-      }
-      const activeMarketPick = resolveMarketPickForMarkets(slimFixture.markets || rawMarkets, marketFilter, popularMarkets);
-      if (activeMarketPick === null) continue;
-      if (activeMarketPick) {
-        slimFixture.activeMarketPick = activeMarketPick;
-      }
-      slimmed.push(slimFixture);
-      if (fetchAllForFilter && effectiveLimit > 0 && slimmed.length >= effectiveLimit) {
-        break;
-      }
-    }
-
-    const sorted = sortFixturesForQuery(slimmed, sortBy, marketFilter);
-    const totalCount = sorted.length;
-    const pagedMatches =
-      usePagination && reqPage && reqPageSize
-        ? sorted.slice((reqPage - 1) * reqPageSize, reqPage * reqPageSize)
-        : sorted;
-    const groups = buildGroupsForFixtures(pagedMatches);
-    const totalPages = usePagination && reqPageSize ? Math.max(1, Math.ceil(totalCount / reqPageSize)) : 1;
-
-    const payloadObj: Record<string, any> = {
-      success: true,
-      provider: 'PREDICTIONS_DB',
-      count: totalCount,
-      matches: pagedMatches,
-      groups,
-      summary,
-    };
-    if (usePagination && reqPage && reqPageSize) {
-      payloadObj.totalCount = totalCount;
-      payloadObj.page = reqPage;
-      payloadObj.pageSize = reqPageSize;
-      payloadObj.totalPages = totalPages;
-      payloadObj.hasMore = reqPage < totalPages;
-    }
-
-    const jsonPayload = JSON.stringify(payloadObj);
-    const etag = makeEtag(jsonPayload);
-    this.lruSet(
-      this.historyQueryCache,
-      historyCacheKey,
-      {
-        jsonPayload,
-        etag,
-        timestamp: Date.now(),
-      },
-      this.HISTORY_QUERY_CACHE_MAX
-    );
-    return { jsonPayload, etag };
+    return taskPromise;
   }
 
   /**

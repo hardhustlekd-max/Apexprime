@@ -406,6 +406,7 @@ export function ensurePerformanceIndexes(dbInstance?: Database.Database): void {
 
     // flashscore_scraped_matches: status + date + case-insensitive team lookups
     'CREATE INDEX IF NOT EXISTS idx_scraped_status_upper_date ON flashscore_scraped_matches(UPPER(status), match_date DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_scraped_date_prefix ON flashscore_scraped_matches(SUBSTR(match_date, 1, 10))',
     'CREATE INDEX IF NOT EXISTS idx_scraped_home_lower_date ON flashscore_scraped_matches(LOWER(home_name), match_date DESC)',
     'CREATE INDEX IF NOT EXISTS idx_scraped_away_lower_date ON flashscore_scraped_matches(LOWER(away_name), match_date DESC)',
 

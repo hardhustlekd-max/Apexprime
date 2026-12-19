@@ -425,7 +425,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         if (historyCountRef.current === 0 && !hasInstantCache) {
           setIsLoadingHistory(true);
         }
-        const { matches, groups, summary, sqliteBlocked } = await EngineService.getHistoricalEvaluation(
+        const { matches, groups, summary, sqliteBlocked, error } = await EngineService.getHistoricalEvaluation(
           selectedLeague,
           200,
           isRefreshBump,
@@ -436,6 +436,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             setHistoryFixtures([]);
             setHistoryGroups([]);
             setHistorySummary(null);
+            return;
+          }
+          if (error && historyCountRef.current > 0 && (!matches || matches.length === 0)) {
             return;
           }
           setHistoryFixtures(matches);

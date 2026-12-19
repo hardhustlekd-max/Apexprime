@@ -152,6 +152,7 @@ export class EngineService {
   private static inFlightLiveScoresPromise: Promise<LiveScore[]> | null = null;
   private static inFlightLiveFixturesPromises = new Map<string, Promise<LiveFixturesResponse>>();
   private static inFlightMatchDetailPromises = new Map<string, Promise<Fixture | null>>();
+  private static inFlightHistoryPromises = new Map<string, Promise<any>>();
 
   private static async safeJsonFetch(url: string, options?: RequestInit): Promise<any> {
     const isGet = !options?.method || options.method.toUpperCase() === 'GET';
@@ -2219,80 +2220,97 @@ export class EngineService {
         : '';
     const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
     const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
-    const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
-
-    const params = new URLSearchParams();
-    if (league !== 'ALL') params.set('league', league);
-    if (league === 'FAVORITES') {
-      params.set('favLeagues', JSON.stringify(getFavoriteLeagues()));
-    }
-    params.set('limit', String(limit));
-    if (search) params.set('search', search);
-    if (sortBy !== 'DEFAULT') params.set('sortBy', sortBy);
-    if (marketFilter !== 'MOST_LIKELY') params.set('marketFilter', marketFilter);
-    if (popularKey) params.set('popularMarkets', popularKey);
-    if (refresh) params.set('refresh', 'true');
-
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (!refresh && cached?.etag) {
-      headers['If-None-Match'] = cached.etag;
+    const inFlightKey = `${cacheKey}:${refresh ? 'refresh' : 'normal'}`;
+    const existingInFlight = this.inFlightHistoryPromises.get(inFlightKey);
+    if (existingInFlight) {
+      return existingInFlight;
     }
 
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
-    let loadError: string | undefined;
+    const requestPromise = (async () => {
+      const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
 
-    try {
-      const res = await fetch(`/api/fixtures/history?${params.toString()}`, {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(headers),
-        cache: refresh ? 'no-store' : 'no-cache',
-        signal: controller?.signal,
-      });
-      if (res.status === 304 && cached?.data) {
+      const params = new URLSearchParams();
+      if (league !== 'ALL') params.set('league', league);
+      if (league === 'FAVORITES') {
+        params.set('favLeagues', JSON.stringify(getFavoriteLeagues()));
+      }
+      params.set('limit', String(limit));
+      if (search) params.set('search', search);
+      if (sortBy !== 'DEFAULT') params.set('sortBy', sortBy);
+      if (marketFilter !== 'MOST_LIKELY') params.set('marketFilter', marketFilter);
+      if (popularKey) params.set('popularMarkets', popularKey);
+      if (refresh) params.set('refresh', 'true');
+
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (!refresh && cached?.etag) {
+        headers['If-None-Match'] = cached.etag;
+      }
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 45_000) : null;
+      let loadError: string | undefined;
+
+      try {
+        const res = await fetch(`/api/fixtures/history?${params.toString()}`, {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders(headers),
+          cache: refresh ? 'no-store' : 'no-cache',
+          signal: controller?.signal,
+        });
+        if (res.status === 304 && cached?.data) {
+          return cached.data;
+        }
+        if (res.ok) {
+          const serverData = await res.json();
+          if (serverData?.sqliteBlocked) {
+            void ClientCache.clearDynamicData();
+            return {
+              matches: [],
+              groups: [],
+              summary: serverData.summary || null,
+              sqliteBlocked: true,
+              sqliteGate: serverData.sqliteGate,
+            };
+          }
+          if (serverData && serverData.success && Array.isArray(serverData.matches)) {
+            const result = {
+              matches: serverData.matches,
+              groups: Array.isArray(serverData.groups) ? serverData.groups : [],
+              summary: serverData.summary || null,
+            };
+            const etag = res.headers.get('ETag') || undefined;
+            void ClientCache.setEntry(cacheKey, result, etag);
+            return result;
+          }
+          loadError = serverData?.error || 'Unexpected response loading historical predictions.';
+        } else {
+          loadError = `Failed to load historical predictions (HTTP ${res.status}).`;
+        }
+      } catch (err: any) {
+        loadError =
+          err?.name === 'AbortError'
+            ? 'Historical predictions request timed out. Please retry.'
+            : err?.message || 'Network error loading historical predictions.';
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+
+      if (cached?.data) {
         return cached.data;
       }
-      if (res.ok) {
-        const serverData = await res.json();
-        if (serverData?.sqliteBlocked) {
-          void ClientCache.clearDynamicData();
-          return {
-            matches: [],
-            groups: [],
-            summary: serverData.summary || null,
-            sqliteBlocked: true,
-            sqliteGate: serverData.sqliteGate,
-          };
-        }
-        if (serverData && serverData.success && Array.isArray(serverData.matches)) {
-          const result = {
-            matches: serverData.matches,
-            groups: Array.isArray(serverData.groups) ? serverData.groups : [],
-            summary: serverData.summary || null,
-          };
-          const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setEntry(cacheKey, result, etag);
-          return result;
-        }
-        loadError = serverData?.error || 'Unexpected response loading historical predictions.';
-      } else {
-        loadError = `Failed to load historical predictions (HTTP ${res.status}).`;
-      }
-    } catch (err: any) {
-      loadError =
-        err?.name === 'AbortError'
-          ? 'Historical predictions request timed out. Please retry.'
-          : err?.message || 'Network error loading historical predictions.';
+
+      return { matches: [], groups: [], summary: null, ...(loadError ? { error: loadError } : {}) };
+    })();
+
+    this.inFlightHistoryPromises.set(inFlightKey, requestPromise);
+    try {
+      return await requestPromise;
     } finally {
-      if (timeoutId) clearTimeout(timeoutId);
+      if (this.inFlightHistoryPromises.get(inFlightKey) === requestPromise) {
+        this.inFlightHistoryPromises.delete(inFlightKey);
+      }
     }
-
-    if (cached?.data) {
-      return cached.data;
-    }
-
-    return { matches: [], groups: [], summary: null, ...(loadError ? { error: loadError } : {}) };
   }
 
   public static async exportPredictions(sortByProb?: 'desc' | 'asc'): Promise<{
