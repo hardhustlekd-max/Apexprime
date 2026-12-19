@@ -35,10 +35,50 @@ process.on('unhandledRejection', (reason) => {
 // Enforce HMR disabled in AI Studio dev server environment to prevent WebSocket errors
 process.env.DISABLE_HMR = 'true';
 
+function resolveServerPort(isRailwayEnv: boolean): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--port=')) {
+      const val = Number.parseInt(arg.slice('--port='.length), 10);
+      if (Number.isFinite(val) && val > 0) return val;
+    } else if ((arg === '--port' || arg === '-p') && i + 1 < args.length) {
+      const val = Number.parseInt(args[i + 1], 10);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  }
+
+  const parsedPort = Number.parseInt(process.env.PORT ?? '', 10);
+  const nginxPort = Number.parseInt(process.env.NGINX_PORT ?? '', 10);
+  const defaultAppPort = Number.parseInt(process.env.DEFAULT_APP_PORT ?? '', 10);
+  const fallbackPort = Number.isFinite(defaultAppPort) && defaultAppPort > 0 ? defaultAppPort : 3000;
+
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    !isRailwayEnv &&
+    Number.isFinite(nginxPort) &&
+    parsedPort === nginxPort
+  ) {
+    return fallbackPort;
+  }
+
+  return Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : fallbackPort;
+}
+
+const yieldEventLoop = (ms = 25): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
 async function startServer() {
   loggerService.setMaxLogs(runtimeConstraints.loggerMaxEntries);
-  const parsedPort = Number.parseInt(process.env.PORT ?? '', 10);
-  const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
+
+  const distPath = path.join(process.cwd(), 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  const isRailwayEnv = Boolean(
+    process.env.RAILWAY_ENVIRONMENT ||
+      process.env.RAILWAY_ENVIRONMENT_ID ||
+      process.env.RAILWAY_SERVICE_ID
+  );
+  const PORT = resolveServerPort(isRailwayEnv);
 
   const storageInfo = getPersistentStorageInfo();
   console.log(
@@ -55,41 +95,9 @@ async function startServer() {
     console.warn('[Server] Gate restore notice:', err?.message || err);
   }
 
-  const distPath = path.join(process.cwd(), 'dist');
-  const distIndexPath = path.join(distPath, 'index.html');
-  const isRailwayEnv = Boolean(
-    process.env.RAILWAY_ENVIRONMENT ||
-      process.env.RAILWAY_ENVIRONMENT_ID ||
-      process.env.RAILWAY_SERVICE_ID
-  );
   const isProdEnv = process.env.NODE_ENV === 'production' || (isRailwayEnv && fs.existsSync(distIndexPath));
 
-  // Register Vite dev middleware or production static asset serving BEFORE listening
-  // so neither '/' nor '/api/health' ever 404s while DB subsystems initialize.
-  let useViteDevMiddleware = !isProdEnv;
-  if (useViteDevMiddleware) {
-    try {
-      const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: {
-          middlewareMode: true,
-          hmr: false,
-          watch: null,
-        },
-        appType: 'spa',
-      });
-      app.use(vite.middlewares);
-    } catch (err) {
-      if (fs.existsSync(distIndexPath)) {
-        console.warn('[Server] Vite dev dependency unavailable; serving static production build from dist/.');
-        useViteDevMiddleware = false;
-      } else {
-        throw err;
-      }
-    }
-  }
-
-  if (!useViteDevMiddleware) {
+  const mountStaticProduction = () => {
     if (!fs.existsSync(distIndexPath)) {
       throw new Error(`Production frontend bundle missing at ${distIndexPath}. Run "npm run build" first.`);
     }
@@ -114,6 +122,62 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(distIndexPath);
     });
+  };
+
+  // Start Vite dev middleware asynchronously BEFORE listening, without blocking app.listen(PORT)
+  // so '/api/health' responds immediately while page requests cleanly await Vite readiness.
+  if (!isProdEnv) {
+    let viteMiddlewares: express.RequestHandler | null = null;
+    let fallbackStaticReady = false;
+    const viteInitPromise = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            hmr: false,
+            ws: false,
+            watch: null,
+          },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteMiddlewares = vite.middlewares;
+        return vite;
+      })
+      .catch((err) => {
+        if (fs.existsSync(distIndexPath)) {
+          console.warn('[Server] Vite dev middleware unavailable; falling back to static build in dist/.');
+          fallbackStaticReady = true;
+          mountStaticProduction();
+          return null;
+        }
+        console.error('[Server] Failed to initialize Vite dev middleware:', err);
+        throw err;
+      });
+
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/') || req.path === '/api' || req.path === '/health') {
+        return next();
+      }
+      if (viteMiddlewares) {
+        return viteMiddlewares(req, res, next);
+      }
+      if (fallbackStaticReady) {
+        return next();
+      }
+      viteInitPromise
+        .then(() => {
+          if (viteMiddlewares) {
+            viteMiddlewares(req, res, next);
+          } else {
+            next();
+          }
+        })
+        .catch(next);
+    });
+  } else {
+    mountStaticProduction();
   }
 
   // Bind and listen on PORT immediately so reverse proxies (Cloud Run, Railway, Envoy)
@@ -151,28 +215,34 @@ async function startServer() {
     idleHousekeeper.unref();
   }
 
-  // Defer SQLite schema checks, DB init, and auth migrations until after server is listening
+  // Defer SQLite schema checks, DB init, and auth migrations until after server is listening,
+  // yielding between synchronous better-sqlite3 steps so HTTP health/root probes stay sub-10ms.
   const bootstrapDelayMs = runtimeConstraints.isLowMemoryMode ? 12000 : 4000;
-  setImmediate(() => {
+  setTimeout(() => {
     void (async () => {
       try {
         if (ACCOUNT_MANAGEMENT_ENABLED) {
           await ensureAuthSchemaReady().catch((err) => {
             console.warn('[AuthDB] Startup migration notice:', err?.message || err);
           });
+          await yieldEventLoop();
         }
 
         if (restored.enabled) {
           await db.init().catch((err) => {
             console.warn('[SQLite] Deferred db.init notice:', err?.message || err);
           });
+          await yieldEventLoop();
           await predictionsDb.init().catch((err) => {
             console.warn('[SQLite] Deferred predictionsDb.init notice:', err?.message || err);
           });
+          await yieldEventLoop();
           void fixturesWorkerService.prewarmCachesOnBoot().catch((err) => {
             console.warn('[FixturesWorker] Boot pre-warm error:', err?.message || err);
           });
+          await yieldEventLoop();
           pruneAndCheckpointAuthDb();
+          await yieldEventLoop();
           runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
           setTimeout(() => {
             ServerEngine.scheduleCalibrationBootstrapIfNeeded();
@@ -193,7 +263,7 @@ async function startServer() {
         console.warn('[Server] Deferred startup notice:', err?.message || err);
       }
     })();
-  });
+  }, 400);
 
   // Shutdown handler: prevent background async work from re-opening SQLite after closing
   let shuttingDown = false;

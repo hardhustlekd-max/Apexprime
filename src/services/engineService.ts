@@ -562,12 +562,15 @@ export class EngineService {
       ? '/api/fixtures/featured-tips/evaluation?force=1'
       : '/api/fixtures/featured-tips/evaluation';
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12_000) : null;
     try {
       const res = await fetch(url, {
         method: 'GET',
         credentials: 'include',
         headers: buildClientAuthHeaders(headers),
         cache: forceRefresh ? 'no-store' : 'no-cache',
+        signal: controller?.signal,
       });
       if (res.status === 304 && cached?.data) {
         return cached.data;
@@ -584,7 +587,9 @@ export class EngineService {
           return data as FeaturedTipsEvaluationResponse;
         }
       }
-    } catch {}
+    } catch {} finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
 
     if (cached?.data) {
       return cached.data;
@@ -688,12 +693,15 @@ export class EngineService {
     const queryString = query.toString();
     const url = `/api/fixtures/value-bets/evaluation${queryString ? `?${queryString}` : ''}`;
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12_000) : null;
     try {
       const res = await fetch(url, {
         method: 'GET',
         credentials: 'include',
         headers: buildClientAuthHeaders(headers),
         cache: forceRefresh ? 'no-store' : 'no-cache',
+        signal: controller?.signal,
       });
       if (res.status === 304 && cached?.data) {
         return cached.data;
@@ -710,7 +718,9 @@ export class EngineService {
           return data as ValueEdgeEvaluationResponse;
         }
       }
-    } catch {}
+    } catch {} finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
 
     if (cached?.data) {
       return cached.data;
@@ -2189,6 +2199,7 @@ export class EngineService {
     } | null;
     sqliteBlocked?: boolean;
     sqliteGate?: SqliteGateState;
+    error?: string;
   }> {
     if (this.isClientLoadDataBlocked()) {
       return {
@@ -2227,12 +2238,17 @@ export class EngineService {
       headers['If-None-Match'] = cached.etag;
     }
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+    let loadError: string | undefined;
+
     try {
       const res = await fetch(`/api/fixtures/history?${params.toString()}`, {
         method: 'GET',
         credentials: 'include',
         headers: buildClientAuthHeaders(headers),
         cache: refresh ? 'no-store' : 'no-cache',
+        signal: controller?.signal,
       });
       if (res.status === 304 && cached?.data) {
         return cached.data;
@@ -2259,10 +2275,24 @@ export class EngineService {
           void ClientCache.setEntry(cacheKey, result, etag);
           return result;
         }
+        loadError = serverData?.error || 'Unexpected response loading historical predictions.';
+      } else {
+        loadError = `Failed to load historical predictions (HTTP ${res.status}).`;
       }
-    } catch {}
+    } catch (err: any) {
+      loadError =
+        err?.name === 'AbortError'
+          ? 'Historical predictions request timed out. Please retry.'
+          : err?.message || 'Network error loading historical predictions.';
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
 
-    return cached?.data || { matches: [], groups: [], summary: null };
+    if (cached?.data) {
+      return cached.data;
+    }
+
+    return { matches: [], groups: [], summary: null, ...(loadError ? { error: loadError } : {}) };
   }
 
   public static async exportPredictions(sortByProb?: 'desc' | 'asc'): Promise<{

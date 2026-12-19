@@ -514,6 +514,21 @@ class LeaguePerformanceDatabase {
         .all() as any[];
 
       if (rows.length === 0 && ensurePopulated) {
+        const hasSettledDb = Boolean(
+          sqliteDb
+            .prepare(
+              `SELECT 1 FROM predictions
+               WHERE UPPER(status) = 'FINISHED'
+                 AND home_score IS NOT NULL
+                 AND away_score IS NOT NULL
+               LIMIT 1`
+            )
+            .get()
+        );
+        const hasImported = this.readImportedOutcomesMap().size > 0;
+        if (!hasSettledDb && !hasImported) {
+          return [];
+        }
         return this.recomputeAndPersistRankings();
       }
 

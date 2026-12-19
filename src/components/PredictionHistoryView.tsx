@@ -828,6 +828,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   );
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isSyncingHistory, setIsSyncingHistory] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Redesigned Top Filter States (All Markets + Combos + League + Search + Date + Prob + Outcome + Sort)
   const [marketCategory, setMarketCategory] = usePersistedState<HistoryMarketCategory>(
@@ -949,6 +950,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
 
   const lastHistorySyncKeyRef = useRef<string>('');
   const prevHistoryRefreshKeyRef = useRef<number>(refreshKey);
+  const historyFetchSeqRef = useRef<number>(0);
 
   // Restore any persisted full imported JSON evaluation from local cache on mount
   useEffect(() => {
@@ -966,18 +968,22 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   }, []);
 
   const fetchHistory = async (showRefreshing = false) => {
+    const reqSeq = ++historyFetchSeqRef.current;
     if (isLoadDataBlocked) {
       setHistory([]);
       setSummary(null);
+      setLoadError(null);
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
     if (!isLoadDataEnabled) {
+      setLoadError(null);
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
+    setLoadError(null);
     if (showRefreshing) {
       setIsRefreshing(true);
     } else if (historyCountRef.current === 0) {
@@ -985,15 +991,20 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     }
     try {
       // Query Server SQLite first (EngineService falls back to IndexedDB automatically if server fails)
-      const { matches, summary: evalSummary, sqliteBlocked } = await EngineService.getHistoricalEvaluation(
+      const { matches, summary: evalSummary, sqliteBlocked, error } = await EngineService.getHistoricalEvaluation(
         'ALL',
         0,
         showRefreshing
       );
+      if (reqSeq !== historyFetchSeqRef.current) return;
       if (sqliteBlocked) {
         setHistory([]);
         setSummary(null);
+        setLoadError(null);
         return;
+      }
+      if (error) {
+        setLoadError(error);
       }
       setSummary(evalSummary);
 
@@ -1017,24 +1028,34 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         void EngineService.getLeaguesCatalog(true).catch(() => {});
         onLeaguePerformanceUpdated?.();
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (reqSeq === historyFetchSeqRef.current) {
+        setLoadError(err?.message || 'Failed to load historical predictions.');
+      }
       console.error('Error fetching historical predictions:', err);
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (reqSeq === historyFetchSeqRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   };
 
   useEffect(() => {
     if (isLoadDataBlocked) {
+      historyFetchSeqRef.current += 1;
       lastHistorySyncKeyRef.current = '';
       setHistory([]);
       setSummary(null);
+      setLoadError(null);
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
     if (!isLoadDataEnabled) {
+      historyFetchSeqRef.current += 1;
+      lastHistorySyncKeyRef.current = '';
+      setLoadError(null);
       setIsLoading(false);
       setIsRefreshing(false);
       return;
@@ -2025,10 +2046,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     });
   }, []);
 
-  if (isLoading && history.length === 0 && !importedEvaluation) {
-    return <LoadingState label="Loading historical predictions..." minHeight="min-h-[11.25rem]" />;
-  }
-
   return (
     <div className="space-y-3 font-sans">
       <input
@@ -2290,13 +2307,17 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       )}
 
       {evalSection === 'MARKET_CALIBRATION' ? (
-        <MarketProbabilityCalibrationSection
-          fixtures={history}
-          importedEvaluation={importedEvaluation}
-          onSelectDetail={onSelectDetail}
-          isLoadDataEnabled={isLoadDataEnabled}
-          isLoadDataBlocked={isLoadDataBlocked}
-        />
+        isLoading && history.length === 0 && !importedEvaluation ? (
+          <LoadingState label="Loading historical predictions..." minHeight="min-h-[11.25rem]" />
+        ) : (
+          <MarketProbabilityCalibrationSection
+            fixtures={history}
+            importedEvaluation={importedEvaluation}
+            onSelectDetail={onSelectDetail}
+            isLoadDataEnabled={isLoadDataEnabled}
+            isLoadDataBlocked={isLoadDataBlocked}
+          />
+        )
       ) : !importedEvaluation && evalSection === 'FEATURED_TIPS' ? (
         <FeaturedTipsEvaluationSection
           onSelectDetail={onSelectDetail}
@@ -3430,8 +3451,22 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         </div>
       )}
 
-      {/* Empty States or Paginated History List */}
-      {!importedEvaluation && history.length === 0 ? (
+      {/* Loading, Error, Empty States or Paginated History List */}
+      {!importedEvaluation && isLoading && history.length === 0 ? (
+        <LoadingState label="Loading historical predictions..." minHeight="min-h-[11.25rem]" />
+      ) : !importedEvaluation && loadError && history.length === 0 ? (
+        <EmptyState
+          icon={<AlertTriangle className="w-5 h-5 text-theme-danger" />}
+          title="Could not load historical predictions"
+          description={loadError}
+          actions={
+            <Button variant="primary" size="sm" onClick={() => void fetchHistory(true)}>
+              <span>Retry</span>
+            </Button>
+          }
+          minHeight="min-h-[9.75rem]"
+        />
+      ) : !importedEvaluation && history.length === 0 ? (
         <EmptyState
           icon={<BarChart3 className="w-5 h-5" />}
           title="No prediction history found"

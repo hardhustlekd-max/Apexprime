@@ -2849,7 +2849,17 @@ class FixturesWorkerService {
 
     await db.init();
     await predictionsDb.init();
-    await predictionsDb.reconcileAndSyncResults({ force: Boolean(params?.forceRefresh) });
+    await predictionsDb.reconcileStaleMatches(false);
+    if (params?.forceRefresh) {
+      await Promise.race([
+        predictionsDb.reconcileAndSyncResults({ force: true }).catch((err) => {
+          console.warn('[FixturesWorker] Forced remote history sync notice:', err?.message || err);
+        }),
+        new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+      ]);
+    } else {
+      void predictionsDb.syncPendingPredictionResultsFromRemote(false).catch(() => {});
+    }
 
     const rawPage = params?.page !== undefined ? Math.floor(Number(params.page)) : undefined;
     const rawPageSize = params?.pageSize !== undefined ? Math.floor(Number(params.pageSize)) : undefined;
