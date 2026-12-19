@@ -1,10 +1,10 @@
 import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import { Fixture, SlipBet } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
-import { formatMatchDateTime } from '../core/dateUtils.js';
 import { formatBirr } from '../core/formatters.js';
 import { usePersistedState, useVisibilityPausedInterval } from '../core/workspacePersistence.js';
 import { Card, SectionHeader, EmptyState, LoadingState, Badge, Button } from './ui/index.js';
+import { PlacedBetSlipDrawer } from './PlacedBetSlipDrawer.js';
 import {
   Ticket,
   CheckCircle2,
@@ -13,7 +13,7 @@ import {
   Coins,
   Trash2,
   MinusCircle,
-  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 
 interface BetsViewProps {
@@ -44,8 +44,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     'bets.filterStatus',
     'ALL'
   );
-  const [expandedIdsList, setExpandedIdsList] = usePersistedState<string[]>('bets.expandedIds', []);
-  const expandedIds = useMemo(() => new Set(expandedIdsList), [expandedIdsList]);
+  const [selectedBetId, setSelectedBetId] = useState<string | null>(null);
   const hasLoadedOnceRef = useRef<boolean>(Boolean(initialBets !== null));
   const isFetchingRef = useRef<boolean>(false);
 
@@ -112,46 +111,28 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     try {
       await EngineService.deleteBet(id);
       setBets((prev) => prev.filter((b) => b.id !== id));
-      setExpandedIdsList((prev) => prev.filter((item) => item !== id));
+      setSelectedBetId((prev) => (prev === id ? null : prev));
     } catch (err) {
       console.error('Failed to delete bet:', err);
     }
-  }, [isLoadDataEnabled, setExpandedIdsList]);
-
-  const toggleExpand = useCallback((id: string) => {
-    setExpandedIdsList((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  }, [setExpandedIdsList]);
+  }, [isLoadDataEnabled]);
 
   const filteredBets = useMemo(
     () => (filterStatus === 'ALL' ? bets : bets.filter((b) => b.status === filterStatus)),
     [bets, filterStatus]
   );
 
-  const allExpanded = useMemo(
-    () => filteredBets.length > 0 && filteredBets.every((b) => expandedIds.has(b.id)),
-    [filteredBets, expandedIds]
+  const selectedBet = useMemo(
+    () => (selectedBetId ? bets.find((b) => b.id === selectedBetId) || null : null),
+    [bets, selectedBetId]
   );
-
-  const toggleAll = useCallback(() => {
-    if (allExpanded) {
-      const visibleIds = new Set(filteredBets.map((b) => b.id));
-      setExpandedIdsList((prev) => prev.filter((id) => !visibleIds.has(id)));
-    } else {
-      setExpandedIdsList((prev) => {
-        const next = new Set(prev);
-        for (const b of filteredBets) next.add(b.id);
-        return Array.from(next);
-      });
-    }
-  }, [allExpanded, filteredBets, setExpandedIdsList]);
 
   // Smooth silent background polling every 10s only while Load Data is ON and tab is visible
   useEffect(() => {
     if (isLoadDataBlocked) {
       hasLoadedOnceRef.current = false;
       setBets([]);
+      setSelectedBetId(null);
       setIsLoading(false);
       setIsLiveSyncing(false);
       return;
@@ -222,16 +203,6 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
           )}
         </div>
         <div className="flex items-center gap-1.5">
-          {filteredBets.length > 0 && (
-            <Button
-              variant="subtle"
-              size="xs"
-              onClick={toggleAll}
-              title={allExpanded ? 'Collapse All Slips' : 'Expand All Slips'}
-            >
-              <span>{allExpanded ? 'Collapse All' : 'Expand All'}</span>
-            </Button>
-          )}
           <Button
             variant="secondary"
             size="xs"
@@ -301,12 +272,36 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
       ) : (
         <div className="space-y-2.5">
           {filteredBets.map((bet) => {
-            const placedDate = new Date(bet.placedAt).toLocaleString();
-            const isExpanded = expandedIds.has(bet.id);
+            const placedDateObj = new Date(bet.placedAt);
+            const placedDate = Number.isNaN(placedDateObj.getTime())
+              ? bet.placedAt
+              : placedDateObj.toLocaleString(undefined, {
+                  month: 'short',
+                  day: 'numeric',
+                  year: 'numeric',
+                  hour: 'numeric',
+                  minute: '2-digit',
+                });
             const liveLegCount = bet.selections.filter((s) => s.matchStatus === 'LIVE').length;
             const settledLegCount = bet.selections.filter(
               (s) => (s.status || 'PENDING') !== 'PENDING' || s.matchStatus === 'FINISHED'
             ).length;
+            const isSelected = selectedBetId === bet.id;
+
+            const payoutLabel =
+              bet.status === 'WON'
+                ? 'Payout'
+                : bet.status === 'VOID'
+                ? 'Refunded'
+                : bet.status === 'LOST'
+                ? 'Return'
+                : 'Potential Win';
+            const payoutAmount =
+              bet.status === 'VOID'
+                ? bet.stake
+                : bet.status === 'LOST'
+                ? 0
+                : bet.potentialWin;
 
             return (
               <Card
@@ -316,58 +311,63 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                 radius="2xl"
                 className="overflow-hidden transition-colors duration-150"
               >
-                {/* Accordion Header */}
                 <div
                   role="button"
                   tabIndex={0}
-                  onClick={() => toggleExpand(bet.id)}
+                  onClick={() => setSelectedBetId(bet.id)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      toggleExpand(bet.id);
+                      setSelectedBetId(bet.id);
                     }
                   }}
-                  className="w-full px-3.5 py-3 bg-theme-card-elevated flex items-center justify-between gap-3 cursor-pointer select-none hover:bg-theme-subtle transition-colors"
-                  aria-expanded={isExpanded}
-                  aria-label={`Bet slip #${bet.id.slice(-6).toUpperCase()} ${bet.status.toLowerCase()}`}
+                  className="w-full px-3.5 py-3 bg-theme-card-elevated flex items-center justify-between gap-3 cursor-pointer select-none hover:bg-theme-subtle transition-colors group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent"
+                  aria-expanded={isSelected}
+                  aria-label={`Open bet slip #${bet.id.slice(-6).toUpperCase()} ${bet.status.toLowerCase()}`}
                 >
-                  {/* Left: Expand Chevron + Slip Identity */}
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div
-                      className={`w-5 h-5 rounded-md flex items-center justify-center text-theme-sub transition-transform duration-200 ${
-                        isExpanded ? 'rotate-180 text-theme-primary' : ''
-                      }`}
-                    >
-                      <ChevronDown className="w-4 h-4 stroke-[2.2]" />
+                  {/* Left: Slip Identity */}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-mono font-bold text-theme-main group-hover:text-theme-primary transition-colors">
+                        #{bet.id.slice(-6).toUpperCase()}
+                      </span>
+                      <span className="text-2xs font-semibold px-2 py-0.5 rounded-md bg-theme-subtle text-theme-sub">
+                        {bet.selections.length} {bet.selections.length === 1 ? 'Match' : 'Matches'}
+                      </span>
+                      {liveLegCount > 0 && (
+                        <span className="inline-flex items-center gap-1 text-2xs font-bold px-2 py-0.5 rounded-md bg-rose-500/12 text-theme-danger">
+                          <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
+                          <span>{liveLegCount} Live</span>
+                        </span>
+                      )}
+                      {settledLegCount > 0 && settledLegCount < bet.selections.length && (
+                        <span className="text-2xs font-medium text-theme-dim tabular-nums">
+                          {settledLegCount}/{bet.selections.length} Settled
+                        </span>
+                      )}
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-xs font-mono font-bold text-theme-main">
-                          #{bet.id.slice(-6).toUpperCase()}
-                        </span>
-                        <span className="text-2xs font-semibold px-2 py-0.5 rounded-md bg-theme-subtle text-theme-sub">
-                          {bet.selections.length} {bet.selections.length === 1 ? 'Match' : 'Matches'}
-                        </span>
-                        {liveLegCount > 0 && (
-                          <span className="inline-flex items-center gap-1 text-2xs font-bold px-2 py-0.5 rounded-md bg-rose-500/12 text-theme-danger">
-                            <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
-                            <span>{liveLegCount} Live</span>
-                          </span>
-                        )}
-                        {settledLegCount > 0 && settledLegCount < bet.selections.length && (
-                          <span className="text-2xs font-medium text-theme-dim tabular-nums">
-                            {settledLegCount}/{bet.selections.length} Settled
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-2xs font-normal text-theme-dim block mt-0.5">
-                        {placedDate}
+                    <span className="text-2xs font-normal text-theme-dim block mt-0.5">
+                      {placedDate}
+                    </span>
+                    {/* Compact financial summary for mobile viewports */}
+                    <div className="flex sm:hidden items-center gap-2 mt-1.5 text-2xs tabular-nums text-theme-sub flex-wrap">
+                      <span>
+                        Stake <strong className="text-theme-main">{formatBirr(bet.stake, { short: true, trimZeroDecimals: true })}</strong>
+                      </span>
+                      <span aria-hidden="true" className="text-theme-dim">·</span>
+                      <span className="font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
+                      <span aria-hidden="true" className="text-theme-dim">·</span>
+                      <span>
+                        {payoutLabel}{' '}
+                        <strong className={bet.status === 'WON' ? 'text-theme-success' : bet.status === 'LOST' ? 'text-theme-dim' : 'text-theme-main'}>
+                          {formatBirr(payoutAmount, { short: true, trimZeroDecimals: true })}
+                        </strong>
                       </span>
                     </div>
                   </div>
 
-                  {/* Center: Financial Quick Stats (visible on medium+ screens) */}
-                  <div className="hidden sm:flex items-center gap-4 text-xs tabular-nums text-theme-sub">
+                  {/* Center: Financial Quick Stats (visible on sm+ screens) */}
+                  <div className="hidden sm:flex items-center gap-5 text-xs tabular-nums text-theme-sub shrink-0">
                     <div>
                       <span className="text-2xs text-theme-dim uppercase block">Stake</span>
                       <span className="font-semibold text-theme-main">{formatBirr(bet.stake, { suffix: bet.currency })}</span>
@@ -376,16 +376,24 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                       <span className="text-2xs text-theme-dim uppercase block">Odds</span>
                       <span className="font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
                     </div>
-                    <div className="text-right">
-                      <span className="text-2xs text-theme-dim uppercase block">Potential Win</span>
-                      <span className={`font-bold ${bet.status === 'WON' ? 'text-theme-success' : 'text-theme-main'}`}>
-                        {formatBirr(bet.potentialWin, { suffix: bet.currency })}
+                    <div className="text-right min-w-[6.5rem]">
+                      <span className="text-2xs text-theme-dim uppercase block">{payoutLabel}</span>
+                      <span
+                        className={`font-bold ${
+                          bet.status === 'WON'
+                            ? 'text-theme-success'
+                            : bet.status === 'LOST'
+                            ? 'text-theme-dim'
+                            : 'text-theme-main'
+                        }`}
+                      >
+                        {formatBirr(payoutAmount, { suffix: bet.currency })}
                       </span>
                     </div>
                   </div>
 
-                  {/* Right: Accordion Header Status Badge and Actions */}
-                  <div className="flex items-center gap-2 shrink-0">
+                  {/* Right: Status Badge, Delete, and Drawer Chevron */}
+                  <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                     {bet.status === 'WON' ? (
                       <Badge variant="success" size="sm">
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -419,206 +427,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
-                  </div>
-                </div>
-
-                {/* Accordion Expandable Content Body */}
-                <div
-                  data-open={isExpanded ? 'true' : 'false'}
-                  aria-hidden={!isExpanded}
-                  className="accordion-grid"
-                >
-                  <div className="accordion-inner">
-                    <div className="divide-y divide-[var(--border-subdued)]">
-                      {bet.selections.map((sel, sIdx) => {
-                        const legStatus = sel.status || 'PENDING';
-                        const hasScore = Boolean(
-                          sel.score &&
-                            typeof sel.score.home === 'number' &&
-                            typeof sel.score.away === 'number'
-                        );
-                        const isMatchFinished =
-                          sel.matchStatus === 'FINISHED' ||
-                          sel.matchStatus === 'CANCELLED' ||
-                          legStatus === 'WON' ||
-                          legStatus === 'LOST' ||
-                          legStatus === 'VOID';
-                        const isMatchLive = !isMatchFinished && sel.matchStatus === 'LIVE';
-                        const { dateStr, timeStr } = formatMatchDateTime(
-                          sel.matchDate,
-                          sel.kickOffTime,
-                          sel.timestamp
-                        );
-
-                        const handleOpenMatchDetail = () => {
-                          if (!onSelectDetail) return;
-                          onSelectDetail({
-                            id: sel.fixtureId,
-                            providerId: 'FLASHSCORE',
-                            league: sel.leagueName || '',
-                            leagueName: sel.leagueName || 'Competition',
-                            homeTeam: sel.homeTeam,
-                            awayTeam: sel.awayTeam,
-                            matchDate: sel.matchDate || '',
-                            kickOffTime: sel.kickOffTime || 'TBD',
-                            timestamp: sel.timestamp,
-                            status: sel.matchStatus || 'SCHEDULED',
-                            minute: sel.minute,
-                            score: sel.score,
-                          });
-                        };
-
-                        return (
-                          <div
-                            key={`${sel.fixtureId}_${sIdx}`}
-                            role={onSelectDetail ? 'button' : undefined}
-                            tabIndex={onSelectDetail ? 0 : undefined}
-                            onClick={onSelectDetail ? handleOpenMatchDetail : undefined}
-                            onKeyDown={
-                              onSelectDetail
-                                ? (e) => {
-                                    if (e.key === 'Enter' || e.key === ' ') {
-                                      e.preventDefault();
-                                      handleOpenMatchDetail();
-                                    }
-                                  }
-                                : undefined
-                            }
-                            title={onSelectDetail ? `View match details for ${sel.homeTeam} vs ${sel.awayTeam}` : undefined}
-                            className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-sm tabular-nums transition-colors ${
-                              onSelectDetail
-                                ? 'cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent'
-                                : ''
-                            } ${
-                              legStatus === 'WON'
-                                ? 'bg-emerald-500/[0.05] hover:bg-emerald-500/[0.08]'
-                                : legStatus === 'LOST'
-                                ? 'bg-rose-500/[0.05] hover:bg-rose-500/[0.08]'
-                                : 'bg-theme-card hover:bg-theme-subtle'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs text-theme-sub truncate font-medium flex items-center gap-1.5">
-                                <span>{sel.leagueName}</span>
-                                <span aria-hidden="true" className="text-theme-dim">·</span>
-                                <span className="text-theme-dim">{dateStr} {timeStr}</span>
-                                {isMatchLive && (
-                                  <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-danger">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
-                                    <span>{sel.minute ? `${sel.minute}'` : 'LIVE'}</span>
-                                  </span>
-                                )}
-                                {!isMatchLive && sel.matchStatus === 'FINISHED' && (
-                                  <span className="text-2xs font-semibold text-theme-dim uppercase">FT</span>
-                                )}
-                                {!isMatchLive && sel.matchStatus === 'CANCELLED' && (
-                                  <span className="text-2xs font-semibold text-theme-warning uppercase">Cancelled</span>
-                                )}
-                                {!isMatchLive && sel.matchStatus === 'POSTPONED' && (
-                                  <span className="text-2xs font-semibold text-theme-warning uppercase">Postponed</span>
-                                )}
-                              </div>
-                              <div
-                                className={`font-semibold text-theme-main truncate tracking-[-0.01em] mt-0.5 ${
-                                  onSelectDetail ? 'group-hover:text-theme-primary transition-colors' : ''
-                                }`}
-                              >
-                                {sel.homeTeam} vs {sel.awayTeam}
-                              </div>
-                              <div className="text-xs text-theme-primary font-medium mt-0.5 flex items-center gap-1.5">
-                                <span>Pick: {sel.marketName}</span>
-                              </div>
-                            </div>
-                            <div className="shrink-0 flex items-center gap-3">
-                              <div className="text-right">
-                                <span className="font-bold text-base block text-theme-main">
-                                  {sel.odds.toFixed(2)}
-                                </span>
-                                {hasScore ? (
-                                  <span className={`text-xs font-semibold tabular-nums block mt-0.5 ${
-                                    legStatus === 'WON'
-                                      ? 'text-theme-success'
-                                      : legStatus === 'LOST'
-                                      ? 'text-theme-danger'
-                                      : isMatchLive
-                                      ? 'text-theme-danger font-bold'
-                                      : 'text-theme-sub'
-                                  }`}>
-                                    {isMatchFinished
-                                      ? 'FT'
-                                      : sel.minute
-                                      ? `Live ${sel.minute}'`
-                                      : isMatchLive
-                                      ? 'Live'
-                                      : 'Score'}{' '}
-                                    {sel.score!.home} - {sel.score!.away}
-                                  </span>
-                                ) : isMatchLive ? (
-                                  <span className="text-2xs font-bold text-theme-danger uppercase block mt-0.5">
-                                    {sel.minute ? `Live ${sel.minute}'` : 'Live'}
-                                  </span>
-                                ) : (
-                                  <span className="text-2xs text-theme-dim uppercase block mt-0.5">
-                                    {isMatchFinished ? 'FT' : timeStr}
-                                  </span>
-                                )}
-                              </div>
-                              <div>
-                                {legStatus === 'WON' ? (
-                                  <Badge variant="success" size="xs">
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    <span>Won</span>
-                                  </Badge>
-                                ) : legStatus === 'LOST' ? (
-                                  <Badge variant="danger" size="xs">
-                                    <XCircle className="w-3.5 h-3.5" />
-                                    <span>Lost</span>
-                                  </Badge>
-                                ) : legStatus === 'VOID' ? (
-                                  <Badge variant="default" size="xs">
-                                    <MinusCircle className="w-3.5 h-3.5" />
-                                    <span>Void</span>
-                                  </Badge>
-                                ) : (
-                                  <Badge variant="warning" size="xs">
-                                    <Clock className="w-3.5 h-3.5" />
-                                    <span>{isMatchLive ? 'In-Play' : 'Pending'}</span>
-                                  </Badge>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Expanded Footer with Financial summary */}
-                    <div className="px-3.5 py-2.5 bg-theme-card-elevated flex items-center justify-between gap-2 tabular-nums text-sm flex-wrap">
-                      <div className="flex items-center gap-4">
-                        <div>
-                          <span className="text-2xs text-theme-sub uppercase block font-medium">Stake</span>
-                          <span className="font-bold text-theme-main">
-                            {formatBirr(bet.stake, { suffix: bet.currency })}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-2xs text-theme-sub uppercase block font-medium">Total Multiplier</span>
-                          <span className="font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-2xs text-theme-sub uppercase block font-medium">Potential Payout</span>
-                        <span
-                          className={`font-bold text-base ${
-                            bet.status === 'WON'
-                              ? 'text-theme-success'
-                              : 'text-theme-main'
-                          }`}
-                        >
-                          {formatBirr(bet.potentialWin, { suffix: bet.currency })}
-                        </span>
-                      </div>
-                    </div>
+                    <ChevronRight className="w-4 h-4 text-theme-dim group-hover:text-theme-primary transition-colors" />
                   </div>
                 </div>
               </Card>
@@ -626,6 +435,13 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
           })}
         </div>
       )}
+
+      <PlacedBetSlipDrawer
+        bet={selectedBet}
+        onClose={() => setSelectedBetId(null)}
+        onDelete={handleDeleteBet}
+        onSelectDetail={onSelectDetail}
+      />
     </div>
   );
 });
