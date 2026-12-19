@@ -1,7 +1,10 @@
 import { sqliteDb, isSqliteEnabled } from '../core/sqliteClient.js';
 import { db } from '../core/db.js';
+import { isScrapingEnabled } from '../core/scrapingGate.js';
+import { flashscoreScraperService } from './flashscoreScraperService.js';
 import {
   CompetitionContext,
+  parseHeadToHeadFeedText,
   resolveTeamCohort,
   teamMatchScore,
 } from '../core/feedParser.js';
@@ -10,9 +13,10 @@ import { isSimulationLeague } from '../core/simulationLeagues.js';
 import { ApexEngine } from '../core/poisson.js';
 import { computeTeamEloTrend } from '../core/eloTrend.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
-import { normalizeDateStr } from '../core/dateUtils.js';
+import { getCurrentSeason, getUtcDateStr, normalizeDateStr, parseDateMsNoon } from '../core/dateUtils.js';
 import {
   Fixture,
+  HeadToHeadMeasurement,
   LeagueStandingEntry,
   LeagueStandingTable,
   MarketOption,
@@ -24,6 +28,7 @@ import {
   TeamProfileModelRecord,
   TeamProfileSplitsStats,
   TeamProfileStandingAppearance,
+  TeamStatsSummary,
   ValueEdgeTier,
 } from '../core/types.js';
 
@@ -336,10 +341,90 @@ function evaluateTipOutcome(
   return 'VOID';
 }
 
-export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO | null {
+function inferSeasonLabel(dateStr: string): string {
+  const norm = normalizeDateStr(dateStr);
+  if (norm && /^\d{4}-\d{2}-\d{2}/.test(norm)) {
+    const year = Number(norm.slice(0, 4));
+    const month = Number(norm.slice(5, 7));
+    if (Number.isFinite(year) && Number.isFinite(month)) {
+      return month >= 7 ? `${year}/${year + 1}` : `${year - 1}/${year}`;
+    }
+  }
+  return getCurrentSeason();
+}
+
+function normalizeTeamKey(name: string): string {
+  return String(name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\b(fc|cf|afc|sc|ac|fk|sk|sv)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isGenericCompLabel(comp?: string | null): boolean {
+  const c = String(comp || '').trim().toLowerCase();
+  return !c || c === 'flashscore' || c === 'other' || c === 'unknown' || c === 'international';
+}
+
+const NON_COUNTRY_COMP_PREFIXES = new Set([
+  'world',
+  'europe',
+  'africa',
+  'asia',
+  'south america',
+  'north & central america',
+  'north america',
+  'central america',
+  'australia & oceania',
+  'oceania',
+  'international',
+  'club',
+]);
+
+function extractPrefixedCountry(comp?: string | null): string | undefined {
+  const s = String(comp || '').trim();
+  const idx = s.indexOf(':');
+  if (idx <= 1 || idx > 32) return undefined;
+  const prefix = s.slice(0, idx).trim().toLowerCase();
+  if (!prefix || NON_COUNTRY_COMP_PREFIXES.has(prefix)) return undefined;
+  return prefix;
+}
+
+function inferCountryFromCompetition(code?: string | null, leagueName?: string | null, fallbackCountry?: string | null): string | undefined {
+  const prefixed = extractPrefixedCountry(leagueName);
+  if (prefixed) return prefixed;
+  const c = String(code || '').trim().toUpperCase();
+  if (/^E[0-3C]$/.test(c)) return 'england';
+  if (/^SC[0-3]$/.test(c)) return 'scotland';
+  if (/^SP[12]$/.test(c)) return 'spain';
+  if (/^D[12]$/.test(c)) return 'germany';
+  if (/^I[12]$/.test(c)) return 'italy';
+  if (/^F[12]$/.test(c)) return 'france';
+  if (c === 'N1') return 'netherlands';
+  if (c === 'P1') return 'portugal';
+  if (c === 'B1') return 'belgium';
+  if (c === 'T1') return 'turkey';
+  if (c === 'G1') return 'greece';
+  const lowName = String(leagueName || '').trim().toLowerCase();
+  if (lowName === 'premier league' || lowName === 'championship' || lowName === 'efl cup' || lowName === 'fa cup') return 'england';
+  if (lowName === 'la liga' || lowName === 'copa del rey') return 'spain';
+  if (lowName === 'bundesliga' || lowName === 'dfb pokal') return 'germany';
+  if (lowName === 'serie a' || lowName === 'coppa italia') return 'italy';
+  if (lowName === 'ligue 1' || lowName === 'coupe de france') return 'france';
+  const fb = String(fallbackCountry || '').trim().toLowerCase();
+  if (fb && !NON_COUNTRY_COMP_PREFIXES.has(fb)) return fb;
+  return undefined;
+}
+
+export async function getTeamFullProfile(params: GetTeamProfileParams): Promise<TeamProfileDTO | null> {
   if (!isSqliteEnabled()) return null;
   const rawName = (params.name || '').trim();
   if (!rawName) return null;
+  const currentSeason = getCurrentSeason();
+  const todayUtc = getUtcDateStr(0);
 
   const compCtxHint: CompetitionContext | undefined =
     params.leagueCode || params.leagueName
@@ -398,7 +483,32 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
     }
   };
 
-  // 1A. Scoped query on upcoming_fixtures
+  const cachedH2HBundles: Array<{
+    homeTeam: string;
+    awayTeam: string;
+    fixtureId: string;
+    flashscoreId?: string;
+    leagueCode?: string;
+    leagueName?: string;
+    measurementsH2H?: HeadToHeadMeasurement;
+    homeStats?: TeamStatsSummary;
+    awayStats?: TeamStatsSummary;
+    h2hMatches?: any[];
+  }> = [];
+  const finishedUpcomingRows: Array<{
+    id: string;
+    leagueCode: string;
+    leagueName: string;
+    matchDate: string;
+    kickOffTime: string;
+    homeTeam: string;
+    awayTeam: string;
+    isHome: boolean;
+    homeScore: number;
+    awayScore: number;
+  }> = [];
+
+  // 1A. Scoped query on upcoming_fixtures (also collects cached form/H2H JSON for this team)
   try {
     const like = buildTokenLikeClause('home_team', 'away_team', tokens);
     const rows = sqliteDb
@@ -406,7 +516,8 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
         `SELECT id, league, league_name, match_date, kick_off_time, timestamp,
                 home_team, away_team, home_badge, away_badge, stage,
                 rest_days_home, rest_days_away, status, score_json,
-                prediction_json, best_value_market_json, feed_path, league_url, flashscore_id
+                prediction_json, home_stats_json, away_stats_json,
+                measurements_json, h2h_matches_json, feed_path, league_url, flashscore_id
          FROM upcoming_fixtures
          WHERE (LOWER(home_team) = ? OR LOWER(away_team) = ? OR ${like.clause})
          ORDER BY match_date ASC, kick_off_time ASC
@@ -449,17 +560,52 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
         restDays = rd;
       }
 
+      const measParsed = safeJsonParse<{ h2h?: HeadToHeadMeasurement } | undefined>(r.measurements_json, undefined);
+      const hStatsParsed = safeJsonParse<TeamStatsSummary | undefined>(r.home_stats_json, undefined);
+      const aStatsParsed = safeJsonParse<TeamStatsSummary | undefined>(r.away_stats_json, undefined);
+      const h2hArrParsed = safeJsonParse<any[] | undefined>(r.h2h_matches_json, undefined);
+
+      cachedH2HBundles.push({
+        homeTeam: hTeam,
+        awayTeam: aTeam,
+        fixtureId: String(r.id),
+        flashscoreId: r.flashscore_id ? String(r.flashscore_id) : undefined,
+        leagueCode: lCode,
+        leagueName: lName,
+        measurementsH2H: measParsed?.h2h,
+        homeStats: hStatsParsed,
+        awayStats: aStatsParsed,
+        h2hMatches: Array.isArray(h2hArrParsed) ? h2hArrParsed : undefined,
+      });
+
       const status = String(r.status || 'SCHEDULED').toUpperCase() as Fixture['status'];
       const id = String(r.id);
+      const score = safeJsonParse<{ home: number; away: number } | undefined>(r.score_json, undefined);
+      const mDateNorm = normalizeDateStr(String(r.match_date || ''));
+
+      if (status === 'FINISHED' && score && typeof score.home === 'number' && typeof score.away === 'number') {
+        finishedUpcomingRows.push({
+          id,
+          leagueCode: lCode,
+          leagueName: lName,
+          matchDate: mDateNorm,
+          kickOffTime: String(r.kick_off_time || 'FT'),
+          homeTeam: hTeam,
+          awayTeam: aTeam,
+          isHome: m.isHome,
+          homeScore: score.home,
+          awayScore: score.away,
+        });
+      }
+
       if (status !== 'FINISHED' && !seenUpcomingIds.has(id)) {
         seenUpcomingIds.add(id);
-        const score = safeJsonParse<{ home: number; away: number } | undefined>(r.score_json, undefined);
         liveAndUpcoming.push({
           id,
           providerId: 'FLASHSCORE',
           league: lCode,
           leagueName: lName,
-          matchDate: normalizeDateStr(String(r.match_date || '')),
+          matchDate: mDateNorm,
           kickOffTime: String(r.kick_off_time || 'TBD'),
           timestamp: typeof r.timestamp === 'number' ? r.timestamp : undefined,
           homeTeam: hTeam,
@@ -696,14 +842,22 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
     return true;
   });
 
-  // 4. Historical matches & scraped match telemetry (up to 35 recent matches)
-  const rawHistMatches = db.getTeamHistoricalMatches(canonicalName, 35, compCtxHint);
+  // 4. Historical matches & scraped match telemetry (up to 120 matches + all cached H2H/form sources)
+  const rawHistMatches = db.getTeamHistoricalMatches(canonicalName, 120, compCtxHint);
 
   // Also grab scraped match telemetry & images for this team in a single bounded query
   const scrapedMetaMap = new Map<
     string,
     {
       matchId: string;
+      status: string;
+      matchDate: string;
+      homeTeam: string;
+      awayTeam: string;
+      isHome: boolean;
+      homeScore: number | null;
+      awayScore: number | null;
+      leagueName: string;
       badge?: string;
       country?: string;
       stats: ReturnType<typeof extractScrapedStats>;
@@ -720,7 +874,7 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
          FROM flashscore_scraped_matches
          WHERE (LOWER(home_name) = ? OR LOWER(away_name) = ? OR ${like.clause})
          ORDER BY match_date DESC
-         LIMIT 50`
+         LIMIT 80`
       )
       .all(lowerName, lowerName, ...like.params) as any[];
 
@@ -740,6 +894,14 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
       const key = `${mDate}::${hName.toLowerCase()}::${aName.toLowerCase()}`;
       scrapedMetaMap.set(key, {
         matchId: String(fs.match_id),
+        status: String(fs.status || '').toUpperCase(),
+        matchDate: mDate,
+        homeTeam: hName,
+        awayTeam: aName,
+        isHome: m.isHome,
+        homeScore: typeof fs.home_score === 'number' ? fs.home_score : null,
+        awayScore: typeof fs.away_score === 'number' ? fs.away_score : null,
+        leagueName: lName,
         badge: (m.isHome ? fs.home_image : fs.away_image) || undefined,
         country: fs.country || undefined,
         stats: extractScrapedStats(fs.statistics_json, m.isHome),
@@ -750,8 +912,275 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
   }
 
   const recentMatches: TeamProfileMatchRecord[] = [];
-  const seenRecentKeys = new Set<string>();
 
+  const upsertRecentMatch = (candidate: TeamProfileMatchRecord) => {
+    const normDate = normalizeDateStr(candidate.date);
+    if (!normDate || normDate.length < 8) return;
+    if (!Number.isFinite(candidate.homeScore) || !Number.isFinite(candidate.awayScore)) return;
+    if (candidate.homeScore < 0 || candidate.awayScore < 0) return;
+    // Do not include future scheduled fixtures in past results
+    if (normDate > todayUtc) return;
+
+    const rawComp = String(candidate.competition || '').trim();
+    const fromName = !isGenericCompLabel(rawComp) ? resolveDisplayCompetitionName(undefined, rawComp) : '';
+    const cleanComp =
+      fromName && !isGenericCompLabel(fromName)
+        ? fromName
+        : resolveDisplayCompetitionName(candidate.leagueCode, candidate.competition);
+    const resolvedComp = isGenericCompLabel(cleanComp) ? (candidate.competition || primaryLeagueName || 'Match') : cleanComp;
+    if (isSimulationLeague(candidate.leagueCode, resolvedComp, undefined, undefined, undefined, candidate.homeTeam, candidate.awayTeam)) {
+      return;
+    }
+
+    const primaryCountry = inferCountryFromCompetition(primaryLeagueCode, primaryLeagueName, country);
+    const matchPrefixedCountry = extractPrefixedCountry(resolvedComp);
+    if (primaryCountry && matchPrefixedCountry && primaryCountry !== matchPrefixedCountry) {
+      return;
+    }
+
+    const oppNorm = normalizeTeamKey(candidate.opponent);
+    if (!oppNorm) return;
+
+    const existing = recentMatches.find((ex) => {
+      if (ex.isHome !== candidate.isHome) return false;
+      const sameDay = ex.date === normDate;
+      let closeDay = sameDay;
+      if (!closeDay && ex.homeScore === candidate.homeScore && ex.awayScore === candidate.awayScore) {
+        const dA = parseDateMsNoon(ex.date);
+        const dB = parseDateMsNoon(normDate);
+        if (Number.isFinite(dA) && Number.isFinite(dB)) {
+          closeDay = Math.abs(dA - dB) <= 86400000;
+        }
+      }
+      if (!closeDay) return false;
+      const exOppNorm = normalizeTeamKey(ex.opponent);
+      if (exOppNorm === oppNorm) return true;
+      return teamMatchScore(ex.opponent, candidate.opponent) >= 82;
+    });
+
+    if (existing) {
+      if (!existing.fixtureId && candidate.fixtureId) existing.fixtureId = candidate.fixtureId;
+      if (!existing.kickOffTime && candidate.kickOffTime) existing.kickOffTime = candidate.kickOffTime;
+      if (isGenericCompLabel(existing.competition) && !isGenericCompLabel(resolvedComp)) {
+        existing.competition = resolvedComp;
+        if (candidate.leagueCode) existing.leagueCode = candidate.leagueCode;
+      }
+      if (existing.htHomeScore === undefined && candidate.htHomeScore !== undefined) {
+        existing.htHomeScore = candidate.htHomeScore;
+        existing.htAwayScore = candidate.htAwayScore;
+      }
+      if (existing.shotsFor === undefined && candidate.shotsFor !== undefined) {
+        existing.shotsFor = candidate.shotsFor;
+        existing.shotsAgainst = candidate.shotsAgainst;
+      }
+      if (existing.shotsOnTargetFor === undefined && candidate.shotsOnTargetFor !== undefined) {
+        existing.shotsOnTargetFor = candidate.shotsOnTargetFor;
+        existing.shotsOnTargetAgainst = candidate.shotsOnTargetAgainst;
+      }
+      if (existing.cornersFor === undefined && candidate.cornersFor !== undefined) {
+        existing.cornersFor = candidate.cornersFor;
+        existing.cornersAgainst = candidate.cornersAgainst;
+      }
+      if (existing.possessionPct === undefined && candidate.possessionPct !== undefined) {
+        existing.possessionPct = candidate.possessionPct;
+      }
+      if (!existing.prediction && candidate.prediction) {
+        existing.prediction = candidate.prediction;
+      }
+      return;
+    }
+
+    if (resolvedComp && !isGenericCompLabel(resolvedComp)) {
+      competitionSet.add(resolvedComp);
+    }
+
+    recentMatches.push({
+      ...candidate,
+      date: normDate,
+      season: candidate.season || inferSeasonLabel(normDate),
+      competition: resolvedComp,
+    });
+  };
+
+  const ingestFormList = (
+    items: TeamFormMatch[] | undefined,
+    sourcePrefix: string,
+    defaultComp?: string,
+    defaultCode?: string
+  ) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    items.forEach((item, idx) => {
+      if (!item?.date || !item?.opponent) return;
+      const opp = String(item.opponent).trim();
+      if (!opp || opp.toLowerCase() === canonicalName.toLowerCase()) return;
+      const explicitComp = item.competition ? resolveDisplayCompetitionName(undefined, item.competition) : '';
+      const compLabel = explicitComp && !isGenericCompLabel(explicitComp)
+        ? explicitComp
+        : defaultComp || primaryLeagueName || 'Match';
+      const inheritDefaultCode =
+        !explicitComp || isGenericCompLabel(explicitComp) || (defaultComp && explicitComp.toLowerCase() === defaultComp.toLowerCase());
+      const baseCode = inheritDefaultCode ? defaultCode : undefined;
+      if (resolveTeamCohort(opp, { div: baseCode, leagueName: compLabel }) !== targetCohort) return;
+      if (item.competition && resolveTeamCohort(canonicalName, item.competition) !== targetCohort) return;
+
+      const gf = Number(item.goalsFor);
+      const ga = Number(item.goalsAgainst);
+      if (!Number.isFinite(gf) || !Number.isFinite(ga) || gf < 0 || ga < 0) return;
+      const isHome = Boolean(item.isHome);
+      const homeTeam = isHome ? canonicalName : opp;
+      const awayTeam = isHome ? opp : canonicalName;
+      const homeScore = isHome ? gf : ga;
+      const awayScore = isHome ? ga : gf;
+      const mDate = normalizeDateStr(item.date);
+      const dedupKey = `${mDate}::${homeTeam.toLowerCase()}::${awayTeam.toLowerCase()}`;
+      const matchedPred = predByMatchKey.get(dedupKey);
+      const scraped = scrapedMetaMap.get(dedupKey);
+
+      upsertRecentMatch({
+        id: `${sourcePrefix}_${mDate}_${idx}_${opp.slice(0, 10).replace(/\W+/g, '')}`,
+        fixtureId: matchedPred?.fixtureId || scraped?.matchId || undefined,
+        date: mDate,
+        season: inferSeasonLabel(mDate),
+        kickOffTime: matchedPred?.kickOffTime || undefined,
+        competition: compLabel,
+        leagueCode: baseCode || matchedPred?.leagueCode,
+        isHome,
+        homeTeam,
+        awayTeam,
+        opponent: opp,
+        homeScore,
+        awayScore,
+        goalsFor: gf,
+        goalsAgainst: ga,
+        result: gf > ga ? 'W' : gf < ga ? 'L' : 'D',
+        shotsFor: item.shotsFor ?? scraped?.stats.shotsFor,
+        shotsAgainst: item.shotsAgainst ?? scraped?.stats.shotsAgainst,
+        shotsOnTargetFor: item.shotsOnTargetFor ?? scraped?.stats.shotsOnTargetFor,
+        shotsOnTargetAgainst: item.shotsOnTargetAgainst ?? scraped?.stats.shotsOnTargetAgainst,
+        cornersFor: scraped?.stats.cornersFor,
+        cornersAgainst: scraped?.stats.cornersAgainst,
+        possessionPct: scraped?.stats.possessionPct,
+      });
+    });
+  };
+
+  const ingestH2HMeasurement = (
+    h2h: HeadToHeadMeasurement | null | undefined,
+    sourcePrefix: string,
+    defaultComp?: string,
+    defaultCode?: string
+  ) => {
+    if (!h2h) return;
+    if (h2h.homeClub && Array.isArray(h2h.homeRecentMatches)) {
+      const s = teamMatchScore(rawName, h2h.homeClub);
+      if (s >= 78 && resolveTeamCohort(h2h.homeClub, defaultComp) === targetCohort) {
+        ingestFormList(h2h.homeRecentMatches, `${sourcePrefix}_h`, defaultComp, defaultCode);
+      } else {
+        // Also recover individual items where target team was the opponent
+        for (let i = 0; i < h2h.homeRecentMatches.length; i++) {
+          const item = h2h.homeRecentMatches[i];
+          if (!item?.opponent) continue;
+          const oppScore = teamMatchScore(rawName, item.opponent);
+          if (oppScore >= 82 && resolveTeamCohort(item.opponent, item.competition) === targetCohort && resolveTeamCohort(h2h.homeClub, item.competition) === targetCohort) {
+            const gf = Number(item.goalsAgainst);
+            const ga = Number(item.goalsFor);
+            const isHome = !item.isHome;
+            const opp = h2h.homeClub.trim();
+            if (!Number.isFinite(gf) || !Number.isFinite(ga) || gf < 0 || ga < 0) continue;
+            const mDate = normalizeDateStr(item.date);
+            upsertRecentMatch({
+              id: `${sourcePrefix}_inv_h_${mDate}_${i}`,
+              date: mDate,
+              season: inferSeasonLabel(mDate),
+              competition: item.competition || defaultComp || 'Match',
+              leagueCode: defaultCode,
+              isHome,
+              homeTeam: isHome ? canonicalName : opp,
+              awayTeam: isHome ? opp : canonicalName,
+              opponent: opp,
+              homeScore: isHome ? gf : ga,
+              awayScore: isHome ? ga : gf,
+              goalsFor: gf,
+              goalsAgainst: ga,
+              result: gf > ga ? 'W' : gf < ga ? 'L' : 'D',
+            });
+          }
+        }
+      }
+    }
+
+    if (h2h.awayClub && Array.isArray(h2h.awayRecentMatches)) {
+      const s = teamMatchScore(rawName, h2h.awayClub);
+      if (s >= 78 && resolveTeamCohort(h2h.awayClub, defaultComp) === targetCohort) {
+        ingestFormList(h2h.awayRecentMatches, `${sourcePrefix}_a`, defaultComp, defaultCode);
+      } else {
+        for (let i = 0; i < h2h.awayRecentMatches.length; i++) {
+          const item = h2h.awayRecentMatches[i];
+          if (!item?.opponent) continue;
+          const oppScore = teamMatchScore(rawName, item.opponent);
+          if (oppScore >= 82 && resolveTeamCohort(item.opponent, item.competition) === targetCohort && resolveTeamCohort(h2h.awayClub, item.competition) === targetCohort) {
+            const gf = Number(item.goalsAgainst);
+            const ga = Number(item.goalsFor);
+            const isHome = !item.isHome;
+            const opp = h2h.awayClub.trim();
+            if (!Number.isFinite(gf) || !Number.isFinite(ga) || gf < 0 || ga < 0) continue;
+            const mDate = normalizeDateStr(item.date);
+            upsertRecentMatch({
+              id: `${sourcePrefix}_inv_a_${mDate}_${i}`,
+              date: mDate,
+              season: inferSeasonLabel(mDate),
+              competition: item.competition || defaultComp || 'Match',
+              leagueCode: defaultCode,
+              isHome,
+              homeTeam: isHome ? canonicalName : opp,
+              awayTeam: isHome ? opp : canonicalName,
+              opponent: opp,
+              homeScore: isHome ? gf : ga,
+              awayScore: isHome ? ga : gf,
+              goalsFor: gf,
+              goalsAgainst: ga,
+              result: gf > ga ? 'W' : gf < ga ? 'L' : 'D',
+            });
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(h2h.recentH2H)) {
+      for (let i = 0; i < h2h.recentH2H.length; i++) {
+        const hm = h2h.recentH2H[i];
+        if (!hm?.homeTeam || !hm?.awayTeam || !hm?.date) continue;
+        const compLabel = resolveDisplayCompetitionName(undefined, hm.competition || defaultComp);
+        const m = matchesTeam(hm.homeTeam, hm.awayTeam, { div: defaultCode, leagueName: compLabel });
+        if (!m) continue;
+        const scoreParts = String(hm.score || '').match(/(\d+)\s*[-:]\s*(\d+)/);
+        const hGoals = scoreParts ? Number(scoreParts[1]) : NaN;
+        const aGoals = scoreParts ? Number(scoreParts[2]) : NaN;
+        if (!Number.isFinite(hGoals) || !Number.isFinite(aGoals)) continue;
+        const gf = m.isHome ? hGoals : aGoals;
+        const ga = m.isHome ? aGoals : hGoals;
+        const mDate = normalizeDateStr(hm.date);
+        upsertRecentMatch({
+          id: `${sourcePrefix}_h2h_${mDate}_${i}`,
+          date: mDate,
+          season: inferSeasonLabel(mDate),
+          competition: compLabel || 'Match',
+          leagueCode: defaultCode,
+          isHome: m.isHome,
+          homeTeam: hm.homeTeam.trim(),
+          awayTeam: hm.awayTeam.trim(),
+          opponent: m.isHome ? hm.awayTeam.trim() : hm.homeTeam.trim(),
+          homeScore: hGoals,
+          awayScore: aGoals,
+          goalsFor: gf,
+          goalsAgainst: ga,
+          result: gf > ga ? 'W' : gf < ga ? 'L' : 'D',
+        });
+      }
+    }
+  };
+
+  // 4A. Ingest from db.getTeamHistoricalMatches (historical_matches + flashscore_scraped_matches + predictions)
   for (const hm of rawHistMatches) {
     const comp = resolveDisplayCompetitionName(hm.div, hm.leagueName);
     const m = matchesTeam(hm.homeTeam, hm.awayTeam, { div: hm.div, leagueName: comp });
@@ -764,9 +1193,6 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
 
     const mDate = normalizeDateStr(hm.matchDate);
     const dedupKey = `${mDate}::${hm.homeTeam.trim().toLowerCase()}::${hm.awayTeam.trim().toLowerCase()}`;
-    if (seenRecentKeys.has(dedupKey)) continue;
-    seenRecentKeys.add(dedupKey);
-
     const gf = m.isHome ? hm.fthg : hm.ftag;
     const ga = m.isHome ? hm.ftag : hm.fthg;
     const result: 'W' | 'D' | 'L' = gf > ga ? 'W' : gf < ga ? 'L' : 'D';
@@ -796,10 +1222,11 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
       outcomeState = evaluateTipOutcome(matchedPred.tipKey, matchedPred.tipName || undefined, hm.fthg, hm.ftag);
     }
 
-    recentMatches.push({
+    upsertRecentMatch({
       id: hm.id,
       fixtureId: matchedPred?.fixtureId || scraped?.matchId || undefined,
       date: mDate,
+      season: hm.season || inferSeasonLabel(mDate),
       kickOffTime: matchedPred?.kickOffTime || undefined,
       competition: comp || hm.div,
       leagueCode: hm.div,
@@ -833,15 +1260,253 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
     });
   }
 
+  // 4B. Ingest finished predictions, finished upcoming_fixtures, and finished scraped matches directly
+  for (const p of teamPredRows) {
+    if (p.status !== 'FINISHED' || p.homeScore === null || p.awayScore === null) continue;
+    const gf = p.isHome ? p.homeScore : p.awayScore;
+    const ga = p.isHome ? p.awayScore : p.homeScore;
+    const outcomeState = p.tipKey
+      ? evaluateTipOutcome(p.tipKey, p.tipName || undefined, p.homeScore, p.awayScore)
+      : undefined;
+    upsertRecentMatch({
+      id: `pred_fin_${p.fixtureId}`,
+      fixtureId: p.fixtureId,
+      date: p.matchDate,
+      season: inferSeasonLabel(p.matchDate),
+      kickOffTime: p.kickOffTime || undefined,
+      competition: p.leagueName || p.leagueCode,
+      leagueCode: p.leagueCode,
+      isHome: p.isHome,
+      homeTeam: p.homeTeam,
+      awayTeam: p.awayTeam,
+      opponent: p.isHome ? p.awayTeam : p.homeTeam,
+      homeScore: p.homeScore,
+      awayScore: p.awayScore,
+      goalsFor: gf,
+      goalsAgainst: ga,
+      result: gf > ga ? 'W' : gf < ga ? 'L' : 'D',
+      prediction: p.tipName
+        ? {
+            tipName: p.tipName,
+            tipProb: Number(p.tipProb || 0),
+            outcomeState,
+            homeXG: p.homeXg ?? undefined,
+            awayXG: p.awayXg ?? undefined,
+          }
+        : undefined,
+    });
+  }
+
+  for (const u of finishedUpcomingRows) {
+    const gf = u.isHome ? u.homeScore : u.awayScore;
+    const ga = u.isHome ? u.awayScore : u.homeScore;
+    upsertRecentMatch({
+      id: `uf_fin_${u.id}`,
+      fixtureId: u.id,
+      date: u.matchDate,
+      season: inferSeasonLabel(u.matchDate),
+      kickOffTime: u.kickOffTime || undefined,
+      competition: u.leagueName || u.leagueCode,
+      leagueCode: u.leagueCode,
+      isHome: u.isHome,
+      homeTeam: u.homeTeam,
+      awayTeam: u.awayTeam,
+      opponent: u.isHome ? u.awayTeam : u.homeTeam,
+      homeScore: u.homeScore,
+      awayScore: u.awayScore,
+      goalsFor: gf,
+      goalsAgainst: ga,
+      result: gf > ga ? 'W' : gf < ga ? 'L' : 'D',
+    });
+  }
+
+  for (const sm of scrapedMetaMap.values()) {
+    if (sm.status !== 'FINISHED' || sm.homeScore === null || sm.awayScore === null) continue;
+    const gf = sm.isHome ? sm.homeScore : sm.awayScore;
+    const ga = sm.isHome ? sm.awayScore : sm.homeScore;
+    upsertRecentMatch({
+      id: `fs_fin_${sm.matchId}`,
+      fixtureId: sm.matchId,
+      date: sm.matchDate,
+      season: inferSeasonLabel(sm.matchDate),
+      competition: sm.leagueName,
+      isHome: sm.isHome,
+      homeTeam: sm.homeTeam,
+      awayTeam: sm.awayTeam,
+      opponent: sm.isHome ? sm.awayTeam : sm.homeTeam,
+      homeScore: sm.homeScore,
+      awayScore: sm.awayScore,
+      goalsFor: gf,
+      goalsAgainst: ga,
+      result: gf > ga ? 'W' : gf < ga ? 'L' : 'D',
+      shotsFor: sm.stats.shotsFor,
+      shotsAgainst: sm.stats.shotsAgainst,
+      shotsOnTargetFor: sm.stats.shotsOnTargetFor,
+      shotsOnTargetAgainst: sm.stats.shotsOnTargetAgainst,
+      cornersFor: sm.stats.cornersFor,
+      cornersAgainst: sm.stats.cornersAgainst,
+      possessionPct: sm.stats.possessionPct,
+    });
+  }
+
+  // 4C. Harvest cached team form & H2H from this team's upcoming_fixtures rows
+  for (const bundle of cachedH2HBundles) {
+    if (bundle.measurementsH2H) {
+      ingestH2HMeasurement(bundle.measurementsH2H, `uf_meas_${bundle.fixtureId}`, bundle.leagueName, bundle.leagueCode);
+    }
+    const isH = teamMatchScore(rawName, bundle.homeTeam) >= teamMatchScore(rawName, bundle.awayTeam);
+    const statsSide = isH ? bundle.homeStats : bundle.awayStats;
+    if (statsSide?.recentMatches?.length) {
+      ingestFormList(statsSide.recentMatches, `uf_stats_${bundle.fixtureId}`, bundle.leagueName, bundle.leagueCode);
+    }
+    if (bundle.h2hMatches?.length) {
+      ingestH2HMeasurement(
+        {
+          matchesCount: bundle.h2hMatches.length,
+          homeWins: 0,
+          draws: 0,
+          awayWins: 0,
+          homeGoalsAvg: 0,
+          awayGoalsAvg: 0,
+          h2hMultiplierHome: 1,
+          h2hMultiplierAway: 1,
+          recentH2H: bundle.h2hMatches,
+        },
+        `uf_h2h_${bundle.fixtureId}`,
+        bundle.leagueName,
+        bundle.leagueCode
+      );
+    }
+  }
+
+  // 4D. Recover cached recent matches from prediction_measurements_cache
+  const pmcRecent = db.getTeamRecentMatchesFromCache(canonicalName, 60, compCtxHint);
+  ingestFormList(pmcRecent, 'pmc_team');
+
+  // 4E. Parse any raw df_hh_1_ feeds stored in SQLite for this team's fixtures
+  for (const bundle of cachedH2HBundles.slice(0, 4)) {
+    const raw = db.getRawFeed(
+      bundle.fixtureId,
+      true,
+      bundle.flashscoreId ? [bundle.flashscoreId] : undefined
+    );
+    if (raw?.rawText) {
+      const parsed = parseHeadToHeadFeedText(
+        raw.rawText,
+        bundle.flashscoreId || bundle.fixtureId,
+        bundle.homeTeam,
+        bundle.awayTeam,
+        { div: bundle.leagueCode, leagueName: bundle.leagueName }
+      );
+      if (parsed) {
+        ingestH2HMeasurement(parsed, `raw_${bundle.fixtureId}`, bundle.leagueName, bundle.leagueCode);
+      }
+    }
+  }
+
+  // 4F. Cross-fixture opponent scan on upcoming_fixtures.measurements_json & prediction_measurements_cache
+  // Recovers matches where another club's recent match list includes our team (e.g. Man City appearing in Liverpool's feed)
+  if (tokens.length > 0) {
+    const primaryPat = `%${tokens[0]}%`;
+    try {
+      const crossUf = sqliteDb
+        .prepare(
+          `SELECT id, league, league_name, home_team, away_team, measurements_json
+           FROM upcoming_fixtures
+           WHERE measurements_json IS NOT NULL
+             AND LOWER(measurements_json) LIKE ?
+           ORDER BY updated_at DESC
+           LIMIT 25`
+        )
+        .all(primaryPat) as any[];
+      for (const r of crossUf) {
+        const parsed = safeJsonParse<{ h2h?: HeadToHeadMeasurement } | undefined>(r.measurements_json, undefined);
+        if (parsed?.h2h) {
+          ingestH2HMeasurement(
+            parsed.h2h,
+            `cross_uf_${String(r.id)}`,
+            resolveDisplayCompetitionName(r.league, r.league_name),
+            r.league || undefined
+          );
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+    try {
+      const crossPmc = sqliteDb
+        .prepare(
+          `SELECT fixture_id, h2h_json
+           FROM prediction_measurements_cache
+           WHERE LOWER(h2h_json) LIKE ?
+           ORDER BY calculated_at DESC
+           LIMIT 25`
+        )
+        .all(primaryPat) as any[];
+      for (const r of crossPmc) {
+        const parsed = safeJsonParse<HeadToHeadMeasurement | undefined>(r.h2h_json, undefined);
+        if (parsed) {
+          ingestH2HMeasurement(parsed, `cross_pmc_${String(r.fixture_id)}`);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // 4G. Self-healing on-demand Flashscore H2H fetch if team still has < 15 current-season matches and scraping is enabled
+  const initialCurrentSeasonCount = recentMatches.filter((m) => m.season === currentSeason).length;
+  if (initialCurrentSeasonCount < 15 && isScrapingEnabled()) {
+    const targetCandidate =
+      liveAndUpcoming.find((f) => Boolean(f.flashscoreId)) ||
+      liveAndUpcoming[0] ||
+      (teamPredRows[0]
+        ? {
+            id: teamPredRows[0].fixtureId,
+            homeTeam: teamPredRows[0].homeTeam,
+            awayTeam: teamPredRows[0].awayTeam,
+            league: teamPredRows[0].leagueCode,
+            leagueName: teamPredRows[0].leagueName,
+            flashscoreId: undefined,
+          }
+        : undefined);
+    const targetId = targetCandidate?.flashscoreId || targetCandidate?.id || params.fixtureId;
+    if (targetId && targetCandidate) {
+      try {
+        const h2hRes = await Promise.race<HeadToHeadMeasurement | null>([
+          flashscoreScraperService.getMatchHeadToHead(
+            targetId,
+            targetCandidate.homeTeam,
+            targetCandidate.awayTeam,
+            { div: targetCandidate.league, leagueName: targetCandidate.leagueName }
+          ),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
+        ]);
+        if (h2hRes) {
+          ingestH2HMeasurement(
+            h2hRes,
+            `live_h2h_${targetId}`,
+            targetCandidate.leagueName,
+            targetCandidate.league
+          );
+        }
+      } catch {
+        // Ignore network/scraping failure gracefully
+      }
+    }
+  }
+
   recentMatches.sort((a, b) => normalizeDateStr(b.date).localeCompare(normalizeDateStr(a.date)));
 
-  // 5. Splits & Competition Breakdown
-  const overallSplits = computeSplitsFromMatches(recentMatches);
-  const homeSplits = computeSplitsFromMatches(recentMatches.filter((m) => m.isHome));
-  const awaySplits = computeSplitsFromMatches(recentMatches.filter((m) => !m.isHome));
+  // 5. Splits & Competition Breakdown (prioritize current season if available)
+  const currentSeasonMatches = recentMatches.filter((m) => m.season === currentSeason);
+  const splitsSource = currentSeasonMatches.length > 0 ? currentSeasonMatches : recentMatches;
+  const overallSplits = computeSplitsFromMatches(splitsSource);
+  const homeSplits = computeSplitsFromMatches(splitsSource.filter((m) => m.isHome));
+  const awaySplits = computeSplitsFromMatches(splitsSource.filter((m) => !m.isHome));
 
   const compAgg = new Map<string, TeamProfileCompetitionBreakdown>();
-  for (const m of recentMatches) {
+  for (const m of splitsSource) {
     const key = m.competition || m.leagueCode || 'Other';
     const existing = compAgg.get(key) || {
       leagueCode: m.leagueCode || key,
@@ -885,7 +1550,7 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
     }
   }
 
-  const formMatchInputs: TeamFormMatch[] = recentMatches.slice(0, 10).map((m) => ({
+  const formMatchInputs: TeamFormMatch[] = recentMatches.slice(0, 15).map((m) => ({
     date: m.date,
     opponent: m.opponent,
     isHome: m.isHome,
@@ -896,7 +1561,7 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
   }));
 
   const eloTrend = computeTeamEloTrend(resolvedElo, formMatchInputs, {
-    limit: 8,
+    limit: 12,
     volatilityCoefficient: primaryLeagueVolCoeff,
   });
 
@@ -1071,6 +1736,8 @@ export function getTeamFullProfile(params: GetTeamProfileParams): TeamProfileDTO
     },
     competitionsBreakdown,
     liveAndUpcoming,
+    currentSeason,
+    currentSeasonMatchCount: currentSeasonMatches.length,
     recentMatches,
     modelTrackRecord: {
       totalTracked: teamPredRows.length,

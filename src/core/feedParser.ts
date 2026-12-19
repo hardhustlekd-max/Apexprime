@@ -120,6 +120,7 @@ const CONFLICTING_CLUB_TOKENS = new Set([
   'promesas', 'castilla', 'mestalla', 'fabril', 'vetusta', 'mirandilla', 'sanse', 'primavera',
   'jong', 'futsal', 'beach', 'indoor', 'kings', 'women', 'woman', 'femenino', 'femenina', 'femenil',
   'feminin', 'feminine', 'frauen', 'vrouwen', 'damer', 'kvinner', 'donne', 'femminile', 'ladies', 'girls',
+  'sarandi', 'tula', 'montevideo', 'tivat', 'dzerzhinsk', 'ceska',
 ]);
 const COUNTRY_PAREN_REGEX = /\(\s*(?!(?:w|f|fem|femenino|femenina|frauen|vrouwen|ladies|women|u\s*-?\s*\d{2}|b|c|ii|iii|iv|2|3|res|reserves|youth|juv|juvenil|jong|atletic|castilla)\b)[a-z]{3,}\s*\)/gi;
 

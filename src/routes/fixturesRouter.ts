@@ -679,7 +679,7 @@ fixturesRouter.get('/teams/profile', async (req, res) => {
     const fixtureId = typeof req.query.fixtureId === 'string' ? req.query.fixtureId.trim() : undefined;
     const badge = typeof req.query.badge === 'string' ? req.query.badge.trim() : undefined;
 
-    const profile = getTeamFullProfile({
+    const profile = await getTeamFullProfile({
       name,
       leagueCode,
       leagueName,

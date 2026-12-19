@@ -687,7 +687,10 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copiedName, setCopiedName] = useState(false);
 
-  // Matches tab filters & pagination
+  // Overview & Matches filters & pagination
+  const [seasonFilter, setSeasonFilter] = useState<'CURRENT' | 'ALL'>('CURRENT');
+  const [overviewPage, setOverviewPage] = useState(1);
+  const [overviewPageSize, setOverviewPageSize] = useState(10);
   const [matchScope, setMatchScope] = useState<MatchScopeFilter>('ALL');
   const [venueFilter, setVenueFilter] = useState<VenueFilter>('ALL');
   const [compFilter, setCompFilter] = useState<string>('ALL');
@@ -754,6 +757,8 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
     }
 
     setActiveTab('OVERVIEW');
+    setSeasonFilter('CURRENT');
+    setOverviewPage(1);
     setMatchScope('ALL');
     setVenueFilter('ALL');
     setCompFilter('ALL');
@@ -842,8 +847,32 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
     });
   }, [profile?.liveAndUpcoming, venueFilter, displayName]);
 
+  const hasOlderSeasons = Boolean(
+    profile && profile.recentMatches.length > profile.currentSeasonMatchCount && profile.currentSeasonMatchCount > 0
+  );
+  const effectiveSeasonScope: 'CURRENT' | 'ALL' =
+    seasonFilter === 'CURRENT' && (profile?.currentSeasonMatchCount ?? 0) > 0 ? 'CURRENT' : 'ALL';
+
+  const overviewMatches = useMemo(() => {
+    const all = profile?.recentMatches || [];
+    if (effectiveSeasonScope === 'CURRENT' && profile?.currentSeason) {
+      return all.filter((m) => m.season === profile.currentSeason);
+    }
+    return all;
+  }, [profile?.recentMatches, profile?.currentSeason, effectiveSeasonScope]);
+
+  const totalOverviewPages = Math.max(1, Math.ceil(overviewMatches.length / overviewPageSize));
+  const safeOverviewPage = Math.min(overviewPage, totalOverviewPages);
+  const paginatedOverviewMatches = useMemo(() => {
+    const start = (safeOverviewPage - 1) * overviewPageSize;
+    return overviewMatches.slice(start, start + overviewPageSize);
+  }, [overviewMatches, safeOverviewPage, overviewPageSize]);
+
   const filteredRecentMatches = useMemo(() => {
     let list = profile?.recentMatches || [];
+    if (effectiveSeasonScope === 'CURRENT' && profile?.currentSeason) {
+      list = list.filter((m) => m.season === profile.currentSeason);
+    }
     if (venueFilter !== 'ALL') {
       list = list.filter((m) => (venueFilter === 'HOME' ? m.isHome : !m.isHome));
     }
@@ -851,7 +880,7 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
       list = list.filter((m) => m.competition === compFilter);
     }
     return list;
-  }, [profile?.recentMatches, venueFilter, compFilter]);
+  }, [profile?.recentMatches, profile?.currentSeason, effectiveSeasonScope, venueFilter, compFilter]);
 
   const totalResultPages = Math.max(1, Math.ceil(filteredRecentMatches.length / matchesPageSize));
   const safeMatchesPage = Math.min(matchesPage, totalResultPages);
@@ -1287,103 +1316,144 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                     </div>
                   </div>
 
-                  {/* Recent Matches Quick Ledger */}
+                  {/* Current Season Results & Form Ledger with Pagination */}
                   <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
-                    <div className="px-3.5 py-2.5 border-b border-theme-subdued flex items-center justify-between gap-2">
+                    <div className="px-3.5 py-2.5 border-b border-theme-subdued flex flex-wrap items-center justify-between gap-2">
                       <SectionHeader
-                        title="Recent Results"
+                        title={
+                          effectiveSeasonScope === 'CURRENT' && profile.currentSeason
+                            ? `Season Results (${profile.currentSeason})`
+                            : 'Match Results'
+                        }
                         icon={<Calendar className="w-4 h-4 text-theme-primary" />}
                         size="sm"
                       />
-                      {profile.recentMatches.length > 8 && (
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        {hasOlderSeasons && (
+                          <SegmentedTabs
+                            value={effectiveSeasonScope}
+                            onChange={(v) => {
+                              setSeasonFilter(v as 'CURRENT' | 'ALL');
+                              setOverviewPage(1);
+                              setMatchesPage(1);
+                            }}
+                            size="xs"
+                            items={[
+                              { id: 'CURRENT', label: profile.currentSeason || 'Current' },
+                              { id: 'ALL', label: `All (${profile.recentMatches.length})` },
+                            ]}
+                          />
+                        )}
                         <button
                           type="button"
                           onClick={() => setActiveTab('MATCHES')}
                           className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer"
                         >
-                          View all {profile.recentMatches.length} matches
+                          Full Matches &amp; Filters
                         </button>
-                      )}
+                      </div>
                     </div>
 
-                    {profile.recentMatches.length === 0 ? (
+                    {overviewMatches.length === 0 ? (
                       <div className="py-8 px-4 text-center text-xs text-theme-sub">
-                        No recent finished match history recorded for {profile.teamName}.
+                        No finished match results recorded for {profile.teamName}.
                       </div>
                     ) : (
-                      <div className="divide-y divide-[var(--border-subdued)]">
-                        {profile.recentMatches.slice(0, 8).map((m) => {
-                          const linkedFixture = toMinimalFixtureFromMatchRecord(m);
-                          const resCls =
-                            m.result === 'W'
-                              ? 'bg-theme-success-subtle text-theme-success'
-                              : m.result === 'D'
-                              ? 'bg-theme-warning-subtle text-theme-warning'
-                              : 'bg-theme-danger-subtle text-theme-danger';
-                          return (
-                            <div
-                              key={m.id}
-                              role={linkedFixture ? 'button' : undefined}
-                              tabIndex={linkedFixture ? 0 : undefined}
-                              onClick={() => linkedFixture && onSelectDetail(linkedFixture)}
-                              onKeyDown={(e) => {
-                                if (linkedFixture && (e.key === 'Enter' || e.key === ' ')) {
-                                  e.preventDefault();
-                                  onSelectDetail(linkedFixture);
-                                }
-                              }}
-                              className={`px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs tabular-nums min-w-0 ${
-                                linkedFixture
-                                  ? 'cursor-pointer hover:bg-theme-card-elevated transition-colors'
-                                  : ''
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                <span
-                                  className={`w-5 h-5 rounded-md text-2xs font-bold flex items-center justify-center shrink-0 ${resCls}`}
-                                >
-                                  {m.result}
-                                </span>
-                                <span className="text-2xs font-semibold text-theme-dim w-4 text-center shrink-0">
-                                  {m.isHome ? 'H' : 'A'}
-                                </span>
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1 min-w-0">
-                                    <span className="text-theme-dim shrink-0">vs</span>
-                                    <TeamName
-                                      name={m.opponent}
-                                      leagueCode={m.leagueCode}
-                                      leagueName={m.competition}
-                                      className="font-semibold text-sm text-theme-main truncate"
-                                    />
-                                  </div>
-                                  <div className="text-2xs text-theme-dim truncate">
-                                    {m.date} · {m.competition}
+                      <>
+                        <div className="divide-y divide-[var(--border-subdued)]">
+                          {paginatedOverviewMatches.map((m) => {
+                            const linkedFixture = toMinimalFixtureFromMatchRecord(m);
+                            const resCls =
+                              m.result === 'W'
+                                ? 'bg-theme-success-subtle text-theme-success'
+                                : m.result === 'D'
+                                ? 'bg-theme-warning-subtle text-theme-warning'
+                                : 'bg-theme-danger-subtle text-theme-danger';
+                            return (
+                              <div
+                                key={m.id}
+                                role={linkedFixture ? 'button' : undefined}
+                                tabIndex={linkedFixture ? 0 : undefined}
+                                onClick={() => linkedFixture && onSelectDetail(linkedFixture)}
+                                onKeyDown={(e) => {
+                                  if (linkedFixture && (e.key === 'Enter' || e.key === ' ')) {
+                                    e.preventDefault();
+                                    onSelectDetail(linkedFixture);
+                                  }
+                                }}
+                                className={`px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs tabular-nums min-w-0 ${
+                                  linkedFixture
+                                    ? 'cursor-pointer hover:bg-theme-card-elevated transition-colors'
+                                    : ''
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                  <span
+                                    className={`w-5 h-5 rounded-md text-2xs font-bold flex items-center justify-center shrink-0 ${resCls}`}
+                                  >
+                                    {m.result}
+                                  </span>
+                                  <span className="text-2xs font-semibold text-theme-dim w-4 text-center shrink-0">
+                                    {m.isHome ? 'H' : 'A'}
+                                  </span>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1 min-w-0">
+                                      <span className="text-theme-dim shrink-0">vs</span>
+                                      <TeamName
+                                        name={m.opponent}
+                                        leagueCode={m.leagueCode}
+                                        leagueName={m.competition}
+                                        className="font-semibold text-sm text-theme-main truncate"
+                                      />
+                                    </div>
+                                    <div className="text-2xs text-theme-dim truncate">
+                                      {m.date} · {m.competition}
+                                    </div>
                                   </div>
                                 </div>
-                              </div>
 
-                              <div className="flex items-center gap-3 shrink-0">
-                                {m.prediction && m.prediction.outcomeState && m.prediction.outcomeState !== 'VOID' && (
-                                  <span
-                                    className={`hidden sm:inline text-2xs font-semibold ${
-                                      m.prediction.outcomeState === 'WON'
-                                        ? 'text-theme-success'
-                                        : 'text-theme-danger'
-                                    }`}
-                                    title={`Model predicted: ${m.prediction.tipName}`}
-                                  >
-                                    {m.prediction.tipName} · {m.prediction.outcomeState === 'WON' ? 'Hit' : 'Miss'}
+                                <div className="flex items-center gap-3 shrink-0">
+                                  {m.prediction && m.prediction.outcomeState && m.prediction.outcomeState !== 'VOID' && (
+                                    <span
+                                      className={`hidden sm:inline text-2xs font-semibold ${
+                                        m.prediction.outcomeState === 'WON'
+                                          ? 'text-theme-success'
+                                          : 'text-theme-danger'
+                                      }`}
+                                      title={`Model predicted: ${m.prediction.tipName}`}
+                                    >
+                                      {m.prediction.tipName} · {m.prediction.outcomeState === 'WON' ? 'Hit' : 'Miss'}
+                                    </span>
+                                  )}
+                                  <span className="text-sm font-bold text-theme-main w-11 text-right">
+                                    {m.homeScore}–{m.awayScore}
                                   </span>
-                                )}
-                                <span className="text-sm font-bold text-theme-main w-11 text-right">
-                                  {m.homeScore}–{m.awayScore}
-                                </span>
+                                </div>
                               </div>
-                            </div>
-                          );
-                        })}
-                      </div>
+                            );
+                          })}
+                        </div>
+
+                        <PaginationBar
+                          embedded
+                          currentPage={safeOverviewPage}
+                          totalPages={totalOverviewPages}
+                          totalItems={overviewMatches.length}
+                          startIndex={(safeOverviewPage - 1) * overviewPageSize + 1}
+                          endIndex={Math.min(
+                            safeOverviewPage * overviewPageSize,
+                            overviewMatches.length
+                          )}
+                          pageSize={overviewPageSize}
+                          pageSizeOptions={[5, 10, 20]}
+                          onPageChange={setOverviewPage}
+                          onPageSizeChange={(sz) => {
+                            setOverviewPageSize(sz);
+                            setOverviewPage(1);
+                          }}
+                          itemLabel="matches"
+                        />
+                      </>
                     )}
                   </Card>
                 </div>
@@ -1412,6 +1482,22 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                       />
 
                       <div className="flex flex-wrap items-center gap-2">
+                        {hasOlderSeasons && (
+                          <SegmentedTabs
+                            value={effectiveSeasonScope}
+                            onChange={(v) => {
+                              setSeasonFilter(v as 'CURRENT' | 'ALL');
+                              setOverviewPage(1);
+                              setMatchesPage(1);
+                            }}
+                            size="xs"
+                            items={[
+                              { id: 'CURRENT', label: profile.currentSeason || 'Current' },
+                              { id: 'ALL', label: 'All Seasons' },
+                            ]}
+                          />
+                        )}
+
                         <SegmentedTabs
                           value={venueFilter}
                           onChange={(v) => {
@@ -1671,29 +1757,25 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                             })}
                           </div>
 
-                          {totalResultPages > 1 && (
-                            <div className="border-t border-theme-subdued px-3 py-2">
-                              <PaginationBar
-                                embedded
-                                currentPage={safeMatchesPage}
-                                totalPages={totalResultPages}
-                                totalItems={filteredRecentMatches.length}
-                                startIndex={(safeMatchesPage - 1) * matchesPageSize + 1}
-                                endIndex={Math.min(
-                                  safeMatchesPage * matchesPageSize,
-                                  filteredRecentMatches.length
-                                )}
-                                pageSize={matchesPageSize}
-                                pageSizeOptions={[10, 15, 30]}
-                                onPageChange={setMatchesPage}
-                                onPageSizeChange={(sz) => {
-                                  setMatchesPageSize(sz);
-                                  setMatchesPage(1);
-                                }}
-                                itemLabel="matches"
-                              />
-                            </div>
-                          )}
+                          <PaginationBar
+                            embedded
+                            currentPage={safeMatchesPage}
+                            totalPages={totalResultPages}
+                            totalItems={filteredRecentMatches.length}
+                            startIndex={(safeMatchesPage - 1) * matchesPageSize + 1}
+                            endIndex={Math.min(
+                              safeMatchesPage * matchesPageSize,
+                              filteredRecentMatches.length
+                            )}
+                            pageSize={matchesPageSize}
+                            pageSizeOptions={[10, 15, 30, 50]}
+                            onPageChange={setMatchesPage}
+                            onPageSizeChange={(sz) => {
+                              setMatchesPageSize(sz);
+                              setMatchesPage(1);
+                            }}
+                            itemLabel="matches"
+                          />
                         </>
                       )}
                     </Card>

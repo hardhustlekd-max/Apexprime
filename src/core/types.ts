@@ -1179,6 +1179,7 @@ export interface TeamProfileMatchRecord {
   id: string;
   fixtureId?: string;
   date: string;
+  season?: string;
   kickOffTime?: string;
   competition: string;
   leagueCode?: string;
@@ -1339,6 +1340,8 @@ export interface TeamProfileDTO {
   };
   competitionsBreakdown: TeamProfileCompetitionBreakdown[];
   liveAndUpcoming: Fixture[];
+  currentSeason: string;
+  currentSeasonMatchCount: number;
   recentMatches: TeamProfileMatchRecord[];
   modelTrackRecord: TeamProfileModelRecord;
   generatedAt: string;
