@@ -2205,7 +2205,7 @@ export default function App() {
               )}
 
               {activeTab === 'HISTORY' && (
-                <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-5xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <PredictionHistoryView
                     isProcessingActive={isProcessingActive}
                     onTriggerFullSync={handleResetAndSyncData}
