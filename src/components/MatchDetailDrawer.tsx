@@ -1906,6 +1906,57 @@ const MatchDetailDrawerContent: React.FC<{
                           </div>
                         )}
 
+                        {pred?.xgBreakdown?.shotThreatXGHome !== undefined && (
+                          <div className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between flex-wrap gap-x-2 gap-y-0.5">
+                            <span className="text-theme-sub font-normal">Shot-Threat xG</span>
+                            <div className="font-semibold text-theme-main shrink-0">
+                              <span className="text-theme-primary">
+                                {pred.xgBreakdown.shotThreatXGHome.toFixed(2)}
+                              </span>
+                              <span aria-hidden="true" className="text-theme-dim px-1.5 font-normal">vs</span>
+                              <span className="text-theme-info">
+                                {pred.xgBreakdown.shotThreatXGAway?.toFixed(2) ?? '0.00'}
+                              </span>
+                              {pred.xgBreakdown.shotTelemetryCoverageHome !== undefined && pred.xgBreakdown.shotTelemetryCoverageHome > 0 && (
+                                <span className="text-xs font-normal text-theme-dim pl-1.5">
+                                  ({Math.round(pred.xgBreakdown.shotTelemetryCoverageHome * 100)}% shots verified)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {pred?.tacticalContext &&
+                          ((pred.tacticalContext.defenseDeflatorHome && pred.tacticalContext.defenseDeflatorHome > 1.02) ||
+                           (pred.tacticalContext.defenseDeflatorAway && pred.tacticalContext.defenseDeflatorAway > 1.02) ||
+                           (pred.tacticalContext.attackDeflatorHome && pred.tacticalContext.attackDeflatorHome < 0.98) ||
+                           (pred.tacticalContext.attackDeflatorAway && pred.tacticalContext.attackDeflatorAway < 0.98)) && (
+                          <div className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between flex-wrap gap-x-2 gap-y-0.5">
+                            <span className="text-theme-sub font-normal">Squad Depletion Impact</span>
+                            <div className="font-semibold text-theme-main shrink-0 text-xs">
+                              {pred.tacticalContext.defenseDeflatorHome && pred.tacticalContext.defenseDeflatorHome > 1.02 && (
+                                <span className="text-amber-500 mr-2">
+                                  Home Def +{Math.round((pred.tacticalContext.defenseDeflatorHome - 1) * 100)}% GA
+                                </span>
+                              )}
+                              {pred.tacticalContext.defenseDeflatorAway && pred.tacticalContext.defenseDeflatorAway > 1.02 && (
+                                <span className="text-amber-500">
+                                  Away Def +{Math.round((pred.tacticalContext.defenseDeflatorAway - 1) * 100)}% GA
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {pred?.tacticalContext?.steamSignal && (
+                          <div className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between flex-wrap gap-x-2 gap-y-0.5">
+                            <span className="text-theme-sub font-normal">Sharp Money Flow</span>
+                            <span className={`text-xs font-semibold ${pred.tacticalContext.steamSignal.isConfirmedEdge ? 'text-theme-primary' : 'text-amber-500'}`}>
+                              {pred.tacticalContext.steamSignal.description}
+                            </span>
+                          </div>
+                        )}
+
                         {pred?.monteCarlo && (
                           <div className="min-h-[2rem] px-3 py-1.5 flex items-center justify-between flex-wrap gap-x-2 gap-y-0.5">
                             <span className="text-theme-sub font-normal">Monte Carlo xG (P10–P90)</span>

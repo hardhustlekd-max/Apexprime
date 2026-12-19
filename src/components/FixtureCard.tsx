@@ -223,6 +223,14 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+            {fixture.prediction?.tacticalContext?.steamSignal?.isConfirmedEdge && (
+              <span
+                className="text-2xs font-semibold px-1.5 py-0.5 rounded bg-theme-primary/10 text-theme-primary border border-theme-primary/20"
+                title={fixture.prediction.tacticalContext.steamSignal.description}
+              >
+                Steam Confirmed
+              </span>
+            )}
             {convictionLabel && (
               <span
                 className={`text-xs ${convictionLabel.cls}`}

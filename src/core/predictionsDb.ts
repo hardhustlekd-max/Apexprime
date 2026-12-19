@@ -2319,7 +2319,12 @@ export class PredictionsDB {
         return [getUtcDateStr(-1, base), dateStr, getUtcDateStr(1, base)];
       };
 
+      let loopIdx = 0;
       for (const row of pendingRows) {
+        loopIdx++;
+        if ((loopIdx & 63) === 63) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
         const cleanId = cleanFixtureId(row.fixture_id);
         const normDate = normalizeDateStr(row.match_date);
 

@@ -20,7 +20,7 @@ export function createApp(): Express {
 
   // Socket timeout guard to prevent hung connections behind reverse proxies
   app.use((req, res, next) => {
-    req.setTimeout(55000, () => {
+    req.setTimeout(120000, () => {
       if (!res.headersSent) {
         res.status(504).json({ success: false, error: 'Gateway timeout - server took too long to respond' });
       }

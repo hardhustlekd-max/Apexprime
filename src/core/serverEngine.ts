@@ -168,6 +168,10 @@ export class ServerEngine {
         let asShots: number | undefined;
         let hst: number | undefined;
         let ast: number | undefined;
+        let cornersHome: number | undefined;
+        let cornersAway: number | undefined;
+        let possessionHome: number | undefined;
+        let possessionAway: number | undefined;
         for (const st of sm.statistics) {
           const cat = String(st?.category || '').toLowerCase();
           const hRaw = String(st?.homeValue ?? '').trim();
@@ -183,10 +187,27 @@ export class ServerEngine {
             const pA = parseInt(aRaw, 10);
             if (Number.isFinite(pH)) hs = pH;
             if (Number.isFinite(pA)) asShots = pA;
+          } else if (cat.includes('corner kicks') || cat.includes('corners')) {
+            const pH = parseInt(hRaw, 10);
+            const pA = parseInt(aRaw, 10);
+            if (Number.isFinite(pH)) cornersHome = pH;
+            if (Number.isFinite(pA)) cornersAway = pA;
+          } else if (cat.includes('ball possession') || cat.includes('possession')) {
+            const pH = parseInt(hRaw.replace('%', ''), 10);
+            const pA = parseInt(aRaw.replace('%', ''), 10);
+            if (Number.isFinite(pH)) possessionHome = pH;
+            if (Number.isFinite(pA)) possessionAway = pA;
           }
         }
-        if (hs !== undefined || asShots !== undefined || hst !== undefined || ast !== undefined) {
-          shotStats = { hs, asShots, hst, ast };
+        if (
+          hs !== undefined ||
+          asShots !== undefined ||
+          hst !== undefined ||
+          ast !== undefined ||
+          cornersHome !== undefined ||
+          cornersAway !== undefined
+        ) {
+          shotStats = { hs, asShots, hst, ast, cornersHome, cornersAway, possessionHome, possessionAway };
         }
       }
 
@@ -205,6 +226,10 @@ export class ServerEngine {
         ...(shotStats?.asShots !== undefined ? { asShots: shotStats.asShots } : {}),
         ...(shotStats?.hst !== undefined ? { hst: shotStats.hst } : {}),
         ...(shotStats?.ast !== undefined ? { ast: shotStats.ast } : {}),
+        ...(shotStats?.cornersHome !== undefined ? { cornersHome: shotStats.cornersHome } : {}),
+        ...(shotStats?.cornersAway !== undefined ? { cornersAway: shotStats.cornersAway } : {}),
+        ...(shotStats?.possessionHome !== undefined ? { possessionHome: shotStats.possessionHome } : {}),
+        ...(shotStats?.possessionAway !== undefined ? { possessionAway: shotStats.possessionAway } : {}),
       });
     }
     const baseUniverse = [...rawHist, ...scrapedAsHistorical];
@@ -562,6 +587,8 @@ export class ServerEngine {
       ...tacticalInput,
       restDaysHome,
       restDaysAway,
+      recentMatchesHome: cachedH2H?.homeRecentMatches,
+      recentMatchesAway: cachedH2H?.awayRecentMatches,
       information: infoItems,
       stage: tacticalInput?.stage || f.stage,
       homeMissingCount:

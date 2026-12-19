@@ -16,6 +16,10 @@ export interface HistoricalMatch {
   asShots?: number; // Away Shots
   hst?: number; // Home Shots on Target
   ast?: number; // Away Shots on Target
+  cornersHome?: number;
+  cornersAway?: number;
+  possessionHome?: number;
+  possessionAway?: number;
   leagueName?: string;
 }
 
@@ -206,6 +210,12 @@ export interface TeamFormMatch {
   shotsAgainst?: number;
   shotsOnTargetFor?: number;
   shotsOnTargetAgainst?: number;
+  cornersFor?: number;
+  cornersAgainst?: number;
+  possessionFor?: number;
+  possessionAgainst?: number;
+  shotThreatXG?: number;
+  shotThreatXGA?: number;
   opponentStrength?: number;
   opponentElo?: number;
   opponentRank?: number;
@@ -298,6 +308,10 @@ export interface XGBreakdown {
   relativeScheduleDifficultyAway?: number;
   scheduleAdjustmentFactorHome?: number;
   scheduleAdjustmentFactorAway?: number;
+  shotThreatXGHome?: number;
+  shotThreatXGAway?: number;
+  shotTelemetryCoverageHome?: number;
+  shotTelemetryCoverageAway?: number;
 }
 
 export interface TacticalContextBreakdown {
@@ -307,6 +321,18 @@ export interface TacticalContextBreakdown {
   fatigueAdjustmentHome: number;
   fatigueAdjustmentAway: number;
   tacticalNotes: string[];
+  attackDeflatorHome?: number;
+  defenseDeflatorHome?: number;
+  attackDeflatorAway?: number;
+  defenseDeflatorAway?: number;
+  dynamicFatigueHome?: number;
+  dynamicFatigueAway?: number;
+  steamSignal?: {
+    direction: 'HOME' | 'AWAY' | 'OVER' | 'UNDER' | 'NEUTRAL';
+    magnitude: number;
+    description: string;
+    isConfirmedEdge: boolean;
+  };
 }
 
 export type ConvictionTier = 'ELITE' | 'HIGH' | 'MEDIUM' | 'SKIP';
@@ -335,6 +361,8 @@ export interface DixonColesParams {
 export interface MatchTacticalContextInput {
   restDaysHome?: number;
   restDaysAway?: number;
+  recentMatchesHome?: TeamFormMatch[];
+  recentMatchesAway?: TeamFormMatch[];
   information?: {
     category: string;
     value: string;

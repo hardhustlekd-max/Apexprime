@@ -1961,8 +1961,8 @@ export class FootballDB {
     }
   }
 
-  getScrapedMatchShotsMap(): Map<string, { hs?: number; asShots?: number; hst?: number; ast?: number }> {
-    const map = new Map<string, { hs?: number; asShots?: number; hst?: number; ast?: number }>();
+  getScrapedMatchShotsMap(): Map<string, { hs?: number; asShots?: number; hst?: number; ast?: number; cornersHome?: number; cornersAway?: number; possessionHome?: number; possessionAway?: number }> {
+    const map = new Map<string, { hs?: number; asShots?: number; hst?: number; ast?: number; cornersHome?: number; cornersAway?: number; possessionHome?: number; possessionAway?: number }>();
     if (!isSqliteEnabled()) return map;
     try {
       const rows = sqliteDb
@@ -1983,6 +1983,10 @@ export class FootballDB {
         let asShots: number | undefined;
         let hst: number | undefined;
         let ast: number | undefined;
+        let cornersHome: number | undefined;
+        let cornersAway: number | undefined;
+        let possessionHome: number | undefined;
+        let possessionAway: number | undefined;
         for (const st of stats) {
           const cat = String(st?.category || '').toLowerCase();
           const hRaw = String(st?.homeValue ?? '').trim();
@@ -2007,11 +2011,37 @@ export class FootballDB {
               if (Number.isFinite(pH)) hs = pH;
               if (Number.isFinite(pA)) asShots = pA;
             }
+          } else if (cat.includes('corner kicks') || cat.includes('corners')) {
+            const pH = parseInt(hRaw, 10);
+            const pA = parseInt(aRaw, 10);
+            if (Number.isFinite(pH)) cornersHome = pH;
+            if (Number.isFinite(pA)) cornersAway = pA;
+          } else if (cat.includes('ball possession') || cat.includes('possession')) {
+            const pH = parseInt(hRaw.replace('%', ''), 10);
+            const pA = parseInt(aRaw.replace('%', ''), 10);
+            if (Number.isFinite(pH)) possessionHome = pH;
+            if (Number.isFinite(pA)) possessionAway = pA;
           }
         }
-        if (hs !== undefined || asShots !== undefined || hst !== undefined || ast !== undefined) {
+        if (
+          hs !== undefined ||
+          asShots !== undefined ||
+          hst !== undefined ||
+          ast !== undefined ||
+          cornersHome !== undefined ||
+          cornersAway !== undefined
+        ) {
           const cleanId = cleanFixtureId(String(r.match_id));
-          map.set(cleanId, { hs, asShots, hst, ast });
+          map.set(cleanId, {
+            hs,
+            asShots,
+            hst,
+            ast,
+            cornersHome,
+            cornersAway,
+            possessionHome,
+            possessionAway,
+          });
         }
       }
     } catch (err: any) {

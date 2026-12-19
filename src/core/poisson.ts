@@ -318,11 +318,15 @@ export class ApexEngine {
         shotsAgainst: isHome ? m.asShots : m.hs,
         shotsOnTargetFor: isHome ? m.hst : m.ast,
         shotsOnTargetAgainst: isHome ? m.ast : m.hst,
+        cornersFor: isHome ? m.cornersHome : m.cornersAway,
+        cornersAgainst: isHome ? m.cornersAway : m.cornersHome,
+        possessionFor: isHome ? m.possessionHome : m.possessionAway,
+        possessionAgainst: isHome ? m.possessionAway : m.possessionHome,
       });
     }
 
     if (scrapedRecent && scrapedRecent.length > 0) {
-      // Enrich scraped H2H form items with DB shot telemetry when matching same date (±1d) & opponent
+      // Enrich scraped H2H form items with DB shot & set-piece telemetry when matching same date (±1d) & opponent
       const enrichedScraped = scrapedRecent.map((rm) => {
         const rmMs = this.getDateMs(rm.date);
         const matchDb = dbAsForm.find((dm) => {
@@ -341,6 +345,10 @@ export class ApexEngine {
           shotsAgainst: rm.shotsAgainst ?? matchDb.shotsAgainst,
           shotsOnTargetFor: rm.shotsOnTargetFor ?? matchDb.shotsOnTargetFor,
           shotsOnTargetAgainst: rm.shotsOnTargetAgainst ?? matchDb.shotsOnTargetAgainst,
+          cornersFor: rm.cornersFor ?? matchDb.cornersFor,
+          cornersAgainst: rm.cornersAgainst ?? matchDb.cornersAgainst,
+          possessionFor: rm.possessionFor ?? matchDb.possessionFor,
+          possessionAgainst: rm.possessionAgainst ?? matchDb.possessionAgainst,
         };
       });
 
@@ -1341,6 +1349,8 @@ export class ApexEngine {
     scheduleAdjustmentFactor: number;
     rollingMatchesCount: number;
     formattedRecent: TeamFormMatch[];
+    shotThreatXG?: number;
+    shotTelemetryCoverage?: number;
   } {
     const vL = Math.max(0.75, Math.min(1.35, scheduleContext?.volatilityCoefficient ?? 1.0));
     const baselineElo = scheduleContext?.leagueBaselineElo ?? 1500;
@@ -1366,6 +1376,8 @@ export class ApexEngine {
         scheduleAdjustmentFactor: 1.0,
         rollingMatchesCount: 0,
         formattedRecent: [],
+        shotThreatXG: 0.0,
+        shotTelemetryCoverage: 0.0,
       };
     }
 
@@ -1373,6 +1385,8 @@ export class ApexEngine {
     let weightedXGConceded = 0;
     let weightedRawXG = 0;
     let weightedRawXGA = 0;
+    let weightedShotThreatSum = 0;
+    let shotTelemetryMatches = 0;
     let totalWeight = 0;
     let homeWeightSum = 0;
     let homeXGCreatedSum = 0;
@@ -1391,29 +1405,47 @@ export class ApexEngine {
       const m = recentMatchesList[i];
       const weight = Math.pow(effectiveDecay, i);
 
-      // 1. Chance quality calculation with smooth scoreline outlier winsorization
+      // 1. Chance quality calculation with Bayesian shot-threat proxy + scoreline anchor
       let matchXG = 0;
       let matchXGA = 0;
+      let matchShotThreat = 0;
+      let matchShotThreatConceded = 0;
       const winGf = m.goalsFor <= 3 ? m.goalsFor : 3 + Math.log1p(m.goalsFor - 3) * 0.85;
       const winGa = m.goalsAgainst <= 3 ? m.goalsAgainst : 3 + Math.log1p(m.goalsAgainst - 3) * 0.85;
 
-      if (m.shotsOnTargetFor !== undefined && m.shotsFor !== undefined) {
-        const offTarget = Math.max(0, m.shotsFor - m.shotsOnTargetFor);
-        matchXG = (m.shotsOnTargetFor * 0.31) + (offTarget * 0.06);
+      const hasForShots = m.shotsOnTargetFor !== undefined && m.shotsFor !== undefined;
+      const hasAgainstShots = m.shotsOnTargetAgainst !== undefined && m.shotsAgainst !== undefined;
+
+      if (hasForShots) {
+        shotTelemetryMatches++;
+        const offTarget = Math.max(0, m.shotsFor! - m.shotsOnTargetFor!);
+        const corners = m.cornersFor ?? 0;
+        matchShotThreat = (m.shotsOnTargetFor! * 0.31) + (offTarget * 0.055) + (corners * 0.02);
+        // Convex blend: 65% shot creation threat + 35% winsorized scoreline
+        matchXG = (0.65 * matchShotThreat) + (0.35 * winGf);
       } else {
+        matchShotThreat = winGf;
         matchXG = (winGf * 0.88) + 0.12;
       }
 
-      if (m.shotsOnTargetAgainst !== undefined && m.shotsAgainst !== undefined) {
-        const offTargetAgainst = Math.max(0, m.shotsAgainst - m.shotsOnTargetAgainst);
-        matchXGA = (m.shotsOnTargetAgainst * 0.31) + (offTargetAgainst * 0.06);
+      if (hasAgainstShots) {
+        const offTargetAgainst = Math.max(0, m.shotsAgainst! - m.shotsOnTargetAgainst!);
+        const cornersAgainst = m.cornersAgainst ?? 0;
+        matchShotThreatConceded = (m.shotsOnTargetAgainst! * 0.31) + (offTargetAgainst * 0.055) + (cornersAgainst * 0.02);
+        // Convex blend for defensive concession
+        matchXGA = (0.65 * matchShotThreatConceded) + (0.35 * winGa);
       } else {
+        matchShotThreatConceded = winGa;
         matchXGA = (winGa * 0.88) + 0.12;
       }
 
       // Bound single-match extremes cleanly (winsorized ceiling prevents freak 6-0 outliers from dominating form)
       matchXG = Math.max(0.12, Math.min(3.15, matchXG));
       matchXGA = Math.max(0.12, Math.min(3.15, matchXGA));
+      matchShotThreat = Math.max(0.12, Math.min(3.50, matchShotThreat));
+      matchShotThreatConceded = Math.max(0.12, Math.min(3.50, matchShotThreatConceded));
+
+      weightedShotThreatSum += matchShotThreat * weight;
 
       // 2. Hybrid opponent strength adjustment relative to league Elo baseline
       const oppResolved = this.resolveOpponentHybridStrength(m.opponent, {
@@ -1452,6 +1484,8 @@ export class ApexEngine {
 
       formattedRecent.push({
         ...m,
+        shotThreatXG: Number(matchShotThreat.toFixed(2)),
+        shotThreatXGA: Number(matchShotThreatConceded.toFixed(2)),
         opponentStrength: oppResolved.hybridStrength,
         opponentElo: Math.round(oppEffectiveElo),
         ...(oppResolved.rank !== undefined ? { opponentRank: oppResolved.rank } : {}),
@@ -1481,6 +1515,8 @@ export class ApexEngine {
     const rawXGA = Number((weightedRawXGA / totalWeight).toFixed(2));
     const adjustedXG = Number((weightedXGCreated / totalWeight).toFixed(2));
     const adjustedXGA = Number((weightedXGConceded / totalWeight).toFixed(2));
+    const shotThreatXG = Number((weightedShotThreatSum / (totalWeight || 1)).toFixed(2));
+    const shotTelemetryCoverage = Number((shotTelemetryMatches / Math.max(1, recentMatchesList.length)).toFixed(2));
 
     return {
       rawXG,
@@ -1499,6 +1535,8 @@ export class ApexEngine {
       scheduleAdjustmentFactor,
       rollingMatchesCount: recentMatchesList.length,
       formattedRecent,
+      shotThreatXG,
+      shotTelemetryCoverage,
     };
   }
 
@@ -1523,60 +1561,159 @@ export class ApexEngine {
 
     let fatigueHome = 1.0;
     let fatigueAway = 1.0;
+    let attackDeflatorHome = 1.0;
+    let defenseDeflatorHome = 1.0;
+    let attackDeflatorAway = 1.0;
+    let defenseDeflatorAway = 1.0;
     const tacticalNotes: string[] = [];
 
-    // Rest days impact: matches with <= 3 days rest experience acute fatigue
+    // 1. Dynamic non-linear rest days & recovery curve
     if (restHome !== undefined) {
-      if (restHome <= 3) {
-        fatigueHome *= 0.94;
-        tacticalNotes.push(`${homeTeam} short turnaround (${restHome} days rest)`);
-      } else if (restHome >= 6) {
+      if (restHome <= 2) {
+        fatigueHome *= 0.91;
+        tacticalNotes.push(`${homeTeam} acute turnaround (${restHome}d rest)`);
+      } else if (restHome === 3) {
+        fatigueHome *= 0.95;
+        tacticalNotes.push(`${homeTeam} short turnaround (${restHome}d rest)`);
+      } else if (restHome >= 7 && restHome <= 10) {
         fatigueHome *= 1.02;
+      } else if (restHome >= 14) {
+        fatigueHome *= 0.97;
+        tacticalNotes.push(`${homeTeam} layoff rhythm decay (${restHome}d rest)`);
       }
     }
 
     if (restAway !== undefined) {
-      if (restAway <= 3) {
-        fatigueAway *= 0.94;
-        tacticalNotes.push(`${awayTeam} short turnaround (${restAway} days rest)`);
-      } else if (restAway >= 6) {
+      if (restAway <= 2) {
+        fatigueAway *= 0.91;
+        tacticalNotes.push(`${awayTeam} acute turnaround (${restAway}d rest)`);
+      } else if (restAway === 3) {
+        fatigueAway *= 0.95;
+        tacticalNotes.push(`${awayTeam} short turnaround (${restAway}d rest)`);
+      } else if (restAway >= 7 && restAway <= 10) {
         fatigueAway *= 1.02;
+      } else if (restAway >= 14) {
+        fatigueAway *= 0.97;
+        tacticalNotes.push(`${awayTeam} layoff rhythm decay (${restAway}d rest)`);
       }
     }
 
-    // Evaluate structured missing counts + information items (injuries, suspensions, referee, venue)
-    let homeMissingPenaltyApplied = false;
-    let awayMissingPenaltyApplied = false;
-    if (typeof context?.homeMissingCount === 'number' && context.homeMissingCount > 0) {
-      const mult = Math.max(0.92, 1.0 - context.homeMissingCount * 0.015);
-      fatigueHome *= mult;
-      homeMissingPenaltyApplied = true;
-      tacticalNotes.push(`${homeTeam} missing ${context.homeMissingCount} squad player(s)`);
+    // 2. Schedule congestion detection from recent fixture dates (e.g. 3+ matches in 10 days)
+    const checkCongestion = (teamName: string, recent?: TeamFormMatch[]) => {
+      if (!recent || recent.length < 3) return false;
+      const sortedDates = recent
+        .map((m) => this.getDateMs(m.date))
+        .filter((ms) => ms > 0)
+        .sort((a, b) => b - a);
+      if (sortedDates.length >= 3) {
+        const spanDays = (sortedDates[0] - sortedDates[2]) / 86400000;
+        if (spanDays <= 10.5) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (checkCongestion(homeTeam, context?.recentMatchesHome)) {
+      fatigueHome *= 0.95;
+      tacticalNotes.push(`${homeTeam} schedule congestion (3 matches in ≤10d)`);
     }
-    if (typeof context?.awayMissingCount === 'number' && context.awayMissingCount > 0) {
-      const mult = Math.max(0.92, 1.0 - context.awayMissingCount * 0.015);
-      fatigueAway *= mult;
-      awayMissingPenaltyApplied = true;
-      tacticalNotes.push(`${awayTeam} missing ${context.awayMissingCount} squad player(s)`);
+    if (checkCongestion(awayTeam, context?.recentMatchesAway)) {
+      fatigueAway *= 0.95;
+      tacticalNotes.push(`${awayTeam} schedule congestion (3 matches in ≤10d)`);
     }
+
+    // 3. Position-weighted lineup depletion modeling
+    const parsePositionImpact = (rawText: string) => {
+      const lower = rawText.toLowerCase();
+      let gkCount = 0;
+      let dfCount = 0;
+      let fwCount = 0;
+      let mfCount = 0;
+      const tokens = lower.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
+      for (const tok of tokens) {
+        if (tok.includes('goalkeeper') || tok.includes('(gk)') || tok.includes('(g)') || tok.includes(' keeper')) {
+          gkCount++;
+        } else if (tok.includes('defender') || tok.includes('centre-back') || tok.includes('center back') || tok.includes('(cb)') || tok.includes('(d)') || tok.includes('full back')) {
+          dfCount++;
+        } else if (tok.includes('striker') || tok.includes('forward') || tok.includes('(fw)') || tok.includes('(f)') || tok.includes('winger') || tok.includes('top scorer')) {
+          fwCount++;
+        } else if (tok.includes('midfielder') || tok.includes('(mf)') || tok.includes('(m)') || tok.includes('playmaker')) {
+          mfCount++;
+        }
+      }
+      return { gkCount, dfCount, fwCount, mfCount, totalTokens: tokens.length };
+    };
+
+    let homeInjuriesDetailed = false;
+    let awayInjuriesDetailed = false;
 
     if (context?.information && context.information.length > 0) {
       for (const item of context.information) {
         const cat = item.category?.toLowerCase() || '';
-        const val = item.value?.toLowerCase() || '';
+        const val = item.value || '';
+        const valLower = val.toLowerCase();
 
         if (cat.includes('missing') || cat.includes('injury') || cat.includes('suspension')) {
-          const commaCount = (item.value.match(/,/g) || []).length + 1;
-          const mult = Math.max(0.93, 1.0 - Math.min(4, commaCount) * 0.015);
-          if (!homeMissingPenaltyApplied && val.includes(homeTeam.toLowerCase())) {
-            fatigueHome *= mult;
-            homeMissingPenaltyApplied = true;
-            tacticalNotes.push(`${homeTeam} squad absences (${commaCount} listed)`);
+          const homeHit = valLower.includes(homeTeam.toLowerCase());
+          const awayHit = valLower.includes(awayTeam.toLowerCase());
+
+          if (homeHit) {
+            const { gkCount, dfCount, fwCount, mfCount, totalTokens } = parsePositionImpact(val);
+            if (gkCount > 0 || dfCount > 0 || fwCount > 0 || mfCount > 0) {
+              homeInjuriesDetailed = true;
+              if (gkCount > 0) {
+                defenseDeflatorHome *= Math.min(1.15, 1.0 + gkCount * 0.10);
+                tacticalNotes.push(`${homeTeam} missing primary goalkeeper`);
+              }
+              if (dfCount > 0) {
+                defenseDeflatorHome *= Math.min(1.14, 1.0 + dfCount * 0.05);
+                tacticalNotes.push(`${homeTeam} defensive line absences (${dfCount})`);
+              }
+              if (fwCount > 0) {
+                attackDeflatorHome *= Math.max(0.85, 1.0 - fwCount * 0.08);
+                tacticalNotes.push(`${homeTeam} key attacking absences (${fwCount})`);
+              }
+              if (mfCount > 0) {
+                attackDeflatorHome *= Math.max(0.92, 1.0 - mfCount * 0.04);
+                defenseDeflatorHome *= Math.min(1.08, 1.0 + mfCount * 0.03);
+              }
+            } else if (!homeInjuriesDetailed) {
+              const count = Math.max(1, totalTokens);
+              attackDeflatorHome *= Math.max(0.88, 1.0 - count * 0.02);
+              defenseDeflatorHome *= Math.min(1.12, 1.0 + count * 0.02);
+              tacticalNotes.push(`${homeTeam} squad absences (${count} listed)`);
+              homeInjuriesDetailed = true;
+            }
           }
-          if (!awayMissingPenaltyApplied && val.includes(awayTeam.toLowerCase())) {
-            fatigueAway *= mult;
-            awayMissingPenaltyApplied = true;
-            tacticalNotes.push(`${awayTeam} squad absences (${commaCount} listed)`);
+
+          if (awayHit) {
+            const { gkCount, dfCount, fwCount, mfCount, totalTokens } = parsePositionImpact(val);
+            if (gkCount > 0 || dfCount > 0 || fwCount > 0 || mfCount > 0) {
+              awayInjuriesDetailed = true;
+              if (gkCount > 0) {
+                defenseDeflatorAway *= Math.min(1.15, 1.0 + gkCount * 0.10);
+                tacticalNotes.push(`${awayTeam} missing primary goalkeeper`);
+              }
+              if (dfCount > 0) {
+                defenseDeflatorAway *= Math.min(1.14, 1.0 + dfCount * 0.05);
+                tacticalNotes.push(`${awayTeam} defensive line absences (${dfCount})`);
+              }
+              if (fwCount > 0) {
+                attackDeflatorAway *= Math.max(0.85, 1.0 - fwCount * 0.08);
+                tacticalNotes.push(`${awayTeam} key attacking absences (${fwCount})`);
+              }
+              if (mfCount > 0) {
+                attackDeflatorAway *= Math.max(0.92, 1.0 - mfCount * 0.04);
+                defenseDeflatorAway *= Math.min(1.08, 1.0 + mfCount * 0.03);
+              }
+            } else if (!awayInjuriesDetailed) {
+              const count = Math.max(1, totalTokens);
+              attackDeflatorAway *= Math.max(0.88, 1.0 - count * 0.02);
+              defenseDeflatorAway *= Math.min(1.12, 1.0 + count * 0.02);
+              tacticalNotes.push(`${awayTeam} squad absences (${count} listed)`);
+              awayInjuriesDetailed = true;
+            }
           }
         }
 
@@ -1586,9 +1723,25 @@ export class ApexEngine {
       }
     }
 
-    // Keep within rigorous evidence-based bounds [0.88, 1.10]
-    fatigueHome = Math.max(0.88, Math.min(1.10, Number(fatigueHome.toFixed(3))));
-    fatigueAway = Math.max(0.88, Math.min(1.10, Number(fatigueAway.toFixed(3))));
+    // Generic structured count fallback if detailed text parsing didn't trigger
+    if (!homeInjuriesDetailed && typeof context?.homeMissingCount === 'number' && context.homeMissingCount > 0) {
+      attackDeflatorHome *= Math.max(0.88, 1.0 - context.homeMissingCount * 0.02);
+      defenseDeflatorHome *= Math.min(1.12, 1.0 + context.homeMissingCount * 0.02);
+      tacticalNotes.push(`${homeTeam} missing ${context.homeMissingCount} squad player(s)`);
+    }
+    if (!awayInjuriesDetailed && typeof context?.awayMissingCount === 'number' && context.awayMissingCount > 0) {
+      attackDeflatorAway *= Math.max(0.88, 1.0 - context.awayMissingCount * 0.02);
+      defenseDeflatorAway *= Math.min(1.12, 1.0 + context.awayMissingCount * 0.02);
+      tacticalNotes.push(`${awayTeam} missing ${context.awayMissingCount} squad player(s)`);
+    }
+
+    // Bounded adjustments within safe ranges
+    fatigueHome = Math.max(0.86, Math.min(1.10, Number(fatigueHome.toFixed(3))));
+    fatigueAway = Math.max(0.86, Math.min(1.10, Number(fatigueAway.toFixed(3))));
+    attackDeflatorHome = Math.max(0.84, Math.min(1.05, Number(attackDeflatorHome.toFixed(3))));
+    defenseDeflatorHome = Math.max(0.95, Math.min(1.18, Number(defenseDeflatorHome.toFixed(3))));
+    attackDeflatorAway = Math.max(0.84, Math.min(1.05, Number(attackDeflatorAway.toFixed(3))));
+    defenseDeflatorAway = Math.max(0.95, Math.min(1.18, Number(defenseDeflatorAway.toFixed(3))));
 
     return {
       restDaysHome: restHome,
@@ -1596,6 +1749,12 @@ export class ApexEngine {
       restDifferential: restDiff,
       fatigueAdjustmentHome: fatigueHome,
       fatigueAdjustmentAway: fatigueAway,
+      attackDeflatorHome,
+      defenseDeflatorHome,
+      attackDeflatorAway,
+      defenseDeflatorAway,
+      dynamicFatigueHome: fatigueHome,
+      dynamicFatigueAway: fatigueAway,
       tacticalNotes,
     };
   }
@@ -2243,6 +2402,10 @@ export class ApexEngine {
       relativeScheduleDifficultyAway: awayXGProfile.relativeScheduleDifficulty,
       scheduleAdjustmentFactorHome: appliedScheduleMultHome,
       scheduleAdjustmentFactorAway: appliedScheduleMultAway,
+      shotThreatXGHome: homeXGProfile.shotThreatXG,
+      shotThreatXGAway: awayXGProfile.shotThreatXG,
+      shotTelemetryCoverageHome: homeXGProfile.shotTelemetryCoverage,
+      shotTelemetryCoverageAway: awayXGProfile.shotTelemetryCoverage,
     };
 
     // 3. Team News & Tactical Context + Group-Scoped League Standings Context
@@ -2282,20 +2445,49 @@ export class ApexEngine {
     const htMultAway = computeHtDominanceMultiplier(awayTeam);
     const motivation = this.computeZoneStakesMotivation(homeTeam, awayTeam, homeSnap, awaySnap);
     const tacticalNotes = [...baseTacticalContext.tacticalNotes, ...motivation.notes];
-    if (marketOdds?.steamDeltaHome !== undefined && Math.abs(marketOdds.steamDeltaHome) >= 0.03) {
-      const dir = marketOdds.steamDeltaHome > 0 ? homeTeam : awayTeam;
-      tacticalNotes.push(`Market steam toward ${dir} (${(Math.abs(marketOdds.steamDeltaHome) * 100).toFixed(1)}% implied move)`);
+
+    let steamSignal: TacticalContextBreakdown['steamSignal'] | undefined;
+    if (marketOdds) {
+      const sh = marketOdds.steamDeltaHome ?? 0;
+      const so = marketOdds.steamDeltaOver25 ?? 0;
+      const absSh = Math.abs(sh);
+      const absSo = Math.abs(so);
+      if (absSh >= 0.02 || absSo >= 0.02) {
+        if (absSh >= absSo) {
+          const dir = sh > 0 ? ('HOME' as const) : ('AWAY' as const);
+          const favoredTeam = sh > 0 ? homeTeam : awayTeam;
+          const modelFavorsSame = (sh > 0 && homeElo >= awayElo) || (sh < 0 && awayElo >= homeElo);
+          steamSignal = {
+            direction: dir,
+            magnitude: absSh,
+            description: `${favoredTeam} backed by sharp line steam (+${(absSh * 100).toFixed(1)}%)`,
+            isConfirmedEdge: modelFavorsSame,
+          };
+          tacticalNotes.push(`Market steam toward ${favoredTeam} (${(absSh * 100).toFixed(1)}% implied move)`);
+        } else {
+          const dir = so > 0 ? ('OVER' as const) : ('UNDER' as const);
+          steamSignal = {
+            direction: dir,
+            magnitude: absSo,
+            description: `Market steaming toward ${dir === 'OVER' ? 'Over 2.5' : 'Under 2.5'} (+${(absSo * 100).toFixed(1)}%)`,
+            isConfirmedEdge: true,
+          };
+          tacticalNotes.push(`Totals steam toward ${dir === 'OVER' ? 'Over 2.5' : 'Under 2.5'} (${(absSo * 100).toFixed(1)}% move)`);
+        }
+      }
     }
+
     const tacticalContext: TacticalContextBreakdown = {
       ...baseTacticalContext,
       fatigueAdjustmentHome: Math.max(
-        0.88,
+        0.86,
         Math.min(1.12, Number((baseTacticalContext.fatigueAdjustmentHome * motivation.homeMult * htMultHome).toFixed(3)))
       ),
       fatigueAdjustmentAway: Math.max(
-        0.88,
+        0.86,
         Math.min(1.12, Number((baseTacticalContext.fatigueAdjustmentAway * motivation.awayMult * htMultAway).toFixed(3)))
       ),
+      steamSignal,
       tacticalNotes,
     };
 
@@ -2457,6 +2649,8 @@ export class ApexEngine {
       eloMultiplierHome *
       appliedScheduleMultHome *
       baseTacticalContext.fatigueAdjustmentHome *
+      (baseTacticalContext.attackDeflatorHome ?? 1.0) *
+      (baseTacticalContext.defenseDeflatorAway ?? 1.0) *
       h2hMultiplierHome;
 
     const preStandingsAwayMu =
@@ -2466,6 +2660,8 @@ export class ApexEngine {
       eloMultiplierAway *
       appliedScheduleMultAway *
       baseTacticalContext.fatigueAdjustmentAway *
+      (baseTacticalContext.attackDeflatorAway ?? 1.0) *
+      (baseTacticalContext.defenseDeflatorHome ?? 1.0) *
       h2hMultiplierAway;
 
     // Standings Attack & Defense Anchoring (season GF/MP and GA/MP relative to table/group average)
@@ -2500,6 +2696,8 @@ export class ApexEngine {
       eloMultiplierHome *
       appliedScheduleMultHome *
       tacticalContext.fatigueAdjustmentHome *
+      (tacticalContext.attackDeflatorHome ?? 1.0) *
+      (tacticalContext.defenseDeflatorAway ?? 1.0) *
       h2hMultiplierHome;
 
     let awayMu =
@@ -2509,6 +2707,8 @@ export class ApexEngine {
       eloMultiplierAway *
       appliedScheduleMultAway *
       tacticalContext.fatigueAdjustmentAway *
+      (tacticalContext.attackDeflatorAway ?? 1.0) *
+      (tacticalContext.defenseDeflatorHome ?? 1.0) *
       h2hMultiplierAway;
 
     const standingsContext: StandingsPredictionContext | undefined =
@@ -2766,13 +2966,26 @@ export class ApexEngine {
             }
           }
 
+          const sh = marketOdds.steamDeltaHome ?? 0;
+          const so = marketOdds.steamDeltaOver25 ?? 0;
+          let targetH = mktHomeProb;
+          let targetA = mktAwayProb;
+          let targetO25 = mktOver25Prob;
+          if (Math.abs(sh) >= 0.02) {
+            targetH = Math.min(0.95, Math.max(0.03, mktHomeProb + sh * 0.40));
+            targetA = Math.min(0.95, Math.max(0.03, mktAwayProb - sh * 0.40));
+          }
+          if (Math.abs(so) >= 0.02 && targetO25 !== undefined) {
+            targetO25 = Math.min(0.95, Math.max(0.03, targetO25 + so * 0.40));
+          }
+
           // Joint 2D coordinate refinement of (mktLambda, mktMu) across all available markets
           const jointTargets = {
-            h: mktHomeProb,
+            h: targetH,
             d: mktDrawProb,
-            a: mktAwayProb,
+            a: targetA,
             o15: mktOver15Prob,
-            o25: mktOver25Prob,
+            o25: targetO25,
             o35: mktOver35Prob,
             btts: mktBttsYesProb,
             homeCs: pHomeCS,
@@ -2817,12 +3030,19 @@ export class ApexEngine {
     // 6. Over-Dispersed 9x9 Bivariate Dixon-Coles Score Matrix (Gauss-Hermite LogNormal-Poisson Mixture + Low-Score Correlation)
     // Balanced LogNormal dispersion sigmaDisp=0.20*vL prevents draw/0-0 over-inflation while capturing team scoring variance
     const MAX_GOALS = 8;
-    const RHO =
+    const baseRho =
       volatilityConfig?.dixonColesRho !== undefined && Number.isFinite(volatilityConfig.dixonColesRho)
         ? Math.max(-0.14, Math.min(0.02, volatilityConfig.dixonColesRho))
         : Number.isFinite(activeLeagueRule.dixonColesRho)
         ? Math.max(-0.14, Math.min(0.02, activeLeagueRule.dixonColesRho))
         : DEFAULT_DIXON_COLES_RHO;
+
+    // Dynamically adapt Dixon-Coles rho based on match stakes and league tempo:
+    // Derbies, relegation clashes, and tight low-scoring leagues get higher mutual score suppression.
+    const isStakesTense = motivation.homeMult > 1.02 || motivation.awayMult > 1.02 || (motivation.notes && motivation.notes.length > 0);
+    const stakesRhoShift = isStakesTense ? -0.02 : 0;
+    const tempoRhoShift = Math.max(-0.025, Math.min(0.035, (leagueTeamAvg - 1.30) * 0.04));
+    const RHO = Math.max(-0.16, Math.min(-0.03, baseRho + stakesRhoShift + tempoRhoShift));
     const sigmaDisp = Math.max(0.14, Math.min(0.28, 0.20 * vL));
     const GH_NODES = [-2.02018287, -0.95857246, 0.0, 0.95857246, 2.02018287];
     const GH_WEIGHTS = [0.01125741, 0.22207592, 0.53333333, 0.22207592, 0.01125741]; // w_k / sqrt(pi), sum = 1.0
