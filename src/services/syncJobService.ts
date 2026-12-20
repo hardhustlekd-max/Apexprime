@@ -756,7 +756,7 @@ export class SyncJobService {
         syncRes = await this.runStepWithTimeout(
           jobId,
           'Historical archive sync',
-          150_000,
+          180_000,
           () =>
             flashscoreScraperService.syncHistoricalData(7, false, {
               skipUpcomingRefresh: true,
@@ -793,7 +793,7 @@ export class SyncJobService {
       const upcoming = await this.runStepWithTimeout(
         jobId,
         'Upcoming fixtures scrape',
-        115_000,
+        150_000,
         async () => {
           await melbetOddsService
             .getActiveMelbetLeagues({
@@ -850,11 +850,11 @@ export class SyncJobService {
                 }
               }
               const lowAlignmentLeagues = Array.from(leagueStats.values())
-                .filter((l) => l.total > 0 && l.aligned / l.total < 0.3)
-                .sort((a, b) => b.pop - a.pop || b.total - a.total)
-                .slice(0, 15);
+                .filter((l) => l.total > 0 && l.aligned / l.total < 0.35)
+                .sort((a, b) => b.total - a.total || b.pop - a.pop)
+                .slice(0, 35);
 
-              const deadlineMs = Date.now() + 25_000;
+              const deadlineMs = Date.now() + 45_000;
               for (const item of lowAlignmentLeagues) {
                 if (this.isTerminated(jobId) || Date.now() >= deadlineMs) break;
                 const reg = regByCode.get(item.code);
@@ -879,6 +879,42 @@ export class SyncJobService {
           return melbetFixtures;
         }
       );
+
+      if (this.isTerminated(jobId)) return;
+
+      // Step 4b: Backfill historical archives for under-covered upcoming leagues discovered in Step 4
+      // (fixes the reset-sync ordering gap where Step 3 runs before upcoming_fixtures are populated)
+      if (isSqliteEnabled() && isScrapingEnabled() && upcoming.length > 0 && !this.isTerminated(jobId)) {
+        this.updateProgress(jobId, {
+          progress: 46,
+          stepIndex: 4,
+          totalSteps: 8,
+          upcomingCount: upcoming.length,
+          currentStep: 'Backfilling historical archives for newly discovered under-covered leagues...',
+        });
+        await this.runStepWithTimeout(
+          jobId,
+          'Upcoming leagues archive backfill',
+          95_000,
+          () =>
+            flashscoreScraperService.syncHistoricalArchivesForUpcomingLeagues(upcoming, {
+              maxLeagues: 45,
+              minHistoricalThreshold: 50,
+              maxSeasons: 2,
+              deadlineMs: 90_000,
+              shouldStop: () => this.isTerminated(jobId),
+            })
+        ).catch((bfErr: any) => {
+          if (this.isTerminated(jobId)) return { leaguesAttempted: 0, matchesInserted: 0 };
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'SCRAPER',
+            source: 'SyncJobService',
+            message: `Post-Step-4 archive backfill notice: ${bfErr?.message || bfErr}`,
+          });
+          return { leaguesAttempted: 0, matchesInserted: 0 };
+        });
+      }
 
       if (this.isTerminated(jobId)) return;
 
@@ -932,11 +968,11 @@ export class SyncJobService {
       await this.runStepWithTimeout(
         jobId,
         'H2H prefetch',
-        75_000,
+        100_000,
         () =>
           flashscoreScraperService.prefetchH2HForUpcomingFixtures(
             upcoming,
-            250,
+            450,
             8,
             () => this.isTerminated(jobId)
           )
@@ -1378,7 +1414,7 @@ export class SyncJobService {
         await this.runStepWithTimeout(
           jobId,
           'Bounded H2H hydration',
-          50_000,
+          75_000,
           async () => {
             const hasUpcomingFs = db.hasUpcomingFlashscoreScrapedMatches();
             if (!hasUpcomingFs) {
@@ -1388,7 +1424,7 @@ export class SyncJobService {
             }
             return flashscoreScraperService.prefetchH2HForUpcomingFixtures(
               upcoming,
-              250,
+              450,
               8,
               () => this.isTerminated(jobId)
             );
@@ -1409,6 +1445,13 @@ export class SyncJobService {
             )
         ).catch(() => 0);
         if (this.isTerminated(jobId)) return;
+      } else if (isSqliteEnabled() && !this.isTerminated(jobId)) {
+        // Pure local SQLite H2H hydration (zero network) when remote scraping is off
+        await flashscoreScraperService
+          .prefetchH2HForUpcomingFixtures(upcoming, 0, 1, () => this.isTerminated(jobId), {
+            allowLocalFallback: true,
+          })
+          .catch(() => 0);
       }
 
       // Step 3: Recalculate all-market + combo predictions in chunks using DB + Melbet odds data

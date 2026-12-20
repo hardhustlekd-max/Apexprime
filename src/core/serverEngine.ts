@@ -817,28 +817,19 @@ export class ServerEngine {
     };
 
     // 2. Home Team Historical Depth (Weight: 25% = 0.25) - O(1) WeakMap-indexed lookup
-    const homeClean = (fixture.homeTeam || '').toLowerCase().trim();
+    // Note: finished flashscore_scraped_matches are already unified into `allMatches`.
     const homeMatchesCount = fixture.homeTeam ? getTeamHistoricalMatches(fixture.homeTeam, allMatches, fixtureCompCtx).length : 0;
-
-    const scrapedHome = scrapedMap ? (scrapedMap.get(homeClean) || scrapedMap.get(fixture.id)) : null;
-    const homeRecentCount = Math.max(
-      cachedH2H?.homeRecentMatches?.length || 0,
-      scrapedHome?.homeRecentMatches?.length || 0
-    );
+    const homeRecentCount = cachedH2H?.homeRecentMatches?.length || 0;
     const actualHomeDepth = Math.max(homeMatchesCount, homeRecentCount);
-    const effectiveHomeDepth = actualHomeDepth > 0 ? Math.max(actualHomeDepth, homeStandingsPlayed) : 0;
+    const hasHomeStandingsDepth = homeStandingsPlayed >= 2;
+    const effectiveHomeDepth = Math.max(actualHomeDepth, hasHomeStandingsDepth ? homeStandingsPlayed : 0);
 
     // 3. Away Team Historical Depth (Weight: 25% = 0.25) - O(1) WeakMap-indexed lookup
-    const awayClean = (fixture.awayTeam || '').toLowerCase().trim();
     const awayMatchesCount = fixture.awayTeam ? getTeamHistoricalMatches(fixture.awayTeam, allMatches, fixtureCompCtx).length : 0;
-
-    const scrapedAway = scrapedMap ? (scrapedMap.get(awayClean) || scrapedMap.get(fixture.id)) : null;
-    const awayRecentCount = Math.max(
-      cachedH2H?.awayRecentMatches?.length || 0,
-      scrapedAway?.awayRecentMatches?.length || 0
-    );
+    const awayRecentCount = cachedH2H?.awayRecentMatches?.length || 0;
     const actualAwayDepth = Math.max(awayMatchesCount, awayRecentCount);
-    const effectiveAwayDepth = actualAwayDepth > 0 ? Math.max(actualAwayDepth, awayStandingsPlayed) : 0;
+    const hasAwayStandingsDepth = awayStandingsPlayed >= 2;
+    const effectiveAwayDepth = Math.max(actualAwayDepth, hasAwayStandingsDepth ? awayStandingsPlayed : 0);
 
     const hasTeamInfoOrStanding =
       actualHomeDepth >= 1 || actualAwayDepth >= 1 || Boolean(standingsPair.homeMatch || standingsPair.awayMatch);
@@ -846,7 +837,8 @@ export class ServerEngine {
       missingFields.push('team_info_or_league_standing_missing');
     }
 
-    const hasValidHomeHistory = actualHomeDepth >= 2;
+    // Verified league standings (played >= 2) supply real GF/GA/W/D/L anchoring used natively by ApexEngine
+    const hasValidHomeHistory = actualHomeDepth >= 2 || hasHomeStandingsDepth;
     if (hasValidHomeHistory && effectiveHomeDepth >= 6) {
       score += 0.25;
     } else if (hasValidHomeHistory) {
@@ -855,7 +847,7 @@ export class ServerEngine {
       missingFields.push('home_historical_depth');
     }
 
-    const hasValidAwayHistory = actualAwayDepth >= 2;
+    const hasValidAwayHistory = actualAwayDepth >= 2 || hasAwayStandingsDepth;
     if (hasValidAwayHistory && effectiveAwayDepth >= 6) {
       score += 0.25;
     } else if (hasValidAwayHistory) {
@@ -909,8 +901,9 @@ export class ServerEngine {
       missingFields.push('market_or_h2h_context');
     }
 
-    const effectiveMinDepth = Math.min(actualHomeDepth, actualAwayDepth);
-    const roundedScore = Number(score.toFixed(2));
+    const effectiveMinDepth = Math.min(effectiveHomeDepth, effectiveAwayDepth);
+    const clampedScore = Number.isFinite(score) ? Math.max(0, Math.min(1, score)) : 0;
+    const roundedScore = Number(clampedScore.toFixed(2));
     const isEligible =
       roundedScore >= 0.70 &&
       hasValidHomeHistory &&
