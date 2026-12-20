@@ -1214,7 +1214,6 @@ export class SyncJobService {
         category: 'DATABASE',
         source: 'SyncJobService',
         message: `Sync job ${jobId} failed: ${errMsg}`,
-        details: { stack: err?.stack },
       });
 
       const currentJob = this.jobs.get(jobId);
@@ -1527,7 +1526,6 @@ export class SyncJobService {
         category: 'PREDICTION',
         source: 'SyncJobService',
         message: `Prediction update job ${jobId} failed: ${errMsg}`,
-        details: { stack: err?.stack },
       });
 
       const currentJob = this.jobs.get(jobId);

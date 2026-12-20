@@ -14,6 +14,7 @@ import { ApexEngine } from '../core/poisson.js';
 import { computeTeamEloTrend } from '../core/eloTrend.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getCurrentSeason, getUtcDateStr, normalizeDateStr, parseDateMsNoon } from '../core/dateUtils.js';
+import { safeJsonParse } from '../core/safeJson.js';
 import {
   Fixture,
   HeadToHeadMeasurement,
@@ -38,15 +39,6 @@ export interface GetTeamProfileParams {
   leagueName?: string;
   fixtureId?: string;
   badge?: string;
-}
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw || typeof raw !== 'string') return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
 }
 
 function extractQueryTokens(name: string): string[] {

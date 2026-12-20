@@ -1,0 +1,734 @@
+import {
+  ConvictionTier,
+  EngineSettings,
+  LeagueRuleContext,
+  LeagueRuleProfile,
+  MarketOption,
+  MostLikelyOutcome,
+  PoissonPrediction,
+  ScrapedMarketOdds,
+  ValueBetRecommendation,
+} from './types.js';
+import { resolveTierRuleFallback, toLeagueRuleContext } from './leagueRules.js';
+import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds } from './oddsMath.js';
+
+const EXCLUDED_TIP_KEYS = new Set<MarketOption['key']>([
+  'DOUBLE_CHANCE_12',
+  'DNB_HOME',
+  'DNB_AWAY',
+  'UNDER_45',
+  'OVER_45',
+  'HOME_UNDER_25',
+  'AWAY_UNDER_25',
+  'HOME_OVER_25',
+  'AWAY_OVER_25',
+  'HANDICAP_HOME_MINUS_1',
+  'HANDICAP_AWAY_MINUS_1',
+]);
+
+const FRAGILE_BAND_KEYS = new Set<MarketOption['key']>([
+  'MULTIGOALS_1_3',
+  'MULTIGOALS_2_4',
+  'MULTIGOALS_2_5',
+  'HOME_WIN_TO_NIL',
+  'AWAY_WIN_TO_NIL',
+  'HOME_UNDER_15',
+  'AWAY_UNDER_15',
+  'HOME_CLEAN_SHEET',
+  'AWAY_CLEAN_SHEET',
+  'COMBO_X_UNDER_25',
+  'COMBO_X_OVER_15',
+  'COMBO_X_BTTS',
+]);
+
+const PAIR_COMPLEMENT: Partial<Record<MarketOption['key'], MarketOption['key']>> = {
+  OVER_15: 'UNDER_15',
+  UNDER_15: 'OVER_15',
+  OVER_25: 'UNDER_25',
+  UNDER_25: 'OVER_25',
+  OVER_35: 'UNDER_35',
+  UNDER_35: 'OVER_35',
+  OVER_45: 'UNDER_45',
+  UNDER_45: 'OVER_45',
+  BTTS_YES: 'BTTS_NO',
+  BTTS_NO: 'BTTS_YES',
+  HOME_OVER_15: 'HOME_UNDER_15',
+  HOME_UNDER_15: 'HOME_OVER_15',
+  AWAY_OVER_15: 'AWAY_UNDER_15',
+  AWAY_UNDER_15: 'AWAY_OVER_15',
+};
+
+function lookupMarketDecimalOdds(
+  oddsObj: ScrapedMarketOdds | null | undefined,
+  key: MarketOption['key']
+): number | undefined {
+  if (!oddsObj) return undefined;
+  const mapped = oddsObj.marketOddsByKey?.[key];
+  if (mapped !== undefined && mapped > 1.01) return mapped;
+  switch (key) {
+    case 'HOME_WIN': return oddsObj.homeOdds;
+    case 'DRAW': return oddsObj.drawOdds;
+    case 'AWAY_WIN': return oddsObj.awayOdds;
+    case 'DOUBLE_CHANCE_1X': return oddsObj.dc1XOdds;
+    case 'DOUBLE_CHANCE_X2': return oddsObj.dcX2Odds;
+    case 'DNB_HOME': return oddsObj.dnbHomeOdds;
+    case 'DNB_AWAY': return oddsObj.dnbAwayOdds;
+    case 'OVER_15': return oddsObj.over15Odds;
+    case 'UNDER_15': return oddsObj.under15Odds;
+    case 'OVER_25': return oddsObj.over25Odds;
+    case 'UNDER_25': return oddsObj.under25Odds;
+    case 'OVER_35': return oddsObj.over35Odds;
+    case 'UNDER_35': return oddsObj.under35Odds;
+    case 'OVER_45': return oddsObj.over45Odds;
+    case 'UNDER_45': return oddsObj.under45Odds;
+    case 'BTTS_YES': return oddsObj.bttsYesOdds;
+    case 'BTTS_NO': return oddsObj.bttsNoOdds;
+    default: return undefined;
+  }
+}
+
+function computeRecentConcededAvg(recent?: Array<{ goalsAgainst?: number }>): number {
+  if (!recent || recent.length === 0) return 0;
+  let sum = 0;
+  for (const m of recent) sum += Number(m.goalsAgainst ?? 0);
+  return sum / recent.length;
+}
+
+/**
+ * Computes all derived betting market probabilities, EV edges, Kelly stakes,
+ * and conviction-gated most likely outcome from a Poisson prediction.
+ */
+export function calculatePredictionMarkets(
+  prediction: PoissonPrediction,
+  settings: EngineSettings,
+  homeTeam: string,
+  awayTeam: string,
+  marketOddsOverride?: ScrapedMarketOdds | null,
+  options?: {
+    effectiveMinDepth?: number;
+    leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
+  }
+): {
+  markets: MarketOption[];
+  mostLikelyOutcome?: MostLikelyOutcome;
+  bestValueBet?: ValueBetRecommendation;
+} {
+  const markets: MarketOption[] = [];
+
+  // Downstream Risk & Staking Filter scaled by V_L
+  const vL = Math.max(
+    0.75,
+    Math.min(1.35, prediction.volatilityContext?.volatilityCoefficient ?? 1.0)
+  );
+  const minEvBase = settings?.minEvBase ?? 0.03;
+  const kellyBase = settings?.kellyBaseFraction ?? 0.25;
+  const minEvEffective = Number((minEvBase * vL).toFixed(4));
+  const kellyFractionEffective = Number((kellyBase / vL).toFixed(4));
+
+  const oddsObj = marketOddsOverride || prediction.marketOdds;
+  let bestValueBet: ValueBetRecommendation | undefined;
+
+  const addMarket = (
+    key: MarketOption['key'],
+    name: string,
+    prob: number
+  ) => {
+    const upperKey = String(key || '').trim().toUpperCase();
+    if (
+      /(?:^|_)05(?:_|$)/.test(upperKey) ||
+      upperKey === 'GOALS_ODD' ||
+      upperKey === 'GOALS_EVEN' ||
+      upperKey === 'ODD_EVEN'
+    ) {
+      return;
+    }
+
+    const isBanker = prob >= (settings.safeWinThreshold || 0.70);
+    const decOdds = lookupMarketDecimalOdds(oddsObj, key);
+    const passesMinOdds = isAboveMinRecommendationOdds(prob, decOdds);
+    let evEdge: number | undefined;
+    let isPositiveEV: boolean | undefined;
+    let kellyStakeFraction: number | undefined;
+
+    if (decOdds && decOdds > 1.01) {
+      evEdge = Number((prob * decOdds - 1).toFixed(4));
+      isPositiveEV = passesMinOdds && evEdge >= minEvEffective;
+      const b = decOdds - 1;
+      const fullKelly = Math.max(0, (prob * b - (1 - prob)) / b);
+      kellyStakeFraction = isPositiveEV
+        ? Number(Math.min(0.25, fullKelly * kellyFractionEffective).toFixed(4))
+        : 0;
+
+      const isTwoWayNonCombo =
+        upperKey.startsWith('OVER_') ||
+        upperKey.startsWith('UNDER_') ||
+        upperKey.startsWith('BTTS_') ||
+        upperKey.startsWith('DOUBLE_CHANCE_') ||
+        upperKey.startsWith('HOME_') ||
+        upperKey.startsWith('AWAY_') ||
+        upperKey.startsWith('MULTIGOALS_');
+      const passesCoinFlipFloor = isTwoWayNonCombo ? prob >= 0.55 : prob >= 0.45;
+
+      if (
+        isPositiveEV &&
+        passesMinOdds &&
+        !EXCLUDED_TIP_KEYS.has(key) &&
+        passesCoinFlipFloor &&
+        (!bestValueBet || evEdge > bestValueBet.evEdge)
+      ) {
+        bestValueBet = {
+          key,
+          name,
+          probability: prob,
+          marketOdds: decOdds,
+          evEdge,
+          minEvRequired: minEvEffective,
+          kellyFraction: kellyStakeFraction,
+        };
+      }
+    }
+
+    markets.push({
+      key,
+      name,
+      probability: prob,
+      isBanker,
+      marketOdds: decOdds && decOdds > 1.01 ? decOdds : undefined,
+      evEdge,
+      minEvThreshold: decOdds && decOdds > 1.01 ? minEvEffective : undefined,
+      isPositiveEV,
+      kellyStakeFraction,
+    });
+  };
+
+  // 1X2 Match Outcomes
+  addMarket('HOME_WIN', `${homeTeam} to Win`, prediction.homeWinProb);
+  addMarket('DRAW', 'Draw', prediction.drawProb);
+  addMarket('AWAY_WIN', `${awayTeam} to Win`, prediction.awayWinProb);
+
+  // Double Chance
+  const dc1XProb = Number(Math.min(0.99, prediction.homeWinProb + prediction.drawProb).toFixed(3));
+  addMarket('DOUBLE_CHANCE_1X', `${homeTeam} or Draw (1X)`, dc1XProb);
+
+  const dcX2Prob = Number(Math.min(0.99, prediction.awayWinProb + prediction.drawProb).toFixed(3));
+  addMarket('DOUBLE_CHANCE_X2', `Draw or ${awayTeam} (X2)`, dcX2Prob);
+
+  const dc12Prob = Number(Math.min(0.99, prediction.homeWinProb + prediction.awayWinProb).toFixed(3));
+
+  // Draw No Bet (DNB)
+  const dnbSum = prediction.homeWinProb + prediction.awayWinProb || 1.0;
+  const dnbHomeProb = Number((prediction.homeWinProb / dnbSum).toFixed(3));
+  const dnbAwayProb = Number((prediction.awayWinProb / dnbSum).toFixed(3));
+  addMarket('DNB_HOME', `Draw No Bet - ${homeTeam}`, dnbHomeProb);
+  addMarket('DNB_AWAY', `Draw No Bet - ${awayTeam}`, dnbAwayProb);
+
+  // Derive exact goal & combo probabilities from Poisson probabilityMatrix
+  const over15 = prediction.over15Prob ?? 0.75;
+  const over35 = prediction.over35Prob ?? 0.25;
+  const mat = prediction.probabilityMatrix;
+
+  let over45 = 0;
+  let homeOver05 = 0, homeOver15 = 0, homeOver25 = 0;
+  let awayOver05 = 0, awayOver15 = 0, awayOver25 = 0;
+  let homeCleanSheet = 0, awayCleanSheet = 0;
+  let homeWinToNil = 0, awayWinToNil = 0;
+  let hMinus1 = 0, aMinus1 = 0;
+  let mg13 = 0, mg24 = 0, mg25 = 0;
+  let c1O15 = 0, c2O15 = 0, c1O25 = 0, c2O25 = 0, c1O35 = 0, c2O35 = 0;
+  let c1U25 = 0, c2U25 = 0, c1U35 = 0, c2U35 = 0;
+  let cXU25 = 0, cXO15 = 0, cXBtts = 0;
+  let c1XO15 = 0, cX2O15 = 0, c12O15 = 0;
+  let c1XO25 = 0, cX2O25 = 0, c12O25 = 0;
+  let c1XU25 = 0, cX2U25 = 0, c1XU35 = 0, cX2U35 = 0, c12U35 = 0;
+  let c1XBtts = 0, cX2Btts = 0, c12Btts = 0;
+  let cBttsO25 = 0, cBttsO35 = 0, cBttsU35 = 0, cBttsNoU25 = 0;
+  let c1Btts = 0, c2Btts = 0;
+
+  if (mat && Array.isArray(mat) && mat.length > 0) {
+    for (let h = 0; h < mat.length; h++) {
+      if (!Array.isArray(mat[h])) continue;
+      for (let a = 0; a < mat[h].length; a++) {
+        const p = mat[h][a] || 0;
+        const tot = h + a;
+        const bothScored = h > 0 && a > 0;
+        if (tot >= 5) over45 += p;
+        if (h >= 1) homeOver05 += p;
+        if (h >= 2) homeOver15 += p;
+        if (h >= 3) homeOver25 += p;
+        if (a >= 1) awayOver05 += p;
+        if (a >= 2) awayOver15 += p;
+        if (a >= 3) awayOver25 += p;
+        if (a === 0) homeCleanSheet += p;
+        if (h === 0) awayCleanSheet += p;
+        if (h > a && a === 0) homeWinToNil += p;
+        if (a > h && h === 0) awayWinToNil += p;
+        if (h - a >= 2) hMinus1 += p;
+        if (a - h >= 2) aMinus1 += p;
+        if (tot >= 1 && tot <= 3) mg13 += p;
+        if (tot >= 2 && tot <= 4) mg24 += p;
+        if (tot >= 2 && tot <= 5) mg25 += p;
+
+        if (h > a && tot >= 2) c1O15 += p;
+        if (a > h && tot >= 2) c2O15 += p;
+        if (h > a && tot >= 3) c1O25 += p;
+        if (a > h && tot >= 3) c2O25 += p;
+        if (h > a && tot >= 4) c1O35 += p;
+        if (a > h && tot >= 4) c2O35 += p;
+        if (h > a && tot <= 2) c1U25 += p;
+        if (a > h && tot <= 2) c2U25 += p;
+        if (h > a && tot <= 3) c1U35 += p;
+        if (a > h && tot <= 3) c2U35 += p;
+        if (h === a && tot <= 2) cXU25 += p;
+        if (h === a && tot >= 2) cXO15 += p;
+        if (h === a && bothScored) cXBtts += p;
+
+        if (h >= a && tot >= 2) c1XO15 += p;
+        if (a >= h && tot >= 2) cX2O15 += p;
+        if (h !== a && tot >= 2) c12O15 += p;
+        if (h >= a && tot >= 3) c1XO25 += p;
+        if (a >= h && tot >= 3) cX2O25 += p;
+        if (h !== a && tot >= 3) c12O25 += p;
+        if (h >= a && tot <= 2) c1XU25 += p;
+        if (a >= h && tot <= 2) cX2U25 += p;
+        if (h >= a && tot <= 3) c1XU35 += p;
+        if (a >= h && tot <= 3) cX2U35 += p;
+        if (h !== a && tot <= 3) c12U35 += p;
+        if (h >= a && bothScored) c1XBtts += p;
+        if (a >= h && bothScored) cX2Btts += p;
+        if (h !== a && bothScored) c12Btts += p;
+
+        if (bothScored && tot >= 3) cBttsO25 += p;
+        if (bothScored && tot >= 4) cBttsO35 += p;
+        if (bothScored && tot <= 3) cBttsU35 += p;
+        if (!bothScored && tot <= 2) cBttsNoU25 += p;
+        if (h > a && bothScored) c1Btts += p;
+        if (a > h && bothScored) c2Btts += p;
+      }
+    }
+  } else {
+    over45 = Math.max(0.05, over35 * 0.4);
+    homeOver05 = Math.min(0.95, prediction.homeWinProb + prediction.drawProb * 0.6);
+    homeOver15 = Math.max(0.15, prediction.homeWinProb * 0.7);
+    homeOver25 = Math.max(0.05, homeOver15 * 0.45);
+    awayOver05 = Math.min(0.90, prediction.awayWinProb + prediction.drawProb * 0.5);
+    awayOver15 = Math.max(0.10, prediction.awayWinProb * 0.6);
+    awayOver25 = Math.max(0.03, awayOver15 * 0.4);
+    homeCleanSheet = Number((1 - awayOver05).toFixed(3));
+    awayCleanSheet = Number((1 - homeOver05).toFixed(3));
+    homeWinToNil = Math.max(0.05, prediction.homeWinProb * 0.35);
+    awayWinToNil = Math.max(0.03, prediction.awayWinProb * 0.35);
+    hMinus1 = Math.max(0.05, prediction.homeWinProb * 0.45);
+    aMinus1 = Math.max(0.03, prediction.awayWinProb * 0.4);
+    mg13 = 0.72;
+    mg24 = 0.60;
+    mg25 = 0.68;
+    c1O15 = Number((prediction.homeWinProb * 0.78).toFixed(3));
+    c2O15 = Number((prediction.awayWinProb * 0.75).toFixed(3));
+    c1O25 = Number((prediction.homeWinProb * prediction.over25Prob).toFixed(3));
+    c2O25 = Number((prediction.awayWinProb * prediction.over25Prob).toFixed(3));
+    c1O35 = Number((prediction.homeWinProb * over35).toFixed(3));
+    c2O35 = Number((prediction.awayWinProb * over35).toFixed(3));
+    c1U25 = Number((prediction.homeWinProb * (1 - prediction.over25Prob)).toFixed(3));
+    c2U25 = Number((prediction.awayWinProb * (1 - prediction.over25Prob)).toFixed(3));
+    c1U35 = Number((prediction.homeWinProb * (1 - over35)).toFixed(3));
+    c2U35 = Number((prediction.awayWinProb * (1 - over35)).toFixed(3));
+    cXU25 = Number((prediction.drawProb * 0.75).toFixed(3));
+    cXO15 = Number((prediction.drawProb * 0.65).toFixed(3));
+    cXBtts = Number((prediction.drawProb * 0.65).toFixed(3));
+    c1XO15 = Number((dc1XProb * over15).toFixed(3));
+    cX2O15 = Number((dcX2Prob * over15).toFixed(3));
+    c12O15 = Number((dc12Prob * over15).toFixed(3));
+    c1XO25 = Number((dc1XProb * prediction.over25Prob).toFixed(3));
+    cX2O25 = Number((dcX2Prob * prediction.over25Prob).toFixed(3));
+    c12O25 = Number((dc12Prob * prediction.over25Prob).toFixed(3));
+    c1XU25 = Number((dc1XProb * (1 - prediction.over25Prob)).toFixed(3));
+    cX2U25 = Number((dcX2Prob * (1 - prediction.over25Prob)).toFixed(3));
+    c1XU35 = Number((dc1XProb * (1 - over35)).toFixed(3));
+    cX2U35 = Number((dcX2Prob * (1 - over35)).toFixed(3));
+    c12U35 = Number((dc12Prob * (1 - over35)).toFixed(3));
+    c1XBtts = Number((dc1XProb * prediction.bttsProb).toFixed(3));
+    cX2Btts = Number((dcX2Prob * prediction.bttsProb).toFixed(3));
+    c12Btts = Number((dc12Prob * prediction.bttsProb).toFixed(3));
+    cBttsO25 = Number((prediction.bttsProb * 0.82).toFixed(3));
+    cBttsO35 = Number((prediction.bttsProb * over35).toFixed(3));
+    cBttsU35 = Number((prediction.bttsProb * (1 - over35)).toFixed(3));
+    cBttsNoU25 = Number(((1 - prediction.bttsProb) * (1 - prediction.over25Prob)).toFixed(3));
+    c1Btts = Number((prediction.homeWinProb * prediction.bttsProb).toFixed(3));
+    c2Btts = Number((prediction.awayWinProb * prediction.bttsProb).toFixed(3));
+  }
+
+  const r3 = (v: number) => Number(Math.max(0.001, Math.min(0.999, v)).toFixed(3));
+
+  // Over / Under Goal Totals (excluding 0.5 goals line)
+  addMarket('OVER_15', 'Over 1.5 Goals', r3(over15));
+  addMarket('UNDER_15', 'Under 1.5 Goals', r3(1 - over15));
+  addMarket('OVER_25', 'Over 2.5 Goals', r3(prediction.over25Prob));
+  addMarket('UNDER_25', 'Under 2.5 Goals', r3(1 - prediction.over25Prob));
+  addMarket('OVER_35', 'Over 3.5 Goals', r3(over35));
+  addMarket('UNDER_35', 'Under 3.5 Goals', r3(1 - over35));
+  addMarket('OVER_45', 'Over 4.5 Goals', r3(over45));
+  addMarket('UNDER_45', 'Under 4.5 Goals', r3(1 - over45));
+
+  // Both Teams to Score
+  addMarket('BTTS_YES', 'Both Teams to Score (Yes)', prediction.bttsProb);
+  addMarket('BTTS_NO', 'Both Teams to Score (No)', r3(1 - prediction.bttsProb));
+
+  // Match Result & Goals Combos
+  addMarket('COMBO_1_OVER_15', `${homeTeam} Win & Over 1.5 Goals`, r3(c1O15));
+  addMarket('COMBO_2_OVER_15', `${awayTeam} Win & Over 1.5 Goals`, r3(c2O15));
+  addMarket('COMBO_1_OVER_25', `${homeTeam} Win & Over 2.5 Goals`, r3(c1O25));
+  addMarket('COMBO_2_OVER_25', `${awayTeam} Win & Over 2.5 Goals`, r3(c2O25));
+  addMarket('COMBO_1_OVER_35', `${homeTeam} Win & Over 3.5 Goals`, r3(c1O35));
+  addMarket('COMBO_2_OVER_35', `${awayTeam} Win & Over 3.5 Goals`, r3(c2O35));
+  addMarket('COMBO_1_UNDER_25', `${homeTeam} Win & Under 2.5 Goals`, r3(c1U25));
+  addMarket('COMBO_2_UNDER_25', `${awayTeam} Win & Under 2.5 Goals`, r3(c2U25));
+  addMarket('COMBO_1_UNDER_35', `${homeTeam} Win & Under 3.5 Goals`, r3(c1U35));
+  addMarket('COMBO_2_UNDER_35', `${awayTeam} Win & Under 3.5 Goals`, r3(c2U35));
+  addMarket('COMBO_X_UNDER_25', 'Draw & Under 2.5 Goals', r3(cXU25));
+  addMarket('COMBO_X_OVER_15', 'Draw & Over 1.5 Goals', r3(cXO15));
+  addMarket('COMBO_1_BTTS', `${homeTeam} Win & BTTS Yes`, r3(c1Btts));
+  addMarket('COMBO_2_BTTS', `${awayTeam} Win & BTTS Yes`, r3(c2Btts));
+  addMarket('COMBO_X_BTTS', 'Draw & BTTS Yes', r3(cXBtts));
+  addMarket('COMBO_1X_OVER_15', `1X & Over 1.5 Goals`, r3(c1XO15));
+  addMarket('COMBO_X2_OVER_15', `X2 & Over 1.5 Goals`, r3(cX2O15));
+  addMarket('COMBO_12_OVER_15', `12 & Over 1.5 Goals`, r3(c12O15));
+  addMarket('COMBO_1X_OVER_25', `1X & Over 2.5 Goals`, r3(c1XO25));
+  addMarket('COMBO_X2_OVER_25', `X2 & Over 2.5 Goals`, r3(cX2O25));
+  addMarket('COMBO_12_OVER_25', `12 & Over 2.5 Goals`, r3(c12O25));
+  addMarket('COMBO_1X_UNDER_25', `1X & Under 2.5 Goals`, r3(c1XU25));
+  addMarket('COMBO_X2_UNDER_25', `X2 & Under 2.5 Goals`, r3(cX2U25));
+  addMarket('COMBO_1X_UNDER_35', `1X & Under 3.5 Goals`, r3(c1XU35));
+  addMarket('COMBO_X2_UNDER_35', `X2 & Under 3.5 Goals`, r3(cX2U35));
+  addMarket('COMBO_12_UNDER_35', `12 & Under 3.5 Goals`, r3(c12U35));
+  addMarket('COMBO_1X_BTTS', `1X & BTTS Yes`, r3(c1XBtts));
+  addMarket('COMBO_X2_BTTS', `X2 & BTTS Yes`, r3(cX2Btts));
+  addMarket('COMBO_12_BTTS', `12 & BTTS Yes`, r3(c12Btts));
+  addMarket('COMBO_BTTS_OVER_25', 'BTTS Yes & Over 2.5 Goals', r3(cBttsO25));
+  addMarket('COMBO_BTTS_OVER_35', 'BTTS Yes & Over 3.5 Goals', r3(cBttsO35));
+  addMarket('COMBO_BTTS_UNDER_35', 'BTTS Yes & Under 3.5 Goals', r3(cBttsU35));
+  addMarket('COMBO_BTTS_NO_UNDER_25', 'BTTS No & Under 2.5 Goals', r3(cBttsNoU25));
+
+  // Team Goals & Clean Sheets (excluding 0.5 goals lines)
+  addMarket('HOME_OVER_15', `${homeTeam} Over 1.5 Goals`, r3(homeOver15));
+  addMarket('HOME_UNDER_15', `${homeTeam} Under 1.5 Goals`, r3(1 - homeOver15));
+  addMarket('HOME_OVER_25', `${homeTeam} Over 2.5 Goals`, r3(homeOver25));
+  addMarket('HOME_UNDER_25', `${homeTeam} Under 2.5 Goals`, r3(1 - homeOver25));
+
+  addMarket('AWAY_OVER_15', `${awayTeam} Over 1.5 Goals`, r3(awayOver15));
+  addMarket('AWAY_UNDER_15', `${awayTeam} Under 1.5 Goals`, r3(1 - awayOver15));
+  addMarket('AWAY_OVER_25', `${awayTeam} Over 2.5 Goals`, r3(awayOver25));
+  addMarket('AWAY_UNDER_25', `${awayTeam} Under 2.5 Goals`, r3(1 - awayOver25));
+
+  addMarket('HOME_CLEAN_SHEET', `${homeTeam} Clean Sheet (Yes)`, r3(homeCleanSheet));
+  addMarket('AWAY_CLEAN_SHEET', `${awayTeam} Clean Sheet (Yes)`, r3(awayCleanSheet));
+
+  addMarket('HOME_WIN_TO_NIL', `${homeTeam} Win to Nil`, r3(homeWinToNil));
+  addMarket('AWAY_WIN_TO_NIL', `${awayTeam} Win to Nil`, r3(awayWinToNil));
+  addMarket('HANDICAP_HOME_MINUS_1', `${homeTeam} (-1.5) Handicap`, r3(hMinus1));
+  addMarket('HANDICAP_AWAY_MINUS_1', `${awayTeam} (-1.5) Handicap`, r3(aMinus1));
+
+  // Multi-Goals Specials
+  addMarket('MULTIGOALS_1_3', 'Multi-Goals: 1 - 3 Goals', r3(mg13));
+  addMarket('MULTIGOALS_2_4', 'Multi-Goals: 2 - 4 Goals', r3(mg24));
+  addMarket('MULTIGOALS_2_5', 'Multi-Goals: 2 - 5 Goals', r3(mg25));
+
+  const outcomeCandidates = markets.filter(
+    (m) =>
+      !EXCLUDED_TIP_KEYS.has(m.key) &&
+      !/(?:^|_)05(?:_|$)/.test(String(m.key).toUpperCase()) &&
+      isAboveMinRecommendationOdds(m.probability, m.marketOdds)
+  );
+
+  const hasXgMatchCounts =
+    prediction.xgBreakdown?.homeRollingMatchesEvaluated !== undefined &&
+    prediction.xgBreakdown?.awayRollingMatchesEvaluated !== undefined;
+  const h2hRecentMin = Math.min(
+    prediction.measurements?.h2h?.homeRecentMatches?.length ?? 0,
+    prediction.measurements?.h2h?.awayRecentMatches?.length ?? 0
+  );
+  const actualRollingMinDepth = hasXgMatchCounts
+    ? Math.min(
+        prediction.xgBreakdown!.homeRollingMatchesEvaluated!,
+        prediction.xgBreakdown!.awayRollingMatchesEvaluated!
+      )
+    : h2hRecentMin;
+  const inferredMinDepth =
+    options?.effectiveMinDepth !== undefined
+      ? hasXgMatchCounts
+        ? Math.min(options.effectiveMinDepth, actualRollingMinDepth)
+        : options.effectiveMinDepth
+      : actualRollingMinDepth;
+
+  const hasStandings = Boolean(prediction.standingsContext?.home && prediction.standingsContext?.away);
+  const hasMarketOdds = Boolean(oddsObj);
+  const hasH2H = Boolean(prediction.measurements?.h2h && prediction.measurements.h2h.matchesCount > 0);
+  const hasCorroboration = hasStandings || hasMarketOdds || hasH2H;
+
+  const rawCalcRule = options?.leagueRule;
+  const activeRule: LeagueRuleContext = rawCalcRule
+    ? 'league_id' in rawCalcRule
+      ? toLeagueRuleContext(rawCalcRule)
+      : rawCalcRule
+    : prediction.leagueRuleContext ||
+      resolveTierRuleFallback(
+        prediction.volatilityContext?.leagueId || prediction.standingsContext?.leagueCode,
+        prediction.volatilityContext?.leagueName || prediction.standingsContext?.leagueName
+      );
+
+  const deviggedMarketProb = (key: MarketOption['key']): number | undefined => {
+    if (!oddsObj) return undefined;
+    const directOdds = lookupMarketDecimalOdds(oddsObj, key);
+    if (!directOdds || directOdds <= 1.01) return undefined;
+
+    const byKey = oddsObj.marketOddsByKey;
+    const hO = byKey?.HOME_WIN ?? oddsObj.homeOdds;
+    const dO = byKey?.DRAW ?? oddsObj.drawOdds;
+    const aO = byKey?.AWAY_WIN ?? oddsObj.awayOdds;
+    if ((key === 'HOME_WIN' || key === 'DRAW' || key === 'AWAY_WIN') && hO && dO && aO && hO > 1.01 && dO > 1.01 && aO > 1.01) {
+      const [ph, pd, pa] = powerDevig3Way(hO, dO, aO);
+      return key === 'HOME_WIN' ? ph : key === 'DRAW' ? pd : pa;
+    }
+    if (key === 'DOUBLE_CHANCE_1X' || key === 'DOUBLE_CHANCE_X2') {
+      if (hO && dO && aO && hO > 1.01 && dO > 1.01 && aO > 1.01) {
+        const [ph, pd, pa] = powerDevig3Way(hO, dO, aO);
+        return key === 'DOUBLE_CHANCE_1X' ? Math.min(0.98, ph + pd) : Math.min(0.98, pd + pa);
+      }
+      const dc1X = byKey?.DOUBLE_CHANCE_1X ?? oddsObj.dc1XOdds;
+      const dc12 = byKey?.DOUBLE_CHANCE_12 ?? oddsObj.dc12Odds;
+      const dcX2 = byKey?.DOUBLE_CHANCE_X2 ?? oddsObj.dcX2Odds;
+      if (dc1X && dc12 && dcX2 && dc1X > 1.01 && dc12 > 1.01 && dcX2 > 1.01) {
+        const [p1X, , pX2] = powerDevigOdds([dc1X, dc12, dcX2]);
+        return key === 'DOUBLE_CHANCE_1X' ? Math.min(0.98, p1X * 2) : Math.min(0.98, pX2 * 2);
+      }
+    }
+    const compKey = PAIR_COMPLEMENT[key];
+    const compOdds = compKey ? lookupMarketDecimalOdds(oddsObj, compKey) : undefined;
+    if (compOdds && compOdds > 1.01) {
+      return powerDevig2Way(directOdds, compOdds)[0];
+    }
+    return Math.min(0.96, Math.max(0.04, Math.pow(1 / directOdds, 1.06)));
+  };
+
+  const predTotalXG = (prediction.homeXG || 0) + (prediction.awayXG || 0);
+  const homeRawConcededAvg = computeRecentConcededAvg(prediction.measurements?.h2h?.homeRecentMatches);
+  const awayRawConcededAvg = computeRecentConcededAvg(prediction.measurements?.h2h?.awayRecentMatches);
+  const hasLeakyDefenseSignal =
+    homeRawConcededAvg >= 1.35 ||
+    awayRawConcededAvg >= 1.35 ||
+    (prediction.homeDefenseStrength ?? 0) >= 1.30 ||
+    (prediction.awayDefenseStrength ?? 0) >= 1.30;
+
+  const scoreCandidateTip = (m: MarketOption): number => {
+    let score = m.probability;
+    if (FRAGILE_BAND_KEYS.has(m.key)) {
+      score -= 0.055;
+    }
+
+    const isStraight1X2 = m.key === 'HOME_WIN' || m.key === 'AWAY_WIN' || m.key === 'DRAW';
+    const isDoubleChance = m.key === 'DOUBLE_CHANCE_1X' || m.key === 'DOUBLE_CHANCE_X2';
+
+    if (isStraight1X2) {
+      score -= activeRule.oneX2Penalty;
+      if (m.probability < activeRule.straight1X2MinProb) {
+        score -= 0.085;
+      }
+    } else if (isDoubleChance) {
+      score += activeRule.safeMarketBoost;
+    } else if (m.key === 'OVER_15') {
+      if (predTotalXG >= 2.30) {
+        score += activeRule.safeMarketBoost * 0.85;
+      }
+      if (predTotalXG < 2.35) {
+        score -= Math.min(0.05, (2.35 - predTotalXG) * 0.06);
+      }
+      if (
+        prediction.xgBreakdown &&
+        Math.min(prediction.xgBreakdown.homeRawXG, prediction.xgBreakdown.awayRawXG) < 0.65
+      ) {
+        score -= 0.025;
+      }
+    } else if (m.key === 'UNDER_35') {
+      if (predTotalXG > 2.25) {
+        score -= Math.min(0.06, (predTotalXG - 2.25) * 0.075);
+      }
+      if (hasLeakyDefenseSignal) {
+        score -= 0.025;
+      }
+    }
+
+    if (
+      m.marketOdds &&
+      m.marketOdds > 1.01 &&
+      m.marketOdds < 1.22 &&
+      (m.key === 'UNDER_35' || m.key === 'OVER_15' || m.key === 'HOME_UNDER_15' || m.key === 'AWAY_UNDER_15')
+    ) {
+      score -= m.marketOdds < 1.15 ? 0.075 : m.marketOdds < 1.18 ? 0.055 : 0.032;
+    }
+
+    score -= Math.max(0, vL - 1.0) * 0.055;
+    if (inferredMinDepth < activeRule.minTeamDepth) {
+      score -= (activeRule.minTeamDepth - inferredMinDepth) * 0.03;
+    }
+    if (inferredMinDepth <= 1) {
+      score -= 0.09;
+    } else if (inferredMinDepth === 2) {
+      score -= hasCorroboration ? 0.025 : 0.04;
+    } else if (inferredMinDepth === 3) {
+      score -= hasCorroboration ? 0.006 : 0.015;
+    } else if (inferredMinDepth >= 6) {
+      score += 0.01;
+    }
+
+    const deviggedProb = deviggedMarketProb(m.key);
+    if (deviggedProb !== undefined) {
+      const divGap = m.probability - deviggedProb;
+      if (divGap > 0.07) {
+        score -= Math.min(0.18, (divGap - 0.07) * 0.8);
+      } else if (divGap >= -0.04 && divGap <= 0.05) {
+        score += 0.01;
+      }
+    }
+    return score;
+  };
+
+  const fallbackQualifyingMarkets =
+    outcomeCandidates.length > 0
+      ? outcomeCandidates
+      : markets
+          .filter((m) => isAboveMinRecommendationOdds(m.probability, m.marketOdds))
+          .slice()
+          .sort((a, b) => b.probability - a.probability);
+
+  let mostLikelyMarket = fallbackQualifyingMarkets[0];
+  let bestConvictionScore = mostLikelyMarket ? scoreCandidateTip(mostLikelyMarket) : 0;
+  for (const m of fallbackQualifyingMarkets) {
+    const s = scoreCandidateTip(m);
+    if (s > bestConvictionScore || (Math.abs(s - bestConvictionScore) < 1e-6 && m.probability > (mostLikelyMarket?.probability || 0))) {
+      mostLikelyMarket = m;
+      bestConvictionScore = s;
+    }
+  }
+
+  let mostLikelyOutcome: MostLikelyOutcome | undefined;
+  if (mostLikelyMarket) {
+    const p = mostLikelyMarket.probability;
+    const clampedScore = Number(Math.max(0, Math.min(0.99, bestConvictionScore)).toFixed(3));
+    const minMediumProb = Math.max(0.64, activeRule.minActionableProb);
+    const minSkipFloor = Number(Math.max(0.58, minMediumProb - 0.04).toFixed(3));
+    const selectedIsStraight1X2 =
+      mostLikelyMarket.key === 'HOME_WIN' ||
+      mostLikelyMarket.key === 'AWAY_WIN' ||
+      mostLikelyMarket.key === 'DRAW';
+    const fails1X2Gate = selectedIsStraight1X2 && p < activeRule.straight1X2MinProb;
+    const failsDepthGate =
+      inferredMinDepth < 2 ||
+      (!hasCorroboration && inferredMinDepth < activeRule.minTeamDepth) ||
+      (selectedIsStraight1X2 && inferredMinDepth < activeRule.minTeamDepth);
+
+    const selectedDeviggedProb = deviggedMarketProb(mostLikelyMarket.key);
+    const marketDivergenceGap =
+      selectedDeviggedProb !== undefined ? p - selectedDeviggedProb : 0;
+    const failsMarketDivergenceGate =
+      selectedDeviggedProb !== undefined &&
+      (marketDivergenceGap > 0.13 || (selectedDeviggedProb < 0.58 && p >= 0.68));
+
+    const failsCoinFlipFloor = p < 0.55;
+
+    const isHighVarianceTier =
+      activeRule.tier === 'INTERNATIONAL_FRIENDLY' ||
+      activeRule.tier === 'YOUTH_RESERVE' ||
+      activeRule.tier === 'NOVELTY_SMALL_SIDED' ||
+      (activeRule.tier === 'LOWER_NON_LEAGUE' && activeRule.source === 'TIER_PRIOR');
+
+    const isTotalsOrTeamUnder =
+      mostLikelyMarket.key === 'OVER_15' ||
+      mostLikelyMarket.key === 'UNDER_35' ||
+      mostLikelyMarket.key === 'HOME_UNDER_15' ||
+      mostLikelyMarket.key === 'AWAY_UNDER_15';
+    const hasNegativeEvAtShortOdds =
+      mostLikelyMarket.marketOdds !== undefined &&
+      mostLikelyMarket.marketOdds > 1.01 &&
+      mostLikelyMarket.marketOdds < 1.25 &&
+      p * mostLikelyMarket.marketOdds < 0.985;
+
+    const isFragileForElite =
+      FRAGILE_BAND_KEYS.has(mostLikelyMarket.key) ||
+      hasNegativeEvAtShortOdds ||
+      (mostLikelyMarket.marketOdds !== undefined &&
+        mostLikelyMarket.marketOdds > 1.01 &&
+        mostLikelyMarket.marketOdds < (isTotalsOrTeamUnder ? 1.20 : 1.16));
+
+    const passesMarketForElite =
+      selectedDeviggedProb !== undefined
+        ? selectedDeviggedProb >= 0.72 && marketDivergenceGap <= 0.10
+        : p >= Math.max(0.80, minMediumProb + 0.12) && inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
+    const passesMarketForHigh =
+      selectedDeviggedProb === undefined ||
+      (selectedDeviggedProb >= 0.64 && marketDivergenceGap <= 0.12);
+
+    let convictionTier: ConvictionTier;
+    let selectionReason: string;
+
+    if (failsCoinFlipFloor || fails1X2Gate || failsDepthGate || failsMarketDivergenceGate) {
+      convictionTier = 'SKIP';
+      selectionReason = failsCoinFlipFloor
+        ? `Coin-flip probability (${(p * 100).toFixed(1)}% < 55%); Skip advised`
+        : failsMarketDivergenceGate
+        ? `Extreme model vs Melbet divergence (${(p * 100).toFixed(1)}% vs ${(selectedDeviggedProb! * 100).toFixed(1)}% fair market); Skip advised`
+        : fails1X2Gate
+        ? `1X2 pick (${(p * 100).toFixed(1)}%) below ${activeRule.tierLabel} ${Math.round(activeRule.straight1X2MinProb * 100)}% 1X2 gate; Skip advised`
+        : `Insufficient real match history (depth=${inferredMinDepth}, required >=${activeRule.minTeamDepth}); Skip advised`;
+    } else if (
+      inferredMinDepth >= Math.max(3, activeRule.minTeamDepth) &&
+      !isHighVarianceTier &&
+      !isFragileForElite &&
+      passesMarketForElite &&
+      p >= Math.max(0.80, minMediumProb + 0.12) &&
+      clampedScore >= 0.74 &&
+      vL <= 1.15
+    ) {
+      convictionTier = 'ELITE';
+      selectionReason = `High-confidence ${(p * 100).toFixed(1)}% calibrated probability (${activeRule.tierLabel}, depth=${inferredMinDepth}, V_L=${vL.toFixed(2)})`;
+    } else if (
+      inferredMinDepth >= 3 &&
+      passesMarketForHigh &&
+      !(activeRule.tier === 'INTERNATIONAL_FRIENDLY' && inferredMinDepth < 5) &&
+      p >= Math.max(0.73, minMediumProb + 0.05) &&
+      clampedScore >= 0.68
+    ) {
+      convictionTier = 'HIGH';
+      selectionReason = `Strong ${(p * 100).toFixed(1)}% calibrated edge (${activeRule.tierLabel}, depth=${inferredMinDepth})`;
+    } else if (inferredMinDepth >= 2 && p >= minMediumProb && clampedScore >= minSkipFloor) {
+      convictionTier = 'MEDIUM';
+      selectionReason = `Actionable ${(p * 100).toFixed(1)}% edge clearing ${activeRule.tierLabel} >=${Math.round(minMediumProb * 100)}% floor`;
+    } else {
+      convictionTier = 'SKIP';
+      selectionReason = `Below ${activeRule.tierLabel} >=${Math.round(minMediumProb * 100)}% floor (${(p * 100).toFixed(1)}%, depth=${inferredMinDepth}); Skip advised`;
+    }
+
+    if (convictionTier === 'SKIP') {
+      bestValueBet = undefined;
+    }
+
+    const commentary = `${mostLikelyMarket.name} is the most likely outcome with a ${(p * 100).toFixed(1)}% probability [${convictionTier} conviction].`;
+
+    mostLikelyOutcome = {
+      selection: mostLikelyMarket.name,
+      marketKey: mostLikelyMarket.key,
+      probability: p,
+      commentary,
+      convictionTier,
+      convictionScore: clampedScore,
+      effectiveMinDepth: inferredMinDepth,
+      selectionReason,
+    };
+
+    mostLikelyMarket.isMostLikely = true;
+  }
+
+  return {
+    markets,
+    mostLikelyOutcome,
+    bestValueBet,
+  };
+}

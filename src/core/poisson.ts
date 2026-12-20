@@ -59,11 +59,18 @@ import {
   getActiveCalibrationProfile,
 } from './calibration.js';
 import { ConvictionTier } from './types.js';
+import {
+  simulateMatchMonteCarlo as runMatchMonteCarlo,
+  simulateSeasonMonteCarlo as runSeasonMonteCarlo,
+} from './poissonMonteCarlo.js';
+import { calculatePredictionMarkets } from './poissonMarkets.js';
 
 export interface StandingsStrengthEntry {
   teamName: string;
   normalizedKey: string;
+  cohort: string;
   tableScore: number;
+  tableFormScore?: number;
   played: number;
   rank: number;
   totalTeams: number;
@@ -84,8 +91,10 @@ export interface HybridStrengthResolution {
   effectiveElo: number;
   elo: number;
   tableScore?: number;
+  formScore?: number;
   rank?: number;
   standingsWeight: number;
+  formWeight: number;
 }
 
 /**
@@ -572,12 +581,20 @@ export class ApexEngine {
           if (!entry.teamName || entry.played <= 0) continue;
           const normalizedKey = entry.teamName.toLowerCase().trim();
           if (!normalizedKey) continue;
+          const cohort = resolveTeamCohort(entry.teamName, {
+            div: table.leagueCode,
+            leagueName: table.leagueName,
+          });
+          const joinKey = `${cohort}::${normalizedKey}`;
           const played = entry.played;
           const tableScore = this.computeStandingsEntryScore(entry, totalTeams);
+          const tableFormRaw = this.computeTableFormScore(entry.form);
           const candidate: StandingsStrengthEntry = {
             teamName: entry.teamName,
             normalizedKey,
+            cohort,
             tableScore,
+            ...(tableFormRaw !== null ? { tableFormScore: Number(tableFormRaw.toFixed(1)) } : {}),
             played,
             rank: entry.rank,
             totalTeams: Math.max(entry.rank || 1, totalTeams),
@@ -587,13 +604,13 @@ export class ApexEngine {
             leagueName: table.leagueName,
           };
 
-          const existing = byExactKey.get(normalizedKey);
+          const existing = byExactKey.get(joinKey);
           if (
             !existing ||
             candidate.played > existing.played ||
             (candidate.played === existing.played && candidate.totalTeams > existing.totalTeams)
           ) {
-            byExactKey.set(normalizedKey, candidate);
+            byExactKey.set(joinKey, candidate);
           }
         }
       }
@@ -609,51 +626,181 @@ export class ApexEngine {
   private static lookupStandingsStrengthEntry(
     teamName: string,
     primaryStandings?: LeagueStandingTable | null,
-    standingsIndex?: StandingsStrengthIndex | null
-  ): { tableScore: number; played: number; rank: number } | null {
+    standingsIndex?: StandingsStrengthIndex | null,
+    competitionContext?: CompetitionContext | string | null
+  ): { tableScore: number; tableFormScore?: number; played: number; rank: number } | null {
     if (!teamName) return null;
+    const targetCohort = resolveTeamCohort(teamName, competitionContext);
+    const preferredLeagueCode =
+      typeof competitionContext === 'object' && competitionContext?.div
+        ? competitionContext.div.toLowerCase().trim()
+        : primaryStandings?.leagueCode
+        ? primaryStandings.leagueCode.toLowerCase().trim()
+        : '';
 
     if (primaryStandings) {
       const primaryMatch = this.findTeamStandingsEntry(teamName, this.getStandingsGroups(primaryStandings));
       if (primaryMatch && primaryMatch.entry.played > 0) {
-        return {
-          tableScore: this.computeStandingsEntryScore(primaryMatch.entry, primaryMatch.group.table.length),
-          played: primaryMatch.entry.played,
-          rank: primaryMatch.entry.rank,
-        };
+        const entryCohort = resolveTeamCohort(primaryMatch.entry.teamName, {
+          div: primaryStandings.leagueCode,
+          leagueName: primaryStandings.leagueName,
+        });
+        if (entryCohort === targetCohort) {
+          const tableFormRaw = this.computeTableFormScore(primaryMatch.entry.form);
+          return {
+            tableScore: this.computeStandingsEntryScore(primaryMatch.entry, primaryMatch.group.table.length),
+            ...(tableFormRaw !== null ? { tableFormScore: Number(tableFormRaw.toFixed(1)) } : {}),
+            played: primaryMatch.entry.played,
+            rank: primaryMatch.entry.rank,
+          };
+        }
       }
     }
 
     if (!standingsIndex || standingsIndex.entries.length === 0) return null;
 
     const clean = teamName.toLowerCase().trim();
-    const exact = standingsIndex.byExactKey.get(clean);
+    const exact = standingsIndex.byExactKey.get(`${targetCohort}::${clean}`);
     if (exact) {
-      return { tableScore: exact.tableScore, played: exact.played, rank: exact.rank };
+      return {
+        tableScore: exact.tableScore,
+        ...(exact.tableFormScore !== undefined ? { tableFormScore: exact.tableFormScore } : {}),
+        played: exact.played,
+        rank: exact.rank,
+      };
     }
 
-    if (standingsIndex.fuzzyCache.has(clean)) {
-      const cached = standingsIndex.fuzzyCache.get(clean);
-      return cached ? { tableScore: cached.tableScore, played: cached.played, rank: cached.rank } : null;
+    const cacheKey = `${targetCohort}::${preferredLeagueCode}::${clean}`;
+    if (standingsIndex.fuzzyCache.has(cacheKey)) {
+      const cached = standingsIndex.fuzzyCache.get(cacheKey);
+      return cached
+        ? {
+            tableScore: cached.tableScore,
+            ...(cached.tableFormScore !== undefined ? { tableFormScore: cached.tableFormScore } : {}),
+            played: cached.played,
+            rank: cached.rank,
+          }
+        : null;
     }
 
     let bestScore = 0;
+    let bestSameLeague = false;
     let bestEntry: StandingsStrengthEntry | null = null;
     for (const candidate of standingsIndex.entries) {
+      if (candidate.cohort !== targetCohort) continue;
       const s = teamMatchScore(teamName, candidate.teamName);
-      if (s > bestScore || (s > 0 && s === bestScore && bestEntry && candidate.played > bestEntry.played)) {
+      if (s < 75) continue;
+      const sameLeague =
+        Boolean(preferredLeagueCode) &&
+        candidate.leagueCode.toLowerCase().trim() === preferredLeagueCode;
+      if (
+        s > bestScore ||
+        (s === bestScore && sameLeague && !bestSameLeague) ||
+        (s === bestScore && sameLeague === bestSameLeague && bestEntry && candidate.played > bestEntry.played)
+      ) {
         bestScore = s;
+        bestSameLeague = sameLeague;
         bestEntry = candidate;
       }
     }
 
-    const resolved = bestScore > 0 ? bestEntry : null;
+    const resolved = bestScore >= 75 ? bestEntry : null;
     if (standingsIndex.fuzzyCache.size > 5000) {
       standingsIndex.fuzzyCache.clear();
     }
-    standingsIndex.fuzzyCache.set(clean, resolved);
+    standingsIndex.fuzzyCache.set(cacheKey, resolved);
 
-    return resolved ? { tableScore: resolved.tableScore, played: resolved.played, rank: resolved.rank } : null;
+    return resolved
+      ? {
+          tableScore: resolved.tableScore,
+          ...(resolved.tableFormScore !== undefined ? { tableFormScore: resolved.tableFormScore } : {}),
+          played: resolved.played,
+          rank: resolved.rank,
+        }
+      : null;
+  }
+
+  private static resolveOpponentRecentForm(
+    teamName: string,
+    options?: {
+      tableFormScore?: number;
+      historyMatches?: HistoricalMatch[];
+      opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
+      volatilityCoefficient?: number;
+      competitionContext?: CompetitionContext | string | null;
+    }
+  ): { formScore: number; reliability: number; sampleSize: number } {
+    const vL = Math.max(0.75, Math.min(1.35, options?.volatilityCoefficient ?? 1.0));
+    const tableForm = options?.tableFormScore;
+    let causalScore: number | undefined;
+    let causalCount = 0;
+
+    if (options?.historyMatches && options.historyMatches.length > 0 && teamName) {
+      const cacheKey = getTeamJoinKey(teamName, options.competitionContext) || teamName.toLowerCase().trim();
+      const cached = options.opponentFormCache?.get(cacheKey);
+      if (cached) {
+        causalCount = cached.sampleSize;
+        if (cached.sampleSize > 0) causalScore = cached.score;
+      } else {
+        const sorted = this.getTeamSortedHistoricalMatches(
+          teamName,
+          options.historyMatches,
+          options.competitionContext
+        );
+        const take = Math.min(6, sorted.length);
+        let weightedPerf = 0;
+        let totalWeight = 0;
+        for (let i = 0; i < take; i++) {
+          const m = sorted[i];
+          const side = resolveTeamSide(teamName, m.homeTeam, m.awayTeam);
+          if (!side) continue;
+          const gf = side === 'HOME' ? m.fthg : m.ftag;
+          const ga = side === 'HOME' ? m.ftag : m.fthg;
+          if (!Number.isFinite(gf) || !Number.isFinite(ga)) continue;
+          const w = Math.pow(0.85, i);
+          const ptsScore = gf > ga ? 100 : gf === ga ? 33.3 : 0;
+          const gd = Math.max(-3, Math.min(3, gf - ga));
+          const marginScore = Math.max(0, Math.min(100, 50 + gd * 13));
+          weightedPerf += (0.72 * ptsScore + 0.28 * marginScore) * w;
+          totalWeight += w;
+          causalCount++;
+        }
+        const computedScore = totalWeight > 0 ? weightedPerf / totalWeight : 50;
+        if (causalCount > 0) causalScore = computedScore;
+        options?.opponentFormCache?.set(cacheKey, { score: computedScore, sampleSize: causalCount });
+      }
+    }
+
+    if (causalScore !== undefined && tableForm !== undefined) {
+      const blended = 0.55 * causalScore + 0.45 * tableForm;
+      const effectiveSample = Math.max(causalCount, 5);
+      const reliability = Math.min(1, effectiveSample / (effectiveSample + 3.5 * vL));
+      return {
+        formScore: Number(Math.max(10, Math.min(95, blended)).toFixed(1)),
+        reliability,
+        sampleSize: effectiveSample,
+      };
+    }
+
+    if (causalScore !== undefined) {
+      const reliability = Math.min(1, causalCount / (causalCount + 3.5 * vL));
+      return {
+        formScore: Number(Math.max(10, Math.min(95, causalScore)).toFixed(1)),
+        reliability,
+        sampleSize: causalCount,
+      };
+    }
+
+    if (tableForm !== undefined) {
+      const reliability = Math.min(1, 5 / (5 + 3.5 * vL));
+      return {
+        formScore: Number(Math.max(10, Math.min(95, tableForm)).toFixed(1)),
+        reliability,
+        sampleSize: 5,
+      };
+    }
+
+    return { formScore: 50.0, reliability: 0, sampleSize: 0 };
   }
 
   public static resolveOpponentHybridStrength(
@@ -662,6 +809,9 @@ export class ApexEngine {
       eloRatings?: Map<string, number>;
       primaryStandings?: LeagueStandingTable | null;
       standingsIndex?: StandingsStrengthIndex | null;
+      historyMatches?: HistoricalMatch[];
+      opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
+      competitionContext?: CompetitionContext | string | null;
       volatilityCoefficient?: number;
       defaultElo?: number;
     }
@@ -670,40 +820,60 @@ export class ApexEngine {
     const fallbackElo = options?.defaultElo ?? 1500;
     const elo =
       options?.eloRatings && options.eloRatings.size > 0
-        ? this.getTeamElo(teamName, options.eloRatings, fallbackElo)
+        ? this.getTeamElo(teamName, options.eloRatings, fallbackElo, options.competitionContext)
         : fallbackElo;
     const eloNorm = Math.max(15, Math.min(95, 50 + 35 * Math.tanh((elo - fallbackElo) / 260)));
 
     const standingsHit = this.lookupStandingsStrengthEntry(
       teamName,
       options?.primaryStandings,
-      options?.standingsIndex
+      options?.standingsIndex,
+      options?.competitionContext
     );
 
-    if (standingsHit && standingsHit.played > 0) {
-      const standingsWeight = 0.50 * (standingsHit.played / (standingsHit.played + 6 * vL));
-      const hybridStrength = Number(
-        ((1 - standingsWeight) * eloNorm + standingsWeight * standingsHit.tableScore).toFixed(1)
-      );
-      const tableEquivalentElo = fallbackElo + (standingsHit.tableScore - 50) * 8;
-      const effectiveElo = Number(
-        ((1 - standingsWeight) * elo + standingsWeight * tableEquivalentElo).toFixed(1)
-      );
-      return {
-        hybridStrength,
-        effectiveElo,
-        elo,
-        tableScore: standingsHit.tableScore,
-        rank: standingsHit.rank,
-        standingsWeight: Number(standingsWeight.toFixed(3)),
-      };
-    }
+    const oppForm = this.resolveOpponentRecentForm(teamName, {
+      tableFormScore: standingsHit?.tableFormScore,
+      historyMatches: options?.historyMatches,
+      opponentFormCache: options?.opponentFormCache,
+      volatilityCoefficient: vL,
+      competitionContext: options?.competitionContext,
+    });
+
+    // Dynamic 3-pillar target weighting when all signals are mature: ~40% Elo / ~35% Table / ~25% Recent Form
+    const rawStandingsWeight =
+      standingsHit && standingsHit.played > 0
+        ? 0.35 * (standingsHit.played / (standingsHit.played + 6 * vL))
+        : 0;
+    const rawFormWeight = oppForm.reliability > 0 ? 0.25 * oppForm.reliability : 0;
+    const rawEloWeight = Math.max(0.25, 1.0 - rawStandingsWeight - rawFormWeight);
+    const weightTotal = rawEloWeight + rawStandingsWeight + rawFormWeight || 1.0;
+
+    const wElo = rawEloWeight / weightTotal;
+    const wStandings = rawStandingsWeight / weightTotal;
+    const wForm = rawFormWeight / weightTotal;
+
+    const tableScore = standingsHit && standingsHit.played > 0 ? standingsHit.tableScore : eloNorm;
+    const formScore = oppForm.reliability > 0 ? oppForm.formScore : eloNorm;
+
+    const hybridStrength = Number(
+      Math.max(12, Math.min(95, wElo * eloNorm + wStandings * tableScore + wForm * formScore)).toFixed(1)
+    );
+    const tableEquivalentElo = fallbackElo + (tableScore - 50) * 8;
+    const formEquivalentElo = fallbackElo + (formScore - 50) * 6.5;
+    const effectiveElo = Number(
+      (wElo * elo + wStandings * tableEquivalentElo + wForm * formEquivalentElo).toFixed(1)
+    );
 
     return {
-      hybridStrength: Number(eloNorm.toFixed(1)),
-      effectiveElo: elo,
+      hybridStrength,
+      effectiveElo,
       elo,
-      standingsWeight: 0,
+      ...(standingsHit && standingsHit.played > 0
+        ? { tableScore: standingsHit.tableScore, rank: standingsHit.rank }
+        : {}),
+      ...(oppForm.reliability > 0 ? { formScore: oppForm.formScore } : {}),
+      standingsWeight: Number(wStandings.toFixed(3)),
+      formWeight: Number(wForm.toFixed(3)),
     };
   }
 
@@ -811,6 +981,8 @@ export class ApexEngine {
       currentOpponentStrength?: number;
       standingsIndex?: StandingsStrengthIndex | null;
       leagueBaselineElo?: number;
+      opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
+      competitionContext?: CompetitionContext | string | null;
     }
   ): {
     strengthRating: number;
@@ -820,7 +992,10 @@ export class ApexEngine {
     venueModifier: number;
     recentMatches: TeamFormMatch[];
     avgRecentOpponentStrength: number;
+    avgRecentOpponentForm: number;
     relativeScheduleDifficulty: number;
+    scheduleQualityResidual: number;
+    toughOpponentsCount: number;
     scheduleAdjustmentFactor: number;
   } {
     const vL = Math.max(0.75, Math.min(1.35, volatilityCoefficient || 1.0));
@@ -828,11 +1003,14 @@ export class ApexEngine {
       preResolvedRecent ??
       this.resolveSeasonRecentMatches(teamName, allMatches, windowSize, scrapedRecent);
 
-    // 1. Decayed Hybrid Opponent-Adjusted Form & Goal Dominance
+    // 1. Decayed Multi-Factor Opponent-Adjusted Form, Quality Residual & Goal Dominance
     let weightedFormSum = 0;
     let formWeightTotal = 0;
     let oppStrengthSum = 0;
+    let oppFormSum = 0;
     let oppWeightTotal = 0;
+    let weightedResidualSum = 0;
+    let toughOpponentsCount = 0;
     let venueMatchesCount = 0;
     let venueSuccessCount = 0;
     const enrichedRecentMatches: TeamFormMatch[] = [];
@@ -859,13 +1037,32 @@ export class ApexEngine {
         eloRatings,
         primaryStandings: standings,
         standingsIndex: scheduleContext?.standingsIndex,
+        historyMatches: allMatches,
+        opponentFormCache: scheduleContext?.opponentFormCache,
+        competitionContext: scheduleContext?.competitionContext,
         volatilityCoefficient: vL,
         defaultElo: scheduleContext?.leagueBaselineElo,
       });
       const oppStrength = oppResolved.hybridStrength;
+      const oppFormValue = oppResolved.formScore ?? oppStrength;
+
+      if (oppStrength >= 58) {
+        toughOpponentsCount++;
+      }
 
       oppStrengthSum += oppStrength * recencyWeight;
+      oppFormSum += oppFormValue * recencyWeight;
       oppWeightTotal += recencyWeight;
+
+      // Expected points & margin residual vs this specific opponent's 3-pillar strength (venue-adjusted)
+      const venueEdge = m.isHome ? 6 : -6;
+      const expectedStrengthGap = venueEdge - (oppStrength - 50);
+      const expectedWinShare = 1 / (1 + Math.pow(10, -expectedStrengthGap / 34));
+      const expectedMatchPts = expectedWinShare * 3.0;
+      const ptsResidual = points - expectedMatchPts;
+      const marginResidual = Math.max(-1.5, Math.min(1.5, gd * 0.18 - expectedStrengthGap * 0.025));
+      const matchQualityResidual = Math.max(-2.5, Math.min(2.5, ptsResidual * 0.78 + marginResidual * 0.22));
+      weightedResidualSum += matchQualityResidual * recencyWeight;
 
       let oppQualityBonus = (oppStrength - 50) * 0.55;
       if (m.result === 'W' && oppStrength > 52) {
@@ -886,6 +1083,7 @@ export class ApexEngine {
         opponentStrength: oppResolved.hybridStrength,
         opponentElo: Math.round(oppResolved.effectiveElo),
         ...(oppResolved.rank !== undefined ? { opponentRank: oppResolved.rank } : {}),
+        ...(oppResolved.formScore !== undefined ? { opponentFormScore: oppResolved.formScore } : {}),
       });
     }
 
@@ -897,6 +1095,9 @@ export class ApexEngine {
     const avgRecentOpponentStrength = Number(
       (oppWeightTotal > 0 ? (oppStrengthSum / oppWeightTotal) : 50.0).toFixed(1)
     );
+    const avgRecentOpponentForm = Number(
+      (oppWeightTotal > 0 ? (oppFormSum / oppWeightTotal) : 50.0).toFixed(1)
+    );
     const currentOppStrength = scheduleContext?.currentOpponentStrength;
     const relativeScheduleDifficulty = Number(
       (currentOppStrength !== undefined
@@ -906,11 +1107,15 @@ export class ApexEngine {
     );
 
     const scheduleSampleShrink = n / (n + effectiveFormPrior);
-    const rawScheduleShift = Math.tanh(relativeScheduleDifficulty / 28) * 0.15 * scheduleSampleShrink;
-    const scheduleAdjustmentFactor = Number(
-      Math.max(0.85, Math.min(1.15, 1.0 + rawScheduleShift)).toFixed(3)
+    const scheduleQualityResidual = Number(
+      ((oppWeightTotal > 0 ? weightedResidualSum / oppWeightTotal : 0) * scheduleSampleShrink).toFixed(3)
     );
-    const scheduleFormNudge = Math.max(-8, Math.min(8, relativeScheduleDifficulty * 0.18 * scheduleSampleShrink));
+    const transitionShift = Math.tanh(relativeScheduleDifficulty / 30) * 0.10 * scheduleSampleShrink;
+    const residualShift = Math.tanh(scheduleQualityResidual / 1.4) * 0.06 * scheduleSampleShrink;
+    const scheduleAdjustmentFactor = Number(
+      Math.max(0.88, Math.min(1.12, 1.0 + transitionShift + residualShift)).toFixed(3)
+    );
+    const scheduleFormNudge = Math.max(-8, Math.min(8, relativeScheduleDifficulty * 0.16 * scheduleSampleShrink));
 
     const shrunkFormDominance =
       ((n * rawFormDominance) + (effectiveFormPrior * 50.0)) / (n + effectiveFormPrior);
@@ -1008,7 +1213,10 @@ export class ApexEngine {
       venueModifier,
       recentMatches: enrichedRecentMatches,
       avgRecentOpponentStrength,
+      avgRecentOpponentForm,
       relativeScheduleDifficulty,
+      scheduleQualityResidual,
+      toughOpponentsCount,
       scheduleAdjustmentFactor,
     };
   }
@@ -1331,6 +1539,8 @@ export class ApexEngine {
       standingsIndex?: StandingsStrengthIndex | null;
       volatilityCoefficient?: number;
       leagueBaselineElo?: number;
+      opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
+      competitionContext?: CompetitionContext | string | null;
     }
   ): {
     rawXG: number;
@@ -1345,7 +1555,9 @@ export class ApexEngine {
     awayMatchesCount: number;
     opponentAdjustmentFactor: number;
     avgRecentOpponentStrength: number;
+    avgRecentOpponentForm: number;
     relativeScheduleDifficulty: number;
+    scheduleQualityResidual: number;
     scheduleAdjustmentFactor: number;
     rollingMatchesCount: number;
     formattedRecent: TeamFormMatch[];
@@ -1372,7 +1584,9 @@ export class ApexEngine {
         awayMatchesCount: 0,
         opponentAdjustmentFactor: 1.0,
         avgRecentOpponentStrength: 50.0,
+        avgRecentOpponentForm: 50.0,
         relativeScheduleDifficulty: 0.0,
+        scheduleQualityResidual: 0.0,
         scheduleAdjustmentFactor: 1.0,
         rollingMatchesCount: 0,
         formattedRecent: [],
@@ -1398,6 +1612,8 @@ export class ApexEngine {
     let awayMatchesCount = 0;
     let weightedOppEloSum = 0;
     let weightedOppStrengthSum = 0;
+    let weightedOppFormSum = 0;
+    let weightedResidualSum = 0;
     const effectiveDecay = Math.max(0.88, Math.min(0.95, decayRate));
     const formattedRecent: TeamFormMatch[] = [];
 
@@ -1447,17 +1663,32 @@ export class ApexEngine {
 
       weightedShotThreatSum += matchShotThreat * weight;
 
-      // 2. Hybrid opponent strength adjustment relative to league Elo baseline
+      // 2. Multi-factor 3-pillar opponent strength adjustment (Elo + Table Position + Opponent Recent Form)
       const oppResolved = this.resolveOpponentHybridStrength(m.opponent, {
         eloRatings,
         primaryStandings: scheduleContext?.primaryStandings,
         standingsIndex: scheduleContext?.standingsIndex,
+        historyMatches: allMatches,
+        opponentFormCache: scheduleContext?.opponentFormCache,
+        competitionContext: scheduleContext?.competitionContext,
         volatilityCoefficient: vL,
         defaultElo: baselineElo,
       });
       const oppEffectiveElo = oppResolved.effectiveElo;
+      const oppStrength = oppResolved.hybridStrength;
+      const oppFormVal = oppResolved.formScore ?? oppStrength;
       weightedOppEloSum += oppEffectiveElo * weight;
-      weightedOppStrengthSum += oppResolved.hybridStrength * weight;
+      weightedOppStrengthSum += oppStrength * weight;
+      weightedOppFormSum += oppFormVal * weight;
+
+      const pts = m.result === 'W' ? 3 : m.result === 'D' ? 1 : 0;
+      const gd = Math.max(-4, Math.min(4, m.goalsFor - m.goalsAgainst));
+      const venueEdge = m.isHome ? 6 : -6;
+      const expectedStrengthGap = venueEdge - (oppStrength - 50);
+      const expectedWinShare = 1 / (1 + Math.pow(10, -expectedStrengthGap / 34));
+      const ptsResidual = pts - expectedWinShare * 3.0;
+      const marginResidual = Math.max(-1.5, Math.min(1.5, gd * 0.18 - expectedStrengthGap * 0.025));
+      weightedResidualSum += Math.max(-2.5, Math.min(2.5, ptsResidual * 0.78 + marginResidual * 0.22)) * weight;
 
       const oppFactor = Math.max(0.78, Math.min(1.28, Math.pow(10, (oppEffectiveElo - baselineElo) / 700)));
 
@@ -1489,6 +1720,7 @@ export class ApexEngine {
         opponentStrength: oppResolved.hybridStrength,
         opponentElo: Math.round(oppEffectiveElo),
         ...(oppResolved.rank !== undefined ? { opponentRank: oppResolved.rank } : {}),
+        ...(oppResolved.formScore !== undefined ? { opponentFormScore: oppResolved.formScore } : {}),
       });
     }
 
@@ -1496,6 +1728,9 @@ export class ApexEngine {
     const opponentAdjustmentFactor = Number((avgOppElo / baselineElo).toFixed(3));
     const avgRecentOpponentStrength = Number(
       (totalWeight > 0 ? weightedOppStrengthSum / totalWeight : 50.0).toFixed(1)
+    );
+    const avgRecentOpponentForm = Number(
+      (totalWeight > 0 ? weightedOppFormSum / totalWeight : 50.0).toFixed(1)
     );
     const currentOppStrength = scheduleContext?.currentOpponentStrength;
     const relativeScheduleDifficulty = Number(
@@ -1506,9 +1741,13 @@ export class ApexEngine {
     );
     const n = recentMatchesList.length;
     const sampleShrink = n / (n + 5 * vL);
-    const rawScheduleShift = Math.tanh(relativeScheduleDifficulty / 28) * 0.15 * sampleShrink;
+    const scheduleQualityResidual = Number(
+      ((totalWeight > 0 ? weightedResidualSum / totalWeight : 0) * sampleShrink).toFixed(3)
+    );
+    const transitionShift = Math.tanh(relativeScheduleDifficulty / 30) * 0.10 * sampleShrink;
+    const residualShift = Math.tanh(scheduleQualityResidual / 1.4) * 0.06 * sampleShrink;
     const scheduleAdjustmentFactor = Number(
-      Math.max(0.85, Math.min(1.15, 1.0 + rawScheduleShift)).toFixed(3)
+      Math.max(0.88, Math.min(1.12, 1.0 + transitionShift + residualShift)).toFixed(3)
     );
 
     const rawXG = Number((weightedRawXG / totalWeight).toFixed(2));
@@ -1531,7 +1770,9 @@ export class ApexEngine {
       awayMatchesCount,
       opponentAdjustmentFactor,
       avgRecentOpponentStrength,
+      avgRecentOpponentForm,
       relativeScheduleDifficulty,
+      scheduleQualityResidual,
       scheduleAdjustmentFactor,
       rollingMatchesCount: recentMatchesList.length,
       formattedRecent,
@@ -1802,70 +2043,9 @@ export class ApexEngine {
     };
   }
 
-  private static createSeededRng(seedStr: string): () => number {
-    let h = 2166136261 >>> 0;
-    for (let i = 0; i < seedStr.length; i++) {
-      h ^= seedStr.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return () => {
-      h += 0x6d2b79f5;
-      let t = Math.imul(h ^ (h >>> 15), 1 | h);
-      t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-
-  private static sampleStandardNormal(rng: () => number): number {
-    const u1 = Math.max(1e-9, rng());
-    const u2 = rng();
-    return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
-  }
-
   /**
-   * Marsaglia-Tsang Gamma(shape, scale) sampler with mean = mu and std = sigma
-   */
-  private static sampleGammaMeanStd(mu: number, sigma: number, rng: () => number): number {
-    const safeMu = Math.max(0.05, mu);
-    if (sigma <= 1e-4) return safeMu;
-    const variance = sigma * sigma;
-    const shape = (safeMu * safeMu) / variance;
-    const scale = variance / safeMu;
-
-    if (shape < 1) {
-      const u = Math.max(1e-9, rng());
-      return this.sampleGammaMeanStd(safeMu * (shape + 1) / shape, sigma, rng) * Math.pow(u, 1 / shape);
-    }
-
-    const d = shape - 1 / 3;
-    const c = 1 / Math.sqrt(9 * d);
-    for (let attempt = 0; attempt < 16; attempt++) {
-      const x = this.sampleStandardNormal(rng);
-      const vBase = 1 + c * x;
-      if (vBase <= 0) continue;
-      const v = vBase * vBase * vBase;
-      const u = Math.max(1e-9, rng());
-      if (u < 1 - 0.0331 * x * x * x * x) return Math.max(0.05, d * v * scale);
-      if (Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) return Math.max(0.05, d * v * scale);
-    }
-    return safeMu;
-  }
-
-  private static samplePoisson(lambda: number, rng: () => number): number {
-    const l = Math.max(0.01, Math.min(12.0, lambda));
-    const L = Math.exp(-l);
-    let k = 0;
-    let p = 1.0;
-    do {
-      k++;
-      p *= Math.max(1e-12, rng());
-    } while (p > L && k < 15);
-    return k - 1;
-  }
-
-  /**
-   * Point D: Competition-variance Monte Carlo Match Simulation.
-   * Samples λ_sim ~ Gamma(μ = λ_pred, σ = σ_base * V_L) before Poisson scoreline realization.
+   * Competition-variance Monte Carlo Match Simulation.
+   * Delegates to pure simulator in ./poissonMonteCarlo.ts.
    */
   public static simulateMatchMonteCarlo(
     homeLambda: number,
@@ -1877,61 +2057,12 @@ export class ApexEngine {
       seedKey?: string;
     }
   ): MonteCarloSimulationSummary {
-    const vL = Math.max(0.75, Math.min(1.35, volatilityCoefficient || 1.0));
-    const sigmaBase = Math.max(0.05, Math.min(0.6, options?.sigmaBase ?? 0.22));
-    const sigmaEffective = Number((sigmaBase * vL).toFixed(4));
-    const iterations = Math.max(50, Math.min(10000, Math.round(options?.iterations ?? 400)));
-    const rng = this.createSeededRng(
-      options?.seedKey || `${homeLambda.toFixed(3)}_${awayMu.toFixed(3)}_${vL.toFixed(3)}`
-    );
-
-    let homeWins = 0;
-    let draws = 0;
-    let awayWins = 0;
-    let over25 = 0;
-    let btts = 0;
-    const hLambdas = new Array<number>(iterations);
-    const aMus = new Array<number>(iterations);
-
-    for (let i = 0; i < iterations; i++) {
-      const hSimLambda = this.sampleGammaMeanStd(homeLambda, sigmaEffective, rng);
-      const aSimMu = this.sampleGammaMeanStd(awayMu, sigmaEffective, rng);
-      hLambdas[i] = hSimLambda;
-      aMus[i] = aSimMu;
-
-      const hg = this.samplePoisson(hSimLambda, rng);
-      const ag = this.samplePoisson(aSimMu, rng);
-      if (hg > ag) homeWins++;
-      else if (hg === ag) draws++;
-      else awayWins++;
-      if (hg + ag >= 3) over25++;
-      if (hg > 0 && ag > 0) btts++;
-    }
-
-    hLambdas.sort((a, b) => a - b);
-    aMus.sort((a, b) => a - b);
-    const pct = (arr: number[], q: number) =>
-      Number(arr[Math.min(arr.length - 1, Math.max(0, Math.floor((arr.length - 1) * q)))].toFixed(2));
-
-    return {
-      iterations,
-      sigmaEffective,
-      homeWinProb: Number((homeWins / iterations).toFixed(3)),
-      drawProb: Number((draws / iterations).toFixed(3)),
-      awayWinProb: Number((awayWins / iterations).toFixed(3)),
-      over25Prob: Number((over25 / iterations).toFixed(3)),
-      bttsProb: Number((btts / iterations).toFixed(3)),
-      homeGoalsP10: pct(hLambdas, 0.1),
-      homeGoalsP50: pct(hLambdas, 0.5),
-      homeGoalsP90: pct(hLambdas, 0.9),
-      awayGoalsP10: pct(aMus, 0.1),
-      awayGoalsP50: pct(aMus, 0.5),
-      awayGoalsP90: pct(aMus, 0.9),
-    };
+    return runMatchMonteCarlo(homeLambda, awayMu, volatilityCoefficient, options);
   }
 
   /**
-   * Point D: Monte Carlo Season Simulator using σ_effective = σ_base * V_L match variance shocks.
+   * Monte Carlo Season Simulator using σ_effective = σ_base * V_L match variance shocks.
+   * Delegates to pure simulator in ./poissonMonteCarlo.ts.
    */
   public static simulateSeasonMonteCarlo(
     scheduledFixtures: Array<{ homeTeam: string; awayTeam: string; homeLambda: number; awayMu: number }>,
@@ -1949,76 +2080,7 @@ export class ApexEngine {
     top4Prob: number;
     bottom3Prob: number;
   }> {
-    const vL = Math.max(0.75, Math.min(1.35, volatilityCoefficient || 1.0));
-    const sigmaBase = Math.max(0.05, Math.min(0.6, options?.sigmaBase ?? 0.22));
-    const sigmaEff = sigmaBase * vL;
-    const sims = Math.max(20, Math.min(2000, Math.round(options?.simulations ?? 250)));
-    const rng = this.createSeededRng(options?.seedKey || `season_${vL.toFixed(3)}_${scheduledFixtures.length}`);
-
-    const teamNamesSet = new Set<string>();
-    for (const f of scheduledFixtures) {
-      teamNamesSet.add(f.homeTeam);
-      teamNamesSet.add(f.awayTeam);
-    }
-    const teams = Array.from(teamNamesSet);
-    if (teams.length === 0) return [];
-
-    const ptsSamples = new Map<string, number[]>(teams.map((t) => [t, []]));
-    const titleCounts = new Map<string, number>(teams.map((t) => [t, 0]));
-    const top4Counts = new Map<string, number>(teams.map((t) => [t, 0]));
-    const bottom3Counts = new Map<string, number>(teams.map((t) => [t, 0]));
-
-    for (let s = 0; s < sims; s++) {
-      const tablePts = new Map<string, number>(teams.map((t) => [t, 0]));
-      const tableGd = new Map<string, number>(teams.map((t) => [t, 0]));
-
-      for (const f of scheduledFixtures) {
-        const hLam = this.sampleGammaMeanStd(f.homeLambda, sigmaEff, rng);
-        const aMu = this.sampleGammaMeanStd(f.awayMu, sigmaEff, rng);
-        const hg = this.samplePoisson(hLam, rng);
-        const ag = this.samplePoisson(aMu, rng);
-
-        tableGd.set(f.homeTeam, (tableGd.get(f.homeTeam) || 0) + (hg - ag));
-        tableGd.set(f.awayTeam, (tableGd.get(f.awayTeam) || 0) + (ag - hg));
-        if (hg > ag) {
-          tablePts.set(f.homeTeam, (tablePts.get(f.homeTeam) || 0) + 3);
-        } else if (ag > hg) {
-          tablePts.set(f.awayTeam, (tablePts.get(f.awayTeam) || 0) + 3);
-        } else {
-          tablePts.set(f.homeTeam, (tablePts.get(f.homeTeam) || 0) + 1);
-          tablePts.set(f.awayTeam, (tablePts.get(f.awayTeam) || 0) + 1);
-        }
-      }
-
-      const ranked = [...teams].sort((a, b) => {
-        const pDiff = (tablePts.get(b) || 0) - (tablePts.get(a) || 0);
-        if (pDiff !== 0) return pDiff;
-        return (tableGd.get(b) || 0) - (tableGd.get(a) || 0);
-      });
-
-      ranked.forEach((team, idx) => {
-        ptsSamples.get(team)!.push(tablePts.get(team) || 0);
-        if (idx === 0) titleCounts.set(team, (titleCounts.get(team) || 0) + 1);
-        if (idx < 4) top4Counts.set(team, (top4Counts.get(team) || 0) + 1);
-        if (idx >= Math.max(0, ranked.length - 3)) bottom3Counts.set(team, (bottom3Counts.get(team) || 0) + 1);
-      });
-    }
-
-    return teams
-      .map((team) => {
-        const arr = ptsSamples.get(team)!;
-        const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
-        const variance = arr.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / arr.length;
-        return {
-          team,
-          avgPoints: Number(mean.toFixed(1)),
-          pointsStdDev: Number(Math.sqrt(variance).toFixed(2)),
-          titleWinProb: Number(((titleCounts.get(team) || 0) / sims).toFixed(3)),
-          top4Prob: Number(((top4Counts.get(team) || 0) / sims).toFixed(3)),
-          bottom3Prob: Number(((bottom3Counts.get(team) || 0) / sims).toFixed(3)),
-        };
-      })
-      .sort((a, b) => b.avgPoints - a.avgPoints);
+    return runSeasonMonteCarlo(scheduledFixtures, volatilityCoefficient, options);
   }
 
   // =========================================================================
@@ -2212,11 +2274,17 @@ export class ApexEngine {
     const formDecay = settings?.formDecayRate || 0.90;
     const csfUniverse = historicalUniverse.length > 0 ? historicalUniverse : causalLeagueMatches;
 
-    // Resolve current matchup opponents' hybrid strength (Elo + Standings)
+    // Ephemeral per-prediction-pass memo map for opponent recent form (zero resting RAM overhead)
+    const opponentFormCache = new Map<string, { score: number; sampleSize: number }>();
+
+    // Resolve current matchup opponents' 3-pillar strength (Elo + Standings + Recent Form)
     const homeTeamHybrid = this.resolveOpponentHybridStrength(homeTeam, {
       eloRatings: eloRatingsMap,
       primaryStandings: standings,
       standingsIndex: standingsStrengthIndex,
+      historyMatches: csfUniverse,
+      opponentFormCache,
+      competitionContext: matchCompCtx,
       volatilityCoefficient: vL,
       defaultElo: leagueEloPrior,
     });
@@ -2224,6 +2292,9 @@ export class ApexEngine {
       eloRatings: eloRatingsMap,
       primaryStandings: standings,
       standingsIndex: standingsStrengthIndex,
+      historyMatches: csfUniverse,
+      opponentFormCache,
+      competitionContext: matchCompCtx,
       volatilityCoefficient: vL,
       defaultElo: leagueEloPrior,
     });
@@ -2256,6 +2327,8 @@ export class ApexEngine {
         currentOpponentStrength: awayTeamHybrid.hybridStrength,
         standingsIndex: standingsStrengthIndex,
         leagueBaselineElo: leagueEloPrior,
+        opponentFormCache,
+        competitionContext: matchCompCtx,
       }
     );
 
@@ -2274,6 +2347,8 @@ export class ApexEngine {
         currentOpponentStrength: homeTeamHybrid.hybridStrength,
         standingsIndex: standingsStrengthIndex,
         leagueBaselineElo: leagueEloPrior,
+        opponentFormCache,
+        competitionContext: matchCompCtx,
       }
     );
 
@@ -2284,7 +2359,7 @@ export class ApexEngine {
       haScale
     );
 
-    // 2. Hybrid Opponent-Adjusted xG over 8-20 recent matches
+    // 2. Multi-Factor Opponent-Adjusted xG over 8-20 recent matches
     const homeXGProfile = this.computeOpponentAdjustedXG(
       homeTeam,
       historicalUniverse,
@@ -2299,6 +2374,8 @@ export class ApexEngine {
         standingsIndex: standingsStrengthIndex,
         volatilityCoefficient: vL,
         leagueBaselineElo: leagueEloPrior,
+        opponentFormCache,
+        competitionContext: matchCompCtx,
       }
     );
 
@@ -2316,15 +2393,17 @@ export class ApexEngine {
         standingsIndex: standingsStrengthIndex,
         volatilityCoefficient: vL,
         leagueBaselineElo: leagueEloPrior,
+        opponentFormCache,
+        competitionContext: matchCompCtx,
       }
     );
 
-    // Relative schedule transition multipliers strictly capped at [0.85, 1.15] (±15%)
+    // Balanced relative schedule transition multipliers strictly capped at [0.88, 1.12] (±12%)
     const appliedScheduleMultHome = Number(
       Math.max(
-        0.85,
+        0.88,
         Math.min(
-          1.15,
+          1.12,
           (1 + 0.65 * (homeXGProfile.scheduleAdjustmentFactor - 1)) *
             (1 - 0.35 * (awayXGProfile.scheduleAdjustmentFactor - 1))
         )
@@ -2332,13 +2411,19 @@ export class ApexEngine {
     );
     const appliedScheduleMultAway = Number(
       Math.max(
-        0.85,
+        0.88,
         Math.min(
-          1.15,
+          1.12,
           (1 + 0.65 * (awayXGProfile.scheduleAdjustmentFactor - 1)) *
             (1 - 0.35 * (homeXGProfile.scheduleAdjustmentFactor - 1))
         )
       ).toFixed(3)
+    );
+
+    // Orthogonal 1X2 win-probability shift from Home vs Away quality-adjusted schedule residual (±4.5% max)
+    const scheduleNetResidual = homeCSF.scheduleQualityResidual - awayCSF.scheduleQualityResidual;
+    const scheduleStrengthWinDelta = Number(
+      (Math.tanh(scheduleNetResidual / 1.6) * 0.045).toFixed(4)
     );
 
     const teamStrength: TeamStrengthBreakdown = {
@@ -2358,10 +2443,17 @@ export class ApexEngine {
       awayWinExpectancy: csfExpectancy.awayWinExpectancy,
       avgRecentOpponentStrengthHome: homeCSF.avgRecentOpponentStrength,
       avgRecentOpponentStrengthAway: awayCSF.avgRecentOpponentStrength,
+      avgRecentOpponentFormHome: homeCSF.avgRecentOpponentForm,
+      avgRecentOpponentFormAway: awayCSF.avgRecentOpponentForm,
       relativeScheduleDifficultyHome: homeCSF.relativeScheduleDifficulty,
       relativeScheduleDifficultyAway: awayCSF.relativeScheduleDifficulty,
+      scheduleQualityResidualHome: homeCSF.scheduleQualityResidual,
+      scheduleQualityResidualAway: awayCSF.scheduleQualityResidual,
+      toughOpponentsCountHome: homeCSF.toughOpponentsCount,
+      toughOpponentsCountAway: awayCSF.toughOpponentsCount,
       scheduleAdjustmentFactorHome: appliedScheduleMultHome,
       scheduleAdjustmentFactorAway: appliedScheduleMultAway,
+      scheduleStrengthWinDelta,
     };
 
     const homeEloTrend = computeTeamEloTrend(homeElo, homeCSF.recentMatches, {
@@ -2396,10 +2488,14 @@ export class ApexEngine {
       awayRollingMatchesEvaluated: awayXGProfile.rollingMatchesCount,
       avgRecentOpponentStrengthHome: homeXGProfile.avgRecentOpponentStrength,
       avgRecentOpponentStrengthAway: awayXGProfile.avgRecentOpponentStrength,
+      avgRecentOpponentFormHome: homeXGProfile.avgRecentOpponentForm,
+      avgRecentOpponentFormAway: awayXGProfile.avgRecentOpponentForm,
       currentOpponentStrengthHome: awayTeamHybrid.hybridStrength,
       currentOpponentStrengthAway: homeTeamHybrid.hybridStrength,
       relativeScheduleDifficultyHome: homeXGProfile.relativeScheduleDifficulty,
       relativeScheduleDifficultyAway: awayXGProfile.relativeScheduleDifficulty,
+      scheduleQualityResidualHome: homeXGProfile.scheduleQualityResidual,
+      scheduleQualityResidualAway: awayXGProfile.scheduleQualityResidual,
       scheduleAdjustmentFactorHome: appliedScheduleMultHome,
       scheduleAdjustmentFactorAway: appliedScheduleMultAway,
       shotThreatXGHome: homeXGProfile.shotThreatXG,
@@ -3114,6 +3210,12 @@ export class ApexEngine {
     let finalDraw = (dcWeight * drawProbRaw) + (eloWeight * eloExpectancy.drawProb) + (csfWeight * csfExpectancy.drawExpectancy);
     let finalAwayWin = (dcWeight * awayWinProbRaw) + (eloWeight * eloExpectancy.awayWinProb) + (csfWeight * csfExpectancy.awayWinExpectancy);
 
+    // Apply balanced recent-schedule quality residual delta before renormalization & calibration
+    if (scheduleStrengthWinDelta !== 0) {
+      finalHomeWin = Math.max(0.01, finalHomeWin + scheduleStrengthWinDelta);
+      finalAwayWin = Math.max(0.01, finalAwayWin - scheduleStrengthWinDelta);
+    }
+
     const sum1X2 = finalHomeWin + finalDraw + finalAwayWin || 1.0;
     finalHomeWin /= sum1X2;
     finalDraw /= sum1X2;
@@ -3421,711 +3523,7 @@ export class ApexEngine {
     mostLikelyOutcome?: MostLikelyOutcome;
     bestValueBet?: ValueBetRecommendation;
   } {
-    const markets: MarketOption[] = [];
-
-    // Point E: Downstream Risk & Staking Filter scaled by V_L
-    const vL = Math.max(
-      0.75,
-      Math.min(1.35, prediction.volatilityContext?.volatilityCoefficient ?? 1.0)
-    );
-    const minEvBase = settings?.minEvBase ?? 0.03;
-    const kellyBase = settings?.kellyBaseFraction ?? 0.25;
-    const minEvEffective = Number((minEvBase * vL).toFixed(4));
-    const kellyFractionEffective = Number((kellyBase / vL).toFixed(4));
-
-    const oddsObj = marketOddsOverride || prediction.marketOdds;
-    const lookupMarketDecimalOdds = (key: MarketOption['key']): number | undefined => {
-      if (!oddsObj) return undefined;
-      const mapped = oddsObj.marketOddsByKey?.[key];
-      if (mapped !== undefined && mapped > 1.01) return mapped;
-      switch (key) {
-        case 'HOME_WIN': return oddsObj.homeOdds;
-        case 'DRAW': return oddsObj.drawOdds;
-        case 'AWAY_WIN': return oddsObj.awayOdds;
-        case 'DOUBLE_CHANCE_1X': return oddsObj.dc1XOdds;
-        case 'DOUBLE_CHANCE_X2': return oddsObj.dcX2Odds;
-        case 'DNB_HOME': return oddsObj.dnbHomeOdds;
-        case 'DNB_AWAY': return oddsObj.dnbAwayOdds;
-        case 'OVER_15': return oddsObj.over15Odds;
-        case 'UNDER_15': return oddsObj.under15Odds;
-        case 'OVER_25': return oddsObj.over25Odds;
-        case 'UNDER_25': return oddsObj.under25Odds;
-        case 'OVER_35': return oddsObj.over35Odds;
-        case 'UNDER_35': return oddsObj.under35Odds;
-        case 'OVER_45': return oddsObj.over45Odds;
-        case 'UNDER_45': return oddsObj.under45Odds;
-        case 'BTTS_YES': return oddsObj.bttsYesOdds;
-        case 'BTTS_NO': return oddsObj.bttsNoOdds;
-        default: return undefined;
-      }
-    };
-
-    const EXCLUDED_TIP_KEYS = new Set<MarketOption['key']>([
-      'DOUBLE_CHANCE_12',
-      'DNB_HOME',
-      'DNB_AWAY',
-      'UNDER_45',
-      'OVER_45',
-      'HOME_UNDER_25',
-      'AWAY_UNDER_25',
-      'HOME_OVER_25',
-      'AWAY_OVER_25',
-      'HANDICAP_HOME_MINUS_1',
-      'HANDICAP_AWAY_MINUS_1',
-    ]);
-
-    let bestValueBet: ValueBetRecommendation | undefined;
-
-    const addMarket = (
-      key: MarketOption['key'],
-      name: string,
-      prob: number
-    ) => {
-      const upperKey = String(key || '').trim().toUpperCase();
-      if (
-        /(?:^|_)05(?:_|$)/.test(upperKey) ||
-        upperKey === 'GOALS_ODD' ||
-        upperKey === 'GOALS_EVEN' ||
-        upperKey === 'ODD_EVEN'
-      ) {
-        return;
-      }
-
-      const isBanker = prob >= (settings.safeWinThreshold || 0.70);
-      const decOdds = lookupMarketDecimalOdds(key);
-      const passesMinOdds = isAboveMinRecommendationOdds(prob, decOdds);
-      let evEdge: number | undefined;
-      let isPositiveEV: boolean | undefined;
-      let kellyStakeFraction: number | undefined;
-
-      if (decOdds && decOdds > 1.01) {
-        evEdge = Number((prob * decOdds - 1).toFixed(4));
-        isPositiveEV = passesMinOdds && evEdge >= minEvEffective;
-        const b = decOdds - 1;
-        const fullKelly = Math.max(0, (prob * b - (1 - prob)) / b);
-        kellyStakeFraction = isPositiveEV
-          ? Number(Math.min(0.25, fullKelly * kellyFractionEffective).toFixed(4))
-          : 0;
-
-        const isTwoWayNonCombo =
-          upperKey.startsWith('OVER_') ||
-          upperKey.startsWith('UNDER_') ||
-          upperKey.startsWith('BTTS_') ||
-          upperKey.startsWith('DOUBLE_CHANCE_') ||
-          upperKey.startsWith('HOME_') ||
-          upperKey.startsWith('AWAY_') ||
-          upperKey.startsWith('MULTIGOALS_');
-        const passesCoinFlipFloor = isTwoWayNonCombo ? prob >= 0.55 : prob >= 0.45;
-
-        if (
-          isPositiveEV &&
-          passesMinOdds &&
-          !EXCLUDED_TIP_KEYS.has(key) &&
-          passesCoinFlipFloor &&
-          (!bestValueBet || evEdge > bestValueBet.evEdge)
-        ) {
-          bestValueBet = {
-            key,
-            name,
-            probability: prob,
-            marketOdds: decOdds,
-            evEdge,
-            minEvRequired: minEvEffective,
-            kellyFraction: kellyStakeFraction,
-          };
-        }
-      }
-
-      markets.push({
-        key,
-        name,
-        probability: prob,
-        isBanker,
-        marketOdds: decOdds && decOdds > 1.01 ? decOdds : undefined,
-        evEdge,
-        minEvThreshold: decOdds && decOdds > 1.01 ? minEvEffective : undefined,
-        isPositiveEV,
-        kellyStakeFraction,
-      });
-    };
-
-    // 1X2 Match Outcomes
-    addMarket('HOME_WIN', `${homeTeam} to Win`, prediction.homeWinProb);
-    addMarket('DRAW', 'Draw', prediction.drawProb);
-    addMarket('AWAY_WIN', `${awayTeam} to Win`, prediction.awayWinProb);
-
-    // Double Chance
-    const dc1XProb = Number(Math.min(0.99, prediction.homeWinProb + prediction.drawProb).toFixed(3));
-    addMarket('DOUBLE_CHANCE_1X', `${homeTeam} or Draw (1X)`, dc1XProb);
-
-    const dcX2Prob = Number(Math.min(0.99, prediction.awayWinProb + prediction.drawProb).toFixed(3));
-    addMarket('DOUBLE_CHANCE_X2', `Draw or ${awayTeam} (X2)`, dcX2Prob);
-
-    const dc12Prob = Number(Math.min(0.99, prediction.homeWinProb + prediction.awayWinProb).toFixed(3));
-
-    // Draw No Bet (DNB)
-    const dnbSum = prediction.homeWinProb + prediction.awayWinProb || 1.0;
-    const dnbHomeProb = Number((prediction.homeWinProb / dnbSum).toFixed(3));
-    const dnbAwayProb = Number((prediction.awayWinProb / dnbSum).toFixed(3));
-    addMarket('DNB_HOME', `Draw No Bet - ${homeTeam}`, dnbHomeProb);
-    addMarket('DNB_AWAY', `Draw No Bet - ${awayTeam}`, dnbAwayProb);
-
-    // Derive exact goal & combo probabilities from Poisson probabilityMatrix
-    const over15 = prediction.over15Prob ?? 0.75;
-    const over35 = prediction.over35Prob ?? 0.25;
-    const mat = prediction.probabilityMatrix;
-
-    let over05 = 0;
-    let over45 = 0;
-    let homeOver05 = 0, homeOver15 = 0, homeOver25 = 0;
-    let awayOver05 = 0, awayOver15 = 0, awayOver25 = 0;
-    let homeCleanSheet = 0, awayCleanSheet = 0;
-    let homeWinToNil = 0, awayWinToNil = 0;
-    let hMinus1 = 0, aMinus1 = 0;
-    let mg13 = 0, mg24 = 0, mg25 = 0;
-    let c1O15 = 0, c2O15 = 0, c1O25 = 0, c2O25 = 0, c1O35 = 0, c2O35 = 0;
-    let c1U25 = 0, c2U25 = 0, c1U35 = 0, c2U35 = 0;
-    let cXU25 = 0, cXO15 = 0, cXBtts = 0;
-    let c1XO15 = 0, cX2O15 = 0, c12O15 = 0;
-    let c1XO25 = 0, cX2O25 = 0, c12O25 = 0;
-    let c1XU25 = 0, cX2U25 = 0, c1XU35 = 0, cX2U35 = 0, c12U35 = 0;
-    let c1XBtts = 0, cX2Btts = 0, c12Btts = 0;
-    let cBttsO25 = 0, cBttsO35 = 0, cBttsU35 = 0, cBttsNoU25 = 0;
-    let c1Btts = 0, c2Btts = 0;
-
-    if (mat && Array.isArray(mat) && mat.length > 0) {
-      for (let h = 0; h < mat.length; h++) {
-        if (!Array.isArray(mat[h])) continue;
-        for (let a = 0; a < mat[h].length; a++) {
-          const p = mat[h][a] || 0;
-          const tot = h + a;
-          const bothScored = h > 0 && a > 0;
-          if (tot >= 1) over05 += p;
-          if (tot >= 5) over45 += p;
-          if (h >= 1) homeOver05 += p;
-          if (h >= 2) homeOver15 += p;
-          if (h >= 3) homeOver25 += p;
-          if (a >= 1) awayOver05 += p;
-          if (a >= 2) awayOver15 += p;
-          if (a >= 3) awayOver25 += p;
-          if (a === 0) homeCleanSheet += p;
-          if (h === 0) awayCleanSheet += p;
-          if (h > a && a === 0) homeWinToNil += p;
-          if (a > h && h === 0) awayWinToNil += p;
-          if (h - a >= 2) hMinus1 += p;
-          if (a - h >= 2) aMinus1 += p;
-          if (tot >= 1 && tot <= 3) mg13 += p;
-          if (tot >= 2 && tot <= 4) mg24 += p;
-          if (tot >= 2 && tot <= 5) mg25 += p;
-
-          if (h > a && tot >= 2) c1O15 += p;
-          if (a > h && tot >= 2) c2O15 += p;
-          if (h > a && tot >= 3) c1O25 += p;
-          if (a > h && tot >= 3) c2O25 += p;
-          if (h > a && tot >= 4) c1O35 += p;
-          if (a > h && tot >= 4) c2O35 += p;
-          if (h > a && tot <= 2) c1U25 += p;
-          if (a > h && tot <= 2) c2U25 += p;
-          if (h > a && tot <= 3) c1U35 += p;
-          if (a > h && tot <= 3) c2U35 += p;
-          if (h === a && tot <= 2) cXU25 += p;
-          if (h === a && tot >= 2) cXO15 += p;
-          if (h === a && bothScored) cXBtts += p;
-
-          if (h >= a && tot >= 2) c1XO15 += p;
-          if (a >= h && tot >= 2) cX2O15 += p;
-          if (h !== a && tot >= 2) c12O15 += p;
-          if (h >= a && tot >= 3) c1XO25 += p;
-          if (a >= h && tot >= 3) cX2O25 += p;
-          if (h !== a && tot >= 3) c12O25 += p;
-          if (h >= a && tot <= 2) c1XU25 += p;
-          if (a >= h && tot <= 2) cX2U25 += p;
-          if (h >= a && tot <= 3) c1XU35 += p;
-          if (a >= h && tot <= 3) cX2U35 += p;
-          if (h !== a && tot <= 3) c12U35 += p;
-          if (h >= a && bothScored) c1XBtts += p;
-          if (a >= h && bothScored) cX2Btts += p;
-          if (h !== a && bothScored) c12Btts += p;
-
-          if (bothScored && tot >= 3) cBttsO25 += p;
-          if (bothScored && tot >= 4) cBttsO35 += p;
-          if (bothScored && tot <= 3) cBttsU35 += p;
-          if (!bothScored && tot <= 2) cBttsNoU25 += p;
-          if (h > a && bothScored) c1Btts += p;
-          if (a > h && bothScored) c2Btts += p;
-        }
-      }
-    } else {
-      over05 = Math.min(0.97, Math.max(over15, 0.88));
-      over45 = Math.max(0.05, over35 * 0.4);
-      homeOver05 = Math.min(0.95, prediction.homeWinProb + prediction.drawProb * 0.6);
-      homeOver15 = Math.max(0.15, prediction.homeWinProb * 0.7);
-      homeOver25 = Math.max(0.05, homeOver15 * 0.45);
-      awayOver05 = Math.min(0.90, prediction.awayWinProb + prediction.drawProb * 0.5);
-      awayOver15 = Math.max(0.10, prediction.awayWinProb * 0.6);
-      awayOver25 = Math.max(0.03, awayOver15 * 0.4);
-      homeCleanSheet = Number((1 - awayOver05).toFixed(3));
-      awayCleanSheet = Number((1 - homeOver05).toFixed(3));
-      homeWinToNil = Math.max(0.05, prediction.homeWinProb * 0.35);
-      awayWinToNil = Math.max(0.03, prediction.awayWinProb * 0.35);
-      hMinus1 = Math.max(0.05, prediction.homeWinProb * 0.45);
-      aMinus1 = Math.max(0.03, prediction.awayWinProb * 0.4);
-      mg13 = 0.72;
-      mg24 = 0.60;
-      mg25 = 0.68;
-      c1O15 = Number((prediction.homeWinProb * 0.78).toFixed(3));
-      c2O15 = Number((prediction.awayWinProb * 0.75).toFixed(3));
-      c1O25 = Number((prediction.homeWinProb * prediction.over25Prob).toFixed(3));
-      c2O25 = Number((prediction.awayWinProb * prediction.over25Prob).toFixed(3));
-      c1O35 = Number((prediction.homeWinProb * over35).toFixed(3));
-      c2O35 = Number((prediction.awayWinProb * over35).toFixed(3));
-      c1U25 = Number((prediction.homeWinProb * (1 - prediction.over25Prob)).toFixed(3));
-      c2U25 = Number((prediction.awayWinProb * (1 - prediction.over25Prob)).toFixed(3));
-      c1U35 = Number((prediction.homeWinProb * (1 - over35)).toFixed(3));
-      c2U35 = Number((prediction.awayWinProb * (1 - over35)).toFixed(3));
-      cXU25 = Number((prediction.drawProb * 0.75).toFixed(3));
-      cXO15 = Number((prediction.drawProb * 0.65).toFixed(3));
-      cXBtts = Number((prediction.drawProb * 0.65).toFixed(3));
-      c1XO15 = Number((dc1XProb * over15).toFixed(3));
-      cX2O15 = Number((dcX2Prob * over15).toFixed(3));
-      c12O15 = Number((dc12Prob * over15).toFixed(3));
-      c1XO25 = Number((dc1XProb * prediction.over25Prob).toFixed(3));
-      cX2O25 = Number((dcX2Prob * prediction.over25Prob).toFixed(3));
-      c12O25 = Number((dc12Prob * prediction.over25Prob).toFixed(3));
-      c1XU25 = Number((dc1XProb * (1 - prediction.over25Prob)).toFixed(3));
-      cX2U25 = Number((dcX2Prob * (1 - prediction.over25Prob)).toFixed(3));
-      c1XU35 = Number((dc1XProb * (1 - over35)).toFixed(3));
-      cX2U35 = Number((dcX2Prob * (1 - over35)).toFixed(3));
-      c12U35 = Number((dc12Prob * (1 - over35)).toFixed(3));
-      c1XBtts = Number((dc1XProb * prediction.bttsProb).toFixed(3));
-      cX2Btts = Number((dcX2Prob * prediction.bttsProb).toFixed(3));
-      c12Btts = Number((dc12Prob * prediction.bttsProb).toFixed(3));
-      cBttsO25 = Number((prediction.bttsProb * 0.82).toFixed(3));
-      cBttsO35 = Number((prediction.bttsProb * over35).toFixed(3));
-      cBttsU35 = Number((prediction.bttsProb * (1 - over35)).toFixed(3));
-      cBttsNoU25 = Number(((1 - prediction.bttsProb) * (1 - prediction.over25Prob)).toFixed(3));
-      c1Btts = Number((prediction.homeWinProb * prediction.bttsProb).toFixed(3));
-      c2Btts = Number((prediction.awayWinProb * prediction.bttsProb).toFixed(3));
-    }
-
-    const r3 = (v: number) => Number(Math.max(0.001, Math.min(0.999, v)).toFixed(3));
-
-    // Over / Under Goal Totals (excluding 0.5 goals line)
-    addMarket('OVER_15', 'Over 1.5 Goals', r3(over15));
-    addMarket('UNDER_15', 'Under 1.5 Goals', r3(1 - over15));
-    addMarket('OVER_25', 'Over 2.5 Goals', r3(prediction.over25Prob));
-    addMarket('UNDER_25', 'Under 2.5 Goals', r3(1 - prediction.over25Prob));
-    addMarket('OVER_35', 'Over 3.5 Goals', r3(over35));
-    addMarket('UNDER_35', 'Under 3.5 Goals', r3(1 - over35));
-    addMarket('OVER_45', 'Over 4.5 Goals', r3(over45));
-    addMarket('UNDER_45', 'Under 4.5 Goals', r3(1 - over45));
-
-    // Both Teams to Score
-    addMarket('BTTS_YES', 'Both Teams to Score (Yes)', prediction.bttsProb);
-    addMarket('BTTS_NO', 'Both Teams to Score (No)', r3(1 - prediction.bttsProb));
-
-    // Match Result & Goals Combos
-    addMarket('COMBO_1_OVER_15', `${homeTeam} Win & Over 1.5 Goals`, r3(c1O15));
-    addMarket('COMBO_2_OVER_15', `${awayTeam} Win & Over 1.5 Goals`, r3(c2O15));
-    addMarket('COMBO_1_OVER_25', `${homeTeam} Win & Over 2.5 Goals`, r3(c1O25));
-    addMarket('COMBO_2_OVER_25', `${awayTeam} Win & Over 2.5 Goals`, r3(c2O25));
-    addMarket('COMBO_1_OVER_35', `${homeTeam} Win & Over 3.5 Goals`, r3(c1O35));
-    addMarket('COMBO_2_OVER_35', `${awayTeam} Win & Over 3.5 Goals`, r3(c2O35));
-    addMarket('COMBO_1_UNDER_25', `${homeTeam} Win & Under 2.5 Goals`, r3(c1U25));
-    addMarket('COMBO_2_UNDER_25', `${awayTeam} Win & Under 2.5 Goals`, r3(c2U25));
-    addMarket('COMBO_1_UNDER_35', `${homeTeam} Win & Under 3.5 Goals`, r3(c1U35));
-    addMarket('COMBO_2_UNDER_35', `${awayTeam} Win & Under 3.5 Goals`, r3(c2U35));
-    addMarket('COMBO_X_UNDER_25', 'Draw & Under 2.5 Goals', r3(cXU25));
-    addMarket('COMBO_X_OVER_15', 'Draw & Over 1.5 Goals', r3(cXO15));
-    addMarket('COMBO_1_BTTS', `${homeTeam} Win & BTTS Yes`, r3(c1Btts));
-    addMarket('COMBO_2_BTTS', `${awayTeam} Win & BTTS Yes`, r3(c2Btts));
-    addMarket('COMBO_X_BTTS', 'Draw & BTTS Yes', r3(cXBtts));
-    addMarket('COMBO_1X_OVER_15', `1X & Over 1.5 Goals`, r3(c1XO15));
-    addMarket('COMBO_X2_OVER_15', `X2 & Over 1.5 Goals`, r3(cX2O15));
-    addMarket('COMBO_12_OVER_15', `12 & Over 1.5 Goals`, r3(c12O15));
-    addMarket('COMBO_1X_OVER_25', `1X & Over 2.5 Goals`, r3(c1XO25));
-    addMarket('COMBO_X2_OVER_25', `X2 & Over 2.5 Goals`, r3(cX2O25));
-    addMarket('COMBO_12_OVER_25', `12 & Over 2.5 Goals`, r3(c12O25));
-    addMarket('COMBO_1X_UNDER_25', `1X & Under 2.5 Goals`, r3(c1XU25));
-    addMarket('COMBO_X2_UNDER_25', `X2 & Under 2.5 Goals`, r3(cX2U25));
-    addMarket('COMBO_1X_UNDER_35', `1X & Under 3.5 Goals`, r3(c1XU35));
-    addMarket('COMBO_X2_UNDER_35', `X2 & Under 3.5 Goals`, r3(cX2U35));
-    addMarket('COMBO_12_UNDER_35', `12 & Under 3.5 Goals`, r3(c12U35));
-    addMarket('COMBO_1X_BTTS', `1X & BTTS Yes`, r3(c1XBtts));
-    addMarket('COMBO_X2_BTTS', `X2 & BTTS Yes`, r3(cX2Btts));
-    addMarket('COMBO_12_BTTS', `12 & BTTS Yes`, r3(c12Btts));
-    addMarket('COMBO_BTTS_OVER_25', 'BTTS Yes & Over 2.5 Goals', r3(cBttsO25));
-    addMarket('COMBO_BTTS_OVER_35', 'BTTS Yes & Over 3.5 Goals', r3(cBttsO35));
-    addMarket('COMBO_BTTS_UNDER_35', 'BTTS Yes & Under 3.5 Goals', r3(cBttsU35));
-    addMarket('COMBO_BTTS_NO_UNDER_25', 'BTTS No & Under 2.5 Goals', r3(cBttsNoU25));
-
-    // Team Goals & Clean Sheets (excluding 0.5 goals lines)
-    addMarket('HOME_OVER_15', `${homeTeam} Over 1.5 Goals`, r3(homeOver15));
-    addMarket('HOME_UNDER_15', `${homeTeam} Under 1.5 Goals`, r3(1 - homeOver15));
-    addMarket('HOME_OVER_25', `${homeTeam} Over 2.5 Goals`, r3(homeOver25));
-    addMarket('HOME_UNDER_25', `${homeTeam} Under 2.5 Goals`, r3(1 - homeOver25));
-
-    addMarket('AWAY_OVER_15', `${awayTeam} Over 1.5 Goals`, r3(awayOver15));
-    addMarket('AWAY_UNDER_15', `${awayTeam} Under 1.5 Goals`, r3(1 - awayOver15));
-    addMarket('AWAY_OVER_25', `${awayTeam} Over 2.5 Goals`, r3(awayOver25));
-    addMarket('AWAY_UNDER_25', `${awayTeam} Under 2.5 Goals`, r3(1 - awayOver25));
-
-    addMarket('HOME_CLEAN_SHEET', `${homeTeam} Clean Sheet (Yes)`, r3(homeCleanSheet));
-    addMarket('AWAY_CLEAN_SHEET', `${awayTeam} Clean Sheet (Yes)`, r3(awayCleanSheet));
-
-    addMarket('HOME_WIN_TO_NIL', `${homeTeam} Win to Nil`, r3(homeWinToNil));
-    addMarket('AWAY_WIN_TO_NIL', `${awayTeam} Win to Nil`, r3(awayWinToNil));
-    addMarket('HANDICAP_HOME_MINUS_1', `${homeTeam} (-1.5) Handicap`, r3(hMinus1));
-    addMarket('HANDICAP_AWAY_MINUS_1', `${awayTeam} (-1.5) Handicap`, r3(aMinus1));
-
-    // Multi-Goals Specials
-    addMarket('MULTIGOALS_1_3', 'Multi-Goals: 1 - 3 Goals', r3(mg13));
-    addMarket('MULTIGOALS_2_4', 'Multi-Goals: 2 - 4 Goals', r3(mg24));
-    addMarket('MULTIGOALS_2_5', 'Multi-Goals: 2 - 5 Goals', r3(mg25));
-
-    // Identify MOST LIKELY Outcome with conviction & abstention gating:
-    // Exclude trivial extreme goal lines, DNB void-prone picks,
-    // double chance 12, fragile team unders / clean sheets, and any 0.5 lines from leading tip selection.
-    const FRAGILE_BAND_KEYS = new Set<MarketOption['key']>([
-      'MULTIGOALS_1_3',
-      'MULTIGOALS_2_4',
-      'MULTIGOALS_2_5',
-      'HOME_WIN_TO_NIL',
-      'AWAY_WIN_TO_NIL',
-      'HOME_UNDER_15',
-      'AWAY_UNDER_15',
-      'HOME_CLEAN_SHEET',
-      'AWAY_CLEAN_SHEET',
-      'COMBO_X_UNDER_25',
-      'COMBO_X_OVER_15',
-      'COMBO_X_BTTS',
-    ]);
-
-    const outcomeCandidates = markets.filter(
-      (m) =>
-        !EXCLUDED_TIP_KEYS.has(m.key) &&
-        !/(?:^|_)05(?:_|$)/.test(String(m.key).toUpperCase()) &&
-        isAboveMinRecommendationOdds(m.probability, m.marketOdds)
-    );
-
-    const hasXgMatchCounts =
-      prediction.xgBreakdown?.homeRollingMatchesEvaluated !== undefined &&
-      prediction.xgBreakdown?.awayRollingMatchesEvaluated !== undefined;
-    const h2hRecentMin = Math.min(
-      prediction.measurements?.h2h?.homeRecentMatches?.length ?? 0,
-      prediction.measurements?.h2h?.awayRecentMatches?.length ?? 0
-    );
-    const actualRollingMinDepth = hasXgMatchCounts
-      ? Math.min(
-          prediction.xgBreakdown!.homeRollingMatchesEvaluated!,
-          prediction.xgBreakdown!.awayRollingMatchesEvaluated!
-        )
-      : h2hRecentMin;
-    const inferredMinDepth =
-      options?.effectiveMinDepth !== undefined
-        ? hasXgMatchCounts
-          ? Math.min(options.effectiveMinDepth, actualRollingMinDepth)
-          : options.effectiveMinDepth
-        : actualRollingMinDepth;
-
-    const hasStandings = Boolean(prediction.standingsContext?.home && prediction.standingsContext?.away);
-    const hasMarketOdds = Boolean(oddsObj);
-    const hasH2H = Boolean(prediction.measurements?.h2h && prediction.measurements.h2h.matchesCount > 0);
-    const hasCorroboration = hasStandings || hasMarketOdds || hasH2H;
-
-    const rawCalcRule = options?.leagueRule;
-    const activeRule: LeagueRuleContext = rawCalcRule
-      ? 'league_id' in rawCalcRule
-        ? toLeagueRuleContext(rawCalcRule)
-        : rawCalcRule
-      : prediction.leagueRuleContext ||
-        resolveTierRuleFallback(
-          prediction.volatilityContext?.leagueId || prediction.standingsContext?.leagueCode,
-          prediction.volatilityContext?.leagueName || prediction.standingsContext?.leagueName
-        );
-
-    const deviggedMarketProb = (key: MarketOption['key']): number | undefined => {
-      if (!oddsObj) return undefined;
-      const directOdds = lookupMarketDecimalOdds(key);
-      if (!directOdds || directOdds <= 1.01) return undefined;
-
-      const byKey = oddsObj.marketOddsByKey;
-      const hO = byKey?.HOME_WIN ?? oddsObj.homeOdds;
-      const dO = byKey?.DRAW ?? oddsObj.drawOdds;
-      const aO = byKey?.AWAY_WIN ?? oddsObj.awayOdds;
-      if ((key === 'HOME_WIN' || key === 'DRAW' || key === 'AWAY_WIN') && hO && dO && aO && hO > 1.01 && dO > 1.01 && aO > 1.01) {
-        const [ph, pd, pa] = powerDevig3Way(hO, dO, aO);
-        return key === 'HOME_WIN' ? ph : key === 'DRAW' ? pd : pa;
-      }
-      if (key === 'DOUBLE_CHANCE_1X' || key === 'DOUBLE_CHANCE_X2') {
-        if (hO && dO && aO && hO > 1.01 && dO > 1.01 && aO > 1.01) {
-          const [ph, pd, pa] = powerDevig3Way(hO, dO, aO);
-          return key === 'DOUBLE_CHANCE_1X' ? Math.min(0.98, ph + pd) : Math.min(0.98, pd + pa);
-        }
-        const dc1X = byKey?.DOUBLE_CHANCE_1X ?? oddsObj.dc1XOdds;
-        const dc12 = byKey?.DOUBLE_CHANCE_12 ?? oddsObj.dc12Odds;
-        const dcX2 = byKey?.DOUBLE_CHANCE_X2 ?? oddsObj.dcX2Odds;
-        if (dc1X && dc12 && dcX2 && dc1X > 1.01 && dc12 > 1.01 && dcX2 > 1.01) {
-          const [p1X, , pX2] = powerDevigOdds([dc1X, dc12, dcX2]);
-          return key === 'DOUBLE_CHANCE_1X' ? Math.min(0.98, p1X * 2) : Math.min(0.98, pX2 * 2);
-        }
-      }
-      const pairComplement: Partial<Record<MarketOption['key'], MarketOption['key']>> = {
-        OVER_15: 'UNDER_15',
-        UNDER_15: 'OVER_15',
-        OVER_25: 'UNDER_25',
-        UNDER_25: 'OVER_25',
-        OVER_35: 'UNDER_35',
-        UNDER_35: 'OVER_35',
-        OVER_45: 'UNDER_45',
-        UNDER_45: 'OVER_45',
-        BTTS_YES: 'BTTS_NO',
-        BTTS_NO: 'BTTS_YES',
-        HOME_OVER_15: 'HOME_UNDER_15',
-        HOME_UNDER_15: 'HOME_OVER_15',
-        AWAY_OVER_15: 'AWAY_UNDER_15',
-        AWAY_UNDER_15: 'AWAY_OVER_15',
-      };
-      const compKey = pairComplement[key];
-      const compOdds = compKey ? lookupMarketDecimalOdds(compKey) : undefined;
-      if (compOdds && compOdds > 1.01) {
-        return powerDevig2Way(directOdds, compOdds)[0];
-      }
-      return Math.min(0.96, Math.max(0.04, Math.pow(1 / directOdds, 1.06)));
-    };
-
-    const predTotalXG = (prediction.homeXG || 0) + (prediction.awayXG || 0);
-    const computeRecentConcededAvg = (recent?: Array<{ goalsAgainst?: number }>): number => {
-      if (!recent || recent.length === 0) return 0;
-      let sum = 0;
-      for (const m of recent) sum += Number(m.goalsAgainst ?? 0);
-      return sum / recent.length;
-    };
-    const homeRawConcededAvg = computeRecentConcededAvg(prediction.measurements?.h2h?.homeRecentMatches);
-    const awayRawConcededAvg = computeRecentConcededAvg(prediction.measurements?.h2h?.awayRecentMatches);
-    const hasLeakyDefenseSignal =
-      homeRawConcededAvg >= 1.35 ||
-      awayRawConcededAvg >= 1.35 ||
-      (prediction.homeDefenseStrength ?? 0) >= 1.30 ||
-      (prediction.awayDefenseStrength ?? 0) >= 1.30;
-
-    const scoreCandidateTip = (m: MarketOption): number => {
-      let score = m.probability;
-      // Penalize fragile narrow-band and team-under / clean-sheet markets relative to core outcomes
-      if (FRAGILE_BAND_KEYS.has(m.key)) {
-        score -= 0.055;
-      }
-
-      const isStraight1X2 = m.key === 'HOME_WIN' || m.key === 'AWAY_WIN' || m.key === 'DRAW';
-      const isDoubleChance = m.key === 'DOUBLE_CHANCE_1X' || m.key === 'DOUBLE_CHANCE_X2';
-
-      if (isStraight1X2) {
-        score -= activeRule.oneX2Penalty;
-        if (m.probability < activeRule.straight1X2MinProb) {
-          score -= 0.085;
-        }
-      } else if (isDoubleChance) {
-        score += activeRule.safeMarketBoost;
-      } else if (m.key === 'OVER_15') {
-        if (predTotalXG >= 2.30) {
-          score += activeRule.safeMarketBoost * 0.85;
-        }
-        if (predTotalXG < 2.35) {
-          score -= Math.min(0.05, (2.35 - predTotalXG) * 0.06);
-        }
-        if (
-          prediction.xgBreakdown &&
-          Math.min(prediction.xgBreakdown.homeRawXG, prediction.xgBreakdown.awayRawXG) < 0.65
-        ) {
-          score -= 0.025;
-        }
-      } else if (m.key === 'UNDER_35') {
-        if (predTotalXG > 2.25) {
-          score -= Math.min(0.06, (predTotalXG - 2.25) * 0.075);
-        }
-        if (hasLeakyDefenseSignal) {
-          score -= 0.025;
-        }
-      }
-
-      // Low-odds variance trap penalty on totals/team-unders (< 1.22 pays thin return for sudden red-card/goal variance)
-      if (
-        m.marketOdds &&
-        m.marketOdds > 1.01 &&
-        m.marketOdds < 1.22 &&
-        (m.key === 'UNDER_35' || m.key === 'OVER_15' || m.key === 'HOME_UNDER_15' || m.key === 'AWAY_UNDER_15')
-      ) {
-        score -= m.marketOdds < 1.15 ? 0.075 : m.marketOdds < 1.18 ? 0.055 : 0.032;
-      }
-
-      // Volatility & thin-data risk adjustment based on real rolling match depth
-      score -= Math.max(0, vL - 1.0) * 0.055;
-      if (inferredMinDepth < activeRule.minTeamDepth) {
-        score -= (activeRule.minTeamDepth - inferredMinDepth) * 0.03;
-      }
-      if (inferredMinDepth <= 1) {
-        score -= 0.09;
-      } else if (inferredMinDepth === 2) {
-        score -= hasCorroboration ? 0.025 : 0.04;
-      } else if (inferredMinDepth === 3) {
-        score -= hasCorroboration ? 0.006 : 0.015;
-      } else if (inferredMinDepth >= 6) {
-        score += 0.01;
-      }
-
-      // Market alignment vs disagreement penalty using vig-removed implied probabilities
-      const deviggedProb = deviggedMarketProb(m.key);
-      if (deviggedProb !== undefined) {
-        const divGap = m.probability - deviggedProb;
-        if (divGap > 0.07) {
-          score -= Math.min(0.18, (divGap - 0.07) * 0.8);
-        } else if (divGap >= -0.04 && divGap <= 0.05) {
-          score += 0.01;
-        }
-      }
-      return score;
-    };
-
-    const fallbackQualifyingMarkets =
-      outcomeCandidates.length > 0
-        ? outcomeCandidates
-        : markets
-            .filter((m) => isAboveMinRecommendationOdds(m.probability, m.marketOdds))
-            .slice()
-            .sort((a, b) => b.probability - a.probability);
-
-    let mostLikelyMarket = fallbackQualifyingMarkets[0];
-    let bestConvictionScore = mostLikelyMarket ? scoreCandidateTip(mostLikelyMarket) : 0;
-    for (const m of fallbackQualifyingMarkets) {
-      const s = scoreCandidateTip(m);
-      if (s > bestConvictionScore || (Math.abs(s - bestConvictionScore) < 1e-6 && m.probability > (mostLikelyMarket?.probability || 0))) {
-        mostLikelyMarket = m;
-        bestConvictionScore = s;
-      }
-    }
-
-    let mostLikelyOutcome: MostLikelyOutcome | undefined;
-    if (mostLikelyMarket) {
-      const p = mostLikelyMarket.probability;
-      const clampedScore = Number(Math.max(0, Math.min(0.99, bestConvictionScore)).toFixed(3));
-      const minMediumProb = Math.max(0.64, activeRule.minActionableProb);
-      const minSkipFloor = Number(Math.max(0.58, minMediumProb - 0.04).toFixed(3));
-      const selectedIsStraight1X2 =
-        mostLikelyMarket.key === 'HOME_WIN' ||
-        mostLikelyMarket.key === 'AWAY_WIN' ||
-        mostLikelyMarket.key === 'DRAW';
-      const fails1X2Gate = selectedIsStraight1X2 && p < activeRule.straight1X2MinProb;
-      const failsDepthGate =
-        inferredMinDepth < 2 ||
-        (!hasCorroboration && inferredMinDepth < activeRule.minTeamDepth) ||
-        (selectedIsStraight1X2 && inferredMinDepth < activeRule.minTeamDepth);
-
-      const selectedDeviggedProb = deviggedMarketProb(mostLikelyMarket.key);
-      const marketDivergenceGap =
-        selectedDeviggedProb !== undefined ? p - selectedDeviggedProb : 0;
-      const failsMarketDivergenceGate =
-        selectedDeviggedProb !== undefined &&
-        (marketDivergenceGap > 0.13 || (selectedDeviggedProb < 0.58 && p >= 0.68));
-
-      const failsCoinFlipFloor = p < 0.55;
-
-      const isHighVarianceTier =
-        activeRule.tier === 'INTERNATIONAL_FRIENDLY' ||
-        activeRule.tier === 'YOUTH_RESERVE' ||
-        activeRule.tier === 'NOVELTY_SMALL_SIDED' ||
-        (activeRule.tier === 'LOWER_NON_LEAGUE' && activeRule.source === 'TIER_PRIOR');
-
-      const isTotalsOrTeamUnder =
-        mostLikelyMarket.key === 'OVER_15' ||
-        mostLikelyMarket.key === 'UNDER_35' ||
-        mostLikelyMarket.key === 'HOME_UNDER_15' ||
-        mostLikelyMarket.key === 'AWAY_UNDER_15';
-      const hasNegativeEvAtShortOdds =
-        mostLikelyMarket.marketOdds !== undefined &&
-        mostLikelyMarket.marketOdds > 1.01 &&
-        mostLikelyMarket.marketOdds < 1.25 &&
-        p * mostLikelyMarket.marketOdds < 0.985;
-
-      const isFragileForElite =
-        FRAGILE_BAND_KEYS.has(mostLikelyMarket.key) ||
-        hasNegativeEvAtShortOdds ||
-        (mostLikelyMarket.marketOdds !== undefined &&
-          mostLikelyMarket.marketOdds > 1.01 &&
-          mostLikelyMarket.marketOdds < (isTotalsOrTeamUnder ? 1.20 : 1.16));
-
-      const passesMarketForElite =
-        selectedDeviggedProb !== undefined
-          ? selectedDeviggedProb >= 0.72 && marketDivergenceGap <= 0.10
-          : p >= Math.max(0.80, minMediumProb + 0.12) && inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
-      const passesMarketForHigh =
-        selectedDeviggedProb === undefined ||
-        (selectedDeviggedProb >= 0.64 && marketDivergenceGap <= 0.12);
-
-      let convictionTier: ConvictionTier;
-      let selectionReason: string;
-
-      if (failsCoinFlipFloor || fails1X2Gate || failsDepthGate || failsMarketDivergenceGate) {
-        convictionTier = 'SKIP';
-        selectionReason = failsCoinFlipFloor
-          ? `Coin-flip probability (${(p * 100).toFixed(1)}% < 55%); Skip advised`
-          : failsMarketDivergenceGate
-          ? `Extreme model vs Melbet divergence (${(p * 100).toFixed(1)}% vs ${(selectedDeviggedProb! * 100).toFixed(1)}% fair market); Skip advised`
-          : fails1X2Gate
-          ? `1X2 pick (${(p * 100).toFixed(1)}%) below ${activeRule.tierLabel} ${Math.round(activeRule.straight1X2MinProb * 100)}% 1X2 gate; Skip advised`
-          : `Insufficient real match history (depth=${inferredMinDepth}, required ≥${activeRule.minTeamDepth}); Skip advised`;
-      } else if (
-        inferredMinDepth >= Math.max(3, activeRule.minTeamDepth) &&
-        !isHighVarianceTier &&
-        !isFragileForElite &&
-        passesMarketForElite &&
-        p >= Math.max(0.80, minMediumProb + 0.12) &&
-        clampedScore >= 0.74 &&
-        vL <= 1.15
-      ) {
-        convictionTier = 'ELITE';
-        selectionReason = `High-confidence ${(p * 100).toFixed(1)}% calibrated probability (${activeRule.tierLabel}, depth=${inferredMinDepth}, V_L=${vL.toFixed(2)})`;
-      } else if (
-        inferredMinDepth >= 3 &&
-        passesMarketForHigh &&
-        !(activeRule.tier === 'INTERNATIONAL_FRIENDLY' && inferredMinDepth < 5) &&
-        p >= Math.max(0.73, minMediumProb + 0.05) &&
-        clampedScore >= 0.68
-      ) {
-        convictionTier = 'HIGH';
-        selectionReason = `Strong ${(p * 100).toFixed(1)}% calibrated edge (${activeRule.tierLabel}, depth=${inferredMinDepth})`;
-      } else if (inferredMinDepth >= 2 && p >= minMediumProb && clampedScore >= minSkipFloor) {
-        convictionTier = 'MEDIUM';
-        selectionReason = `Actionable ${(p * 100).toFixed(1)}% edge clearing ${activeRule.tierLabel} ≥${Math.round(minMediumProb * 100)}% floor`;
-      } else {
-        convictionTier = 'SKIP';
-        selectionReason = `Below ${activeRule.tierLabel} ≥${Math.round(minMediumProb * 100)}% floor (${(p * 100).toFixed(1)}%, depth=${inferredMinDepth}); Skip advised`;
-      }
-
-      if (convictionTier === 'SKIP') {
-        bestValueBet = undefined;
-      }
-
-      const commentary = `${mostLikelyMarket.name} is the most likely outcome with a ${(p * 100).toFixed(1)}% probability [${convictionTier} conviction].`;
-
-      mostLikelyOutcome = {
-        selection: mostLikelyMarket.name,
-        marketKey: mostLikelyMarket.key,
-        probability: p,
-        commentary,
-        convictionTier,
-        convictionScore: clampedScore,
-        effectiveMinDepth: inferredMinDepth,
-        selectionReason,
-      };
-
-      mostLikelyMarket.isMostLikely = true;
-    }
-
-    return {
-      markets,
-      mostLikelyOutcome,
-      bestValueBet,
-    };
+    return calculatePredictionMarkets(prediction, settings, homeTeam, awayTeam, marketOddsOverride, options);
   }
 
   // =========================================================================

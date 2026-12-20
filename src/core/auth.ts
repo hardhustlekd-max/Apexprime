@@ -1,6 +1,4 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import { betterAuth } from 'better-auth';
 import { APIError } from 'better-auth/api';
 import { admin, bearer } from 'better-auth/plugins';
@@ -19,7 +17,6 @@ import {
   isEmailVerifiedForRegistration,
   promoteUserToAdminIfBootstrap,
 } from './authDb.js';
-import { PERSISTENT_DATA_DIR, ensurePersistentDataDir } from './dataDir.js';
 import { isSqliteEnabled, getSqliteDb } from './sqliteClient.js';
 
 function resolveAuthSecret(): string {
@@ -27,22 +24,7 @@ function resolveAuthSecret(): string {
   if (envSecret && envSecret.length >= 16) {
     return envSecret;
   }
-
-  const dataDir = ensurePersistentDataDir() || PERSISTENT_DATA_DIR;
-  const secretFile = path.join(dataDir, '.better-auth-secret');
-  try {
-    if (fs.existsSync(secretFile)) {
-      const saved = fs.readFileSync(secretFile, 'utf8').trim();
-      if (saved.length >= 32) {
-        return saved;
-      }
-    }
-    const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString('hex');
-  }
+  return crypto.randomBytes(32).toString('hex');
 }
 
 const RESOLVED_AUTH_SECRET = resolveAuthSecret();
@@ -128,19 +110,24 @@ export const auth = betterAuth({
     if (request) {
       const originHeader = request.headers.get('origin');
       const hostHeader = request.headers.get('x-forwarded-host') || request.headers.get('host');
-      const protoHeader = request.headers.get('x-forwarded-proto') || 'https';
-      if (hostHeader) {
+      const protoHeader = request.headers.get('x-forwarded-proto') === 'http' ? 'http' : 'https';
+      const isAllowedHost = (h: string): boolean => {
+        const bare = h.split(':')[0].toLowerCase().trim();
+        if (!bare) return false;
+        if (bare === 'localhost' || bare === '127.0.0.1' || bare === '0.0.0.0') return true;
+        if (bare.endsWith('.run.app') || bare.endsWith('.up.railway.app') || bare.endsWith('.railway.app')) return true;
+        return extraAllowedHosts.some((allowed) => allowed.toLowerCase() === h.toLowerCase() || allowed.split(':')[0].toLowerCase() === bare);
+      };
+      if (hostHeader && isAllowedHost(hostHeader)) {
         origins.add(`${protoHeader}://${hostHeader}`);
-        origins.add(`https://${hostHeader}`);
-        origins.add(`http://${hostHeader}`);
-      }
-      if (originHeader && hostHeader) {
-        try {
-          const parsedOrigin = new URL(originHeader);
-          if (parsedOrigin.host === hostHeader) {
-            origins.add(parsedOrigin.origin);
-          }
-        } catch {}
+        if (originHeader) {
+          try {
+            const parsedOrigin = new URL(originHeader);
+            if (parsedOrigin.host.toLowerCase() === hostHeader.toLowerCase()) {
+              origins.add(parsedOrigin.origin);
+            }
+          } catch {}
+        }
       }
     }
     return Array.from(origins);

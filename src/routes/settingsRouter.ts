@@ -63,7 +63,8 @@ settingsRouter.get('/', (req, res) => {
       settings: settings || DEFAULT_ENGINE_SETTINGS,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to get settings' });
+    console.error('[SettingsRouter] Failed to get settings:', err);
+    res.status(500).json({ success: false, error: 'Failed to get settings' });
   }
 });
 
@@ -191,12 +192,12 @@ settingsRouter.get('/browser-db-export', async (req, res) => {
     stream.pipe(res);
   } catch (err: any) {
     console.error('[BrowserDbExport] Export error:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to export database snapshot' });
+    res.status(500).json({ success: false, error: 'Failed to export database snapshot' });
   }
 });
 
 const MAX_DB_RESTORE_BYTES = 100 * 1024 * 1024;
-const restoreLegacyJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '40mb' : '80mb' });
+const restoreLegacyJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '24mb' : '48mb' });
 
 function streamRequestToTempSqliteFile(
   req: express.Request,
@@ -437,9 +438,10 @@ settingsRouter.get('/storage-stats', requireAdmin, (_req, res) => {
       runtime: getRuntimeMemoryStats(),
     });
   } catch (err: any) {
+    console.error('[SettingsRouter] Failed to read storage report:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to read database storage report',
+      error: 'Failed to read database storage report',
     });
   }
 });
@@ -455,9 +457,10 @@ settingsRouter.post('/storage-auto-optimize', requireAdmin, (req, res) => {
       report: getDatabaseStorageReport(),
     });
   } catch (err: any) {
+    console.error('[SettingsRouter] Failed to update auto-optimize setting:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to update auto-optimize setting',
+      error: 'Failed to update auto-optimize setting',
     });
   }
 });
@@ -479,9 +482,10 @@ settingsRouter.post('/storage-compact', requireAdmin, (req, res) => {
       runtime: getRuntimeMemoryStats(),
     });
   } catch (err: any) {
+    console.error('[SettingsRouter] Failed to optimize persistent storage:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to optimize persistent storage',
+      error: 'Failed to optimize persistent storage',
     });
   }
 });
@@ -563,9 +567,10 @@ const toggleLoadDataHandler = async (req: any, res: any) => {
       });
     }
   } catch (err: any) {
+    console.error('[SettingsRouter] Failed to toggle Load Data state:', err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to toggle Load Data state',
+      error: 'Failed to toggle Load Data state',
     });
   }
 };
@@ -601,13 +606,27 @@ settingsRouter.get('/scraper-status', (req, res) => {
       ],
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to get scraper status' });
+    console.error('[SettingsRouter] Failed to get scraper status:', err);
+    res.status(500).json({ success: false, error: 'Failed to get scraper status' });
   }
 });
 
 settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
   try {
-    const updated: Partial<EngineSettings> = req.body || {};
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ success: false, error: 'Settings payload must be a JSON object.' });
+    }
+    const updated: Partial<EngineSettings> = {};
+    for (const [key, value] of Object.entries(req.body)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      (updated as Record<string, unknown>)[key] = value;
+    }
+    if (updated.favoriteLeagues !== undefined) {
+      if (!Array.isArray(updated.favoriteLeagues)) {
+        return res.status(400).json({ success: false, error: 'favoriteLeagues must be an array.' });
+      }
+      updated.favoriteLeagues = updated.favoriteLeagues.slice(0, 200);
+    }
     const isAdmin = String(req.authUser?.role || 'user').toLowerCase() === 'admin';
 
     // Always persist personal preferences per user in authDb
@@ -656,7 +675,8 @@ settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
       message: 'Engine settings updated successfully',
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to update settings' });
+    console.error('[SettingsRouter] Failed to update settings:', err);
+    res.status(500).json({ success: false, error: 'Failed to update settings' });
   }
 });
 
@@ -680,8 +700,11 @@ settingsRouter.post('/update-predictions', requireAdmin, async (req, res) => {
     });
   } catch (err: any) {
     console.error('Error updating predictions:', err);
-    const status = err?.message?.includes('currently running') ? 409 : 500;
-    res.status(status).json({ success: false, error: err?.message || 'Failed to update upcoming predictions' });
+    const isConflict = Boolean(err?.message?.includes('currently running'));
+    res.status(isConflict ? 409 : 500).json({
+      success: false,
+      error: isConflict ? 'A prediction recalculation job is currently running.' : 'Failed to update upcoming predictions',
+    });
   }
 });
 
@@ -702,9 +725,10 @@ settingsRouter.get('/volatility', async (_req, res) => {
       leagues,
     });
   } catch (err: any) {
+    console.error('[SettingsRouter] Failed to retrieve league volatility metrics:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to retrieve league volatility calibration metrics',
+      error: 'Failed to retrieve league volatility calibration metrics',
     });
   }
 });
@@ -748,9 +772,10 @@ settingsRouter.post('/volatility/calibrate', requireAdmin, async (_req, res) => 
       leagues: saved,
     });
   } catch (err: any) {
+    console.error('[SettingsRouter] Failed to calibrate league volatility:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to calibrate league volatility coefficients',
+      error: 'Failed to calibrate league volatility coefficients',
     });
   }
 });
@@ -785,6 +810,7 @@ settingsRouter.post('/clear-all-data', requireAdmin, async (_req, res) => {
       message: 'Factory reset complete: Railway volume database reset to defaults and all server caches cleared.',
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to clear Railway volume data' });
+    console.error('[SettingsRouter] Failed to clear volume data:', err);
+    return res.status(500).json({ success: false, error: 'Failed to clear Railway volume data' });
   }
 });

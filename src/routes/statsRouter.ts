@@ -58,7 +58,8 @@ statsRouter.get('/', async (_req, res) => {
       stats,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to get stats' });
+    console.error('[StatsRouter] Failed to get stats:', err);
+    res.status(500).json({ success: false, error: 'Failed to get stats' });
   }
 });
 
@@ -175,7 +176,7 @@ statsRouter.get('/calibration', async (req, res) => {
         calibration: cachedCalibration,
       });
     }
-    res.status(500).json({ success: false, error: err?.message || 'Failed to compute calibration metrics' });
+    res.status(500).json({ success: false, error: 'Failed to compute calibration metrics' });
   }
 });
 
@@ -209,7 +210,8 @@ statsRouter.get('/league-rules', async (_req, res) => {
       leagueRules,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to load league rules' });
+    console.error('[StatsRouter] Failed to load league rules:', err);
+    res.status(500).json({ success: false, error: 'Failed to load league rules' });
   }
 });
 
@@ -236,7 +238,8 @@ statsRouter.post('/league-rules/recompute', requireAdmin, async (_req, res) => {
       leagueRules,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to recompute league rules' });
+    console.error('[StatsRouter] Failed to recompute league rules:', err);
+    res.status(500).json({ success: false, error: 'Failed to recompute league rules' });
   }
 });
 
@@ -253,7 +256,8 @@ statsRouter.get('/league-rankings', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to load league rankings' });
+    console.error('[StatsRouter] Failed to load league rankings:', err);
+    res.status(500).json({ success: false, error: 'Failed to load league rankings' });
   }
 });
 
@@ -271,7 +275,8 @@ statsRouter.post('/league-rankings/recompute', async (_req, res) => {
     leaguePerformanceDb.recomputeAndPersistRankings();
     res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to recompute league rankings' });
+    console.error('[StatsRouter] Failed to recompute league rankings:', err);
+    res.status(500).json({ success: false, error: 'Failed to recompute league rankings' });
   }
 });
 
@@ -289,7 +294,8 @@ statsRouter.post('/league-rankings/clear-imported', async (_req, res) => {
     leaguePerformanceDb.clearImportedOutcomes();
     res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to clear imported league outcomes' });
+    console.error('[StatsRouter] Failed to clear imported league outcomes:', err);
+    res.status(500).json({ success: false, error: 'Failed to clear imported league outcomes' });
   }
 });
 
@@ -324,9 +330,10 @@ statsRouter.get('/completeness', async (req, res) => {
       workerStatus,
     });
   } catch (err: any) {
+    console.error('[StatsRouter] Failed to evaluate data completeness:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to evaluate data completeness',
+      error: 'Failed to evaluate data completeness',
     });
   }
 });

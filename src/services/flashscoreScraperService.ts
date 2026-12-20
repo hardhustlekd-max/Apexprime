@@ -8,135 +8,29 @@ import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/le
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 import { melbetOddsService } from './melbetOddsService.js';
 
-export function extractShotsFromStatsArray(
-  statistics?: Array<{ category?: string; homeValue?: any; awayValue?: any }>
-): { hs?: number; asShots?: number; hst?: number; ast?: number } {
-  let hs: number | undefined;
-  let asShots: number | undefined;
-  let hst: number | undefined;
-  let ast: number | undefined;
-  if (!Array.isArray(statistics) || statistics.length === 0) {
-    return {};
-  }
-  for (const st of statistics) {
-    const cat = String(st?.category || '').toLowerCase();
-    const hRaw = String(st?.homeValue ?? '').trim();
-    const aRaw = String(st?.awayValue ?? '').trim();
-    if (!cat) continue;
-    if (cat.includes('shots on goal') || cat.includes('shots on target')) {
-      const pH = parseInt(hRaw, 10);
-      const pA = parseInt(aRaw, 10);
-      if (Number.isFinite(pH)) hst = pH;
-      if (Number.isFinite(pA)) ast = pA;
-    } else if (cat.includes('goal attempts') || cat === 'shots' || cat.includes('total shots')) {
-      if (hRaw.includes('-') && aRaw.includes('-')) {
-        const [hTot, hOn] = hRaw.split('-').map((x) => parseInt(x, 10));
-        const [aTot, aOn] = aRaw.split('-').map((x) => parseInt(x, 10));
-        if (Number.isFinite(hTot)) hs = hTot;
-        if (Number.isFinite(aTot)) asShots = aTot;
-        if (Number.isFinite(hOn) && hst === undefined) hst = hOn;
-        if (Number.isFinite(aOn) && ast === undefined) ast = aOn;
-      } else {
-        const pH = parseInt(hRaw, 10);
-        const pA = parseInt(aRaw, 10);
-        if (Number.isFinite(pH)) hs = pH;
-        if (Number.isFinite(pA)) asShots = pA;
-      }
-    }
-  }
-  return { hs, asShots, hst, ast };
-}
+import {
+  CircuitState,
+  convertHistoricalMatchToFixture,
+  CYRILLIC_REGEX,
+  extractShotsFromStatsArray,
+  FLASHSCORE_FEED_BASE,
+  FLASHSCORE_NINJA_BASE,
+  FSIGN_HEADER,
+  isPredominantlyCyrillicFeed,
+  parseMatchStatisticsFeedText,
+  ScraperCircuitBreaker,
+  scraperCircuitBreaker,
+  STATIC_IMAGE_BASE,
+} from './flashscoreScraperHelpers.js';
 
-export function parseMatchStatisticsFeedText(rawText: string): {
-  statistics: Array<{ category: string; homeValue: string; awayValue: string }>;
-  hs?: number;
-  asShots?: number;
-  hst?: number;
-  ast?: number;
-} {
-  if (!rawText || typeof rawText !== 'string') {
-    return { statistics: [] };
-  }
-  const sections = rawText.split('~');
-  const statistics: Array<{ category: string; homeValue: string; awayValue: string }> = [];
-  let currentPeriod: 'MATCH' | 'OTHER' | null = null;
-
-  for (const sec of sections) {
-    if (!sec) continue;
-    const pairs = sec.split('¬');
-    let seVal = '';
-    let category = '';
-    let homeValue = '';
-    let awayValue = '';
-
-    for (const p of pairs) {
-      const idx = p.indexOf('÷');
-      if (idx <= 0) continue;
-      const k = p.slice(0, idx);
-      const v = p.slice(idx + 1).trim();
-      if (k === 'SE') seVal = v;
-      else if (k === 'SG') category = v;
-      else if (k === 'SH') homeValue = v;
-      else if (k === 'SI') awayValue = v;
-    }
-
-    if (seVal) {
-      const seLow = seVal.toLowerCase();
-      if (seLow === 'match' || seLow === 'full time') {
-        currentPeriod = 'MATCH';
-      } else {
-        currentPeriod = 'OTHER';
-      }
-    }
-
-    if (currentPeriod === 'OTHER') continue;
-    if (category && (homeValue !== '' || awayValue !== '')) {
-      if (!statistics.some((s) => s.category.toLowerCase() === category.toLowerCase())) {
-        statistics.push({ category, homeValue, awayValue });
-      }
-    }
-  }
-
-  const shots = extractShotsFromStatsArray(statistics);
-  return { statistics, ...shots };
-}
-
-export function convertHistoricalMatchToFixture(m: HistoricalMatch): Fixture {
-  const homeScore = m.fthg ?? 0;
-  const awayScore = m.ftag ?? 0;
-
-  const stats: Array<{ category: string; homeValue?: any; awayValue?: any }> = [];
-  if (m.hs !== undefined && m.asShots !== undefined) {
-    stats.push({ category: 'Goal Attempts', homeValue: m.hs, awayValue: m.asShots });
-  }
-  if (m.hst !== undefined && m.ast !== undefined) {
-    stats.push({ category: 'Shots on Goal', homeValue: m.hst, awayValue: m.ast });
-  }
-  stats.push({ category: 'Goals', homeValue: homeScore, awayValue: awayScore });
-
-  const info = [
-    { category: 'Match Date', value: normalizeDateStr(m.matchDate) },
-    { category: 'Competition', value: m.leagueName || m.div || 'League' },
-    { category: 'Status', value: 'Full Time' },
-    { category: 'Result', value: `${homeScore} - ${awayScore}` },
-  ];
-
-  return {
-    id: m.id ? (m.id.startsWith('hist_') || m.id.startsWith('fs_hist_') ? m.id : `fs_hist_${m.id}`) : `fs_hist_${Math.random()}`,
-    providerId: 'FLASHSCORE',
-    league: m.div || 'FLASHSCORE',
-    leagueName: m.leagueName || m.div || 'FLASHSCORE',
-    matchDate: normalizeDateStr(m.matchDate),
-    kickOffTime: 'FT',
-    homeTeam: m.homeTeam,
-    awayTeam: m.awayTeam,
-    status: 'FINISHED' as const,
-    score: { home: homeScore, away: awayScore },
-    statistics: stats,
-    information: info,
-    prediction: undefined,
-  };
-}
+export {
+  convertHistoricalMatchToFixture,
+  extractShotsFromStatsArray,
+  parseMatchStatisticsFeedText,
+  ScraperCircuitBreaker,
+  scraperCircuitBreaker,
+};
+export type { CircuitState };
 
 
 
@@ -152,23 +46,6 @@ import {
 import { loggerService } from './loggerService.js';
 
 
-const FLASHSCORE_FEED_BASE = 'https://www.flashscore.com/x/feed';
-const FLASHSCORE_NINJA_BASE = 'https://2.flashscore.ninja/2/x/feed';
-const CYRILLIC_REGEX = /[\u0400-\u04FF]/;
-
-function isPredominantlyCyrillicFeed(text?: string | null): boolean {
-  if (!text || !CYRILLIC_REGEX.test(text)) return false;
-  const zaMatch = text.match(/ZA÷([^¬]+)/);
-  if (zaMatch && CYRILLIC_REGEX.test(zaMatch[1])) return true;
-  const zyMatch = text.match(/ZY÷([^¬]+)/);
-  if (zyMatch && CYRILLIC_REGEX.test(zyMatch[1])) return true;
-
-  const matches = text.match(/[\u0400-\u04FF]/g);
-  return (matches ? matches.length : 0) > 30;
-}
-
-const FSIGN_HEADER = 'SW9D1eZo';
-const STATIC_IMAGE_BASE = 'https://static.flashscore.com/res/image/data/';
 
 import {
   CompetitionContext,
@@ -185,62 +62,6 @@ import {
   ScrapedRawMatch,
 } from '../core/feedParser.js';
 
-export type CircuitState = 'CLOSED' | 'HALF_OPEN' | 'OPEN';
-
-export class ScraperCircuitBreaker {
-  private failureCount = 0;
-  private successCount = 0;
-  private lastFailureTime = 0;
-  private state: CircuitState = 'CLOSED';
-  private failureThreshold = 5;
-  private resetTimeoutMs = 30000;
-
-  public async execute<T>(fn: () => Promise<T>): Promise<T> {
-    const now = Date.now();
-
-    if (this.state === 'OPEN') {
-      if (now - this.lastFailureTime > this.resetTimeoutMs) {
-        this.state = 'HALF_OPEN';
-        this.successCount = 0;
-      } else {
-        throw new Error('Circuit Breaker OPEN - backing off upstream scraper feed requests');
-      }
-    }
-
-    try {
-      const res = await fn();
-      this.onSuccess();
-      return res;
-    } catch (err) {
-      this.onFailure();
-      throw err;
-    }
-  }
-
-  private onSuccess() {
-    this.failureCount = 0;
-    if (this.state === 'HALF_OPEN') {
-      this.successCount++;
-      if (this.successCount >= 2) {
-        this.state = 'CLOSED';
-      }
-    }
-  }
-
-  private onFailure() {
-    this.failureCount++;
-    this.lastFailureTime = Date.now();
-    if (this.failureCount >= this.failureThreshold) {
-      this.state = 'OPEN';
-    }
-  }
-
-  public getStatus(): { state: CircuitState; failureCount: number } {
-    return { state: this.state, failureCount: this.failureCount };
-  }
-}
-
-export const scraperCircuitBreaker = new ScraperCircuitBreaker();
 
 export class FlashscoreScraperService {
   private lastFetchTime = 0;
@@ -1052,145 +873,13 @@ export class FlashscoreScraperService {
   }
 
   /**
-   * Playwright headless browser fallback when direct HTTP feed requests fail or hit Cloudflare/403/429
-   */
-  private async runPlaywrightScraperFallback(seasonUrl: string): Promise<HistoricalMatch[]> {
-    if (!isScrapingEnabled()) {
-      return [];
-    }
-    loggerService.addLog({
-      level: 'INFO',
-      category: 'SCRAPER',
-      source: 'FlashscoreScraperService',
-      message: `Executing Playwright headless browser fallback for URL: ${seasonUrl}`,
-    });
-
-    const matches: HistoricalMatch[] = [];
-    try {
-      // Dynamic import of playwright via indirect evaluation so Vite dev server AST scanner does not try to bundle browser/Node playwright dependencies
-      // @ts-ignore
-      const pwImport = new Function('m', 'return import(m)');
-      const { chromium } = await pwImport('playwright');
-      if (!chromium) return matches;
-      
-      const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] }).catch(() => null);
-      if (!browser) return matches;
-
-      const context = await browser.newContext({
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-      }).catch(() => null);
-      if (!context) {
-        await browser.close().catch(() => {});
-        return matches;
-      }
-
-      const page = await context.newPage().catch(() => null);
-      if (!page) {
-        await browser.close().catch(() => {});
-        return matches;
-      }
-
-      await page.goto(seasonUrl, { waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {});
-
-      // Click "Show more matches" if available
-      const loadMoreSelector = '[data-testid="wcl-buttonLink"]';
-      for (let i = 0; i < 3; i++) {
-        try {
-          const btn = await page.$(loadMoreSelector);
-          if (!btn) break;
-          await btn.click();
-          await page.waitForTimeout(400);
-        } catch {
-          break;
-        }
-      }
-
-      // Extract match elements from DOM including .event__time for chronological accuracy
-      const rawDOMMatches = await page.evaluate(() => {
-        const els = Array.from(document.querySelectorAll('.event__match.event__match--static.event__match--twoLine'));
-        return els.map((el) => {
-          const id = el.id ? el.id.replace('g_1_', '') : '';
-          const home = el.querySelector('.event__participant--home')?.textContent?.trim() || '';
-          const away = el.querySelector('.event__participant--away')?.textContent?.trim() || '';
-          const scoreHome = el.querySelector('.event__score--home')?.textContent?.trim() || '';
-          const scoreAway = el.querySelector('.event__score--away')?.textContent?.trim() || '';
-          const timeText = el.querySelector('.event__time')?.textContent?.trim() || '';
-          return { id, home, away, scoreHome, scoreAway, timeText };
-        });
-      }).catch(() => []);
-
-      await browser.close().catch(() => {});
-
-      const seasonUrlMatch = seasonUrl.match(/-(\d{4})-(\d{4})\//);
-      const resolvedSeason = seasonUrlMatch
-        ? `${seasonUrlMatch[1]}/${seasonUrlMatch[2]}`
-        : getCurrentSeason();
-      const [seasonStartYearStr, seasonEndYearStr] = resolvedSeason.split('/');
-      const seasonStartYear = parseInt(seasonStartYearStr, 10) || new Date().getUTCFullYear();
-      const seasonEndYear = parseInt(seasonEndYearStr, 10) || seasonStartYear;
-
-      for (const m of rawDOMMatches) {
-        if (!m.id || !m.home || !m.away) continue;
-        const hScore = parseInt(m.scoreHome, 10);
-        const aScore = parseInt(m.scoreAway, 10);
-        if (isNaN(hScore) || isNaN(aScore)) continue;
-
-        let parsedMatchDate: string | null = null;
-        const fullDateMatch = m.timeText.match(/(\d{1,2})\.(\d{1,2})\.(\d{4})/);
-        if (fullDateMatch) {
-          parsedMatchDate = `${fullDateMatch[3]}-${fullDateMatch[2].padStart(2, '0')}-${fullDateMatch[1].padStart(2, '0')}`;
-        } else {
-          const shortDateMatch = m.timeText.match(/(\d{1,2})\.(\d{1,2})\./);
-          if (shortDateMatch) {
-            const monthNum = parseInt(shortDateMatch[2], 10);
-            const inferredYear = monthNum >= 7 ? seasonStartYear : seasonEndYear;
-            parsedMatchDate = `${inferredYear}-${shortDateMatch[2].padStart(2, '0')}-${shortDateMatch[1].padStart(2, '0')}`;
-          }
-        }
-        if (!parsedMatchDate) continue;
-
-        const ftr = hScore > aScore ? 'H' : hScore < aScore ? 'A' : 'D';
-        matches.push({
-          id: `fs_hist_${m.id}`,
-          div: 'FLASHSCORE',
-          season: resolvedSeason,
-          matchDate: normalizeDateStr(parsedMatchDate),
-          homeTeam: m.home,
-          awayTeam: m.away,
-          fthg: hScore,
-          ftag: aScore,
-          ftr,
-        });
-      }
-
-      if (matches.length > 0) {
-        loggerService.addLog({
-          level: 'SUCCESS',
-          category: 'SCRAPER',
-          source: 'FlashscoreScraperService',
-          message: `Playwright headless fallback successfully retrieved ${matches.length} matches from ${seasonUrl}`,
-        });
-      }
-    } catch (err: any) {
-      loggerService.addLog({
-        level: 'WARN',
-        category: 'SCRAPER',
-        source: 'FlashscoreScraperService',
-        message: `Playwright headless fallback skipped for ${seasonUrl}: ${err?.message || err}`,
-      });
-    }
-
-    return matches;
-  }
-
-  /**
    * Discovers and scrapes full multi-year season archive results for a given tournament path
    */
   async scrapeLeagueArchive(
     baseLeaguePath: string,
     leagueCode: string,
     maxSeasons = 2,
-    allowPlaywrightFallback = false
+    _allowPlaywrightFallback = false
   ): Promise<HistoricalMatch[]> {
     if (!isScrapingEnabled() || isSimulationLeague(leagueCode, undefined, undefined, baseLeaguePath)) {
       return [];
@@ -1309,28 +998,10 @@ export class FlashscoreScraperService {
               }
             }
           }
-        } catch (err) {
-          if (allowPlaywrightFallback) {
-            const fallbackResults = await this.runPlaywrightScraperFallback(seasonUrl);
-            for (const fm of fallbackResults) {
-              if (!seenMatchIds.has(fm.id)) {
-                seenMatchIds.add(fm.id);
-                historicalMatches.push({ ...fm, div: leagueCode });
-              }
-            }
-          }
+        } catch {
+          // Request failed or timed out for this season URL; continue to next season
         } finally {
           if (seasonTimeout) clearTimeout(seasonTimeout);
-        }
-
-        if (allowPlaywrightFallback && seasonMatchesExtracted === 0) {
-          const fallbackResults = await this.runPlaywrightScraperFallback(seasonUrl);
-          for (const fm of fallbackResults) {
-            if (!seenMatchIds.has(fm.id)) {
-              seenMatchIds.add(fm.id);
-              historicalMatches.push({ ...fm, div: leagueCode });
-            }
-          }
         }
       }
     } catch (err: any) {

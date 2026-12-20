@@ -289,17 +289,18 @@ function cleanupOldCorruptBackups(): void {
       .sort()
       .reverse();
     const vol = getPersistentVolumeUsage();
-    const maxAgeMs = vol.nearLimit || runtimeConstraints.isLowMemoryMode ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+    const isConstrained = vol.nearLimit || runtimeConstraints.isLowMemoryMode;
+    const maxAgeMs = isConstrained ? 60 * 60 * 1000 : 12 * 60 * 60 * 1000;
     const now = Date.now();
-    // On tight Railway 0.5 GB volumes, prune large backup copies aggressively once active DB is healthy
-    const keepCount = vol.nearLimit ? 0 : 1;
+    // Prune large backup copies aggressively once the active DB is healthy
+    const keepCount = isConstrained ? 0 : 1;
     const keepSet = new Set(corruptMainDbs.slice(0, keepCount));
     for (const f of files) {
-      if (f.includes('.corrupt.') || f.includes('.pre_restore.')) {
+      if (f.includes('.corrupt.') || f.includes('.pre_restore.') || f.includes('.repaired.')) {
         const fullPath = path.join(DATA_DIR, f);
         try {
           const st = fs.statSync(fullPath);
-          if (!keepSet.has(f) || now - st.mtimeMs > maxAgeMs || vol.nearLimit) {
+          if (!keepSet.has(f) || now - st.mtimeMs > maxAgeMs || isConstrained) {
             fs.unlinkSync(fullPath);
           }
         } catch {}

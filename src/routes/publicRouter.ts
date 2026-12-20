@@ -12,9 +12,10 @@ publicRouter.get('/performance-summary', async (_req, res) => {
       summary,
     });
   } catch (err: any) {
+    console.error('[PublicRouter] Failed to load public performance metrics:', err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to load public performance metrics',
+      error: 'Failed to load public performance metrics',
     });
   }
 });

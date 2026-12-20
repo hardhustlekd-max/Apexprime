@@ -34,7 +34,8 @@ providersRouter.get('/', (req, res) => {
       providers: [melbetProvider, flashscoreProvider],
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to list providers' });
+    console.error('[ProvidersRouter] Failed to list providers:', err?.message || err);
+    res.status(500).json({ success: false, error: 'Failed to list providers' });
   }
 });
 
@@ -69,14 +70,14 @@ providersRouter.get('/live-scores', async (req, res) => {
       category: 'DATA_FETCH',
       source: 'ProvidersRouter',
       message: `Failed to get live scores: ${err?.message || 'Unknown error'}`,
-      details: { error: err?.message, stack: err?.stack },
     });
-    res.json({
-      success: true,
+    res.status(500).json({
+      success: false,
       provider: 'FLASHSCORE',
       scrapingBlocked: !isScrapingEnabled(),
       scrapingGate: getScrapingGateState(),
       scores: [],
+      error: 'Failed to fetch live scores',
     });
   }
 });
@@ -193,7 +194,8 @@ providersRouter.post('/flashscore/sync-history', requireAdmin, async (req, res) 
       source: 'SyncHistoryOnly',
       message: `Historical scraper error: ${err?.message}`,
     });
-    res.status(500).json({ success: false, error: err?.message || 'Failed to sync historical data' });
+    console.error('[ProvidersRouter] Historical scraper error:', err);
+    res.status(500).json({ success: false, error: 'Failed to sync historical data' });
   }
 });
 
@@ -226,9 +228,10 @@ providersRouter.post('/hydration/start', requireAdmin, (req, res) => {
       workerStatus,
     });
   } catch (err: any) {
+    console.error('[ProvidersRouter] Failed to start background hydration worker:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to start background hydration worker',
+      error: 'Failed to start background hydration worker',
     });
   }
 });
@@ -241,9 +244,10 @@ providersRouter.post('/hydration/stop', requireAdmin, (_req, res) => {
       workerStatus: hydrationWorkerService.getStatus(),
     });
   } catch (err: any) {
+    console.error('[ProvidersRouter] Failed to stop background hydration worker:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to stop background hydration worker',
+      error: 'Failed to stop background hydration worker',
     });
   }
 });

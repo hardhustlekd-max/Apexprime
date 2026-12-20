@@ -14,6 +14,27 @@ import { FavoriteLeagueEntry } from '../core/types.js';
 
 export const accountRouter = Router();
 
+const verificationRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  if (verificationRateBuckets.size > 2000) {
+    for (const [k, v] of verificationRateBuckets) {
+      if (now >= v.resetAt) verificationRateBuckets.delete(k);
+    }
+  }
+  const existing = verificationRateBuckets.get(key);
+  if (!existing || now >= existing.resetAt) {
+    verificationRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (existing.count >= maxRequests) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
 accountRouter.get('/bootstrap-status', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   if (!ACCOUNT_MANAGEMENT_ENABLED) {
@@ -34,9 +55,10 @@ accountRouter.get('/bootstrap-status', async (_req, res) => {
       totalUsers,
     });
   } catch (err: any) {
+    console.error('[AccountRouter] bootstrap-status failed:', err?.message || err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to inspect account bootstrap status',
+      error: 'Failed to inspect account bootstrap status',
     });
   }
 });
@@ -66,8 +88,14 @@ accountRouter.post('/verification/request', async (req, res) => {
       });
     }
 
+    if (!checkRateLimit(`req:${req.ip || 'unknown'}:${rawEmail}`, 5, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many verification requests. Please wait before trying again.',
+      });
+    }
+
     const issued = createOrReplaceEmailVerificationCode(rawEmail);
-    console.log(`[AuthVerification] Issued email verification code for ${issued.email}: ${issued.code}`);
     return res.json({
       success: true,
       email: issued.email,
@@ -76,9 +104,10 @@ accountRouter.post('/verification/request', async (req, res) => {
       message: 'Verification code issued. Enter your 6-digit code to verify your email.',
     });
   } catch (err: any) {
+    console.error('[AccountRouter] verification/request failed:', err?.message || err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to issue verification code',
+      error: 'Failed to issue verification code',
     });
   }
 });
@@ -97,6 +126,13 @@ accountRouter.post('/verification/verify', async (req, res) => {
     await ensureAuthSchemaReady();
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    if (!checkRateLimit(`ver:${req.ip || 'unknown'}:${email}`, 8, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        success: false,
+        verified: false,
+        error: 'Too many verification attempts. Please wait before trying again.',
+      });
+    }
     const result = verifyEmailVerificationCode(email, code);
     if (!result.valid) {
       return res.status(400).json({
@@ -111,9 +147,10 @@ accountRouter.post('/verification/verify', async (req, res) => {
       email: result.email,
     });
   } catch (err: any) {
+    console.error('[AccountRouter] verification/verify failed:', err?.message || err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to verify email code',
+      error: 'Failed to verify email code',
     });
   }
 });
@@ -127,9 +164,10 @@ accountRouter.get('/preferences', requireAuth, (req: AuthenticatedRequest, res) 
       preferences: prefs,
     });
   } catch (err: any) {
+    console.error('[AccountRouter] get preferences failed:', err?.message || err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to load user preferences',
+      error: 'Failed to load user preferences',
     });
   }
 });
@@ -152,9 +190,10 @@ accountRouter.put('/preferences', requireAuth, (req: AuthenticatedRequest, res) 
       preferences: saved,
     });
   } catch (err: any) {
+    console.error('[AccountRouter] put preferences failed:', err?.message || err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to save user preferences',
+      error: 'Failed to save user preferences',
     });
   }
 });

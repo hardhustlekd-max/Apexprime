@@ -16,11 +16,8 @@ import { getRuntimeMemoryStats, recordInboundActivity, runtimeConstraints } from
 
 const LARGE_PAYLOAD_PATHS = new Set([
   '/api/fixtures/history/export',
-  '/fixtures/history/export',
   '/api/fixtures/predictions/evaluate-imported',
-  '/fixtures/predictions/evaluate-imported',
   '/api/settings/browser-db-restore',
-  '/settings/browser-db-restore',
 ]);
 
 export function createApp(): Express {
@@ -109,9 +106,7 @@ export function createApp(): Express {
 
   // Mount public & account routers
   app.use('/api/public', publicRouter);
-  app.use('/public', publicRouter);
   app.use('/api/account', accountRouter);
-  app.use('/account', accountRouter);
 
   // Mount active API routers under /api/...
   app.use('/api/fixtures', fixturesRouter);
@@ -120,14 +115,6 @@ export function createApp(): Express {
   app.use('/api/stats', statsRouter);
   app.use('/api/logs', logsRouter);
   app.use('/api/bets', betsRouter);
-
-  // Also mount without /api prefix in case serverless gateway strips /api
-  app.use('/fixtures', fixturesRouter);
-  app.use('/settings', settingsRouter);
-  app.use('/providers', providersRouter);
-  app.use('/stats', statsRouter);
-  app.use('/logs', logsRouter);
-  app.use('/bets', betsRouter);
 
   // Express global error handler
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

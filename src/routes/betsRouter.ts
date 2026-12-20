@@ -311,7 +311,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
         bets: fallbackBets,
       });
     } catch {
-      return res.status(500).json({ success: false, error: err?.message || 'Failed to fetch bets' });
+      return res.status(500).json({ success: false, error: 'Failed to fetch bets' });
     }
   }
 });
@@ -327,11 +327,36 @@ router.post('/', (req: AuthenticatedRequest, res: Response) => {
       });
     }
     const bet = req.body;
-    if (!bet || !bet.id || !Array.isArray(bet.selections)) {
+    if (
+      !bet ||
+      typeof bet.id !== 'string' ||
+      bet.id.trim().length === 0 ||
+      bet.id.length > 128 ||
+      !Array.isArray(bet.selections) ||
+      bet.selections.length === 0 ||
+      bet.selections.length > 40
+    ) {
       return res.status(400).json({ success: false, error: 'Invalid bet object format' });
+    }
+    if (
+      bet.stake !== undefined &&
+      (typeof bet.stake !== 'number' || !Number.isFinite(bet.stake) || bet.stake < 0 || bet.stake > 1_000_000)
+    ) {
+      return res.status(400).json({ success: false, error: 'Invalid bet stake value' });
+    }
+    if (
+      bet.totalOdds !== undefined &&
+      (typeof bet.totalOdds !== 'number' || !Number.isFinite(bet.totalOdds) || bet.totalOdds < 1 || bet.totalOdds > 100_000)
+    ) {
+      return res.status(400).json({ success: false, error: 'Invalid total odds value' });
+    }
+    const allowedStatuses = new Set(['PENDING', 'WON', 'LOST', 'VOID', 'PARTIAL']);
+    if (bet.status !== undefined && (typeof bet.status !== 'string' || !allowedStatuses.has(bet.status))) {
+      return res.status(400).json({ success: false, error: 'Invalid bet status' });
     }
     db.saveBet({
       ...bet,
+      id: bet.id.trim(),
       userId: req.authUser?.id || PUBLIC_WORKSPACE_USER.id,
     });
     db.evaluateBets();
@@ -342,7 +367,8 @@ router.post('/', (req: AuthenticatedRequest, res: Response) => {
 
     res.json({ success: true, message: 'Bet saved successfully' });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to save bet' });
+    console.error('[BetsRouter] Failed to save bet:', err?.message || err);
+    res.status(500).json({ success: false, error: 'Failed to save bet' });
   }
 });
 
@@ -369,7 +395,8 @@ router.delete('/:id', (req: AuthenticatedRequest, res: Response) => {
 
     res.json({ success: true, message: 'Bet deleted successfully' });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to delete bet' });
+    console.error('[BetsRouter] Failed to delete bet:', err?.message || err);
+    res.status(500).json({ success: false, error: 'Failed to delete bet' });
   }
 });
 

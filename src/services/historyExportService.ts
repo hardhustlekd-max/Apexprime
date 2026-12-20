@@ -23,6 +23,7 @@ import {
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
+import { safeJsonParse } from '../core/safeJson.js';
 import { isSqliteEnabled, sqliteDb } from '../core/sqliteClient.js';
 import {
   cleanFixtureId,
@@ -303,15 +304,6 @@ interface LocalExportCaches {
   standingsByAlias: Map<string, LeagueStandingTable>;
   leagueRulesByAlias: Map<string, LeagueRuleProfile>;
   upcomingExtrasMap: Map<string, UpcomingExtraCache>;
-}
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
 }
 
 function buildFallbackTeamStats(teamName: string, recentMatches: TeamFormMatch[]): TeamStatsSummary {

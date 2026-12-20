@@ -19,7 +19,8 @@ logsRouter.get('/', requireAdmin, (req, res) => {
       logs,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch logs' });
+    console.error('[LogsRouter] Failed to fetch logs:', err);
+    res.status(500).json({ success: false, error: 'Failed to fetch logs' });
   }
 });
 
@@ -54,7 +55,8 @@ logsRouter.post('/', requireAuth, (req, res) => {
 
     res.json({ success: true, entry });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to record log' });
+    console.error('[LogsRouter] Failed to record log:', err);
+    res.status(500).json({ success: false, error: 'Failed to record log' });
   }
 });
 
@@ -64,6 +66,7 @@ logsRouter.post('/clear', requireAdmin, (_req, res) => {
     loggerService.clearLogs();
     res.json({ success: true, message: 'Logs cleared successfully' });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to clear logs' });
+    console.error('[LogsRouter] Failed to clear logs:', err);
+    res.status(500).json({ success: false, error: 'Failed to clear logs' });
   }
 });

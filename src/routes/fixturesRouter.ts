@@ -27,7 +27,7 @@ import {
 export const fixturesRouter = Router();
 fixturesRouter.use(requireAuth);
 
-const largeJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '25mb' : '50mb' });
+const largeJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '16mb' : '32mb' });
 
 function isEtagMatch(clientEtag: string | undefined, serverEtag: string): boolean {
   if (!clientEtag) return false;
@@ -102,7 +102,8 @@ fixturesRouter.get('/', async (req, res) => {
       source: 'FixturesRouter',
       message: `Error fetching fixtures: ${err?.message}`,
     });
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch predictions' });
+    console.error('[FixturesRouter] Error fetching fixtures:', err);
+    res.status(500).json({ success: false, error: 'Failed to fetch predictions' });
   }
 });
 
@@ -119,7 +120,8 @@ fixturesRouter.get('/leagues', async (_req, res) => {
     res.setHeader('Content-Type', 'application/json');
     return res.status(200).send(catalog.jsonPayload);
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to load leagues catalog' });
+    console.error('[FixturesRouter] Error loading leagues catalog:', err);
+    res.status(500).json({ success: false, error: 'Failed to load leagues catalog' });
   }
 });
 
@@ -138,7 +140,8 @@ fixturesRouter.get('/featured-tips', async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     return res.status(200).send(result.jsonPayload);
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Failed to load featured tips' });
+    console.error('[FixturesRouter] Error loading featured tips:', err);
+    res.status(500).json({ success: false, error: 'Failed to load featured tips' });
   }
 });
 
@@ -157,9 +160,10 @@ fixturesRouter.get('/featured-tips/evaluation', async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     return res.status(200).send(result.jsonPayload);
   } catch (err: any) {
+    console.error('[FixturesRouter] Error loading featured tips evaluation:', err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to load featured tips evaluation',
+      error: 'Failed to load featured tips evaluation',
     });
   }
 });
@@ -167,12 +171,6 @@ fixturesRouter.get('/featured-tips/evaluation', async (req, res) => {
 fixturesRouter.get('/value-bets/evaluation', async (req, res) => {
   try {
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
-    const tier = req.query.tier as string | undefined;
-    const onlyBestValue = req.query.onlyBestValue === '1' || req.query.onlyBestValue === 'true';
-    const category = req.query.category as string | undefined;
-    const status = req.query.status as string | undefined;
-    const search = req.query.search as string | undefined;
-    const sortBy = req.query.sortBy as string | undefined;
 
     const result = await fixturesWorkerService.getValueEdgeEvaluation(forceRefresh);
 
@@ -186,9 +184,10 @@ fixturesRouter.get('/value-bets/evaluation', async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     return res.status(200).send(result.jsonPayload);
   } catch (err: any) {
+    console.error('[FixturesRouter] Error loading value edge evaluation:', err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to load value edge evaluation',
+      error: 'Failed to load value edge evaluation',
     });
   }
 });
@@ -198,9 +197,10 @@ fixturesRouter.post('/value-bets/reconcile', async (_req, res) => {
     const result = await fixturesWorkerService.reconcileValueEdgeEvaluation();
     return res.status(200).json({ success: true, ...result });
   } catch (err: any) {
+    console.error('[FixturesRouter] Error reconciling value edge outcomes:', err);
     res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to reconcile value edge outcomes',
+      error: 'Failed to reconcile value edge outcomes',
     });
   }
 });
@@ -216,7 +216,8 @@ fixturesRouter.get('/live', async (req, res) => {
     const popularMarkets = popularMarketsRaw
       ? popularMarketsRaw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 3)
       : undefined;
-    const limit = parseInt((req.query.limit as string) || '200', 10);
+    const parsedLimit = parseInt((req.query.limit as string) || '200', 10);
+    const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(500, parsedLimit)) : 200;
 
     const result = await fixturesWorkerService.queryLiveFixtures({
       league,
@@ -239,7 +240,7 @@ fixturesRouter.get('/live', async (req, res) => {
     return res.status(200).send(result.jsonPayload);
   } catch (err: any) {
     console.error('Error fetching live predictions from predictions db:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch live predictions' });
+    res.status(500).json({ success: false, error: 'Failed to fetch live predictions' });
   }
 });
 
@@ -288,7 +289,7 @@ fixturesRouter.get('/history', async (req, res) => {
     return res.status(200).send(result.jsonPayload);
   } catch (err: any) {
     console.error('Error fetching historical matches from predictions db:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch history' });
+    res.status(500).json({ success: false, error: 'Failed to fetch history' });
   }
 });
 
@@ -423,7 +424,7 @@ fixturesRouter.post('/history/export', largeJsonParser, async (req, res) => {
     console.error('Error exporting historical prediction evaluation:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to export historical prediction evaluation',
+      error: 'Failed to export historical prediction evaluation',
     });
   }
 });
@@ -456,7 +457,7 @@ fixturesRouter.get('/predictions/export', async (req, res) => {
     });
   } catch (err: any) {
     console.error('Error exporting predictions:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to export predictions' });
+    res.status(500).json({ success: false, error: 'Failed to export predictions' });
   }
 });
 
@@ -479,7 +480,7 @@ fixturesRouter.post('/predictions/evaluate-imported', largeJsonParser, async (re
     res.json(result);
   } catch (err: any) {
     console.error('Error evaluating imported predictions:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to evaluate imported predictions' });
+    res.status(500).json({ success: false, error: 'Failed to evaluate imported predictions' });
   }
 });
 
@@ -497,7 +498,7 @@ fixturesRouter.get('/standings/catalog', async (req, res) => {
     return res.status(200).send(catalog.jsonPayload);
   } catch (err: any) {
     console.error('Error loading standings catalog:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch standings catalog' });
+    res.status(500).json({ success: false, error: 'Failed to fetch standings catalog' });
   }
 });
 
@@ -543,7 +544,7 @@ fixturesRouter.get('/standings/:league', async (req, res) => {
     });
   } catch (err: any) {
     console.error('Error fetching league standings:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch league standings' });
+    res.status(500).json({ success: false, error: 'Failed to fetch league standings' });
   }
 });
 
@@ -623,7 +624,7 @@ fixturesRouter.get('/:id/h2h', async (req, res) => {
     });
   } catch (err: any) {
     console.error('Error fetching fixture H2H:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch H2H' });
+    res.status(500).json({ success: false, error: 'Failed to fetch H2H' });
   }
 });
 
@@ -635,7 +636,7 @@ fixturesRouter.get('/teams/suggest', async (req, res) => {
       ? req.query.search
       : '';
     const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 8;
-    const limit = Number.isFinite(rawLimit) ? rawLimit : 8;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, rawLimit)) : 8;
 
     const result = await fixturesWorkerService.suggestTeams(q, limit);
     res.setHeader('ETag', result.etag);
@@ -649,7 +650,7 @@ fixturesRouter.get('/teams/suggest', async (req, res) => {
     return res.status(200).send(result.jsonPayload);
   } catch (err: any) {
     console.error('Error suggesting teams:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to suggest teams' });
+    res.status(500).json({ success: false, error: 'Failed to suggest teams' });
   }
 });
 
@@ -666,11 +667,11 @@ fixturesRouter.get('/teams/profile', async (req, res) => {
     }
 
     const name = typeof req.query.name === 'string' ? req.query.name.trim() : '';
-    if (!name) {
+    if (!name || name.length > 120) {
       return res.status(400).json({
         success: false,
         profile: null,
-        error: 'Team name is required',
+        error: !name ? 'Team name is required' : 'Team name is too long',
       });
     }
 
@@ -696,7 +697,7 @@ fixturesRouter.get('/teams/profile', async (req, res) => {
     res.status(500).json({
       success: false,
       profile: null,
-      error: err?.message || 'Failed to fetch team profile',
+      error: 'Failed to fetch team profile',
     });
   }
 });
@@ -725,6 +726,6 @@ fixturesRouter.get('/:id', async (req, res) => {
       message: `Error fetching fixture detail for ${req.params.id}: ${err?.message}`,
     });
     console.error('Error fetching fixture detail:', err);
-    res.status(500).json({ success: false, error: err?.message || 'Failed to fetch fixture detail' });
+    res.status(500).json({ success: false, error: 'Failed to fetch fixture detail' });
   }
 });

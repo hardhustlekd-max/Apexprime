@@ -1522,7 +1522,6 @@ export default function App() {
         filename: event.filename,
         lineno: event.lineno,
         colno: event.colno,
-        stack: event.error?.stack,
       };
       if (isIgnoredHmrWebSocketError(event.message || '', details)) {
         event.preventDefault();
@@ -1542,7 +1541,7 @@ export default function App() {
     const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
       const reason = event.reason;
       const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled promise rejection');
-      const details = reason instanceof Error ? { stack: reason.stack } : reason;
+      const details = reason instanceof Error ? { name: reason.name } : { reason: String(reason || '') };
       if (isIgnoredHmrWebSocketError(msg, details)) {
         event.preventDefault();
         return;

@@ -219,6 +219,7 @@ export interface TeamFormMatch {
   opponentStrength?: number;
   opponentElo?: number;
   opponentRank?: number;
+  opponentFormScore?: number;
 }
 
 export interface TeamStatsSummary {
@@ -258,10 +259,17 @@ export interface TeamStrengthBreakdown {
   awayWinExpectancy: number;
   avgRecentOpponentStrengthHome?: number;
   avgRecentOpponentStrengthAway?: number;
+  avgRecentOpponentFormHome?: number;
+  avgRecentOpponentFormAway?: number;
   relativeScheduleDifficultyHome?: number;
   relativeScheduleDifficultyAway?: number;
+  scheduleQualityResidualHome?: number;
+  scheduleQualityResidualAway?: number;
+  toughOpponentsCountHome?: number;
+  toughOpponentsCountAway?: number;
   scheduleAdjustmentFactorHome?: number;
   scheduleAdjustmentFactorAway?: number;
+  scheduleStrengthWinDelta?: number;
 }
 
 export interface TeamEloTrendPoint {
@@ -302,10 +310,14 @@ export interface XGBreakdown {
   awayRollingMatchesEvaluated: number;
   avgRecentOpponentStrengthHome?: number;
   avgRecentOpponentStrengthAway?: number;
+  avgRecentOpponentFormHome?: number;
+  avgRecentOpponentFormAway?: number;
   currentOpponentStrengthHome?: number;
   currentOpponentStrengthAway?: number;
   relativeScheduleDifficultyHome?: number;
   relativeScheduleDifficultyAway?: number;
+  scheduleQualityResidualHome?: number;
+  scheduleQualityResidualAway?: number;
   scheduleAdjustmentFactorHome?: number;
   scheduleAdjustmentFactorAway?: number;
   shotThreatXGHome?: number;
