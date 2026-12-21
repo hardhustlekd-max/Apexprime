@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  AccumulatorRegime,
   AccumulatorTier,
   ALL_ACCUMULATOR_TIERS,
   FeaturedAccumulatorGroupDTO,
@@ -22,7 +23,10 @@ import {
   FeaturedTipsEvaluationResponse,
   FeaturedTipStatus,
   Fixture,
+  LEGACY_ACCUMULATOR_TIERS,
+  PRECISION_ACCUMULATOR_TIERS,
 } from '../core/types.js';
+import { getTierRegime } from '../core/featuredAccumulatorBuilder.js';
 import { EngineService } from '../services/engineService.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import {
@@ -49,24 +53,23 @@ interface FeaturedTipsEvaluationSectionProps {
 }
 
 type EvalSubView = 'SLIPS' | 'LEGS';
+type RegimeFilter = 'PRECISION_90' | 'LEGACY' | 'ALL';
 
 const TIER_META: Record<AccumulatorTier, { title: string; band: string }> = {
-  LOW: { title: 'Low Risk', band: '1.80x – 3.50x' },
-  MEDIUM: { title: 'Medium Target', band: '3.50x – 8.00x' },
-  MEGA: { title: 'Mega Value', band: '8.00x – 50.00x' },
-  MEGA_50_200: { title: 'Mega 50–200x', band: '50.00x – 200.00x' },
-  MEGA_200_400: { title: 'Mega 200–400x', band: '200.00x – 400.00x' },
-  MEGA_400_800: { title: 'Mega 400–800x', band: '400.00x – 800.00x' },
-  MEGA_800_2000: { title: 'Mega 800–2000x', band: '800.00x – 2000.00x' },
+  SAFE_SINGLE: { title: 'Single Banker', band: '92%+ · 1 leg' },
+  SAFE_DOUBLE: { title: 'Safe Double', band: '90%+ slip · 2 legs' },
+  SAFE_TREBLE: { title: 'Precision Treble', band: '90%+ slip · 3 legs' },
+  LOW: { title: 'Low Risk', band: 'Legacy · 1.8x–3.5x' },
+  MEDIUM: { title: 'Medium Target', band: 'Legacy · 3.5x–8x' },
+  MEGA: { title: 'Mega Value', band: 'Legacy · 8x–50x' },
+  MEGA_50_200: { title: 'Mega 50–200x', band: 'Legacy' },
+  MEGA_200_400: { title: 'Mega 200–400x', band: 'Legacy' },
+  MEGA_400_800: { title: 'Mega 400–800x', band: 'Legacy' },
+  MEGA_800_2000: { title: 'Mega 800–2000x', band: 'Legacy' },
 };
 
-const CORE_TIERS: AccumulatorTier[] = ['LOW', 'MEDIUM', 'MEGA'];
-const MEGA_HIGH_ODDS_TIERS: AccumulatorTier[] = [
-  'MEGA_50_200',
-  'MEGA_200_400',
-  'MEGA_400_800',
-  'MEGA_800_2000',
-];
+const PRECISION_TIERS: AccumulatorTier[] = PRECISION_ACCUMULATOR_TIERS;
+const LEGACY_TIERS: AccumulatorTier[] = LEGACY_ACCUMULATOR_TIERS;
 
 function getTierMeta(tier: AccumulatorTier, fallbackLabel?: string): { title: string; band: string } {
   return TIER_META[tier] || { title: fallbackLabel || tier, band: '' };
@@ -162,6 +165,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   );
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [subView, setSubView] = useState<EvalSubView>('SLIPS');
+  const [regimeFilter, setRegimeFilter] = useState<RegimeFilter>('PRECISION_90');
   const [tierFilter, setTierFilter] = useState<'ALL' | AccumulatorTier>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | FeaturedTipStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -230,15 +234,32 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       return;
     }
     setCurrentPage(1);
-  }, [subView, tierFilter, statusFilter, searchQuery]);
+  }, [subView, regimeFilter, tierFilter, statusFilter, searchQuery]);
 
   const summary = report?.summary;
   const allSlips = report?.accumulators || [];
   const allLegs = report?.legs || [];
 
+  const precisionSlipsCount = useMemo(
+    () => allSlips.filter((s) => (s.regime ?? getTierRegime(s.tier)) === 'PRECISION_90').length,
+    [allSlips]
+  );
+  const legacySlipsCount = useMemo(
+    () => allSlips.filter((s) => (s.regime ?? getTierRegime(s.tier)) === 'LEGACY').length,
+    [allSlips]
+  );
+
+  const legRegime = (leg: FeaturedTipLegRecord): AccumulatorRegime => {
+    if (leg.marketTier === 'A' || leg.marketTier === 'B') return 'PRECISION_90';
+    if ((leg.tiers || []).some((t) => getTierRegime(t) === 'PRECISION_90')) return 'PRECISION_90';
+    return 'LEGACY';
+  };
+
   const filteredSlips = useMemo<FeaturedAccumulatorGroupDTO[]>(() => {
     const q = searchQuery.trim().toLowerCase();
     return allSlips.filter((slip) => {
+      const slipRegime = slip.regime ?? getTierRegime(slip.tier);
+      if (regimeFilter !== 'ALL' && slipRegime !== regimeFilter) return false;
       if (tierFilter !== 'ALL' && slip.tier !== tierFilter) return false;
       if (statusFilter !== 'ALL' && slip.status !== statusFilter) return false;
       if (q) {
@@ -254,11 +275,12 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       }
       return true;
     });
-  }, [allSlips, tierFilter, statusFilter, searchQuery]);
+  }, [allSlips, regimeFilter, tierFilter, statusFilter, searchQuery]);
 
   const filteredLegs = useMemo<FeaturedTipLegRecord[]>(() => {
     const q = searchQuery.trim().toLowerCase();
     return allLegs.filter((leg) => {
+      if (regimeFilter !== 'ALL' && legRegime(leg) !== regimeFilter) return false;
       if (tierFilter !== 'ALL' && !(leg.tiers || []).includes(tierFilter)) return false;
       if (statusFilter !== 'ALL' && leg.status !== statusFilter) return false;
       if (q) {
@@ -267,7 +289,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       }
       return true;
     });
-  }, [allLegs, tierFilter, statusFilter, searchQuery]);
+  }, [allLegs, regimeFilter, tierFilter, statusFilter, searchQuery]);
 
   const activeItemsCount = subView === 'SLIPS' ? filteredSlips.length : filteredLegs.length;
   const totalPages = Math.max(1, Math.ceil(activeItemsCount / pageSize));
@@ -296,12 +318,16 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
           <SectionHeader
-            title="Featured 60%+ Tips Evaluation"
+            title="Featured Tips Evaluation"
             icon={<Award className="w-4 h-4" />}
             size="md"
           />
           <span className="text-xs text-theme-sub">
-            Pre-kickoff Top Winning league snapshots · Low / Medium / Mega (8x–2000x) slips
+            {regimeFilter === 'PRECISION_90'
+              ? '90%+ precision slips · Pre-kickoff snapshots · Separate from legacy archive'
+              : regimeFilter === 'LEGACY'
+              ? 'Historical legacy archive (read-only baseline)'
+              : 'Combined precision and legacy snapshot history'}
           </span>
         </div>
 
@@ -316,70 +342,130 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
         </Button>
       </div>
 
-      {/* 4-Column KPI Strip */}
-      {summary && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-          <StatTile
-            label="Leg Accuracy (60% Target)"
-            value={`${summary.legHitRate.toFixed(1)}%`}
-            subValue={
-              summary.settledLegs > 0
-                ? `${summary.wonLegs}/${summary.settledLegs} settled · Avg ${summary.avgLegModelProb.toFixed(1)}%`
-                : `${summary.totalLegs} tracked`
-            }
-            icon={<Target className="w-3.5 h-3.5" />}
-            tone={
-              summary.settledLegs === 0
-                ? 'default'
-                : summary.legHitRate >= 60
-                ? 'accent'
-                : summary.legHitRate >= 50
-                ? 'info'
-                : 'warning'
-            }
-            surface="card"
-            progress={summary.settledLegs > 0 ? summary.legHitRate : undefined}
-          />
+      {/* Regime Switcher */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <SegmentedTabs<RegimeFilter>
+          items={[
+            { id: 'PRECISION_90', label: '90%+ Precision Slips', count: precisionSlipsCount },
+            { id: 'LEGACY', label: 'Legacy Archive', count: legacySlipsCount },
+            { id: 'ALL', label: 'All History', count: allSlips.length },
+          ]}
+          value={regimeFilter}
+          onChange={(next) => {
+            setRegimeFilter(next);
+            setTierFilter('ALL');
+          }}
+          variant="card"
+          size="md"
+          ariaLabel="Filter evaluation by accumulator regime"
+        />
+      </div>
 
-          <StatTile
-            label="Accumulator Slip Win Rate"
-            value={`${summary.slipWinRate.toFixed(1)}%`}
-            subValue={
-              summary.settledSlips > 0
-                ? `${summary.wonSlips}/${summary.settledSlips} won · ${summary.voidSlips} void`
-                : `${summary.totalSlips} slips`
-            }
-            icon={<Layers className="w-3.5 h-3.5" />}
-            tone={summary.wonSlips > 0 ? 'accent' : 'default'}
-            surface="card"
-            progress={summary.settledSlips > 0 ? summary.slipWinRate : undefined}
-          />
+      {/* 4-Column KPI Strip (scoped to active regime) */}
+      {summary && (() => {
+        const activeRegimeStats =
+          regimeFilter === 'PRECISION_90'
+            ? summary.byRegime?.PRECISION_90
+            : regimeFilter === 'LEGACY'
+            ? summary.byRegime?.LEGACY
+            : undefined;
+        const kpiSlipsTotal = activeRegimeStats?.total ?? summary.totalSlips;
+        const kpiSlipsSettled = activeRegimeStats?.settled ?? summary.settledSlips;
+        const kpiSlipsWon = activeRegimeStats?.won ?? summary.wonSlips;
+        const kpiSlipsVoid = activeRegimeStats?.voidCount ?? summary.voidSlips;
+        const kpiSlipsPending = activeRegimeStats?.pending ?? summary.pendingSlips;
+        const kpiSlipWinRate = activeRegimeStats?.winRate ?? summary.slipWinRate;
+        const kpiSlipRoi = activeRegimeStats?.flatRoiPct ?? summary.slipFlatRoiPct;
 
-          <StatTile
-            label="Accumulator Flat ROI"
-            value={`${summary.slipFlatRoiPct >= 0 ? '+' : ''}${summary.slipFlatRoiPct.toFixed(1)}%`}
-            subValue={`Leg ROI ${summary.legFlatRoiPct >= 0 ? '+' : ''}${summary.legFlatRoiPct.toFixed(1)}% · Avg @${summary.avgLegOdds.toFixed(2)}`}
-            icon={<TrendingUp className="w-3.5 h-3.5" />}
-            tone={
-              summary.settledSlips === 0
-                ? 'default'
-                : summary.slipFlatRoiPct >= 0
-                ? 'accent'
-                : 'danger'
-            }
-            surface="card"
-          />
+        const scopedLegsWon = filteredLegs.filter((l) => l.status === 'WON').length;
+        const scopedLegsLost = filteredLegs.filter((l) => l.status === 'LOST').length;
+        const scopedLegsSettled = scopedLegsWon + scopedLegsLost;
+        const scopedLegHitRate =
+          scopedLegsSettled > 0 ? Number(((scopedLegsWon / scopedLegsSettled) * 100).toFixed(1)) : 0;
+        const scopedLegProbAvg =
+          filteredLegs.length > 0
+            ? Number(
+                (
+                  (filteredLegs.reduce((s, l) => s + (l.effectiveProb ?? l.modelProb), 0) /
+                    filteredLegs.length) *
+                  100
+                ).toFixed(1)
+              )
+            : 0;
+        const targetLabel = regimeFilter === 'PRECISION_90' ? 'Slip Win Rate (90%+ Target)' : 'Accumulator Slip Win Rate';
 
-          <StatTile
-            label="Pending / Tracked Slips"
-            value={`${summary.pendingSlips}`}
-            subValue={`${summary.totalSlips} slips · ${summary.totalLegs} legs (${summary.pendingLegs} open)`}
-            icon={<Clock className="w-3.5 h-3.5" />}
-            tone="info"
-            surface="card"
-          />
-        </div>
-      )}
+        return (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <StatTile
+              label={targetLabel}
+              value={kpiSlipsSettled > 0 ? `${kpiSlipWinRate.toFixed(1)}%` : '—'}
+              subValue={
+                kpiSlipsSettled > 0
+                  ? `${kpiSlipsWon}/${kpiSlipsSettled} won · ${kpiSlipsVoid} void`
+                  : `${kpiSlipsTotal} tracked slips`
+              }
+              icon={<Layers className="w-3.5 h-3.5" />}
+              tone={
+                kpiSlipsSettled === 0
+                  ? 'default'
+                  : regimeFilter === 'PRECISION_90' && kpiSlipWinRate >= 90
+                  ? 'accent'
+                  : kpiSlipWinRate >= 70
+                  ? 'info'
+                  : 'warning'
+              }
+              surface="card"
+              progress={kpiSlipsSettled > 0 ? kpiSlipWinRate : undefined}
+            />
+
+            <StatTile
+              label="Leg Accuracy"
+              value={scopedLegsSettled > 0 ? `${scopedLegHitRate.toFixed(1)}%` : '—'}
+              subValue={
+                scopedLegsSettled > 0
+                  ? `${scopedLegsWon}/${scopedLegsSettled} settled · Avg ${scopedLegProbAvg.toFixed(1)}%`
+                  : `${filteredLegs.length} tracked legs`
+              }
+              icon={<Target className="w-3.5 h-3.5" />}
+              tone={
+                scopedLegsSettled === 0
+                  ? 'default'
+                  : scopedLegHitRate >= 90
+                  ? 'accent'
+                  : scopedLegHitRate >= 75
+                  ? 'info'
+                  : 'warning'
+              }
+              surface="card"
+              progress={scopedLegsSettled > 0 ? scopedLegHitRate : undefined}
+            />
+
+            <StatTile
+              label="Flat Slip ROI"
+              value={kpiSlipsSettled > 0 ? `${kpiSlipRoi >= 0 ? '+' : ''}${kpiSlipRoi.toFixed(1)}%` : '—'}
+              subValue={`Overall Leg ROI ${summary.legFlatRoiPct >= 0 ? '+' : ''}${summary.legFlatRoiPct.toFixed(1)}% · Avg @${summary.avgLegOdds.toFixed(2)}`}
+              icon={<TrendingUp className="w-3.5 h-3.5" />}
+              tone={
+                kpiSlipsSettled === 0
+                  ? 'default'
+                  : kpiSlipRoi >= 0
+                  ? 'accent'
+                  : 'danger'
+              }
+              surface="card"
+            />
+
+            <StatTile
+              label="Pending / Tracked Slips"
+              value={`${kpiSlipsPending}`}
+              subValue={`${kpiSlipsTotal} slips · ${filteredLegs.length} legs`}
+              icon={<Clock className="w-3.5 h-3.5" />}
+              tone="info"
+              surface="card"
+            />
+          </div>
+        );
+      })()}
 
       {/* Per-Tier Performance Strip */}
       {summary && (() => {
@@ -453,12 +539,16 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
 
         return (
           <div className="space-y-2.5">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              {CORE_TIERS.map(renderTierCard)}
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              {MEGA_HIGH_ODDS_TIERS.map(renderTierCard)}
-            </div>
+            {(regimeFilter === 'PRECISION_90' || regimeFilter === 'ALL') && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                {PRECISION_TIERS.map(renderTierCard)}
+              </div>
+            )}
+            {(regimeFilter === 'LEGACY' || regimeFilter === 'ALL') && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {LEGACY_TIERS.map(renderTierCard)}
+              </div>
+            )}
           </div>
         );
       })()}
@@ -529,8 +619,20 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
         <EmptyState
           icon={<Award className="w-5 h-5" />}
           title="No persisted featured tips or accumulators yet"
-          description="Open the Featured Tips tab when Top Winning league matches are priced by Melbet to snapshot 60%+ legs and Low, Medium, and Mega (8x–2000x) slips for automatic post-match grading."
+          description="Open Featured Tips when verified proven-league matches are priced by Melbet to snapshot 90%+ precision slips for automatic post-match grading."
           minHeight="min-h-[11rem]"
+        />
+      ) : activeItemsCount === 0 && regimeFilter === 'PRECISION_90' && legacySlipsCount > 0 ? (
+        <EmptyState
+          icon={<ShieldCheck className="w-5 h-5" />}
+          title="No 90%+ precision slips recorded yet"
+          description={`Pre-redesign results are kept separate in Legacy Archive (${legacySlipsCount} slips) so post-redesign accuracy is measured honestly against the 90%+ target.`}
+          minHeight="min-h-[10rem]"
+          actions={
+            <Button variant="secondary" size="sm" onClick={() => setRegimeFilter('LEGACY')}>
+              View Legacy Archive ({legacySlipsCount})
+            </Button>
+          }
         />
       ) : activeItemsCount === 0 ? (
         <EmptyState

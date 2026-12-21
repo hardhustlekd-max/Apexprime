@@ -12,6 +12,8 @@ import {
   DEFAULT_ENGINE_SETTINGS,
   FavoriteLeagueEntry,
   FeaturedAccumulatorGroupDTO,
+  FeaturedGateFunnel,
+  FeaturedMarketTier,
   FeaturedSlateDiagnostics,
   FeaturedTipComboOptionDTO,
   FeaturedTipDTO,
@@ -26,9 +28,22 @@ import {
 } from '../core/types.js';
 import {
   buildFeaturedAccumulators,
+  classifyFeaturedMarketTier,
+  computeConservativeEffectiveProb,
   FeaturedCandidateFixture,
+  PRECISION_MAX_CONSENSUS_GAP,
+  PRECISION_MAX_MELBET_ODD,
+  PRECISION_MIN_MELBET_ODD,
+  PRECISION_TARGET_SLIP_PROB,
+  PRECISION_TIER_SPECS,
   QualifiedMarketPick,
 } from '../core/featuredAccumulatorBuilder.js';
+import {
+  applyMarketCalibration,
+  evaluateFeaturedLeagueEligibility,
+  getEmpiricalMarketCalibration,
+  passesFeaturedDataQualityGate,
+} from '../core/featuredCalibration.js';
 import { ApexEngine } from '../core/poisson.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
@@ -337,11 +352,6 @@ class FixturesWorkerService {
         const predictionsList = predictionsDb.getUpcomingPredictionsForIndex();
         const oddsMap = db.getActiveMatchOddsCache();
         const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
-
-        // Run multi-day coverage sync asynchronously only when remote data scraping & SQLite are enabled
-        if (isScrapingEnabled() && isSqliteEnabled()) {
-          void melbetOddsService.ensureUpcomingMultiDayCoverage().catch(() => {});
-        }
 
         const getDateWindow = (dateStr?: string): string[] => {
           const dStr = normalizeDateStr(dateStr || '');
@@ -1487,17 +1497,30 @@ class FixturesWorkerService {
   }
 
   /**
-   * Computes high-confidence (>= 60.0% calibrated model probability) featured tips backed by real Melbet odds
-   * strictly across Top Winning leagues only (excluding volatile/simulation/non-winning leagues),
-   * builds tiered accumulators (Low 1.8-3.5x, Medium 3.5-8.0x, Mega 8-50x, and Mega 50-200x, 200-400x, 400-800x, 800-2000x),
-   * persists a pre-kickoff snapshot to SQLite, and provides thin-slate diagnostics without lowering quality thresholds.
+   * Computes precision (>= 90% combined slip target) featured tips backed by real Melbet odds
+   * strictly across proven winning leagues with high data completeness and Tier A/B anchor markets.
+   * Enforces asymmetric per-market empirical calibration shrinkage and bookmaker consensus agreement.
+   * Never lowers thresholds on thin slates — reports exact gateFunnel rejection counts honestly.
    */
   public async getFeaturedHighConfidenceTips(forceRefresh = false): Promise<{ jsonPayload: string; etag: string }> {
-    const MIN_FEATURED_PROB = 0.60;
+    const MIN_TIER_A_PROB = 0.85;
+    const MIN_TIER_B_PROB = 0.90;
     const MAX_FEATURED_PROB = 0.995;
-    const MIN_MELBET_ODD = 1.30;
-    const MAX_MELBET_ODD = 10.0;
+    const MIN_MELBET_ODD = PRECISION_MIN_MELBET_ODD;
+    const MAX_MELBET_ODD = PRECISION_MAX_MELBET_ODD;
+    const MAX_CONSENSUS_GAP = PRECISION_MAX_CONSENSUS_GAP;
     const todayStr = getUtcDateStr(0);
+
+    const emptyFunnel = (): FeaturedGateFunnel => ({
+      evaluatedCount: 0,
+      rejectedDataQuality: 0,
+      rejectedUnprovenLeague: 0,
+      rejectedMarketTier: 0,
+      rejectedProbFloor: 0,
+      rejectedConsensusGap: 0,
+      rejectedOddsUnavailable: 0,
+      passedCount: 0,
+    });
 
     if (!isSqliteEnabled()) {
       const jsonPayload = JSON.stringify({
@@ -1505,6 +1528,7 @@ class FixturesWorkerService {
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
         evOnly: false,
+        regime: 'PRECISION_90',
         batchDate: todayStr,
         count: 0,
         totalOdds: 1.0,
@@ -1512,13 +1536,16 @@ class FixturesWorkerService {
         accumulators: [],
         slateDiagnostics: {
           batchDate: todayStr,
-          minProbabilityRequired: MIN_FEATURED_PROB,
-          minGroupOddsRequired: 1.80,
+          regime: 'PRECISION_90',
+          targetSlipProbability: PRECISION_TARGET_SLIP_PROB,
+          minProbabilityRequired: MIN_TIER_A_PROB,
+          minGroupOddsRequired: MIN_MELBET_ODD,
           totalUpcomingWithMelbetOdds: 0,
           qualifiedFixtureCount: 0,
           maxAchievableCombinedOdds: 1.0,
           isThinSlate: true,
-          thinSlateMessage: 'Database is paused. Resume SQLite to evaluate 60%+ featured accumulators.',
+          thinSlateMessage: 'Database is paused. Resume SQLite to evaluate 90%+ precision accumulators.',
+          gateFunnel: emptyFunnel(),
         } satisfies FeaturedSlateDiagnostics,
       } satisfies FeaturedTipsResponse);
       return { jsonPayload, etag: makeEtag(jsonPayload) };
@@ -1540,6 +1567,7 @@ class FixturesWorkerService {
     const settings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
     const minEvBase = settings.minEvBase ?? 0.03;
     const kellyBase = settings.kellyBaseFraction ?? 0.25;
+    const calibrationSnapshot = getEmpiricalMarketCalibration(forceRefresh);
 
     const leagueAccMap = predictionsDb.getLeagueModelAccuracies();
     const persistedLeaguePerf = leaguePerformanceDb.getPersistedRankings(true);
@@ -1587,40 +1615,21 @@ class FixturesWorkerService {
       const so = odds.steamDeltaOver25;
       if (
         marketKey === 'HOME_WIN' ||
-        marketKey === 'DOUBLE_CHANCE_1X' ||
-        marketKey === 'COMBO_1_OVER_15' ||
-        marketKey === 'COMBO_1_OVER_25' ||
-        marketKey === 'COMBO_1X_OVER_15' ||
-        marketKey === 'COMBO_1X_BTTS'
+        marketKey === 'DOUBLE_CHANCE_1X'
       ) {
         return sh;
       }
       if (
         marketKey === 'AWAY_WIN' ||
-        marketKey === 'DOUBLE_CHANCE_X2' ||
-        marketKey === 'COMBO_2_OVER_15' ||
-        marketKey === 'COMBO_2_OVER_25' ||
-        marketKey === 'COMBO_X2_OVER_15' ||
-        marketKey === 'COMBO_X2_BTTS'
+        marketKey === 'DOUBLE_CHANCE_X2'
       ) {
         return sh !== undefined ? Number((-sh).toFixed(4)) : undefined;
       }
-      if (
-        marketKey === 'OVER_25' ||
-        marketKey === 'OVER_15' ||
-        marketKey === 'OVER_35' ||
-        marketKey === 'BTTS_YES' ||
-        marketKey === 'COMBO_BTTS_OVER_25'
-      ) {
-        return so;
-      }
-      if (marketKey === 'UNDER_25' || marketKey === 'UNDER_35' || marketKey === 'BTTS_NO') {
+      if (marketKey === 'UNDER_35') {
         return so !== undefined ? Number((-so).toFixed(4)) : undefined;
       }
       return undefined;
     };
-
-    const topWinningLeaguesCount = persistedLeaguePerf.filter((p) => p.isTopWinning).length;
 
     interface CandidateTipEntry {
       record: WorkerIndexedRecord;
@@ -1629,6 +1638,11 @@ class FixturesWorkerService {
       evEdge: number;
       fairOdds: number;
       impliedProb: number;
+      effectiveProb: number;
+      calibratedProb: number;
+      consensusGap: number;
+      marketTier: FeaturedMarketTier;
+      completenessScore?: number;
       kellyStakeFraction: number;
       minEvRequired: number;
       kellyScale: number;
@@ -1638,7 +1652,7 @@ class FixturesWorkerService {
       leagueAccuracy?: number;
       leagueSettledMatches?: number;
       leagueWonMatches?: number;
-      isTopWinningLeague?: boolean;
+      isTopWinningLeague: boolean;
       topWinningRank?: number;
       isMostLosingLeague?: boolean;
       mostLosingRank?: number;
@@ -1651,38 +1665,62 @@ class FixturesWorkerService {
     ): {
       entries: CandidateTipEntry[];
       totalUpcomingWithMelbetOdds: number;
+      gateFunnel: FeaturedGateFunnel;
     } => {
       const entries: CandidateTipEntry[] = [];
       let totalUpcomingWithMelbetOdds = 0;
+      const gateFunnel = emptyFunnel();
 
       for (const rec of this.records) {
         const f = rec.slimFixture;
-        if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
-          continue;
-        }
-        // Cover strictly Top Winning leagues only (and never volatile leagues)
-        if (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName)) continue;
+        const isSim = isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam);
+        if (isSim) continue;
         if (rec.isLiveInDb || isMatchStarted(f)) continue;
         if (!matchesResolvedDateFilter(f, dateFilter)) continue;
         if (!rec.marketOdds || rec.marketOdds.provider !== 'MELBET') continue;
 
-        const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
-        const isTopWinningLeague = Boolean(perfStat?.isTopWinning || (perfStat ? perfStat.settledCount >= 3 && perfStat.winRate >= 50 : true));
-
         totalUpcomingWithMelbetOdds++;
-
-        if (!f.hasPrediction || !rec.fullMarkets || rec.fullMarkets.length === 0) continue;
+        gateFunnel.evaluatedCount++;
 
         const mlTier = f.mostLikelyOutcome?.convictionTier || f.prediction?.mostLikelyOutcome?.convictionTier;
-        if (mlTier === 'SKIP') continue;
+        const rawVL = f.prediction?.volatilityContext?.volatilityCoefficient ?? 1.0;
 
-        const vL = Math.max(
-          0.75,
-          Math.min(1.35, f.prediction?.volatilityContext?.volatilityCoefficient ?? 1.0)
-        );
+        // Stage 1: Data quality & dynamic volatility gate (vL <= 1.15)
+        if (
+          !passesFeaturedDataQualityGate({
+            hasPrediction: Boolean(f.hasPrediction),
+            marketsCount: rec.fullMarkets?.length ?? 0,
+            convictionTier: mlTier,
+            volatilityCoefficient: rawVL,
+            completenessScore: f.completenessScore,
+          })
+        ) {
+          gateFunnel.rejectedDataQuality++;
+          continue;
+        }
+
+        // Stage 2: Proven winning league gate (no unproven or losing fallbacks)
+        const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
+        const accStat = lookupLeagueAccuracy(f.league, f.leagueName);
+        const isMostLosingLeague = Boolean(perfStat?.isMostLosing);
+        const isProvenLeague = evaluateFeaturedLeagueEligibility({
+          isSimulation: isSim,
+          isMostLosing: isMostLosingLeague,
+          perfSettled: perfStat?.settledCount,
+          perfWinRate: perfStat?.winRate,
+          perfIsTopWinning: perfStat?.isTopWinning,
+          accSettled: accStat?.settled,
+          accRate: accStat?.accuracy,
+        });
+
+        if (!isProvenLeague) {
+          gateFunnel.rejectedUnprovenLeague++;
+          continue;
+        }
+
+        const vL = Math.max(0.75, Math.min(1.15, rawVL));
         const minEvRequired = Number((minEvBase * vL).toFixed(4));
         const kellyScale = Number((kellyBase / vL).toFixed(4));
-        const accStat = lookupLeagueAccuracy(f.league, f.leagueName);
         const leagueAccuracy =
           accStat && accStat.settled > 0
             ? accStat.accuracy
@@ -1702,61 +1740,75 @@ class FixturesWorkerService {
             ? perfStat.totalWon
             : undefined;
         const topWinningRank = perfStat?.topWinningRank;
-        const isMostLosingLeague = Boolean(perfStat?.isMostLosing);
         const mostLosingRank = perfStat?.mostLosingRank;
         const leagueWinRate = perfStat && perfStat.settledCount > 0 ? perfStat.winRate : undefined;
         const leagueLossRate = perfStat && perfStat.settledCount > 0 ? perfStat.lossRate : undefined;
 
         const fixtureQualifiedPicks: QualifiedMarketPick[] = [];
+        let sawTierMarket = false;
+        let sawOddsAvailable = false;
+        let sawProbPass = false;
+        let sawConsensusPass = false;
 
-        for (const market of rec.fullMarkets) {
-          if (isDisallowedMarketKey(market.key) || WORKER_TRIVIAL_EXTREME_KEYS.has(market.key)) continue;
+        for (const market of rec.fullMarkets!) {
+          // Stage 3: Strict Tier A / B safe market allowlist (note: intentionally bypasses WORKER_TRIVIAL_EXTREME_KEYS so HOME_UNDER_25 & AWAY_UNDER_25 remain eligible!)
+          if (isDisallowedMarketKey(market.key)) continue;
+          const marketTier = classifyFeaturedMarketTier(market.key);
+          if (!marketTier) continue;
+          sawTierMarket = true;
 
-          const prob = Number(market.probability ?? 0);
-          if (!Number.isFinite(prob) || prob < MIN_FEATURED_PROB || prob >= MAX_FEATURED_PROB) continue;
+          const rawProb = Number(market.probability ?? 0);
+          if (!Number.isFinite(rawProb) || rawProb <= 0 || rawProb >= MAX_FEATURED_PROB) continue;
+
+          // Asymmetric empirical shrinkage calibration
+          const calibratedProb = applyMarketCalibration(rawProb, market.key, calibrationSnapshot);
+          const minTierProb = marketTier === 'A' ? MIN_TIER_A_PROB : MIN_TIER_B_PROB;
+          if (calibratedProb < minTierProb) continue;
 
           const melbetOdd = extractMelbetOddsServer(market.key, rec.marketOdds);
           if (melbetOdd === null || melbetOdd < MIN_MELBET_ODD || melbetOdd > MAX_MELBET_ODD) continue;
+          sawOddsAvailable = true;
 
-          // EV+ gate removed: compute EV edge for transparency only, never reject picks on EV
-          const evEdge = Number((prob * melbetOdd - 1).toFixed(4));
-          const isPositiveEV = Number.isFinite(evEdge) && evEdge >= minEvRequired;
-
-          const b = melbetOdd - 1;
-          const fullKelly = b > 0 ? Math.max(0, (prob * b - (1 - prob)) / b) : 0;
-          const kellyStakeFraction = Number(Math.min(0.25, fullKelly * kellyScale).toFixed(4));
-          const fairOdds = Number(Math.max(1.01, Math.min(100, 1 / prob)).toFixed(2));
+          // Stage 4: Market-consensus agreement guard (blocks overconfident model outliers)
           const impliedProb = Number((1 / melbetOdd).toFixed(4));
+          const consensusGap = Number((calibratedProb - impliedProb).toFixed(4));
+          if (consensusGap > MAX_CONSENSUS_GAP) continue;
+          sawConsensusPass = true;
+
+          // Stage 5: Conservative effective probability must clear tier floor
+          const effectiveProb = computeConservativeEffectiveProb({
+            calibratedProb,
+            impliedProb,
+            modelWeight: 0.65,
+          });
+          if (effectiveProb < minTierProb) continue;
+          sawProbPass = true;
+
+          const evEdge = Number((effectiveProb * melbetOdd - 1).toFixed(4));
+          const isPositiveEV = Number.isFinite(evEdge) && evEdge >= minEvRequired;
+          const b = melbetOdd - 1;
+          const fullKelly = b > 0 ? Math.max(0, (effectiveProb * b - (1 - effectiveProb)) / b) : 0;
+          const kellyStakeFraction = Number(Math.min(0.25, fullKelly * kellyScale).toFixed(4));
+          const fairOdds = Number(Math.max(1.01, Math.min(100, 1 / effectiveProb)).toFixed(2));
           const steamDelta = resolvePickSteamDelta(market.key, rec.marketOdds);
 
-          const probScore = Math.max(0, prob - MIN_FEATURED_PROB) * 240;
-          const pricingEfficiencyScore = Math.max(-0.08, Math.min(evEdge, 0.25)) * 40;
+          const probScore = Math.max(0, effectiveProb - MIN_TIER_A_PROB) * 500;
+          const tierBonus = marketTier === 'A' ? 12 : 0;
+          const agreementBonus = Math.max(0, (MAX_CONSENSUS_GAP - Math.max(0, consensusGap)) * 120);
           const leagueAccBonus =
-            leagueAccuracy !== undefined && (leagueSettledMatches ?? 0) >= 5
-              ? (leagueAccuracy - 65) * 0.35
+            leagueAccuracy !== undefined && (leagueSettledMatches ?? 0) >= 10
+              ? (leagueAccuracy - 65) * 0.4
               : 0;
-          const topWinningBonus = 8 + Math.max(0, (16 - (topWinningRank ?? 15)) * 0.3);
-          const mostLosingPenalty = isMostLosingLeague
-            ? -(10 + Math.max(0, (16 - (mostLosingRank ?? 15)) * 0.25))
-            : 0;
           const convictionBonus =
-            mlTier === 'ELITE' ? 12 : mlTier === 'HIGH' ? 7 : mlTier === 'MEDIUM' ? 2 : 0;
-          const steamBonus = steamDelta !== undefined && steamDelta > 0.01 ? 5 : 0;
+            mlTier === 'ELITE' ? 10 : mlTier === 'HIGH' ? 6 : mlTier === 'MEDIUM' ? 2 : 0;
+          const steamBonus = steamDelta !== undefined && steamDelta > 0.01 ? 4 : 0;
           const compositeScore = Number(
-            (
-              50 +
-              probScore +
-              pricingEfficiencyScore +
-              leagueAccBonus +
-              topWinningBonus +
-              mostLosingPenalty +
-              convictionBonus +
-              steamBonus
-            ).toFixed(2)
+            (50 + probScore + tierBonus + agreementBonus + leagueAccBonus + convictionBonus + steamBonus).toFixed(2)
           );
 
           const enrichedMarket: MarketOption = {
             ...market,
+            probability: effectiveProb,
             marketOdds: melbetOdd,
             evEdge,
             minEvThreshold: minEvRequired,
@@ -1773,51 +1825,77 @@ class FixturesWorkerService {
             kellyStakeFraction,
             compositeScore,
             steamDelta,
+            effectiveProb,
+            calibratedProb,
+            consensusGap,
+            marketTier,
           });
         }
 
-        if (fixtureQualifiedPicks.length > 0) {
-          fixtureQualifiedPicks.sort((a, b) => {
-            const compDiff = b.compositeScore - a.compositeScore;
-            if (Math.abs(compDiff) > 0.01) return compDiff;
-            const probDiff = b.market.probability - a.market.probability;
-            if (Math.abs(probDiff) > 0.001) return probDiff;
-            return b.odds - a.odds;
-          });
-          const bestPick = fixtureQualifiedPicks[0];
-          entries.push({
-            record: rec,
-            market: bestPick.market,
-            odds: bestPick.odds,
-            evEdge: bestPick.evEdge,
-            fairOdds: bestPick.fairOdds,
-            impliedProb: bestPick.impliedProb,
-            kellyStakeFraction: bestPick.kellyStakeFraction,
-            minEvRequired,
-            kellyScale,
-            compositeScore: bestPick.compositeScore,
-            steamDelta: bestPick.steamDelta,
-            qualifiedPicks: fixtureQualifiedPicks,
-            leagueAccuracy,
-            leagueSettledMatches,
-            leagueWonMatches,
-            isTopWinningLeague,
-            topWinningRank,
-            isMostLosingLeague,
-            mostLosingRank,
-            leagueWinRate,
-            leagueLossRate,
-          });
+        if (fixtureQualifiedPicks.length === 0) {
+          if (!sawTierMarket) {
+            gateFunnel.rejectedMarketTier++;
+          } else if (!sawOddsAvailable) {
+            gateFunnel.rejectedOddsUnavailable++;
+          } else if (!sawConsensusPass) {
+            gateFunnel.rejectedConsensusGap++;
+          } else if (!sawProbPass) {
+            gateFunnel.rejectedProbFloor++;
+          } else {
+            gateFunnel.rejectedProbFloor++;
+          }
+          continue;
         }
+
+        gateFunnel.passedCount++;
+
+        fixtureQualifiedPicks.sort((a, b) => {
+          const effDiff = (b.effectiveProb ?? 0) - (a.effectiveProb ?? 0);
+          if (Math.abs(effDiff) > 0.0005) return effDiff;
+          const tierDiff = (b.marketTier === 'A' ? 2 : 1) - (a.marketTier === 'A' ? 2 : 1);
+          if (tierDiff !== 0) return tierDiff;
+          return b.compositeScore - a.compositeScore;
+        });
+
+        const bestPick = fixtureQualifiedPicks[0];
+        entries.push({
+          record: rec,
+          market: bestPick.market,
+          odds: bestPick.odds,
+          evEdge: bestPick.evEdge,
+          fairOdds: bestPick.fairOdds,
+          impliedProb: bestPick.impliedProb,
+          effectiveProb: bestPick.effectiveProb ?? bestPick.market.probability,
+          calibratedProb: bestPick.calibratedProb ?? bestPick.market.probability,
+          consensusGap: bestPick.consensusGap ?? 0,
+          marketTier: bestPick.marketTier ?? 'A',
+          completenessScore: f.completenessScore,
+          kellyStakeFraction: bestPick.kellyStakeFraction,
+          minEvRequired,
+          kellyScale,
+          compositeScore: bestPick.compositeScore,
+          steamDelta: bestPick.steamDelta,
+          qualifiedPicks: fixtureQualifiedPicks,
+          leagueAccuracy,
+          leagueSettledMatches,
+          leagueWonMatches,
+          isTopWinningLeague: true,
+          topWinningRank,
+          isMostLosingLeague: false,
+          mostLosingRank,
+          leagueWinRate,
+          leagueLossRate,
+        });
       }
 
-      return { entries, totalUpcomingWithMelbetOdds };
+      return { entries, totalUpcomingWithMelbetOdds, gateFunnel };
     };
 
-    // Prioritize TODAY if it yields strict 60%+ Top Winning League candidates; otherwise find nearest upcoming matchday
+    // Prioritize TODAY if it yields precision candidates; otherwise scan nearest upcoming matchday
     const todayResolved = resolveDateFilter('TODAY');
     let batchDate = todayStr;
-    let { entries: primaryEntries, totalUpcomingWithMelbetOdds } = collectStrictCandidates(todayResolved);
+    let { entries: primaryEntries, totalUpcomingWithMelbetOdds, gateFunnel } =
+      collectStrictCandidates(todayResolved);
 
     if (primaryEntries.length === 0) {
       const availableDates = Array.from(
@@ -1827,8 +1905,6 @@ class FixturesWorkerService {
               (r) =>
                 r.slimFixture.hasPrediction &&
                 r.marketOdds?.provider === 'MELBET' &&
-                !isKnownVolatileLeague(r.slimFixture.league) &&
-                !isKnownVolatileLeague(r.slimFixture.leagueName) &&
                 !r.isLiveInDb &&
                 !isMatchStarted(r.slimFixture) &&
                 r.slimFixture.status !== 'FINISHED' &&
@@ -1845,6 +1921,7 @@ class FixturesWorkerService {
         if (nextScan.entries.length > 0) {
           primaryEntries = nextScan.entries;
           totalUpcomingWithMelbetOdds = nextScan.totalUpcomingWithMelbetOdds;
+          gateFunnel = nextScan.gateFunnel;
           batchDate = dateStr;
           break;
         }
@@ -1853,19 +1930,20 @@ class FixturesWorkerService {
 
     if (primaryEntries.length === 0) {
       const allScan = collectStrictCandidates(resolveDateFilter('ALL'));
+      totalUpcomingWithMelbetOdds = allScan.totalUpcomingWithMelbetOdds;
+      gateFunnel = allScan.gateFunnel;
       if (allScan.entries.length > 0) {
         primaryEntries = allScan.entries;
-        totalUpcomingWithMelbetOdds = allScan.totalUpcomingWithMelbetOdds;
       }
     }
 
     const sortEntriesByQuality = (list: CandidateTipEntry[]) =>
       list.slice().sort((a, b) => {
-        const compDiff = b.compositeScore - a.compositeScore;
-        if (Math.abs(compDiff) > 0.01) return compDiff;
-        const probDiff = b.market.probability - a.market.probability;
-        if (Math.abs(probDiff) > 0.0005) return probDiff;
-        return b.evEdge - a.evEdge;
+        const effDiff = b.effectiveProb - a.effectiveProb;
+        if (Math.abs(effDiff) > 0.0005) return effDiff;
+        const tierDiff = (b.marketTier === 'A' ? 2 : 1) - (a.marketTier === 'A' ? 2 : 1);
+        if (tierDiff !== 0) return tierDiff;
+        return b.compositeScore - a.compositeScore;
       });
 
     const sortedPrimaryEntries = sortEntriesByQuality(primaryEntries);
@@ -1881,6 +1959,10 @@ class FixturesWorkerService {
         kellyStakeFraction: entry.kellyStakeFraction,
         compositeScore: entry.compositeScore,
         steamDelta: entry.steamDelta,
+        effectiveProb: entry.effectiveProb,
+        calibratedProb: entry.calibratedProb,
+        consensusGap: entry.consensusGap,
+        marketTier: entry.marketTier,
       },
       qualifiedPicks: entry.qualifiedPicks,
       leagueAccuracy: entry.leagueAccuracy,
@@ -1888,10 +1970,11 @@ class FixturesWorkerService {
       leagueWonMatches: entry.leagueWonMatches,
       isTopWinningLeague: true,
       topWinningRank: entry.topWinningRank,
-      isMostLosingLeague: entry.isMostLosingLeague,
+      isMostLosingLeague: false,
       mostLosingRank: entry.mostLosingRank,
       leagueWinRate: entry.leagueWinRate,
       leagueLossRate: entry.leagueLossRate,
+      completenessScore: entry.completenessScore,
     });
 
     const primaryPool = sortedPrimaryEntries.map(toCandidateFixture);
@@ -1900,6 +1983,7 @@ class FixturesWorkerService {
       batchDate,
       primaryPool,
       fullPool: [],
+      specs: PRECISION_TIER_SPECS,
     });
 
     const qualifyingEntries: CandidateTipEntry[] = sortedPrimaryEntries;
@@ -1929,9 +2013,9 @@ class FixturesWorkerService {
         leagueWonMatches: entry.leagueWonMatches,
         isHighestAccuracyLeague:
           entry.leagueAccuracy !== undefined && maxLeagueAccuracy > 0 && entry.leagueAccuracy === maxLeagueAccuracy,
-        isTopWinningLeague: entry.isTopWinningLeague,
+        isTopWinningLeague: true,
         topWinningRank: entry.topWinningRank,
-        isMostLosingLeague: entry.isMostLosingLeague,
+        isMostLosingLeague: false,
         mostLosingRank: entry.mostLosingRank,
         leagueWinRate: entry.leagueWinRate,
         leagueLossRate: entry.leagueLossRate,
@@ -1939,17 +2023,23 @@ class FixturesWorkerService {
         convictionScore: ml?.convictionScore,
         compositeScore: entry.compositeScore,
         tiers: [],
+        effectiveProb: entry.effectiveProb,
+        calibratedProb: entry.calibratedProb,
+        consensusGap: entry.consensusGap,
+        completenessScore: entry.completenessScore,
+        marketTier: entry.marketTier,
+        regime: 'PRECISION_90',
         ...(entry.steamDelta !== undefined ? { steamDelta: entry.steamDelta } : {}),
       };
     });
 
-    // Reuse already-qualified picks from collectStrictCandidates to avoid re-scanning fullMarkets
+    // Safe alternative picks per fixture (never quarantined COMBO_* markets)
     const comboMarketsByFixture: Record<string, FeaturedTipComboOptionDTO[]> = {};
     for (const entry of qualifyingEntries) {
       const f = entry.record.slimFixture;
       if (!comboMarketsByFixture[f.id]) {
-        const strictCombos: FeaturedTipComboOptionDTO[] = entry.qualifiedPicks
-          .filter((qp) => qp.market.key.startsWith('COMBO_') && !isDisallowedMarketKey(qp.market.key))
+        comboMarketsByFixture[f.id] = entry.qualifiedPicks
+          .slice(1, 7)
           .map((qp) => ({
             market: qp.market,
             odds: qp.odds,
@@ -1958,13 +2048,7 @@ class FixturesWorkerService {
             fairOdds: qp.fairOdds,
             isPositiveEV: Boolean(qp.market.isPositiveEV),
             kellyStakeFraction: qp.kellyStakeFraction,
-          }))
-          .sort(
-            (a, b) =>
-              b.market.probability - a.market.probability ||
-              b.odds - a.odds
-          );
-        comboMarketsByFixture[f.id] = strictCombos;
+          }));
       }
     }
 
@@ -1973,7 +2057,7 @@ class FixturesWorkerService {
         ? 1.0
         : Number(
             tips
-              .slice(0, 40)
+              .slice(0, 3)
               .reduce((acc, tip) => acc * tip.odds, 1.0)
               .toFixed(2)
           );
@@ -1990,38 +2074,38 @@ class FixturesWorkerService {
     }
 
     const availableTiersCount = accumulators.filter((a) => a.available).length;
-    const isThinSlate = tips.length === 0 || availableTiersCount < 3 || maxAchievableCombinedOdds < 1.80;
+    const isThinSlate = availableTiersCount < accumulators.length;
     let thinSlateMessage: string | undefined;
-    if (topWinningLeaguesCount === 0) {
+    if (tips.length === 0) {
       thinSlateMessage =
-        'No Top Winning leagues are calibrated yet from settled prediction history. Settle or import match results to unlock Featured Tips.';
-    } else if (tips.length === 0) {
-      thinSlateMessage =
-        totalUpcomingWithMelbetOdds > 0
-          ? `Thin slate: ${totalUpcomingWithMelbetOdds} Melbet-priced fixtures across Top Winning leagues scanned, 0 met strict 60.0%+ model probability. No tips padded.`
-          : 'No upcoming Melbet-priced fixtures in Top Winning leagues currently clear the strict 60.0%+ probability threshold.';
+        gateFunnel.evaluatedCount > 0
+          ? `Thin slate: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all 90%+ precision gates (${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} below prob floor). No picks padded.`
+          : 'No upcoming Melbet-priced fixtures currently meet the 90%+ precision accumulator gates.';
     } else if (availableTiersCount === 0) {
-      thinSlateMessage = `Thin slate: ${tips.length} Top Winning league 60%+ fixture${tips.length === 1 ? '' : 's'} qualified, yielding ${maxAchievableCombinedOdds.toFixed(2)}x max combined odds (below 1.80x minimum).`;
+      thinSlateMessage = `Thin slate: ${tips.length} safe fixture${tips.length === 1 ? '' : 's'} qualified, but none could form a 90%+ combined slip without lowering accuracy gates.`;
     } else if (availableTiersCount < accumulators.length) {
       const missingLabels = accumulators
         .filter((a) => !a.available)
         .map((a) => a.tier)
         .join(', ');
-      thinSlateMessage = `Partial slate: ${tips.length} Top Winning league 60%+ fixtures qualified (max ${maxAchievableCombinedOdds.toFixed(2)}x). Unavailable tiers (${missingLabels}) withheld rather than lowering the 60% threshold.`;
+      thinSlateMessage = `Selective slate: ${availableTiersCount} of ${accumulators.length} precision slips active. Withheld (${missingLabels}) rather than lowering the 90%+ slip target.`;
     }
 
     const slateDiagnostics: FeaturedSlateDiagnostics = {
       batchDate,
-      minProbabilityRequired: MIN_FEATURED_PROB,
-      minGroupOddsRequired: 1.80,
+      regime: 'PRECISION_90',
+      targetSlipProbability: PRECISION_TARGET_SLIP_PROB,
+      minProbabilityRequired: MIN_TIER_A_PROB,
+      minGroupOddsRequired: MIN_MELBET_ODD,
       totalUpcomingWithMelbetOdds,
       qualifiedFixtureCount: tips.length,
       maxAchievableCombinedOdds,
       isThinSlate,
+      gateFunnel,
       ...(thinSlateMessage ? { thinSlateMessage } : {}),
     };
 
-    // Persist pre-kickoff snapshot to SQLite (safe no-op after kickoff)
+    // Persist pre-kickoff snapshot to SQLite (safe no-op after kickoff; legacy rows stay untouched)
     const nowIso = new Date().toISOString();
     const legRecords: FeaturedTipLegRecord[] = tips.map((tip) => ({
       id: `${batchDate}_${cleanFixtureId(tip.fixture.id)}`,
@@ -2036,7 +2120,7 @@ class FixturesWorkerService {
       timestamp: tip.fixture.timestamp,
       marketKey: tip.market.key,
       marketName: tip.market.name,
-      modelProb: Number(tip.market.probability.toFixed(4)),
+      modelProb: Number((tip.effectiveProb ?? tip.market.probability).toFixed(4)),
       melbetOdds: Number(tip.odds.toFixed(2)),
       fairOdds: Number(tip.fairOdds.toFixed(2)),
       evEdge: Number(tip.evEdge.toFixed(4)),
@@ -2046,6 +2130,10 @@ class FixturesWorkerService {
       convictionScore: tip.convictionScore,
       leagueAccuracy: tip.leagueAccuracy,
       steamDelta: tip.steamDelta,
+      effectiveProb: tip.effectiveProb,
+      consensusGap: tip.consensusGap,
+      completenessScore: tip.completenessScore,
+      marketTier: tip.marketTier,
       tiers: tip.tiers || [],
       status: 'PENDING',
       homeScore: null,
@@ -2066,6 +2154,7 @@ class FixturesWorkerService {
     const payloadObj: FeaturedTipsResponse = {
       success: true,
       evOnly: false,
+      regime: 'PRECISION_90',
       batchDate,
       count: tips.length,
       totalOdds: maxAchievableCombinedOdds,

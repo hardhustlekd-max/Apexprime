@@ -23,8 +23,8 @@ providersRouter.get('/', (req, res) => {
       type: 'REST' as const,
       status: isScrapingEnabled() ? ('ONLINE' as const) : ('STANDBY' as const),
       latencyMs: 0,
-      description: 'Scrapes all real football upcoming fixtures (7-day championship discovery) and full pre-match/live decimal market odds.',
-      features: ['7-Day Championship Discovery', 'Direct GameZip Odds', 'Correct Scores & Combo Markets', 'Opening/Closing Line Steam'],
+      description: 'Fetches all available real football upcoming fixtures from Melbet exclusively during manual Full Sync, plus pre-match/live decimal market odds.',
+      features: ['Full Championship Discovery (Manual Full Sync)', 'Direct GameZip Odds', 'Correct Scores & Combo Markets', 'Opening/Closing Line Steam'],
     };
     res.json({
       success: true,
@@ -170,7 +170,9 @@ providersRouter.post('/flashscore/sync-history', requireAdmin, async (req, res) 
       message: 'Starting historical archive scraper execution...',
     });
 
-    const syncRes = await flashscoreScraperService.syncHistoricalData(7, false);
+    const syncRes = await flashscoreScraperService.syncHistoricalData(7, false, {
+      skipUpcomingRefresh: true,
+    });
     await predictionsDb.init();
     await predictionsDb.syncPendingPredictionResultsFromRemote(true);
     const histPredCount = predictionsDb.countHistoricalPredictions();

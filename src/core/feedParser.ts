@@ -105,23 +105,37 @@ export interface FlashscoreTournamentMeta {
   tournamentTemplateId?: string;
 }
 
-const TEAM_AFFIX_REGEX = /\b(fc|cf|sc|ac|fk|sk|sv|vfb|fsv|rb|bsc|tsg|vfl|spvgg|as|ss|us|cd|ud|sd|rc|ca|cp|afc|cs|cdu|univ|de|da|do|del|la|le|al|el|of|the|club|palloseura|04|05|96|1899|1904|1905)\b/gi;
+const TEAM_AFFIX_REGEX = /\b(fc|cf|sc|ac|fk|sk|sv|vfb|fsv|rb|bsc|tsg|vfl|spvgg|as|ss|us|cd|ud|sd|rc|ca|cp|afc|cs|cdu|univ|kv|kvc|ksv|asd|lr|calcio|shb|de|da|do|del|la|le|al|el|of|the|club|palloseura|04|05|96|1899|1904|1905)\b/gi;
 const TEAM_AFFIX_SET = new Set([
   'fc', 'cf', 'sc', 'ac', 'fk', 'sk', 'sv', 'vfb', 'fsv', 'rb', 'bsc', 'tsg', 'vfl', 'spvgg',
   'as', 'ss', 'us', 'cd', 'ud', 'sd', 'rc', 'ca', 'cp', 'afc', 'cs', 'cdu', 'univ',
+  'kv', 'kvc', 'ksv', 'asd', 'lr', 'calcio', 'shb',
   'de', 'da', 'do', 'del', 'la', 'le', 'al', 'el', 'of', 'the', 'club', 'palloseura',
   '04', '05', '96', '1899', '1904', '1905',
 ]);
 const CONFLICTING_CLUB_TOKENS = new Set([
   'rayo', 'real', 'atletico', 'athletic', 'atletic', 'inter', 'sporting', 'deportivo', 'racing',
   'dynamo', 'dinamo', 'lokomotiv', 'spartak', 'cska', 'olympique', 'olympic', 'cape', 'guayaquil',
-  'miami', 'city', 'united', 'town', 'county', 'rovers', 'wanderers', 'villa', 'forest', 'rangers',
-  'celtic', 'star', 'academy', 'youth', 'junior', 'juniors', 'juvenil', 'reserve', 'reserves', 'res',
-  'promesas', 'castilla', 'mestalla', 'fabril', 'vetusta', 'mirandilla', 'sanse', 'primavera',
-  'jong', 'futsal', 'beach', 'indoor', 'kings', 'women', 'woman', 'femenino', 'femenina', 'femenil',
-  'feminin', 'feminine', 'frauen', 'vrouwen', 'damer', 'kvinner', 'donne', 'femminile', 'ladies', 'girls',
+  'miami', 'rangers', 'celtic', 'star', 'academy', 'youth', 'junior', 'juniors', 'juvenil',
+  'reserve', 'reserves', 'res', 'promesas', 'castilla', 'mestalla', 'fabril', 'vetusta',
+  'mirandilla', 'sanse', 'primavera', 'jong', 'futsal', 'beach', 'indoor', 'kings',
+  'women', 'woman', 'femenino', 'femenina', 'femenil', 'feminin', 'feminine', 'frauen',
+  'vrouwen', 'damer', 'kvinner', 'donne', 'femminile', 'ladies', 'girls',
   'sarandi', 'tula', 'montevideo', 'tivat', 'dzerzhinsk', 'ceska',
 ]);
+const TRAILING_CLUB_SUFFIX_TOKENS = new Set([
+  'united', 'city', 'town', 'county', 'rovers', 'wanderers', 'forest', 'villa', 'albion',
+  'athletic', 'wednesday', 'hotspur', 'argyle', 'orient', 'stanley', 'dons', 'palace',
+  'harriers', 'alexandra', 'north', 'end',
+]);
+// Bare city tokens that host multiple distinct top-flight/EFL clubs sharing the same city name
+const AMBIGUOUS_MULTI_CLUB_CITIES = new Set([
+  'manchester', 'sheffield', 'bristol', 'dundee', 'madrid', 'milan', 'lisbon', 'munich',
+  'berlin', 'prague', 'belgrade', 'athens', 'istanbul', 'bucharest', 'sofia', 'glasgow',
+  'belfast', 'london', 'rome', 'turin', 'seville', 'genoa', 'verona', 'krakow', 'rotterdam',
+  'vienna', 'zurich', 'geneva', 'cairo', 'tehran', 'riyadh', 'jeddah', 'dubai',
+]);
+const WOMEN_SUFFIX_STRIP_REGEX = /\b(?:women(?:'?s)?|woman|femenin[oa]|femenil|feminin[ae]?|frauen|vrouwen|damer|kvinner|donne|femminile|ladies|girls|w|f)\b/gi;
 const COUNTRY_PAREN_REGEX = /\(\s*(?!(?:w|f|fem|femenino|femenina|frauen|vrouwen|ladies|women|u\s*-?\s*\d{2}|b|c|ii|iii|iv|2|3|res|reserves|youth|juv|juvenil|jong|atletic|castilla)\b)[a-z]{3,}\s*\)/gi;
 
 export type TeamCategory = string;
@@ -310,7 +324,24 @@ function normSpacedTeam(name?: string): string {
   return base
     .replace(/\bman\s+(utd|united)\b/g, 'manchester united')
     .replace(/\bman\s+city\b/g, 'manchester city')
-    .replace(/\bparis\s+sg\b/g, 'paris saint germain');
+    .replace(/\bparis\s+sg\b/g, 'paris saint germain')
+    .replace(/\bqpr\b/g, 'queens park rangers')
+    .replace(/\bwest\s+brom\b(?!wich)/g, 'west bromwich')
+    .replace(/\bsporting\s+clube\s+de\s+portugal\b/g, 'sporting cp')
+    .replace(/\bsporting\s+lisbon\b/g, 'sporting cp')
+    .replace(/\bwolves\b/g, 'wolverhampton')
+    .replace(/\bdag\s+red\b/g, 'dagenham redbridge')
+    .replace(/\breal\s+betis\b/g, 'betis')
+    .replace(/\bhellas\s+verona\b/g, 'verona')
+    .replace(/\bvirtus\s+entella\b/g, 'entella')
+    .replace(/\bcitta\s+di\s+palermo\b/g, 'palermo')
+    .replace(/\bsint\s+truidense\b/g, 'saint truiden')
+    .replace(/\bstandard\s+liege\b/g, 'saint liege')
+    .replace(/\boud\s+heverlee\s+leuven\b/g, 'leuven')
+    .replace(/\broyal\s+antwerp\b/g, 'antwerp')
+    .replace(/\bzulte\s+waregem\b/g, 'waregem')
+    .replace(/\br\s+charleroi\b/g, 'charleroi')
+    .replace(/\bshafa\s+baku\b/g, 'safa baku');
 }
 
 function normCoreTeam(name?: string): string {
@@ -375,12 +406,14 @@ function getTeamProfile(name?: string): TeamProfile | null {
   const raw = String(name).trim();
   if (!raw) return null;
 
-  const compact = normCompactTeam(raw);
-  if (!compact) return null;
-
   const category = extractTeamCategory(raw);
-  const spaced = normSpacedTeam(raw);
-  const coreCompact = normCoreTeam(raw).replace(/\s+/g, '');
+  const rawSpaced = normSpacedTeam(raw);
+  const spaced = category.startsWith('WOMEN')
+    ? rawSpaced.replace(WOMEN_SUFFIX_STRIP_REGEX, ' ').replace(/\s+/g, ' ').trim() || rawSpaced
+    : rawSpaced;
+  const compact = category.startsWith('WOMEN') ? spaced.replace(/\s+/g, '') : normCompactTeam(raw);
+  if (!compact) return null;
+  const coreCompact = spaced.replace(TEAM_AFFIX_REGEX, ' ').replace(/\s+/g, '').trim();
   const tokens = spaced.split(' ').filter(Boolean);
   const canonicalTokens = tokens.map((t) => COMMON_TEAM_TOKEN_SYNONYMS[t] || t);
   const canonicalCompact = canonicalTokens.join('');
@@ -423,9 +456,34 @@ function hasIncompatibleExtraTokens(shorter: TeamProfile, longer: TeamProfile): 
       }
     }
   }
-  for (const tok of longer.canonicalTokens) {
-    if (!shortSet.has(tok) && CONFLICTING_CLUB_TOKENS.has(tok)) {
+  const shortNormKey = shorter.canonicalTokens.filter((t) => !TEAM_AFFIX_SET.has(t)).join('');
+  const isAmbiguousCityOnly = AMBIGUOUS_MULTI_CLUB_CITIES.has(shortNormKey);
+  const lastMatchIdx = (() => {
+    for (let i = longer.canonicalTokens.length - 1; i >= 0; i--) {
+      if (shortSet.has(longer.canonicalTokens[i])) return i;
+    }
+    return -1;
+  })();
+
+  for (let i = 0; i < longer.canonicalTokens.length; i++) {
+    const tok = longer.canonicalTokens[i];
+    const rawTok = longer.tokens[i];
+    if (shortSet.has(tok)) continue;
+    // Allow trailing English-style "Athletic" (e.g. "Charlton" <-> "Charlton Athletic", "Wigan" <-> "Wigan Athletic")
+    // while strictly blocking prefix "Athletic"/"Atletico"/"Atletic" (e.g. "Atletico Madrid" vs "Madrid").
+    if (rawTok === 'athletic' && i > lastMatchIdx && !isAmbiguousCityOnly) {
+      continue;
+    }
+    // Always reject strict conflicting tokens (youth/reserves/women/distinct club prefixes/geo disambiguators)
+    if (CONFLICTING_CLUB_TOKENS.has(tok)) {
       return true;
+    }
+    if (TRAILING_CLUB_SUFFIX_TOKENS.has(tok)) {
+      // Allow trailing English-style club suffixes (e.g. "West Ham" <-> "West Ham United", "Leeds" <-> "Leeds United")
+      // ONLY when the suffix trails the matched club name AND the shorter name is not an ambiguous multi-club city.
+      if (isAmbiguousCityOnly || i <= lastMatchIdx) {
+        return true;
+      }
     }
   }
   return false;
@@ -466,8 +524,10 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
     }
   }
 
-  const setTarget = new Set(pTarget.canonicalTokens.filter((t) => t.length >= 2));
-  const setCand = new Set(pCand.canonicalTokens.filter((t) => t.length >= 2));
+  const coreTargetTokens = pTarget.canonicalTokens.filter((t) => !TEAM_AFFIX_SET.has(t) && t.length >= 2);
+  const coreCandTokens = pCand.canonicalTokens.filter((t) => !TEAM_AFFIX_SET.has(t) && t.length >= 2);
+  const setTarget = new Set(coreTargetTokens);
+  const setCand = new Set(coreCandTokens);
   let sharedCount = 0;
   for (const t of setTarget) {
     if (setCand.has(t)) {
@@ -478,8 +538,7 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
   const shorter = setTarget.size <= setCand.size ? pTarget : pCand;
   const longer = shorter === pTarget ? pCand : pTarget;
   if (sharedCount > 0 && sharedCount === minTokens && minTokens > 0) {
-    if (minTokens === 1 && hasIncompatibleExtraTokens(shorter, longer)) return 0;
-    if (hasIncompatibleExtraTokens(shorter, longer) && sharedCount < 2) return 0;
+    if (hasIncompatibleExtraTokens(shorter, longer)) return 0;
     return 300 + sharedCount * 50;
   }
   if (sharedCount >= 2) {

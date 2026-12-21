@@ -752,7 +752,14 @@ export interface FeaturedTipComboOptionDTO {
   kellyStakeFraction?: number;
 }
 
+export type AccumulatorRegime = 'PRECISION_90' | 'LEGACY';
+
+export type FeaturedMarketTier = 'A' | 'B';
+
 export type AccumulatorTier =
+  | 'SAFE_SINGLE'
+  | 'SAFE_DOUBLE'
+  | 'SAFE_TREBLE'
   | 'LOW'
   | 'MEDIUM'
   | 'MEGA'
@@ -761,7 +768,13 @@ export type AccumulatorTier =
   | 'MEGA_400_800'
   | 'MEGA_800_2000';
 
-export const ALL_ACCUMULATOR_TIERS: AccumulatorTier[] = [
+export const PRECISION_ACCUMULATOR_TIERS: AccumulatorTier[] = [
+  'SAFE_SINGLE',
+  'SAFE_DOUBLE',
+  'SAFE_TREBLE',
+];
+
+export const LEGACY_ACCUMULATOR_TIERS: AccumulatorTier[] = [
   'LOW',
   'MEDIUM',
   'MEGA',
@@ -771,7 +784,23 @@ export const ALL_ACCUMULATOR_TIERS: AccumulatorTier[] = [
   'MEGA_800_2000',
 ];
 
+export const ALL_ACCUMULATOR_TIERS: AccumulatorTier[] = [
+  ...PRECISION_ACCUMULATOR_TIERS,
+  ...LEGACY_ACCUMULATOR_TIERS,
+];
+
 export type FeaturedTipStatus = 'PENDING' | 'WON' | 'LOST' | 'VOID';
+
+export interface FeaturedGateFunnel {
+  evaluatedCount: number;
+  rejectedDataQuality: number;
+  rejectedUnprovenLeague: number;
+  rejectedMarketTier: number;
+  rejectedProbFloor: number;
+  rejectedConsensusGap: number;
+  rejectedOddsUnavailable: number;
+  passedCount: number;
+}
 
 export interface FeaturedTipDTO {
   fixture: Fixture;
@@ -799,6 +828,12 @@ export interface FeaturedTipDTO {
   steamDelta?: number;
   compositeScore?: number;
   tiers?: AccumulatorTier[];
+  effectiveProb?: number;
+  calibratedProb?: number;
+  consensusGap?: number;
+  completenessScore?: number;
+  marketTier?: FeaturedMarketTier;
+  regime?: AccumulatorRegime;
 }
 
 export interface FeaturedAccumulatorLegItem {
@@ -822,6 +857,10 @@ export interface FeaturedAccumulatorLegItem {
   convictionTier?: ConvictionTier;
   leagueAccuracy?: number;
   steamDelta?: number;
+  effectiveProb?: number;
+  consensusGap?: number;
+  completenessScore?: number;
+  marketTier?: FeaturedMarketTier;
   status: FeaturedTipStatus;
   homeScore?: number | null;
   awayScore?: number | null;
@@ -831,9 +870,11 @@ export interface FeaturedAccumulatorGroupDTO {
   id: string;
   batchDate: string;
   tier: AccumulatorTier;
+  regime?: AccumulatorRegime;
   label: string;
   targetMinOdds: number;
   targetMaxOdds?: number;
+  targetMinCombinedProb?: number;
   available: boolean;
   unavailableReason?: string;
   legCount: number;
@@ -854,6 +895,8 @@ export interface FeaturedAccumulatorGroupDTO {
 
 export interface FeaturedSlateDiagnostics {
   batchDate: string;
+  regime?: AccumulatorRegime;
+  targetSlipProbability?: number;
   minProbabilityRequired: number;
   minGroupOddsRequired: number;
   totalUpcomingWithMelbetOdds: number;
@@ -861,6 +904,7 @@ export interface FeaturedSlateDiagnostics {
   maxAchievableCombinedOdds: number;
   isThinSlate: boolean;
   thinSlateMessage?: string;
+  gateFunnel?: FeaturedGateFunnel;
 }
 
 export interface FeaturedTipLegRecord {
@@ -886,6 +930,10 @@ export interface FeaturedTipLegRecord {
   convictionScore?: number;
   leagueAccuracy?: number;
   steamDelta?: number;
+  effectiveProb?: number;
+  consensusGap?: number;
+  completenessScore?: number;
+  marketTier?: FeaturedMarketTier;
   tiers: AccumulatorTier[];
   status: FeaturedTipStatus;
   homeScore?: number | null;
@@ -927,6 +975,7 @@ export interface FeaturedTipsEvaluationSummary {
   slipWinRate: number;
   slipFlatRoiPct: number;
   byTier: Record<AccumulatorTier, FeaturedTierEvaluationStats>;
+  byRegime?: Record<AccumulatorRegime, FeaturedTierEvaluationStats>;
 }
 
 export interface FeaturedTipsEvaluationResponse {
@@ -943,6 +992,7 @@ export interface FeaturedTipsResponse {
   sqliteBlocked?: boolean;
   sqliteGate?: SqliteGateState;
   evOnly?: boolean;
+  regime?: AccumulatorRegime;
   batchDate?: string;
   count: number;
   totalOdds: number;

@@ -1186,15 +1186,18 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                       variant={excludeVolatileLeaguesLocal ? 'secondary' : 'primary'}
                       size="xs"
                       onClick={() => handleToggleExcludeVolatile(!excludeVolatileLeaguesLocal)}
-                      title="Toggle whether high-volatility/parity leagues are excluded from default feeds and predictions"
+                      title="Toggle whether high-volatility/parity leagues are hidden from default fixture feeds. All real senior leagues are still scraped and predicted, and Featured Tips uses dynamic V_L and win-rate gates."
                     >
-                      <span>{excludeVolatileLeaguesLocal ? 'Turn Off Filter' : 'Exclude Volatile Leagues'}</span>
+                      <span>{excludeVolatileLeaguesLocal ? 'Turn Off Filter' : 'Hide Volatile Leagues'}</span>
                     </Button>
                   )}
                 </div>
               </div>
 
               <div className="px-3.5 pb-3.5 pt-1.5 space-y-2.5 text-xs text-theme-sub">
+                <p className="text-2xs text-theme-dim">
+                  Display filter only — scraping and predictions include all real senior leagues, and Featured Tips gates picks dynamically using live volatility (V_L &le; 1.15) and proven league accuracy.
+                </p>
                 <div>
                   <Input
                     placeholder="Search volatile leagues..."

@@ -265,7 +265,6 @@ export class HydrationWorkerService {
       const histCount = histCountMap.get(league.leagueCode) || 0;
       const popPriorityBoost = Math.round(league.popularity / 18);
       const lastArchMs = reg?.lastArchiveSyncedAt ? Date.parse(reg.lastArchiveSyncedAt) : 0;
-      const lastFixMs = reg?.lastFixturesSyncedAt ? Date.parse(reg.lastFixturesSyncedAt) : 0;
       const noStandingsUntilMs = reg?.noStandingsUntil ? Date.parse(reg.noStandingsUntil) : 0;
 
       if (histCount < 25 && (!lastArchMs || nowMs - lastArchMs > TWELVE_HOURS_MS)) {
@@ -284,21 +283,7 @@ export class HydrationWorkerService {
         });
       }
 
-      if (league.unalignedCount > 0 && (!lastFixMs || nowMs - lastFixMs > TWELVE_HOURS_MS)) {
-        tasksToEnqueue.push({
-          fixtureId: `league:${league.leagueCode}`,
-          taskType: 'FIXTURES',
-          targetKey: league.leagueCode,
-          priority: 875 + popPriorityBoost + Math.min(35, league.unalignedCount * 4),
-          payload: {
-            leagueCode: league.leagueCode,
-            leagueName: league.leagueName,
-            country: league.country,
-            flashscoreUrl: league.leagueUrl,
-          },
-          forceRequeue: options?.forceRequeue,
-        });
-      }
+      // Upcoming fixture discovery runs strictly inside the manual Full Sync process.
 
       if (!league.hasStandings && !(noStandingsUntilMs > nowMs)) {
         tasksToEnqueue.push({
@@ -524,23 +509,35 @@ export class HydrationWorkerService {
   ): Promise<{ status: 'COMPLETED' | 'SKIPPED' | 'RETRY'; reason?: string; fixtureId?: string; leagueCode?: string }> {
     const payload = this.parsePayload(task);
 
+    const sanitizeFlashscorePath = (raw: unknown): string | null => {
+      if (!raw) return null;
+      let clean = String(raw).trim().replace(/^https?:\/\/(?:www\.)?flashscore\.[a-z.]+/i, '');
+      if (!clean.startsWith('/')) clean = `/${clean}`;
+      clean = clean.replace(/\/{2,}/g, '/');
+      clean = clean.replace(/\/+(?:standings|results|fixtures|archive)\/?$/i, '/');
+      if (!clean.endsWith('/')) clean = `${clean}/`;
+      return /^\/football\/[a-z0-9-]+(?:\/[a-z0-9-]+){1,3}\/$/i.test(clean) ? clean.toLowerCase() : null;
+    };
+
     if (task.taskType === 'ARCHIVE') {
       const leagueCode = String(payload.leagueCode || task.targetKey || '').toLowerCase().trim();
       const leagueName = String(payload.leagueName || leagueCode);
       const country = payload.country ? String(payload.country) : undefined;
-      let basePath: string | null = payload.flashscoreUrl ? String(payload.flashscoreUrl) : null;
+      let basePath: string | null = sanitizeFlashscorePath(payload.flashscoreUrl);
       if (!basePath) {
-        basePath = await flashscoreScraperService.discoverFlashscoreTournamentPath(country, leagueName, leagueCode);
+        basePath = sanitizeFlashscorePath(
+          await flashscoreScraperService.discoverFlashscoreTournamentPath(country, leagueName, leagueCode)
+        );
       }
       if (!basePath) {
         return { status: 'SKIPPED', reason: `No Flashscore URL discovered for archive ${leagueCode}` };
       }
-      const resultsPath = `${basePath.replace(/\/results\/?$/, '')}/results/`;
+      const resultsPath = `${basePath.replace(/\/+(?:results\/?)?$/i, '')}/results/`;
       const matches = await flashscoreScraperService.scrapeLeagueArchive(resultsPath, leagueCode, 2, false);
       if (matches.length > 0 && isSqliteEnabled()) {
         db.insertHistoricalMatches(matches);
-      }
-      if (isSqliteEnabled()) {
+        const prevCount =
+          db.getLeagueRegistryAll().find((r) => r.leagueCode.toLowerCase() === leagueCode)?.archiveMatchesCount || 0;
         db.upsertLeagueRegistryBatch([
           {
             leagueKey: leagueCode,
@@ -549,29 +546,22 @@ export class HydrationWorkerService {
             country,
             flashscoreUrl: basePath,
             lastArchiveSyncedAt: new Date().toISOString(),
-            archiveMatchesCount: matches.length,
+            archiveMatchesCount: Math.max(prevCount, matches.length),
           },
         ]);
+        return { status: 'COMPLETED', leagueCode };
       }
-      return { status: matches.length > 0 ? 'COMPLETED' : 'SKIPPED', leagueCode };
+      return {
+        status: 'SKIPPED',
+        reason: `No archive results returned for ${leagueCode} (${resultsPath})`,
+        leagueCode,
+      };
     }
 
     if (task.taskType === 'FIXTURES') {
-      const leagueCode = String(payload.leagueCode || task.targetKey || '').toLowerCase().trim();
-      const leagueName = String(payload.leagueName || leagueCode);
-      const country = payload.country ? String(payload.country) : undefined;
-      let basePath: string | null = payload.flashscoreUrl ? String(payload.flashscoreUrl) : null;
-      if (!basePath) {
-        basePath = await flashscoreScraperService.discoverFlashscoreTournamentPath(country, leagueName, leagueCode);
-      }
-      if (!basePath) {
-        return { status: 'SKIPPED', reason: `No Flashscore URL discovered for fixtures ${leagueCode}` };
-      }
-      const res = await flashscoreScraperService.scrapeLeagueUpcomingFixtures(basePath, leagueCode, leagueName, country);
       return {
-        status: res.scrapedCount > 0 ? 'COMPLETED' : 'SKIPPED',
-        reason: res.scrapedCount === 0 ? 'No upcoming fixtures returned on competition page' : undefined,
-        leagueCode,
+        status: 'SKIPPED',
+        reason: 'Upcoming fixture fetching is restricted to the manual Full Sync process',
       };
     }
 
@@ -625,7 +615,8 @@ export class HydrationWorkerService {
       const h2h = await flashscoreScraperService.getMatchHeadToHead(
         fixture.id,
         fixture.homeTeam,
-        fixture.awayTeam
+        fixture.awayTeam,
+        { div: fixture.league, leagueName: fixture.leagueName, stage: fixture.stage }
       );
       if (isPopulatedH2HMeasurement(h2h)) {
         return { status: 'COMPLETED', fixtureId: fixture.id };

@@ -1,15 +1,18 @@
 import {
+  AccumulatorRegime,
   AccumulatorTier,
   ALL_ACCUMULATOR_TIERS,
   cleanFixtureId,
   FeaturedAccumulatorGroupDTO,
   FeaturedAccumulatorLegItem,
+  FeaturedMarketTier,
   FeaturedTierEvaluationStats,
   FeaturedTipLegRecord,
   FeaturedTipsEvaluationResponse,
   FeaturedTipsEvaluationSummary,
   FeaturedTipStatus,
 } from './types.js';
+import { getTierRegime } from './featuredAccumulatorBuilder.js';
 import { isMatchStarted, normalizeDateStr } from './dateUtils.js';
 import { evaluateMarketOutcome } from './marketEvaluator.js';
 import { isSqliteEnabled, notifyDbMutation, sqliteDb } from './sqliteClient.js';
@@ -58,6 +61,9 @@ export function createEmptyFeaturedEvaluationSummary(): FeaturedTipsEvaluationSu
     slipWinRate: 0,
     slipFlatRoiPct: 0,
     byTier: {
+      SAFE_SINGLE: createEmptyTierStats(),
+      SAFE_DOUBLE: createEmptyTierStats(),
+      SAFE_TREBLE: createEmptyTierStats(),
       LOW: createEmptyTierStats(),
       MEDIUM: createEmptyTierStats(),
       MEGA: createEmptyTierStats(),
@@ -65,6 +71,10 @@ export function createEmptyFeaturedEvaluationSummary(): FeaturedTipsEvaluationSu
       MEGA_200_400: createEmptyTierStats(),
       MEGA_400_800: createEmptyTierStats(),
       MEGA_800_2000: createEmptyTierStats(),
+    },
+    byRegime: {
+      PRECISION_90: createEmptyTierStats(),
+      LEGACY: createEmptyTierStats(),
     },
   };
 }
@@ -76,8 +86,31 @@ interface ResolvedMatchOutcome {
 }
 
 class FeaturedTipsDatabase {
+  private precisionColsEnsured = false;
+
+  private ensurePrecisionColumns(): void {
+    if (this.precisionColsEnsured || !isSqliteEnabled()) return;
+    const cols: Array<[string, string]> = [
+      ['effective_prob', 'REAL'],
+      ['consensus_gap', 'REAL'],
+      ['completeness_score', 'REAL'],
+      ['market_tier', 'TEXT'],
+    ];
+    for (const [col, def] of cols) {
+      try {
+        sqliteDb.exec(`ALTER TABLE featured_tip_legs ADD COLUMN ${col} ${def}`);
+      } catch {
+        // Column already exists
+      }
+    }
+    this.precisionColsEnsured = true;
+  }
+
   private mapLegRow(row: any): FeaturedTipLegRecord {
     const tiers = safeParseJson<AccumulatorTier[]>(row.tiers_json, []);
+    const rawTier = row.market_tier ? String(row.market_tier).toUpperCase() : undefined;
+    const marketTier: FeaturedMarketTier | undefined =
+      rawTier === 'A' || rawTier === 'B' ? rawTier : undefined;
     return {
       id: String(row.id),
       batchDate: String(row.batch_date),
@@ -111,6 +144,19 @@ class FeaturedTipsDatabase {
         row.steam_delta !== null && row.steam_delta !== undefined
           ? Number(row.steam_delta)
           : undefined,
+      effectiveProb:
+        row.effective_prob !== null && row.effective_prob !== undefined
+          ? Number(row.effective_prob)
+          : undefined,
+      consensusGap:
+        row.consensus_gap !== null && row.consensus_gap !== undefined
+          ? Number(row.consensus_gap)
+          : undefined,
+      completenessScore:
+        row.completeness_score !== null && row.completeness_score !== undefined
+          ? Number(row.completeness_score)
+          : undefined,
+      marketTier,
       tiers: Array.isArray(tiers) ? tiers : [],
       status: (String(row.status || 'PENDING').toUpperCase() as FeaturedTipStatus) || 'PENDING',
       homeScore:
@@ -125,16 +171,20 @@ class FeaturedTipsDatabase {
 
   private mapAccumulatorRow(row: any): FeaturedAccumulatorGroupDTO {
     const legs = safeParseJson<FeaturedAccumulatorLegItem[]>(row.legs_json, []);
+    const tier = String(row.tier).toUpperCase() as AccumulatorTier;
+    const regime = getTierRegime(tier);
     return {
       id: String(row.id),
       batchDate: String(row.batch_date),
-      tier: String(row.tier).toUpperCase() as AccumulatorTier,
+      tier,
+      regime,
       label: String(row.label),
-      targetMinOdds: Number(row.target_min_odds ?? 1.8),
+      targetMinOdds: Number(row.target_min_odds ?? 1.05),
       targetMaxOdds:
         row.target_max_odds !== null && row.target_max_odds !== undefined
           ? Number(row.target_max_odds)
           : undefined,
+      targetMinCombinedProb: regime === 'PRECISION_90' ? (tier === 'SAFE_SINGLE' ? 0.92 : 0.90) : undefined,
       available: true,
       legCount: Number(row.leg_count ?? legs.length),
       totalOdds: Number(row.total_odds ?? 1),
@@ -290,6 +340,7 @@ class FeaturedTipsDatabase {
     if (!isSqliteEnabled() || !batchDate) return;
     if (legs.length === 0 && accumulators.length === 0) return;
 
+    this.ensurePrecisionColumns();
     const now = new Date().toISOString();
     let changed = false;
 
@@ -304,10 +355,11 @@ class FeaturedTipsDatabase {
           match_date, kick_off_time, timestamp, market_key, market_name,
           model_prob, melbet_odds, fair_odds, ev_edge, kelly_fraction,
           composite_score, conviction_tier, conviction_score, league_accuracy,
-          steam_delta, tiers_json, status, home_score, away_score,
+          steam_delta, tiers_json, effective_prob, consensus_gap, completeness_score, market_tier,
+          status, home_score, away_score,
           snapshot_locked, created_at, settled_at
         ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `);
       const updatePendingLegStmt = sqliteDb.prepare(`
@@ -316,7 +368,8 @@ class FeaturedTipsDatabase {
             market_key = ?, market_name = ?, model_prob = ?, melbet_odds = ?,
             fair_odds = ?, ev_edge = ?, kelly_fraction = ?, composite_score = ?,
             conviction_tier = ?, conviction_score = ?, league_accuracy = ?,
-            steam_delta = ?, tiers_json = ?
+            steam_delta = ?, tiers_json = ?,
+            effective_prob = ?, consensus_gap = ?, completeness_score = ?, market_tier = ?
         WHERE id = ?
       `);
 
@@ -375,6 +428,10 @@ class FeaturedTipsDatabase {
               leg.leagueAccuracy ?? null,
               leg.steamDelta ?? null,
               tiersJson,
+              leg.effectiveProb ?? null,
+              leg.consensusGap ?? null,
+              leg.completenessScore ?? null,
+              leg.marketTier ?? null,
               'PENDING',
               null,
               null,
@@ -408,6 +465,10 @@ class FeaturedTipsDatabase {
                 leg.leagueAccuracy ?? null,
                 leg.steamDelta ?? null,
                 tiersJson,
+                leg.effectiveProb ?? null,
+                leg.consensusGap ?? null,
+                leg.completenessScore ?? null,
+                leg.marketTier ?? null,
                 existing.id
               );
               changed = true;
@@ -720,6 +781,7 @@ class FeaturedTipsDatabase {
       };
     }
 
+    this.ensurePrecisionColumns();
     this.reconcileFeaturedTipsOutcomes();
 
     try {
@@ -735,14 +797,17 @@ class FeaturedTipsDatabase {
           `SELECT * FROM featured_accumulators
            ORDER BY batch_date DESC,
              CASE tier
-               WHEN 'LOW' THEN 1
-               WHEN 'MEDIUM' THEN 2
-               WHEN 'MEGA' THEN 3
-               WHEN 'MEGA_50_200' THEN 4
-               WHEN 'MEGA_200_400' THEN 5
-               WHEN 'MEGA_400_800' THEN 6
-               WHEN 'MEGA_800_2000' THEN 7
-               ELSE 8
+               WHEN 'SAFE_SINGLE' THEN 1
+               WHEN 'SAFE_DOUBLE' THEN 2
+               WHEN 'SAFE_TREBLE' THEN 3
+               WHEN 'LOW' THEN 4
+               WHEN 'MEDIUM' THEN 5
+               WHEN 'MEGA' THEN 6
+               WHEN 'MEGA_50_200' THEN 7
+               WHEN 'MEGA_200_400' THEN 8
+               WHEN 'MEGA_400_800' THEN 9
+               WHEN 'MEGA_800_2000' THEN 10
+               ELSE 11
              END ASC`
         )
         .all() as any[];
@@ -789,6 +854,9 @@ class FeaturedTipsDatabase {
       summary.totalSlips = accumulators.length;
       let totalSlipProfitUnits = 0;
       const tierProfitUnits: Record<AccumulatorTier, number> = {
+        SAFE_SINGLE: 0,
+        SAFE_DOUBLE: 0,
+        SAFE_TREBLE: 0,
         LOW: 0,
         MEDIUM: 0,
         MEGA: 0,
@@ -798,6 +866,9 @@ class FeaturedTipsDatabase {
         MEGA_800_2000: 0,
       };
       const tierOddsSum: Record<AccumulatorTier, number> = {
+        SAFE_SINGLE: 0,
+        SAFE_DOUBLE: 0,
+        SAFE_TREBLE: 0,
         LOW: 0,
         MEDIUM: 0,
         MEGA: 0,
@@ -806,33 +877,51 @@ class FeaturedTipsDatabase {
         MEGA_400_800: 0,
         MEGA_800_2000: 0,
       };
+      const regimeProfitUnits: Record<AccumulatorRegime, number> = {
+        PRECISION_90: 0,
+        LEGACY: 0,
+      };
+      const regimeOddsSum: Record<AccumulatorRegime, number> = {
+        PRECISION_90: 0,
+        LEGACY: 0,
+      };
 
       for (const acc of accumulators) {
         const tierBucket = summary.byTier[acc.tier];
+        const regime: AccumulatorRegime = acc.regime ?? getTierRegime(acc.tier);
+        const regimeBucket = summary.byRegime![regime];
         if (!tierBucket) continue;
         tierBucket.total++;
         tierOddsSum[acc.tier] += acc.totalOdds;
+        regimeBucket.total++;
+        regimeOddsSum[regime] += acc.totalOdds;
 
         if (acc.status === 'WON') {
           summary.wonSlips++;
           tierBucket.won++;
+          regimeBucket.won++;
           const net =
             acc.settledReturnUnits !== undefined
               ? acc.settledReturnUnits
               : (acc.effectiveSettledOdds ?? acc.totalOdds) - 1;
           totalSlipProfitUnits += net;
           tierProfitUnits[acc.tier] += net;
+          regimeProfitUnits[regime] += net;
         } else if (acc.status === 'LOST') {
           summary.lostSlips++;
           tierBucket.lost++;
+          regimeBucket.lost++;
           totalSlipProfitUnits -= 1;
           tierProfitUnits[acc.tier] -= 1;
+          regimeProfitUnits[regime] -= 1;
         } else if (acc.status === 'VOID') {
           summary.voidSlips++;
           tierBucket.voidCount++;
+          regimeBucket.voidCount++;
         } else {
           summary.pendingSlips++;
           tierBucket.pending++;
+          regimeBucket.pending++;
         }
       }
 
@@ -857,6 +946,19 @@ class FeaturedTipsDatabase {
             : 0;
         bucket.avgTotalOdds =
           bucket.total > 0 ? Number((tierOddsSum[tier] / bucket.total).toFixed(2)) : 0;
+      }
+
+      for (const regime of ['PRECISION_90', 'LEGACY'] as AccumulatorRegime[]) {
+        const bucket = summary.byRegime![regime];
+        bucket.settled = bucket.won + bucket.lost;
+        bucket.winRate =
+          bucket.settled > 0 ? Number(((bucket.won / bucket.settled) * 100).toFixed(1)) : 0;
+        bucket.flatRoiPct =
+          bucket.settled > 0
+            ? Number(((regimeProfitUnits[regime] / bucket.settled) * 100).toFixed(1))
+            : 0;
+        bucket.avgTotalOdds =
+          bucket.total > 0 ? Number((regimeOddsSum[regime] / bucket.total).toFixed(2)) : 0;
       }
 
       return {

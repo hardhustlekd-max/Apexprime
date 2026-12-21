@@ -833,45 +833,19 @@ export class MelbetOddsService {
     return null;
   }
 
-  private hasMelbetUpcomingCoverage(): boolean {
-    if (!isSqliteEnabled()) return false;
-    if (db.hasCyrillicUpcomingData()) {
-      db.purgeCyrillicFixtures();
-      return false;
-    }
-    const day0 = getUtcDateStr(0);
-    const day1 = getUtcDateStr(1);
-    const day2 = getUtcDateStr(2);
-    const counts = db.getUpcomingDateCounts([day0, day1, day2]);
-    const hasDays = (counts[day1] || 0) > 0 && (counts[day2] || 0) > 0;
-    if (!hasDays) return false;
-    const sample = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 25 });
-    return sample.some((f) => f.providerId === 'MELBET' || String(f.id || '').startsWith('mb_'));
-  }
-
+  /**
+   * Disabled automatic upcoming-fixture fetcher.
+   * Upcoming fixture fetching is strictly limited to the manual Full Sync process.
+   */
   public async ensureUpcomingMultiDayCoverage(): Promise<void> {
-    if (!isScrapingEnabled() || !isSqliteEnabled()) {
-      return;
-    }
-    if (this.hasMelbetUpcomingCoverage()) {
-      return;
-    }
-    if (Date.now() - this.lastUpcomingSyncAt < 5 * 60 * 1000 && !this.upcomingSyncPromise) {
-      return;
-    }
-    try {
-      await this.scrapeUpcomingFixtures({ forceRefresh: true });
-    } catch {
-      // Non-fatal fallback; DB returns whatever is currently stored
-    }
+    return;
   }
 
-  private async fetch7DayChampionships(
-    horizonMinutes = 10080,
+  private async fetchAllChampionships(
     signal?: AbortSignal
-  ): Promise<MelbetChampSummary[]> {
+  ): Promise<{ totalRaw: number; championships: MelbetChampSummary[] }> {
     const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
-      `/service-api/LineFeed/GetChampsZip?sport=1&lng=en&tf=${horizonMinutes}`,
+      '/service-api/LineFeed/GetChampsZip?sport=1&lng=en',
       signal
     );
     const rawList = Array.isArray(res?.Value) ? res.Value : [];
@@ -881,7 +855,6 @@ export class MelbetOddsService {
     for (const champ of rawList) {
       if (!champ || typeof champ.LI !== 'number' || champ.LI <= 0) continue;
       if (seenIds.has(champ.LI)) continue;
-      if (typeof champ.GC === 'number' && champ.GC <= 0) continue;
 
       const title = String(champ.LE || champ.L || '').trim();
       const country = String(champ.CN || '').trim();
@@ -898,47 +871,75 @@ export class MelbetOddsService {
       filtered.push(champ);
     }
 
-    return filtered;
+    return { totalRaw: rawList.length, championships: filtered };
+  }
+
+  private async fetchAllGamesForChampionship(
+    champ: MelbetChampSummary,
+    signal?: AbortSignal
+  ): Promise<{ games: MelbetGameSummary[]; usedChampZip: boolean }> {
+    // Get1x2_VZip silently caps responses at 50 items, whereas GetChampZip returns the full Value.G list.
+    const needsFullChampZip = typeof champ.GC === 'number' && champ.GC > 50;
+    if (!needsFullChampZip) {
+      const res = await this.fetchMelbetJson<{ Value?: MelbetGameSummary[] }>(
+        `/service-api/LineFeed/Get1x2_VZip?sports=1&champs=${encodeURIComponent(
+          String(champ.LI)
+        )}&count=500&lng=en&mode=4&getEmpty=true`,
+        signal
+      );
+      const games = Array.isArray(res?.Value) ? res.Value : [];
+      if (games.length < 50) {
+        return { games, usedChampZip: false };
+      }
+    }
+
+    const zipRes = await this.fetchMelbetJson<{
+      Value?: { G?: MelbetGameSummary[]; L?: string; LE?: string; CN?: string };
+    }>(
+      `/service-api/LineFeed/GetChampZip?champ=${encodeURIComponent(String(champ.LI))}&lng=en`,
+      signal
+    );
+    const zipGames = Array.isArray(zipRes?.Value?.G) ? zipRes.Value.G : [];
+    const fallbackLeague = zipRes?.Value?.LE || zipRes?.Value?.L || champ.LE || champ.L;
+    const fallbackCountry = zipRes?.Value?.CN || champ.CN;
+    const enriched = zipGames.map((g) => ({
+      ...g,
+      L: g.L || fallbackLeague,
+      LE: g.LE || fallbackLeague,
+      CN: g.CN || fallbackCountry,
+    }));
+    return { games: enriched, usedChampZip: true };
   }
 
   /**
-   * Scrapes all real football upcoming fixtures across Melbet championships within the next 7 days,
-   * clears unstarted legacy Flashscore upcoming rows upon successful discovery, and persists into SQLite.
+   * Scrapes ALL real football upcoming fixtures available across all Melbet championships
+   * (no 7-day ceiling and no 50-game per-championship cap).
+   * Strictly gated behind `manualFullSync: true` so no background or separate route can trigger it.
    */
   public async scrapeUpcomingFixtures(options?: {
     dateFilter?: string;
     forceRefresh?: boolean;
     horizonDays?: number;
+    manualFullSync?: boolean;
     shouldStop?: () => boolean;
     signal?: AbortSignal;
   }): Promise<Fixture[]> {
     const dateFilter = options?.dateFilter;
     const filterUpper = (dateFilter || '').trim().toUpperCase();
-    const isSingleDayFilter = Boolean(dateFilter) && !['ALL', 'NEXT_3_DAYS', 'THIS_WEEK'].includes(filterUpper);
 
-    if (!isScrapingEnabled()) {
+    if (!options?.manualFullSync || !isScrapingEnabled() || !isSqliteEnabled()) {
       return isSqliteEnabled() ? db.getUpcomingFixtures(undefined, dateFilter) : [];
-    }
-    if (!isSqliteEnabled()) {
-      return [];
-    }
-
-    if (!options?.forceRefresh) {
-      const sqliteUpcoming = db.getUpcomingFixtures(undefined, dateFilter);
-      const hasCoverage = isSingleDayFilter
-        ? sqliteUpcoming.some((f) => f.providerId === 'MELBET' || String(f.id || '').startsWith('mb_'))
-        : sqliteUpcoming.length > 0 && this.hasMelbetUpcomingCoverage();
-      if (hasCoverage) {
-        return sqliteUpcoming;
-      }
     }
 
     const runMelbetUpcomingScrape = async (): Promise<Fixture[]> => {
-      const horizonDays = Math.min(7, Math.max(1, options?.horizonDays ?? 7));
-      const horizonMinutes = horizonDays * 1440;
+      const explicitHorizonDays =
+        typeof options?.horizonDays === 'number' && Number.isFinite(options.horizonDays) && options.horizonDays > 0
+          ? options.horizonDays
+          : null;
       const nowSec = Math.floor(Date.now() / 1000);
       const minKickoffSec = nowSec - 15 * 60;
-      const maxKickoffSec = nowSec + horizonDays * 86_400 + 3600;
+      const maxKickoffSec = explicitHorizonDays ? nowSec + explicitHorizonDays * 86_400 + 3600 : Infinity;
+      const sevenDayCutoffSec = nowSec + 7 * 86_400 + 3600;
       const isStopped = () =>
         Boolean(
           options?.signal?.aborted ||
@@ -950,17 +951,47 @@ export class MelbetOddsService {
 
       const scrapedFixtures: Fixture[] = [];
       const seenGameIds = new Set<number>();
+      let rawGamesSeen = 0;
+      let champZipExpanded = 0;
+      let beyond7DaysCount = 0;
+      const filteredCounts = {
+        duplicate: 0,
+        nonFootball: 0,
+        propSubgame: 0,
+        outOfWindow: 0,
+        missingTeams: 0,
+        excludedLeague: 0,
+      };
+      let minDate = '';
+      let maxDate = '';
 
       const ingestGame = (g: MelbetGameSummary, champContext?: MelbetChampSummary) => {
+        rawGamesSeen++;
         if (!g || typeof g.I !== 'number' || g.I <= 0) return;
-        if (seenGameIds.has(g.I)) return;
-        if (g.SI !== undefined && g.SI !== 1) return;
-        if (g.TG && g.TG.trim().length > 0) return;
-        if (typeof g.S !== 'number' || g.S < minKickoffSec || g.S > maxKickoffSec) return;
+        if (seenGameIds.has(g.I)) {
+          filteredCounts.duplicate++;
+          return;
+        }
+        if (g.SI !== undefined && g.SI !== 1) {
+          filteredCounts.nonFootball++;
+          return;
+        }
+        // Skip prop sub-games (e.g. "Duel between Players (Goals)") carrying non-empty TG
+        if (g.TG && g.TG.trim().length > 0) {
+          filteredCounts.propSubgame++;
+          return;
+        }
+        if (typeof g.S !== 'number' || g.S < minKickoffSec || g.S > maxKickoffSec) {
+          filteredCounts.outOfWindow++;
+          return;
+        }
 
         const homeTeam = String(g.O1E || g.O1 || '').trim();
         const awayTeam = String(g.O2E || g.O2 || '').trim();
-        if (!homeTeam || !awayTeam) return;
+        if (!homeTeam || !awayTeam) {
+          filteredCounts.missingTeams++;
+          return;
+        }
 
         const rawLeague = String(g.LE || g.L || champContext?.LE || champContext?.L || '').trim();
         const rawCountry = String(g.CN || champContext?.CN || '').trim();
@@ -972,6 +1003,7 @@ export class MelbetOddsService {
           CYBER_OR_VIRTUAL_PATTERN.test(homeTeam) ||
           CYBER_OR_VIRTUAL_PATTERN.test(awayTeam)
         ) {
+          filteredCounts.excludedLeague++;
           return;
         }
 
@@ -987,6 +1019,7 @@ export class MelbetOddsService {
             awayTeam
           )
         ) {
+          filteredCounts.excludedLeague++;
           return;
         }
 
@@ -994,6 +1027,9 @@ export class MelbetOddsService {
         const dt = new Date(g.S * 1000);
         const matchDate = dt.toISOString().slice(0, 10);
         const kickOffTime = dt.toISOString().slice(11, 16);
+        if (!minDate || matchDate < minDate) minDate = matchDate;
+        if (!maxDate || matchDate > maxDate) maxDate = matchDate;
+        if (g.S > sevenDayCutoffSec) beyond7DaysCount++;
 
         const homeImg = g.O1IMG?.[0];
         const awayImg = g.O2IMG?.[0];
@@ -1033,9 +1069,9 @@ export class MelbetOddsService {
         });
       };
 
-      const champs = await this.fetch7DayChampionships(horizonMinutes, options?.signal).catch(
-        () => [] as MelbetChampSummary[]
-      );
+      const { totalRaw: totalRawChamps, championships: champs } = await this.fetchAllChampionships(
+        options?.signal
+      ).catch(() => ({ totalRaw: 0, championships: [] as MelbetChampSummary[] }));
       await this.getActiveMelbetLeagues({ forceRefresh: Boolean(options?.forceRefresh), signal: options?.signal }).catch(
         () => [] as ActiveMelbetLeague[]
       );
@@ -1050,13 +1086,11 @@ export class MelbetOddsService {
             if (idx >= champs.length) break;
             const champ = champs[idx];
             try {
-              const res = await this.fetchMelbetJson<{ Value?: MelbetGameSummary[] }>(
-                `/service-api/LineFeed/Get1x2_VZip?sports=1&champs=${encodeURIComponent(
-                  String(champ.LI)
-                )}&count=500&lng=en&tf=${horizonMinutes}&mode=4&getEmpty=true`,
+              const { games, usedChampZip } = await this.fetchAllGamesForChampionship(
+                champ,
                 options?.signal
               );
-              const games = Array.isArray(res?.Value) ? res.Value : [];
+              if (usedChampZip) champZipExpanded++;
               for (const g of games) {
                 ingestGame(g, champ);
               }
@@ -1098,11 +1132,18 @@ export class MelbetOddsService {
           level: 'SUCCESS',
           category: 'DATA_FETCH',
           source: 'MelbetScraper',
-          message: `Scraped ${scrapedFixtures.length} upcoming fixtures across ${champs.length} Melbet championships (${horizonDays}-day window)`,
+          message: `Scraped ${scrapedFixtures.length} upcoming fixtures across ${champs.length}/${totalRawChamps} Melbet championships (${minDate} to ${maxDate}, ${beyond7DaysCount} beyond 7 days)`,
           details: {
             count: scrapedFixtures.length,
-            championships: champs.length,
-            horizonDays,
+            championshipsQueried: champs.length,
+            championshipsTotalRaw: totalRawChamps,
+            champZipExpanded,
+            rawGamesSeen,
+            beyond7DaysCount,
+            minDate,
+            maxDate,
+            filteredCounts,
+            horizon: explicitHorizonDays ? `${explicitHorizonDays}d` : 'all',
             dateFilter: dateFilter || 'All',
           },
         });

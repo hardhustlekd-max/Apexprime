@@ -782,18 +782,18 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 4: Scrape all upcoming fixtures exclusively from Melbet (7-day championship discovery)
+      // Step 4: Scrape ALL available upcoming fixtures exclusively from Melbet (manual Full Sync only)
       this.updateProgress(jobId, {
         progress: 40,
         stepIndex: 4,
         totalSteps: 8,
         matchesCount: syncRes.matchesCount,
-        currentStep: 'Scraping upcoming fixtures across all Melbet football championships (7-day window)...',
+        currentStep: 'Scraping all available upcoming fixtures across Melbet football championships...',
       });
       const upcoming = await this.runStepWithTimeout(
         jobId,
         'Upcoming fixtures scrape',
-        150_000,
+        300_000,
         async () => {
           await melbetOddsService
             .getActiveMelbetLeagues({
@@ -804,7 +804,7 @@ export class SyncJobService {
           const [melbetFixtures] = await Promise.all([
             melbetOddsService.scrapeUpcomingFixtures({
               forceRefresh: true,
-              horizonDays: 7,
+              manualFullSync: true,
               shouldStop: () => this.isTerminated(jobId),
               signal: this.abortControllers.get(jobId)?.signal,
             }),
@@ -1416,12 +1416,6 @@ export class SyncJobService {
           'Bounded H2H hydration',
           75_000,
           async () => {
-            const hasUpcomingFs = db.hasUpcomingFlashscoreScrapedMatches();
-            if (!hasUpcomingFs) {
-              await flashscoreScraperService.syncUpcomingFlashscoreMatches({
-                shouldStop: () => this.isTerminated(jobId),
-              }).catch(() => 0);
-            }
             return flashscoreScraperService.prefetchH2HForUpcomingFixtures(
               upcoming,
               450,
@@ -1532,7 +1526,7 @@ export class SyncJobService {
       const totalPredictionsCount = finalStats.predictionsCount;
       const backfillSuffix =
         backfilledCount > 0 ? ` Refreshed ${backfilledCount} historical records with full combo markets.` : '';
-      const finalMessage = `Successfully calculated all-market & combo predictions for ${predictedCount} upcoming matches (${skippedCount} skipped due to <70% data completeness).${backfillSuffix}`;
+      const finalMessage = `Successfully calculated all-market & combo predictions for ${predictedCount} upcoming matches (${skippedCount} skipped due to missing team history/standings or <70% data completeness).${backfillSuffix}`;
 
       const now = Date.now();
       this.updateProgress(jobId, {

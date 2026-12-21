@@ -296,7 +296,6 @@ export function getCodeForSlug(slug: string): string {
 }
 
 import { GLOBAL_LEAGUES_DATASET } from './globalLeaguesDataset.js';
-import { isKnownVolatileLeague } from './volatileLeagues.js';
 import { isSimulationLeague } from './simulationLeagues.js';
 
 export { isSimulationLeague };
@@ -715,7 +714,9 @@ export function isUnsupportedMinorLeague(
 }
 
 /**
- * Checks whether a league/tournament belongs to an excluded competition (simulation/virtual/esports, USA MLS, known volatile leagues, amateur/youth, or fake matches).
+ * Checks whether a league/tournament belongs to an excluded competition (simulation/virtual/esports, amateur/youth, or fake matches).
+ * Known volatile senior leagues are intentionally NOT hard-excluded here so ingestion and prediction workflows cover them
+ * and rely on dynamic volatility (V_L), league track-record, and optional display filters instead.
  */
 export function isExcludedLeague(
   league?: string,
@@ -737,10 +738,6 @@ export function isExcludedLeague(
     return true;
   }
 
-  if (isKnownVolatileLeague(league) || isKnownVolatileLeague(leagueName)) {
-    return true;
-  }
-
   if (isUnsupportedMinorLeague(league, leagueName, country, stage)) {
     return true;
   }
@@ -755,35 +752,6 @@ export function isExcludedLeague(
   const nameLower = (leagueName || '').trim().toLowerCase();
   const countryLower = (country || '').trim().toLowerCase();
   const urlLower = (leagueUrl || '').trim().toLowerCase();
-
-  if (
-    codeLower === 'mls' ||
-    codeLower === 'mls1' ||
-    codeLower.startsWith('usa_mls') ||
-    codeLower.startsWith('usa_msl') ||
-    codeLower.startsWith('usa_major_league_soccer')
-  ) {
-    return true;
-  }
-
-  if (urlLower.includes('/football/usa/mls')) {
-    return true;
-  }
-
-  if (
-    nameLower.includes('major league soccer') ||
-    nameLower.includes('usa: mls') ||
-    nameLower.includes('usa: msl')
-  ) {
-    return true;
-  }
-
-  if (
-    countryLower === 'usa' &&
-    (/\bmls\b/i.test(nameLower) || /\bmsl\b/i.test(nameLower) || nameLower.includes('major league soccer'))
-  ) {
-    return true;
-  }
 
   // Completely exclude Brazil, Liberia, Cameroon, and Iraq everywhere
   if (

@@ -13,10 +13,13 @@ import {
   AccumulatorTier,
   BetSelection,
   FeaturedAccumulatorGroupDTO,
+  FeaturedMarketTier,
+  FeaturedSlateDiagnostics,
   FeaturedTipComboOptionDTO,
   FeaturedTipDTO,
   Fixture,
   MarketOption,
+  PRECISION_ACCUMULATOR_TIERS,
 } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { EngineService } from '../services/engineService.js';
@@ -27,7 +30,6 @@ import {
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
 import { isDisallowedMarketKey, PROBABILITY_RANGE_OPTIONS, matchesProbabilityRange } from '../core/marketEvaluator.js';
-import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import {
   Card,
   FavoriteStarButton,
@@ -62,7 +64,8 @@ type FeaturedMarketCategory =
 
 type ComboSubFilter = 'ALL' | 'WIN_GOALS' | 'DC_GOALS' | 'BTTS_COMBOS';
 
-const STRICT_MIN_PROBABILITY = 0.60;
+const STRICT_MIN_PROBABILITY = 0.85;
+const PRECISION_MIN_ODD = 1.05;
 
 const MARKET_CATEGORY_META: Array<{ id: Exclude<FeaturedMarketCategory, 'ALL'>; label: string }> = [
   { id: '1X2', label: '1X2' },
@@ -70,7 +73,7 @@ const MARKET_CATEGORY_META: Array<{ id: Exclude<FeaturedMarketCategory, 'ALL'>; 
   { id: 'OVER_UNDER', label: 'O/U' },
   { id: 'BTTS', label: 'BTTS' },
   { id: 'COMBOS', label: 'Combos' },
-  { id: 'TEAM_GOALS', label: 'Team Markets' },
+  { id: 'TEAM_GOALS', label: 'Team Goals' },
   { id: 'SPECIALS', label: 'Specials' },
 ];
 
@@ -81,22 +84,19 @@ const COMBO_SUBFILTER_META: Array<{ id: ComboSubFilter; label: string }> = [
   { id: 'BTTS_COMBOS', label: 'BTTS Combos' },
 ];
 
-const CORE_TIERS: AccumulatorTier[] = ['LOW', 'MEDIUM', 'MEGA'];
-const MEGA_HIGH_ODDS_TIERS: AccumulatorTier[] = [
-  'MEGA_50_200',
-  'MEGA_200_400',
-  'MEGA_400_800',
-  'MEGA_800_2000',
-];
+const PRECISION_TIERS: AccumulatorTier[] = PRECISION_ACCUMULATOR_TIERS;
 
 const TIER_SHORT_LABELS: Record<AccumulatorTier, { title: string; band: string }> = {
-  LOW: { title: 'Low Risk', band: '1.80x – 3.50x' },
-  MEDIUM: { title: 'Medium Target', band: '3.50x – 8.00x' },
-  MEGA: { title: 'Mega Value', band: '8.00x – 50.00x' },
-  MEGA_50_200: { title: 'Mega 50–200x', band: '50.00x – 200.00x' },
-  MEGA_200_400: { title: 'Mega 200–400x', band: '200.00x – 400.00x' },
-  MEGA_400_800: { title: 'Mega 400–800x', band: '400.00x – 800.00x' },
-  MEGA_800_2000: { title: 'Mega 800–2000x', band: '800.00x – 2000.00x' },
+  SAFE_SINGLE: { title: 'Single Banker', band: '92%+ target · 1 leg' },
+  SAFE_DOUBLE: { title: 'Safe Double', band: '90%+ slip · 2 legs' },
+  SAFE_TREBLE: { title: 'Precision Treble', band: '90%+ slip · 3 legs' },
+  LOW: { title: 'Low Risk', band: 'Legacy' },
+  MEDIUM: { title: 'Medium Target', band: 'Legacy' },
+  MEGA: { title: 'Mega Value', band: 'Legacy' },
+  MEGA_50_200: { title: 'Mega 50–200x', band: 'Legacy' },
+  MEGA_200_400: { title: 'Mega 200–400x', band: 'Legacy' },
+  MEGA_400_800: { title: 'Mega 400–800x', band: 'Legacy' },
+  MEGA_800_2000: { title: 'Mega 800–2000x', band: 'Legacy' },
 };
 
 function getTierMeta(tier: AccumulatorTier, fallbackLabel?: string): { title: string; band: string } {
@@ -133,15 +133,9 @@ function sanitizeFeaturedTips(rawTips: FeaturedTipDTO[] | undefined): FeaturedTi
     const key = String(tip.market?.key || '').toUpperCase();
     if (isDisallowedMarketKey(key)) return false;
     if (tip.convictionTier === 'SKIP') return false;
-    if (
-      isKnownVolatileLeague(tip.fixture?.league) ||
-      isKnownVolatileLeague(tip.fixture?.leagueName)
-    ) {
-      return false;
-    }
-    const prob = Number(tip.market?.probability ?? 0);
+    const prob = Number(tip.effectiveProb ?? tip.market?.probability ?? 0);
     if (!Number.isFinite(prob) || prob < STRICT_MIN_PROBABILITY) return false;
-    return Boolean(tip.hasScrapedOdds && tip.odds >= 1.30);
+    return Boolean(tip.hasScrapedOdds && tip.odds >= PRECISION_MIN_ODD);
   });
 }
 
@@ -181,11 +175,14 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
     fixture.kickOffTime,
     fixture.timestamp
   );
-  const probPercent = (market.probability * 100).toFixed(1);
-  const fairOdds = tipItem.fairOdds ?? computeClientFallbackOdds(market.probability);
+  const effectiveProb = tipItem.effectiveProb ?? market.probability;
+  const probPercent = (effectiveProb * 100).toFixed(1);
+  const fairOdds = tipItem.fairOdds ?? computeClientFallbackOdds(effectiveProb);
   const kellyPct = (
     (tipItem.kellyStakeFraction ?? market.kellyStakeFraction ?? 0) * 100
   ).toFixed(1);
+  const consensusGapPct =
+    tipItem.consensusGap !== undefined ? (tipItem.consensusGap * 100).toFixed(1) : null;
   const filteredComboOptions = useMemo(
     () =>
       comboSubFilter === 'ALL'
@@ -316,6 +313,35 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
               <span className="text-xs text-theme-sub font-medium">
                 Fair @{fairOdds.toFixed(2)}
               </span>
+              {tipItem.marketTier && (
+                <>
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span className={`text-xs font-semibold ${tipItem.marketTier === 'A' ? 'text-theme-success' : 'text-theme-sub'}`}>
+                    {tipItem.marketTier === 'A' ? 'Tier A Anchor' : 'Tier B Safe'}
+                  </span>
+                </>
+              )}
+              {consensusGapPct !== null && (
+                <>
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span
+                    className={`text-xs font-medium ${
+                      Number(consensusGapPct) <= 4 ? 'text-theme-success' : 'text-theme-sub'
+                    }`}
+                    title="Calibrated model probability minus Melbet implied probability"
+                  >
+                    Gap {Number(consensusGapPct) >= 0 ? '+' : ''}{consensusGapPct}pp
+                  </span>
+                </>
+              )}
+              {tipItem.completenessScore !== undefined && (
+                <>
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span className="text-xs text-theme-sub font-medium">
+                    Data {(tipItem.completenessScore * 100).toFixed(0)}%
+                  </span>
+                </>
+              )}
               {Number(kellyPct) > 0 && (
                 <>
                   <span aria-hidden="true" className="text-theme-dim">·</span>
@@ -357,9 +383,9 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
                   ? 'bg-theme-primary/15 text-theme-primary'
                   : 'bg-theme-subtle text-theme-sub hover:text-theme-main hover:bg-theme-card-elevated'
               }`}
-              title="Expand 60%+ combo bet options"
+              title="Expand alternate safe markets"
             >
-              <span>Combos{comboOptions.length > 0 ? ` (${comboOptions.length})` : ''}</span>
+              <span>Alternates{comboOptions.length > 0 ? ` (${comboOptions.length})` : ''}</span>
             </button>
 
             {onAddSelection && (
@@ -421,11 +447,11 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
               <div className="px-3.5 pt-2.5 pb-2 flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2 text-xs">
                   <span className="font-semibold text-theme-main">
-                    60%+ Combo Options
+                    Safe Alternate Markets
                   </span>
                   <span aria-hidden="true" className="text-theme-dim">·</span>
                   <span className="text-theme-sub tabular-nums">
-                    {comboOptions.length} qualifying markets
+                    {comboOptions.length} qualifying options
                   </span>
                 </div>
 
@@ -459,11 +485,11 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
 
               {isLoadingCombos ? (
                 <div className="py-5 px-4 text-center text-xs text-theme-sub">
-                  Loading 60%+ combos...
+                  Loading safe alternates...
                 </div>
               ) : filteredComboOptions.length === 0 ? (
                 <div className="py-5 px-4 text-center text-xs text-theme-sub">
-                  No combo markets meet strict ≥60.0% probability for this match
+                  No additional Tier A/B safe markets cleared calibration gates for this match
                 </div>
               ) : (
                 <div className="px-3 pb-3 pt-1 grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-[22.5rem] overflow-y-auto overscroll-contain">
@@ -581,6 +607,14 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [isLoading, setIsLoading] = useState<boolean>(
     () => Boolean(isLoadDataEnabled && !initialTipsSnap)
   );
+  const [slateDiagnostics, setSlateDiagnostics] = useState<FeaturedSlateDiagnostics | null>(
+    () => initialTipsSnap?.slateDiagnostics || null
+  );
+  const [showGateFunnel, setShowGateFunnel] = useState<boolean>(false);
+  const [marketTierFilter, setMarketTierFilter] = usePersistedState<'ALL' | FeaturedMarketTier>(
+    'featured.marketTierFilter',
+    'ALL'
+  );
   const [marketFilter, setMarketFilter] = usePersistedState<FeaturedMarketCategory>('featured.marketFilter', 'ALL');
   const [activeTierFilter, setActiveTierFilter] = usePersistedState<'ALL' | AccumulatorTier>(
     'featured.activeTierFilter',
@@ -637,6 +671,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           setTips(sanitizeFeaturedTips(res.tips));
           setAccumulators(Array.isArray(res.accumulators) ? res.accumulators : []);
           setBatchDate(res.batchDate || res.slateDiagnostics?.batchDate || '');
+          setSlateDiagnostics(res.slateDiagnostics || null);
           if (res.comboMarketsByFixture) {
             setComboMarketsByFixture(res.comboMarketsByFixture);
           }
@@ -671,7 +706,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 !isDisallowedMarketKey(m.key) &&
                 m.probability >= STRICT_MIN_PROBABILITY &&
                 typeof m.marketOdds === 'number' &&
-                m.marketOdds >= 1.30
+                m.marketOdds >= PRECISION_MIN_ODD
             )
             .map((m) => ({
               market: m,
@@ -776,7 +811,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     }
 
     const tabs: SegmentedTabItem<FeaturedMarketCategory>[] = [
-      { id: 'ALL', label: 'All 60%+ Tips', count: tips.length },
+      { id: 'ALL', label: 'All Safe Picks', count: tips.length },
     ];
 
     for (const meta of MARKET_CATEGORY_META) {
@@ -851,8 +886,12 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       );
     }
 
+    if (marketTierFilter !== 'ALL') {
+      base = base.filter((tip) => tip.marketTier === marketTierFilter);
+    }
+
     if (probabilityRange !== 'ALL') {
-      base = base.filter((tip) => matchesProbabilityRange(tip.market.probability, probabilityRange));
+      base = base.filter((tip) => matchesProbabilityRange(tip.effectiveProb ?? tip.market.probability, probabilityRange));
     }
 
     if (favorites.length === 0) return base;
@@ -869,6 +908,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   }, [
     tips,
     marketFilter,
+    marketTierFilter,
     activeTierFixtureIds,
     topWinningOnly,
     topWinningTipsCount,
@@ -876,6 +916,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     mostLosingTipsCount,
     favoritesOnly,
     favorites,
+    probabilityRange,
   ]);
 
   const uniqueMatchComboTips = useMemo(() => {
@@ -907,32 +948,83 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       <LoadingState
         variant="spinner"
         minHeight="min-h-[7.75rem]"
-        label="Analyzing 60%+ legs & accumulators..."
+        label="Evaluating 90%+ precision slips..."
       />
     );
   }
+
+  const funnel = slateDiagnostics?.gateFunnel;
+
+  const renderGateFunnelPanel = () => {
+    if (!funnel) return null;
+    return (
+      <div className="border-t border-theme-subdued bg-theme-subtle px-4 py-3 text-xs tabular-nums">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div>
+            <div className="text-theme-sub">Evaluated</div>
+            <div className="font-semibold text-theme-main">{funnel.evaluatedCount}</div>
+          </div>
+          <div>
+            <div className="text-theme-sub">Data quality rejected</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedDataQuality}</div>
+          </div>
+          <div>
+            <div className="text-theme-sub">Unproven / losing league</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedUnprovenLeague}</div>
+          </div>
+          <div>
+            <div className="text-theme-sub">Market disagreement</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedConsensusGap}</div>
+          </div>
+          <div>
+            <div className="text-theme-sub">Below prob floor</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedProbFloor}</div>
+          </div>
+          <div>
+            <div className="text-theme-sub">No safe market odds</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedOddsUnavailable + funnel.rejectedMarketTier}</div>
+          </div>
+          <div>
+            <div className="text-theme-sub">Passed all gates</div>
+            <div className="font-semibold text-theme-success">{funnel.passedCount}</div>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   if (tips.length === 0) {
     return (
       <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
         <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
           <SectionHeader
-            title="Featured 60%+ Accumulators"
+            title="90%+ Precision Accumulators"
             icon={<Award className="w-4 h-4" />}
             size="md"
           />
-          <span className="text-xs font-medium text-theme-dim">
-            ≥60.0% Model Prob · Top Winning Leagues Only · Melbet Odds
+          <span className="text-xs font-medium text-theme-dim tabular-nums">
+            90%+ Slip Target · 1–3 Legs · Proven Leagues · Tier A/B Only
           </span>
         </div>
-        <div className="py-8 px-4 text-center space-y-1.5">
+        <div className="py-8 px-4 text-center space-y-2">
           <p className="text-sm font-medium text-theme-main">
-            No upcoming Top Winning league fixtures currently clear the strict 60.0%+ model probability filter.
+            No upcoming fixtures clear all 90%+ precision accumulator gates on this slate.
           </p>
-          <p className="text-xs text-theme-sub">
-            Weak, coin-flip, or non-Top-Winning league picks are never padded into accumulators. Sync upcoming odds or run predictions to scan new fixtures.
+          <p className="text-xs text-theme-sub max-w-2xl mx-auto">
+            {slateDiagnostics?.thinSlateMessage ||
+              'Thresholds are never lowered and unproven leagues are never padded into slips. Settle more predictions or wait for fresh Melbet-priced fixtures.'}
           </p>
+          {funnel && (
+            <button
+              type="button"
+              onClick={() => setShowGateFunnel((prev) => !prev)}
+              className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer"
+            >
+              {showGateFunnel ? 'Hide Gate Funnel Breakdown' : 'Show Gate Funnel Breakdown'}
+            </button>
+          )}
         </div>
+        {showGateFunnel && renderGateFunnelPanel()}
       </Card>
     );
   }
@@ -1038,10 +1130,10 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           ) : (
             <div className="py-1 space-y-1">
               <div className="text-sm font-semibold text-theme-dim">
-                Unavailable on this slate
+                Withheld on this slate
               </div>
               <p className="text-2xs text-theme-sub leading-relaxed">
-                {acc.unavailableReason || 'Insufficient 60%+ legs to hit target odds.'}
+                {acc.unavailableReason || 'Insufficient verified safe legs to meet the 90%+ combined slip probability target.'}
               </p>
             </div>
           )}
@@ -1099,70 +1191,56 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   };
 
   const accByTier = new Map(accumulators.map((acc) => [acc.tier, acc]));
-  const coreAccumulators = CORE_TIERS.map((tier) => accByTier.get(tier)).filter(
+  const precisionAccumulators = PRECISION_TIERS.map((tier) => accByTier.get(tier)).filter(
     (acc): acc is FeaturedAccumulatorGroupDTO => Boolean(acc)
   );
-  const megaHighOddsAccumulators = MEGA_HIGH_ODDS_TIERS.map((tier) => accByTier.get(tier)).filter(
-    (acc): acc is FeaturedAccumulatorGroupDTO => Boolean(acc)
-  );
+  const activePrecisionCount = precisionAccumulators.filter((a) => a.available).length;
 
   return (
     <div className="space-y-4">
-      {/* Multi-Tier Accumulator Builder */}
-      {accumulators.length > 0 && (
+      {/* 90%+ Precision Accumulator Builder */}
+      {precisionAccumulators.length > 0 && (
         <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
           <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
               <SectionHeader
-                title="Accumulator Builder"
+                title="90%+ Precision Slips"
                 icon={<Layers className="w-4 h-4" />}
                 size="md"
               />
               <span className="text-xs text-theme-sub tabular-nums">
-                ≥60.0% Model Prob · Top Winning Leagues Only
+                {activePrecisionCount}/{precisionAccumulators.length} active · Tier A/B anchors · Proven leagues
                 {batchDate ? ` · ${batchDate}` : ''}
               </span>
             </div>
-            {activeTierFilter !== 'ALL' && (
-              <button
-                type="button"
-                onClick={() => setActiveTierFilter('ALL')}
-                className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer"
-              >
-                Show All {tips.length} Qualified Legs
-              </button>
-            )}
+            <div className="flex items-center gap-3">
+              {funnel && (
+                <button
+                  type="button"
+                  onClick={() => setShowGateFunnel((prev) => !prev)}
+                  className="text-xs font-medium text-theme-sub hover:text-theme-main cursor-pointer"
+                >
+                  {showGateFunnel ? 'Hide Funnel' : 'Gate Funnel'}
+                </button>
+              )}
+              {activeTierFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTierFilter('ALL')}
+                  className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer"
+                >
+                  Show All {tips.length} Safe Legs
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="p-3">
-            {coreAccumulators.length > 0 && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                {coreAccumulators.map(renderAccumulatorCard)}
-              </div>
-            )}
-
-            {megaHighOddsAccumulators.length > 0 && (
-              <div
-                className={
-                  coreAccumulators.length > 0
-                    ? 'mt-2.5 pt-2.5 border-t border-theme-subdued space-y-2'
-                    : 'space-y-2'
-                }
-              >
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="text-xs font-semibold text-theme-main">
-                    Mega High-Odds Options (50x – 2000x)
-                  </span>
-                  <span className="text-2xs text-theme-sub">
-                    Top Winning Leagues · ≥60.0% Model Prob
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                  {megaHighOddsAccumulators.map(renderAccumulatorCard)}
-                </div>
-              </div>
-            )}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {precisionAccumulators.map(renderAccumulatorCard)}
+            </div>
           </div>
+          {showGateFunnel && renderGateFunnelPanel()}
         </Card>
       )}
 
@@ -1256,6 +1334,21 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             </button>
           )}
 
+          <div className="w-full sm:w-40">
+            <Select
+              selectSize="sm"
+              surface="card"
+              value={marketTierFilter}
+              onChange={(e) => setMarketTierFilter(e.target.value as 'ALL' | FeaturedMarketTier)}
+              aria-label="Filter by market safety tier"
+              options={[
+                { value: 'ALL', label: 'All Safe Tiers' },
+                { value: 'A', label: 'Tier A Anchor' },
+                { value: 'B', label: 'Tier B Safe' },
+              ]}
+            />
+          </div>
+
           <div className="w-full sm:w-44">
             <Select
               selectSize="sm"
@@ -1278,7 +1371,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             <SectionHeader
               title={
                 activeTierFilter === 'ALL'
-                  ? 'Qualified 60%+ Featured Legs'
+                  ? 'Qualified 85%+ Anchor Pool'
                   : `${getTierMeta(activeTierFilter).title} Legs${
                       getTierMeta(activeTierFilter).band
                         ? ` (${getTierMeta(activeTierFilter).band})`
@@ -1344,9 +1437,9 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           {filteredTips.length === 0 ? (
             <div className="py-8 px-4 text-center space-y-2">
               <p className="text-sm text-theme-sub">
-                No strict 60%+ legs match the active filter combination.
+                No verified safe legs match the active filter combination.
               </p>
-              {(favoritesOnly || topWinningOnly || excludeMostLosing || activeTierFilter !== 'ALL' || marketFilter !== 'ALL') && (
+              {(favoritesOnly || topWinningOnly || excludeMostLosing || activeTierFilter !== 'ALL' || marketFilter !== 'ALL' || marketTierFilter !== 'ALL') && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1355,6 +1448,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                     setExcludeMostLosing(false);
                     setActiveTierFilter('ALL');
                     setMarketFilter('ALL');
+                    setMarketTierFilter('ALL');
                   }}
                   className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer rounded-lg px-2.5 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                 >

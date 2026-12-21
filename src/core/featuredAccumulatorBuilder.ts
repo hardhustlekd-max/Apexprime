@@ -1,12 +1,75 @@
 import {
+  AccumulatorRegime,
   AccumulatorTier,
   cleanFixtureId,
   FeaturedAccumulatorGroupDTO,
   FeaturedAccumulatorLegItem,
+  FeaturedMarketTier,
   Fixture,
   MarketOption,
 } from './types.js';
 import { normalizeDateStr } from './dateUtils.js';
+
+export const PRECISION_TARGET_SLIP_PROB = 0.90;
+export const PRECISION_MAX_CONSENSUS_GAP = 0.06;
+export const PRECISION_MIN_COMPLETENESS_SCORE = 0.85;
+export const PRECISION_MIN_MELBET_ODD = 1.05;
+export const PRECISION_MAX_MELBET_ODD = 2.50;
+
+/**
+ * Empirically verified Tier A Anchor markets (91%–98% realized accuracy at >=85% model probability).
+ */
+export const FEATURED_TIER_A_MARKETS = new Set<string>([
+  'DOUBLE_CHANCE_1X',
+  'DOUBLE_CHANCE_X2',
+  'HOME_UNDER_25',
+  'AWAY_UNDER_25',
+  'HOME_UNDER_15',
+  'AWAY_UNDER_15',
+]);
+
+/**
+ * Conditional Tier B Safe markets (allowed only at higher probability thresholds >= 0.90).
+ * Quarantined markets (OVER_15, UNDER_45, COMBO_*, BTTS_*, MULTIGOALS_*, handicaps) are excluded.
+ */
+export const FEATURED_TIER_B_MARKETS = new Set<string>([
+  'UNDER_35',
+  'HOME_WIN',
+  'AWAY_WIN',
+  'HOME_OVER_05',
+  'AWAY_OVER_05',
+]);
+
+export function classifyFeaturedMarketTier(marketKey: string): FeaturedMarketTier | null {
+  const key = String(marketKey || '').trim().toUpperCase();
+  if (FEATURED_TIER_A_MARKETS.has(key)) return 'A';
+  if (FEATURED_TIER_B_MARKETS.has(key)) return 'B';
+  return null;
+}
+
+export function getTierRegime(tier: AccumulatorTier): AccumulatorRegime {
+  if (tier === 'SAFE_SINGLE' || tier === 'SAFE_DOUBLE' || tier === 'SAFE_TREBLE') {
+    return 'PRECISION_90';
+  }
+  return 'LEGACY';
+}
+
+/**
+ * Conservative effective probability combining calibrated model probability and market implied probability.
+ * Ensures slips never rely on overconfident model outliers that disagree sharply with Melbet pricing.
+ */
+export function computeConservativeEffectiveProb(params: {
+  calibratedProb: number;
+  impliedProb: number;
+  modelWeight?: number;
+}): number {
+  const { calibratedProb, impliedProb, modelWeight = 0.65 } = params;
+  const clampedCal = Math.max(0, Math.min(0.999, calibratedProb));
+  const clampedImp = Math.max(0, Math.min(0.999, impliedProb));
+  // Normalize mild overround effect only implicitly via conservative min()
+  const blended = clampedCal * modelWeight + clampedImp * (1 - modelWeight);
+  return Number(Math.min(clampedCal, blended).toFixed(4));
+}
 
 export interface QualifiedMarketPick {
   market: MarketOption;
@@ -17,6 +80,10 @@ export interface QualifiedMarketPick {
   kellyStakeFraction: number;
   compositeScore: number;
   steamDelta?: number;
+  effectiveProb?: number;
+  calibratedProb?: number;
+  consensusGap?: number;
+  marketTier?: FeaturedMarketTier;
 }
 
 export interface FeaturedCandidateFixture {
@@ -32,461 +99,306 @@ export interface FeaturedCandidateFixture {
   mostLosingRank?: number;
   leagueWinRate?: number;
   leagueLossRate?: number;
+  completenessScore?: number;
 }
 
 export interface AccumulatorTierSpec {
   tier: AccumulatorTier;
+  regime: AccumulatorRegime;
   label: string;
   targetMinOdds: number;
   targetMaxOdds?: number;
+  minLegs: number;
   maxLegs: number;
+  minLegEffectiveProb: number;
+  minCombinedProb: number;
   kellyMultiplier: number;
-  softMaxMultiplier: number;
-  hardMaxMultiplier: number;
-  exactMaxBound: boolean;
+  preferDistinctLeagues: boolean;
 }
 
-export const FEATURED_TIER_SPECS: AccumulatorTierSpec[] = [
+export const PRECISION_TIER_SPECS: AccumulatorTierSpec[] = [
   {
-    tier: 'LOW',
-    label: 'Low Risk (1.80x – 3.50x)',
-    targetMinOdds: 1.80,
-    targetMaxOdds: 3.50,
-    maxLegs: 6,
-    kellyMultiplier: 0.35,
-    softMaxMultiplier: 1.25,
-    hardMaxMultiplier: 1.50,
-    exactMaxBound: false,
+    tier: 'SAFE_SINGLE',
+    regime: 'PRECISION_90',
+    label: 'Single Banker (92%+)',
+    targetMinOdds: 1.05,
+    targetMaxOdds: 1.35,
+    minLegs: 1,
+    maxLegs: 1,
+    minLegEffectiveProb: 0.92,
+    minCombinedProb: 0.92,
+    kellyMultiplier: 0.40,
+    preferDistinctLeagues: true,
   },
   {
-    tier: 'MEDIUM',
-    label: 'Medium Target (3.50x – 8.00x)',
-    targetMinOdds: 3.50,
-    targetMaxOdds: 8.00,
-    maxLegs: 10,
+    tier: 'SAFE_DOUBLE',
+    regime: 'PRECISION_90',
+    label: 'Safe Double (90%+ Slip)',
+    targetMinOdds: 1.10,
+    targetMaxOdds: 1.80,
+    minLegs: 2,
+    maxLegs: 2,
+    minLegEffectiveProb: 0.90,
+    minCombinedProb: PRECISION_TARGET_SLIP_PROB,
+    kellyMultiplier: 0.30,
+    preferDistinctLeagues: true,
+  },
+  {
+    tier: 'SAFE_TREBLE',
+    regime: 'PRECISION_90',
+    label: 'Precision Treble (90%+ Slip)',
+    targetMinOdds: 1.15,
+    targetMaxOdds: 2.20,
+    minLegs: 3,
+    maxLegs: 3,
+    minLegEffectiveProb: 0.92,
+    minCombinedProb: PRECISION_TARGET_SLIP_PROB,
     kellyMultiplier: 0.22,
-    softMaxMultiplier: 1.25,
-    hardMaxMultiplier: 1.50,
-    exactMaxBound: false,
-  },
-  {
-    tier: 'MEGA',
-    label: 'Mega Value (8.00x – 50.00x)',
-    targetMinOdds: 8.00,
-    targetMaxOdds: 50.00,
-    maxLegs: 16,
-    kellyMultiplier: 0.12,
-    softMaxMultiplier: 1.0,
-    hardMaxMultiplier: 1.0,
-    exactMaxBound: true,
-  },
-  {
-    tier: 'MEGA_50_200',
-    label: 'Mega 50–200x (50.00x – 200.00x)',
-    targetMinOdds: 50.00,
-    targetMaxOdds: 200.00,
-    maxLegs: 22,
-    kellyMultiplier: 0.08,
-    softMaxMultiplier: 1.0,
-    hardMaxMultiplier: 1.0,
-    exactMaxBound: true,
-  },
-  {
-    tier: 'MEGA_200_400',
-    label: 'Mega 200–400x (200.00x – 400.00x)',
-    targetMinOdds: 200.00,
-    targetMaxOdds: 400.00,
-    maxLegs: 28,
-    kellyMultiplier: 0.06,
-    softMaxMultiplier: 1.0,
-    hardMaxMultiplier: 1.0,
-    exactMaxBound: true,
-  },
-  {
-    tier: 'MEGA_400_800',
-    label: 'Mega 400–800x (400.00x – 800.00x)',
-    targetMinOdds: 400.00,
-    targetMaxOdds: 800.00,
-    maxLegs: 34,
-    kellyMultiplier: 0.05,
-    softMaxMultiplier: 1.0,
-    hardMaxMultiplier: 1.0,
-    exactMaxBound: true,
-  },
-  {
-    tier: 'MEGA_800_2000',
-    label: 'Mega 800–2000x (800.00x – 2000.00x)',
-    targetMinOdds: 800.00,
-    targetMaxOdds: 2000.00,
-    maxLegs: 40,
-    kellyMultiplier: 0.04,
-    softMaxMultiplier: 1.0,
-    hardMaxMultiplier: 1.0,
-    exactMaxBound: true,
+    preferDistinctLeagues: true,
   },
 ];
+
+// Default active specs point strictly to the 90%+ precision short-slip tiers.
+export const FEATURED_TIER_SPECS: AccumulatorTierSpec[] = PRECISION_TIER_SPECS;
 
 interface SelectedLegSlot {
   candidate: FeaturedCandidateFixture;
   pick: QualifiedMarketPick;
 }
 
-function computeProductOdds(slots: SelectedLegSlot[]): number {
+function getEffectiveProb(pick: QualifiedMarketPick): number {
+  const val = pick.effectiveProb ?? pick.calibratedProb ?? pick.market.probability;
+  return Number.isFinite(val) ? Math.max(0, Math.min(0.999, val)) : 0;
+}
+
+function getLeagueKey(fixture: Fixture): string {
+  const raw = `${fixture.league || ''}::${fixture.leagueName || ''}`.trim().toLowerCase();
+  return raw || 'unknown';
+}
+
+function bestPickForPrecisionLeg(
+  candidate: FeaturedCandidateFixture,
+  minLegEffectiveProb: number
+): QualifiedMarketPick | null {
+  let best: QualifiedMarketPick | null = null;
+  let bestEff = -1;
+  let bestTierScore = -1;
+  let bestComp = -Infinity;
+
+  for (const pick of candidate.qualifiedPicks) {
+    const eff = getEffectiveProb(pick);
+    if (eff < minLegEffectiveProb) continue;
+
+    const mTier = pick.marketTier ?? classifyFeaturedMarketTier(pick.market.key);
+    if (!mTier) continue;
+
+    // For Tier B markets, require stricter leg floor >= 0.90 regardless of tier spec
+    if (mTier === 'B' && eff < 0.90) continue;
+
+    const tierScore = mTier === 'A' ? 2 : 1;
+    if (
+      eff > bestEff + 0.0005 ||
+      (Math.abs(eff - bestEff) <= 0.0005 &&
+        (tierScore > bestTierScore ||
+          (tierScore === bestTierScore && (pick.compositeScore ?? 0) > bestComp)))
+    ) {
+      best = pick;
+      bestEff = eff;
+      bestTierScore = tierScore;
+      bestComp = pick.compositeScore ?? 0;
+    }
+  }
+
+  return best;
+}
+
+function pickProductEffectiveProb(slots: SelectedLegSlot[]): number {
   let prod = 1.0;
   for (const s of slots) {
-    prod *= s.pick.odds;
+    prod *= getEffectiveProb(s.pick);
   }
   return prod;
 }
 
-function pickBestTargetOddsInRange(
-  candidate: FeaturedCandidateFixture,
-  currentOdds: number,
-  targetMin: number,
-  targetMax: number
-): QualifiedMarketPick | null {
-  const idealMid = Math.sqrt(targetMin * targetMax);
-  let bestPick: QualifiedMarketPick | null = null;
-  let bestScore = -Infinity;
-
-  for (const pick of candidate.qualifiedPicks) {
-    const next = Number((currentOdds * pick.odds).toFixed(2));
-    if (next >= targetMin && next <= targetMax) {
-      const distPenalty = Math.abs(Math.log(next / idealMid)) * 5;
-      const rankScore = pick.compositeScore - distPenalty;
-      if (rankScore > bestScore) {
-        bestScore = rankScore;
-        bestPick = pick;
-      }
-    }
+function hasDistinctLeagues(slots: SelectedLegSlot[]): boolean {
+  const seen = new Set<string>();
+  for (const s of slots) {
+    const lk = getLeagueKey(s.candidate.fixture);
+    if (seen.has(lk)) return false;
+    seen.add(lk);
   }
-  return bestPick;
+  return true;
 }
 
-function solveSlotsForPool(
+/**
+ * Selects the highest joint-probability combination of exact size `targetLegs` that satisfies
+ * `combinedEffectiveProb >= spec.minCombinedProb`.
+ * Strongly prefers distinct leagues across legs when a valid diversified combination exists.
+ */
+function solvePrecisionSlots(
   pool: FeaturedCandidateFixture[],
-  spec: AccumulatorTierSpec,
-  priorUseCounts?: Map<string, number>
+  spec: AccumulatorTierSpec
 ): SelectedLegSlot[] | null {
-  if (pool.length === 0) return null;
+  const targetLegs = spec.maxLegs;
+  if (pool.length < targetLegs) return null;
 
-  const getPriorUse = (c: FeaturedCandidateFixture): number =>
-    priorUseCounts?.get(c.fixture.id) ?? 0;
+  const eligible: SelectedLegSlot[] = [];
+  const seenFixtures = new Set<string>();
+  for (const candidate of pool) {
+    const cleanId = cleanFixtureId(candidate.fixture.id);
+    if (seenFixtures.has(cleanId)) continue;
+    const pick = bestPickForPrecisionLeg(candidate, spec.minLegEffectiveProb);
+    if (!pick) continue;
+    seenFixtures.add(cleanId);
+    eligible.push({ candidate, pick });
+  }
 
-  const softMax =
-    spec.targetMaxOdds !== undefined
-      ? spec.targetMaxOdds * spec.softMaxMultiplier
-      : undefined;
-  const hardMax =
-    spec.targetMaxOdds !== undefined
-      ? spec.targetMaxOdds * spec.hardMaxMultiplier
-      : undefined;
+  if (eligible.length < targetLegs) return null;
 
-  const slots: SelectedLegSlot[] = [];
-  const usedIds = new Set<string>();
-  let runningOdds = 1.0;
+  eligible.sort((a, b) => {
+    const effDiff = getEffectiveProb(b.pick) - getEffectiveProb(a.pick);
+    if (Math.abs(effDiff) > 0.0005) return effDiff;
+    const tierA = (a.pick.marketTier ?? classifyFeaturedMarketTier(a.pick.market.key)) === 'A' ? 2 : 1;
+    const tierB = (b.pick.marketTier ?? classifyFeaturedMarketTier(b.pick.market.key)) === 'A' ? 2 : 1;
+    if (tierB !== tierA) return tierB - tierA;
+    return (b.pick.compositeScore ?? 0) - (a.pick.compositeScore ?? 0);
+  });
 
-  if (!spec.exactMaxBound) {
-    while (slots.length < spec.maxLegs) {
-      const remaining = pool
-        .filter((c) => !usedIds.has(c.fixture.id))
-        .sort((a, b) => getPriorUse(a) - getPriorUse(b));
-      if (remaining.length === 0) break;
+  if (targetLegs === 1) {
+    const top = eligible[0];
+    if (getEffectiveProb(top.pick) >= spec.minCombinedProb) {
+      return [top];
+    }
+    return null;
+  }
 
-      const minAvailUse = getPriorUse(remaining[0]);
-      const leastUsedRemaining = remaining.filter((c) => getPriorUse(c) === minAvailUse);
+  // Cap search window to top 20 safest legs (targetLegs is 2 or 3, so max C(20,3)=1140 combinations).
+  const window = eligible.slice(0, 20);
 
-      let chosenCandidate: FeaturedCandidateFixture | undefined;
-      let chosenPick: QualifiedMarketPick | undefined;
+  const searchBest = (requireDistinctLeagues: boolean): SelectedLegSlot[] | null => {
+    let bestCombo: SelectedLegSlot[] | null = null;
+    let bestProb = -1;
+    let bestCompSum = -Infinity;
 
-      if (softMax !== undefined) {
-        chosenCandidate =
-          leastUsedRemaining.find((c) => runningOdds * c.primaryPick.odds <= softMax) ||
-          remaining.find((c) => runningOdds * c.primaryPick.odds <= softMax);
-        if (chosenCandidate) {
-          chosenPick = chosenCandidate.primaryPick;
-        } else {
-          chosenCandidate = leastUsedRemaining[0];
-          chosenPick = chosenCandidate.primaryPick;
+    const current: SelectedLegSlot[] = [];
+    const usedLeagues = new Set<string>();
+
+    const dfs = (startIdx: number, runningProb: number) => {
+      if (runningProb < spec.minCombinedProb) {
+        return; // Pruning: multiplying by probabilities <= 1 can only decrease runningProb
+      }
+      const needed = targetLegs - current.length;
+      if (needed === 0) {
+        const compSum = current.reduce((sum, s) => sum + (s.pick.compositeScore ?? 0), 0);
+        if (
+          runningProb > bestProb + 0.0001 ||
+          (Math.abs(runningProb - bestProb) <= 0.0001 && compSum > bestCompSum)
+        ) {
+          bestProb = runningProb;
+          bestCompSum = compSum;
+          bestCombo = current.slice();
         }
-      } else {
-        chosenCandidate = leastUsedRemaining[0];
-        chosenPick = chosenCandidate.primaryPick;
+        return;
       }
 
-      usedIds.add(chosenCandidate.fixture.id);
-      slots.push({ candidate: chosenCandidate, pick: chosenPick });
-      runningOdds *= chosenPick.odds;
+      // Upper-bound prune using top `needed` remaining legs (window is sorted desc by effectiveProb)
+      if (startIdx + needed > window.length) return;
+      let upperBound = runningProb;
+      for (let k = 0; k < needed; k++) {
+        upperBound *= getEffectiveProb(window[startIdx + k].pick);
+      }
+      if (upperBound < spec.minCombinedProb) return;
 
-      if (runningOdds >= spec.targetMinOdds) {
-        if (softMax === undefined || runningOdds <= softMax) {
+      for (let i = startIdx; i <= window.length - needed; i++) {
+        const slot = window[i];
+        const lk = getLeagueKey(slot.candidate.fixture);
+        if (requireDistinctLeagues && usedLeagues.has(lk)) continue;
+
+        current.push(slot);
+        if (requireDistinctLeagues) usedLeagues.add(lk);
+        dfs(i + 1, runningProb * getEffectiveProb(slot.pick));
+        current.pop();
+        if (requireDistinctLeagues) usedLeagues.delete(lk);
+
+        // Because window is strictly sorted descending by effectiveProb, once a valid combo
+        // is found using the earliest diversified slots, we still allow ties within small tolerance
+        if (bestCombo && runningProb * getEffectiveProb(slot.pick) < bestProb - 0.005) {
           break;
         }
       }
-    }
+    };
 
-    const finalOdds = Number(runningOdds.toFixed(2));
-    const isMet =
-      slots.length > 0 &&
-      finalOdds >= spec.targetMinOdds &&
-      (hardMax === undefined || finalOdds <= hardMax);
-    return isMet ? slots : null;
-  }
-
-  // Exact target band solver [targetMinOdds, targetMaxOdds] (used for Mega 8-50x and 50-2000x bands)
-  const targetMax = spec.targetMaxOdds!;
-
-  // Compute remaining max achievable odds suffix estimate to decide when higher-odd >=60% picks are needed
-  const getMaxOddsPick = (c: FeaturedCandidateFixture): QualifiedMarketPick => {
-    let best = c.primaryPick;
-    for (const p of c.qualifiedPicks) {
-      if (p.odds > best.odds) best = p;
-    }
-    return best;
+    dfs(0, 1.0);
+    return bestCombo;
   };
 
-  while (slots.length < spec.maxLegs) {
-    if (runningOdds >= spec.targetMinOdds && runningOdds <= targetMax) {
-      break;
-    }
-    const remaining = pool
-      .filter((c) => !usedIds.has(c.fixture.id))
-      .sort((a, b) => getPriorUse(a) - getPriorUse(b));
-    if (remaining.length === 0) break;
-
-    const minAvailUse = getPriorUse(remaining[0]);
-    const leastUsedRemaining = remaining.filter((c) => getPriorUse(c) === minAvailUse);
-    const higherUseRemaining = remaining.filter((c) => getPriorUse(c) > minAvailUse);
-
-    // 1. Check if any remaining fixture can land directly inside [targetMinOdds, targetMax]
-    // Always prioritize least-used fixtures first so matches are not repeated unnecessarily.
-    let directWinner: { candidate: FeaturedCandidateFixture; pick: QualifiedMarketPick; score: number } | null = null;
-    const directSearchOrder =
-      leastUsedRemaining.length > 0 ? [leastUsedRemaining, higherUseRemaining] : [remaining];
-    for (const bucket of directSearchOrder) {
-      if (bucket.length === 0) continue;
-      for (const c of bucket.slice(0, Math.min(bucket.length, 30))) {
-        const hitPick = pickBestTargetOddsInRange(c, runningOdds, spec.targetMinOdds, targetMax);
-        if (hitPick) {
-          const hitScore = hitPick.compositeScore + (hitPick.market.key === c.primaryPick.market.key ? 8 : 0);
-          if (!directWinner || hitScore > directWinner.score) {
-            directWinner = { candidate: c, pick: hitPick, score: hitScore };
-          }
-        }
-      }
-      if (directWinner) break;
-    }
-    if (directWinner) {
-      usedIds.add(directWinner.candidate.fixture.id);
-      slots.push({ candidate: directWinner.candidate, pick: directWinner.pick });
-      runningOdds = computeProductOdds(slots);
-      break;
-    }
-
-    // 2. Estimate whether primary picks alone from remaining fixtures can reach targetMinOdds
-    const legsLeftAllowed = spec.maxLegs - slots.length;
-    const lookahead = remaining.slice(0, legsLeftAllowed);
-    let primaryReachable = runningOdds;
-    for (const c of lookahead) {
-      primaryReachable *= c.primaryPick.odds;
-      if (primaryReachable >= spec.targetMinOdds) break;
-    }
-    const needOddsBoost = primaryReachable < spec.targetMinOdds;
-    const neededAvgMultiplier =
-      lookahead.length > 0
-        ? Math.pow(Math.max(1, spec.targetMinOdds / Math.max(1, runningOdds)), 1 / lookahead.length)
-        : 1.3;
-
-    let selectedCandidate: FeaturedCandidateFixture | undefined;
-    let selectedPick: QualifiedMarketPick | undefined;
-
-    for (const bucket of [leastUsedRemaining, higherUseRemaining]) {
-      if (bucket.length === 0) continue;
-      for (const c of bucket) {
-        const safePicks = c.qualifiedPicks.filter(
-          (p) => Number((runningOdds * p.odds).toFixed(2)) <= targetMax
-        );
-        if (safePicks.length === 0) continue;
-
-        if (!needOddsBoost) {
-          selectedCandidate = c;
-          selectedPick = safePicks[0];
-          break;
-        }
-
-        // Prefer a pick whose odds >= neededAvgMultiplier while keeping high compositeScore
-        const pacePick =
-          safePicks.find((p) => p.odds >= neededAvgMultiplier) ||
-          safePicks.reduce((best, p) => (p.odds > best.odds ? p : best), safePicks[0]);
-
-        if (!selectedCandidate || !selectedPick) {
-          selectedCandidate = c;
-          selectedPick = pacePick;
-        }
-        // If pacePick already beats or equals neededAvgMultiplier, take the highest compositeScore candidate immediately
-        if (pacePick.odds >= neededAvgMultiplier) {
-          selectedCandidate = c;
-          selectedPick = pacePick;
-          break;
-        }
-        // Otherwise keep scanning within the same use-count bucket for the candidate with highest maxOddsPick
-        const maxPick = getMaxOddsPick(c);
-        if (maxPick.odds > selectedPick.odds && Number((runningOdds * maxPick.odds).toFixed(2)) <= targetMax) {
-          selectedCandidate = c;
-          selectedPick = maxPick;
-        }
-      }
-      if (selectedCandidate && selectedPick) break;
-    }
-
-    if (!selectedCandidate || !selectedPick) {
-      break;
-    }
-
-    usedIds.add(selectedCandidate.fixture.id);
-    slots.push({ candidate: selectedCandidate, pick: selectedPick });
-    runningOdds = computeProductOdds(slots);
-  }
-
-  // Phase 2: If runningOdds < targetMinOdds, upgrade existing slots to higher-odd >=60% markets within targetMax
-  let guard = 0;
-  while (Number(runningOdds.toFixed(2)) < spec.targetMinOdds && guard < 80) {
-    guard++;
-    let bestUpgradeIdx = -1;
-    let bestUpgradePick: QualifiedMarketPick | null = null;
-    let bestUpgradeMetric = -Infinity;
-
-    for (let i = 0; i < slots.length; i++) {
-      const slot = slots[i];
-      const baseWithout = runningOdds / slot.pick.odds;
-
-      for (const alt of slot.candidate.qualifiedPicks) {
-        if (alt.odds <= slot.pick.odds + 0.005) continue;
-        const nextTotal = Number((baseWithout * alt.odds).toFixed(2));
-        if (nextTotal > targetMax) continue;
-
-        if (nextTotal >= spec.targetMinOdds) {
-          const metric = 10000 + alt.compositeScore;
-          if (metric > bestUpgradeMetric) {
-            bestUpgradeMetric = metric;
-            bestUpgradeIdx = i;
-            bestUpgradePick = alt;
-          }
-        } else {
-          const oddsRatio = alt.odds / slot.pick.odds;
-          const scoreDrop = Math.max(0, slot.pick.compositeScore - alt.compositeScore);
-          const metric = oddsRatio * 100 - scoreDrop * 2;
-          if (metric > bestUpgradeMetric) {
-            bestUpgradeMetric = metric;
-            bestUpgradeIdx = i;
-            bestUpgradePick = alt;
-          }
-        }
-      }
-    }
-
-    if (bestUpgradeIdx === -1 || !bestUpgradePick) break;
-    slots[bestUpgradeIdx] = {
-      ...slots[bestUpgradeIdx],
-      pick: bestUpgradePick,
-    };
-    runningOdds = computeProductOdds(slots);
-  }
-
-  // Phase 3: If still below targetMinOdds because adding any unused leg overshoots targetMax,
-  // try replacing a low-odds slot with an unused higher-odds candidate or dropping 1 leg to make room.
-  if (Number(runningOdds.toFixed(2)) < spec.targetMinOdds && slots.length > 0) {
-    const unused = pool
-      .filter((c) => !usedIds.has(c.fixture.id))
-      .sort((a, b) => getPriorUse(a) - getPriorUse(b));
-    let fitted = false;
-
-    for (let dropIdx = slots.length - 1; dropIdx >= 0 && !fitted; dropIdx--) {
-      const dropped = slots[dropIdx];
-      const baseWithout = runningOdds / dropped.pick.odds;
-      for (const extra of unused) {
-        const hit = pickBestTargetOddsInRange(extra, baseWithout, spec.targetMinOdds, targetMax);
-        if (hit) {
-          slots.splice(dropIdx, 1, { candidate: extra, pick: hit });
-          runningOdds = computeProductOdds(slots);
-          fitted = true;
-          break;
-        }
-      }
+  if (spec.preferDistinctLeagues) {
+    const diversified = searchBest(true);
+    if (diversified && hasDistinctLeagues(diversified)) {
+      return diversified;
     }
   }
 
-  const finalOdds = Number(runningOdds.toFixed(2));
-  if (slots.length > 0 && finalOdds >= spec.targetMinOdds && finalOdds <= targetMax) {
-    return slots;
-  }
-  return null;
+  return searchBest(false);
 }
 
 export function buildFeaturedAccumulators(params: {
   batchDate: string;
   primaryPool: FeaturedCandidateFixture[];
-  fullPool: FeaturedCandidateFixture[];
+  fullPool?: FeaturedCandidateFixture[];
   specs?: AccumulatorTierSpec[];
 }): {
   accumulators: FeaturedAccumulatorGroupDTO[];
   extraUsedCandidates: FeaturedCandidateFixture[];
 } {
-  const { batchDate, primaryPool, fullPool, specs = FEATURED_TIER_SPECS } = params;
-  const primaryIds = new Set(primaryPool.map((c) => c.fixture.id));
+  const { batchDate, primaryPool, fullPool = [], specs = PRECISION_TIER_SPECS } = params;
+  const primaryIds = new Set(primaryPool.map((c) => cleanFixtureId(c.fixture.id)));
   const extraUsedMap = new Map<string, FeaturedCandidateFixture>();
 
-  // Order fullPool so primaryPool (today) fixtures come first while preserving overall compositeScore ordering
-  const prioritizedFullPool = [
-    ...primaryPool,
-    ...fullPool.filter((c) => !primaryIds.has(c.fixture.id)),
-  ];
+  // Combine primary (today/nearest) slate first, then any additional verified slate fixtures
+  const combinedPool: FeaturedCandidateFixture[] = [];
+  const seenInPool = new Set<string>();
+  for (const c of [...primaryPool, ...fullPool]) {
+    const cid = cleanFixtureId(c.fixture.id);
+    if (seenInPool.has(cid)) continue;
+    seenInPool.add(cid);
+    combinedPool.push(c);
+  }
 
-  // Track fixture appearances across accumulator slips so matches are never repeated
-  // across tiers when enough qualifying matches exist.
-  const globalUseCounts = new Map<string, number>();
+  // Strictly non-overlapping across active precision slips: once a fixture is used in a higher-confidence
+  // slip, it is excluded from subsequent slips so every slip represents independent risk.
+  const usedFixtureIds = new Set<string>();
 
   const accumulators: FeaturedAccumulatorGroupDTO[] = specs.map((spec) => {
-    const unusedPrimaryPool = primaryPool.filter((c) => !globalUseCounts.has(c.fixture.id));
-    const unusedFullPool = prioritizedFullPool.filter((c) => !globalUseCounts.has(c.fixture.id));
+    const unusedPrimary = primaryPool.filter((c) => !usedFixtureIds.has(cleanFixtureId(c.fixture.id)));
+    const unusedAll = combinedPool.filter((c) => !usedFixtureIds.has(cleanFixtureId(c.fixture.id)));
 
-    // Pass 1: Strictly non-repeated matches from primary (today/nearest) slate
-    let solved = solveSlotsForPool(unusedPrimaryPool, spec);
+    // Pass 1: Solve strictly from unused primary-slate fixtures
+    let solved = solvePrecisionSlots(unusedPrimary, spec);
 
-    // Pass 2: Strictly non-repeated matches across all upcoming Top Winning matches
-    if (!solved && unusedFullPool.length > unusedPrimaryPool.length) {
-      solved = solveSlotsForPool(unusedFullPool, spec);
-    }
-
-    // Pass 3: Only if unused qualifying matches alone cannot satisfy this tier's odds band,
-    // allow controlled fallback that still uses all remaining unused matches first and
-    // spreads any unavoidable repeats across the least-used fixtures.
-    if (!solved && prioritizedFullPool.length > 0 && globalUseCounts.size > 0) {
-      const leastRepeatedFullPool = prioritizedFullPool.slice().sort((a, b) => {
-        const useDiff =
-          (globalUseCounts.get(a.fixture.id) ?? 0) - (globalUseCounts.get(b.fixture.id) ?? 0);
-        if (useDiff !== 0) return useDiff;
-        const aPrimary = primaryIds.has(a.fixture.id) ? 0 : 1;
-        const bPrimary = primaryIds.has(b.fixture.id) ? 0 : 1;
-        if (aPrimary !== bPrimary) return aPrimary - bPrimary;
-        return 0;
-      });
-      solved = solveSlotsForPool(leastRepeatedFullPool, spec, globalUseCounts);
+    // Pass 2: If primary slate is thin, check remaining unused verified fixtures (still zero overlap)
+    if (!solved && unusedAll.length > unusedPrimary.length) {
+      solved = solvePrecisionSlots(unusedAll, spec);
     }
 
     if (!solved || solved.length === 0) {
+      const eligibleCount = unusedAll.filter((c) => bestPickForPrecisionLeg(c, spec.minLegEffectiveProb)).length;
       const unavailableReason =
-        prioritizedFullPool.length === 0
-          ? 'No upcoming Melbet-priced fixtures in Top Winning leagues clear the strict 60.0%+ model probability filter.'
-          : `Available Top Winning league 60%+ picks cannot land inside ${spec.targetMinOdds.toFixed(2)}x–${spec.targetMaxOdds?.toFixed(2) ?? '2000.00'}x target range on current slate.`;
+        combinedPool.length === 0
+          ? 'No upcoming verified fixtures passed the data-quality, proven-league, and Tier A/B safety gates.'
+          : eligibleCount < spec.maxLegs
+          ? `Only ${eligibleCount} unused safe fixture${eligibleCount === 1 ? '' : 's'} cleared the ${(spec.minLegEffectiveProb * 100).toFixed(0)}%+ leg floor (needs ${spec.maxLegs} distinct matches). Thresholds are never lowered.`
+          : `Available safe legs cannot reach the ${(spec.minCombinedProb * 100).toFixed(0)}%+ combined slip probability target without lowering accuracy gates.`;
 
       return {
         id: `${batchDate}_${spec.tier}`,
         batchDate,
         tier: spec.tier,
+        regime: spec.regime,
         label: spec.label,
         targetMinOdds: spec.targetMinOdds,
         targetMaxOdds: spec.targetMaxOdds,
+        targetMinCombinedProb: spec.minCombinedProb,
         available: false,
         unavailableReason,
         legCount: 0,
@@ -503,15 +415,17 @@ export function buildFeaturedAccumulators(params: {
     }
 
     for (const slot of solved) {
-      const fid = slot.candidate.fixture.id;
-      globalUseCounts.set(fid, (globalUseCounts.get(fid) ?? 0) + 1);
-      if (!primaryIds.has(fid)) {
-        extraUsedMap.set(fid, slot.candidate);
+      const cid = cleanFixtureId(slot.candidate.fixture.id);
+      usedFixtureIds.add(cid);
+      if (!primaryIds.has(cid)) {
+        extraUsedMap.set(cid, slot.candidate);
       }
     }
 
     const legItems: FeaturedAccumulatorLegItem[] = solved.map(({ candidate, pick }) => {
       const f = candidate.fixture;
+      const effectiveProb = getEffectiveProb(pick);
+      const marketTier = pick.marketTier ?? classifyFeaturedMarketTier(pick.market.key) ?? undefined;
       return {
         legId: `${batchDate}_${cleanFixtureId(f.id)}`,
         fixtureId: f.id,
@@ -533,6 +447,13 @@ export function buildFeaturedAccumulators(params: {
         convictionTier: f.mostLikelyOutcome?.convictionTier || f.prediction?.mostLikelyOutcome?.convictionTier,
         leagueAccuracy: candidate.leagueAccuracy,
         steamDelta: pick.steamDelta,
+        effectiveProb: Number(effectiveProb.toFixed(4)),
+        consensusGap: pick.consensusGap !== undefined ? Number(pick.consensusGap.toFixed(4)) : undefined,
+        completenessScore:
+          candidate.completenessScore !== undefined
+            ? Number(candidate.completenessScore.toFixed(3))
+            : undefined,
+        marketTier,
         status: 'PENDING',
         homeScore: null,
         awayScore: null,
@@ -542,9 +463,7 @@ export function buildFeaturedAccumulators(params: {
     const totalOdds = Number(
       solved.reduce((acc, s) => acc * s.pick.odds, 1.0).toFixed(2)
     );
-    const combinedProb = Number(
-      solved.reduce((acc, s) => acc * s.pick.market.probability, 1.0).toFixed(4)
-    );
+    const combinedProb = Number(pickProductEffectiveProb(solved).toFixed(4));
     const avgEvEdge = Number(
       (solved.reduce((acc, s) => acc + s.pick.evEdge, 0) / solved.length).toFixed(4)
     );
@@ -558,9 +477,11 @@ export function buildFeaturedAccumulators(params: {
       id: `${batchDate}_${spec.tier}`,
       batchDate,
       tier: spec.tier,
+      regime: spec.regime,
       label: spec.label,
       targetMinOdds: spec.targetMinOdds,
       targetMaxOdds: spec.targetMaxOdds,
+      targetMinCombinedProb: spec.minCombinedProb,
       available: true,
       legCount: legItems.length,
       totalOdds,

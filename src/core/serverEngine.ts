@@ -888,12 +888,22 @@ export class ServerEngine {
     }
 
     // 5. Market Odds / Context / H2H Data (Weight: 15% = 0.15)
+    // Generic feed metadata (e.g. Source/Country/Competition or bare stage) must NOT inflate Pillar 5.
     const hasOdds = Boolean(fixture.marketOdds);
     const hasH2H = Boolean(
       (cachedH2H && cachedH2H.matchesCount > 0) ||
       (fixture.prediction?.measurements?.h2h && fixture.prediction.measurements.h2h.matchesCount > 0)
     );
-    const hasTactical = Boolean(fixture.restDaysHome !== undefined || fixture.information || fixture.stage || fixture.statistics);
+    const hasMeaningfulInfo =
+      Array.isArray(fixture.information) &&
+      fixture.information.some((item) => {
+        const cat = String(item?.category || '').toLowerCase();
+        return cat === 'missing players' || cat === 'referee' || cat === 'venue';
+      });
+    const hasNonEmptyStats = Array.isArray(fixture.statistics)
+      ? fixture.statistics.length > 0
+      : Boolean(fixture.statistics);
+    const hasTactical = Boolean(fixture.restDaysHome !== undefined || hasMeaningfulInfo || hasNonEmptyStats);
 
     if (hasOdds || hasH2H || hasTactical) {
       score += 0.15;
@@ -1058,6 +1068,12 @@ export class ServerEngine {
     let predictedCount = 0;
     let skippedCount = 0;
     let processed = 0;
+    const skipReasons = {
+      missingTeamHistory: 0,
+      below70Score: 0,
+      missingMetadata: 0,
+      errors: 0,
+    };
     const allEnriched: Fixture[] = [];
     const effectiveChunkSize = runtimeConstraints.isLowMemoryMode
       ? Math.max(10, Math.min(chunkSize, runtimeConstraints.workerChunkSize))
@@ -1231,6 +1247,14 @@ export class ServerEngine {
             if (collectFixtures) {
               allEnriched.push({ ...fWithOdds, prediction: undefined });
             }
+            const missingSet = new Set(availability.missingFields);
+            if (missingSet.has('home_historical_depth') || missingSet.has('away_historical_depth') || missingSet.has('team_info_or_league_standing_missing')) {
+              skipReasons.missingTeamHistory++;
+            } else if (availability.score < 0.70) {
+              skipReasons.below70Score++;
+            } else {
+              skipReasons.missingMetadata++;
+            }
             skippedIds.push(f.id);
             skippedCount++;
           }
@@ -1247,6 +1271,7 @@ export class ServerEngine {
           if (collectFixtures) {
             allEnriched.push({ ...f, prediction: undefined });
           }
+          skipReasons.errors++;
           skippedIds.push(f.id);
           skippedCount++;
         }
@@ -1310,12 +1335,19 @@ export class ServerEngine {
 
     checkpointSqliteWal('PASSIVE');
 
+    const skipBreakdownParts: string[] = [];
+    if (skipReasons.missingTeamHistory > 0) skipBreakdownParts.push(`${skipReasons.missingTeamHistory} missing team history/standings`);
+    if (skipReasons.below70Score > 0) skipBreakdownParts.push(`${skipReasons.below70Score} <70% data`);
+    if (skipReasons.missingMetadata > 0) skipBreakdownParts.push(`${skipReasons.missingMetadata} missing metadata`);
+    if (skipReasons.errors > 0) skipBreakdownParts.push(`${skipReasons.errors} errors`);
+    const skipBreakdownText = skipBreakdownParts.length > 0 ? `: ${skipBreakdownParts.join(', ')}` : '';
+
     loggerService.addLog({
       level: 'INFO',
       category: 'PREDICTION',
       source: 'ServerEngine',
-      message: `All-market & combo prediction update completed for ${validFixtures.length} matches: ${predictedCount} predicted (>=70% data), ${skippedCount} skipped (<70% data)`,
-      details: { total: validFixtures.length, predictedCount, skippedCount },
+      message: `All-market & combo prediction update completed for ${validFixtures.length} matches: ${predictedCount} predicted, ${skippedCount} skipped${skipBreakdownText}`,
+      details: { total: validFixtures.length, predictedCount, skippedCount, skipReasons },
     });
 
     return {
