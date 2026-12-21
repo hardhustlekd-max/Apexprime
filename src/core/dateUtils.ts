@@ -195,7 +195,8 @@ export function getFixtureKickoffMs(fixture?: {
 export function hasMatchStarted(
   matchDate: string,
   kickOffTime: string,
-  epochTimestamp?: number | string
+  epochTimestamp?: number | string,
+  nowMs: number = Date.now()
 ): boolean {
   const rawTime = String(kickOffTime || '').trim();
   const normTime = normalizeTimeStr(rawTime);
@@ -212,23 +213,23 @@ export function hasMatchStarted(
     const numTs = Number(epochTimestamp);
     if (Number.isFinite(numTs) && numTs > 0) {
       const matchMs = numTs > 1e11 ? numTs : numTs * 1000;
-      return matchMs <= Date.now();
+      return matchMs <= nowMs;
     }
   }
 
   if (!matchDate) return false;
   if (!rawTime || ['TBD', 'POSTPONED', 'PST', 'CANCELLED', 'CANCELED', 'CAN'].includes(upperTime)) {
     const normDate = normalizeDateStr(matchDate);
-    return normDate < getStandardDateStr();
+    return normDate < getStandardDateStr(nowMs);
   }
 
   const kickoffMs = getFixtureKickoffMs({ matchDate, kickOffTime: normTime });
   if (kickoffMs !== null) {
-    return kickoffMs <= Date.now();
+    return kickoffMs <= nowMs;
   }
 
   const normDate = normalizeDateStr(matchDate);
-  const utcToday = getStandardDateStr();
+  const utcToday = getStandardDateStr(nowMs);
   if (normDate < utcToday) return true;
   return false;
 }
@@ -668,14 +669,17 @@ export function getDateFilterDisplayLabel(
 /**
  * Determines whether a football match has already kicked off or finished.
  */
-export function isMatchStarted(f?: {
-  status?: string;
-  match_state?: string;
-  score?: { home?: number; away?: number };
-  matchDate?: string;
-  kickOffTime?: string;
-  timestamp?: number | string;
-}): boolean {
+export function isMatchStarted(
+  f?: {
+    status?: string;
+    match_state?: string;
+    score?: { home?: number; away?: number };
+    matchDate?: string;
+    kickOffTime?: string;
+    timestamp?: number | string;
+  },
+  nowMs: number = Date.now()
+): boolean {
   if (!f) return true;
 
   if (f.match_state && String(f.match_state).toLowerCase().trim() === 'completed') {
@@ -722,7 +726,92 @@ export function isMatchStarted(f?: {
     if ((f.score.home || 0) > 0 || (f.score.away || 0) > 0) return true;
   }
 
-  return hasMatchStarted(f.matchDate || '', f.kickOffTime || '', f.timestamp);
+  return hasMatchStarted(f.matchDate || '', f.kickOffTime || '', f.timestamp, nowMs);
 }
 
+export type KickoffWindowFilter = 'ALL' | '30M' | '1H' | '2H' | '4H' | '6H' | '12H' | '24H';
 
+export interface KickoffWindowOption {
+  key: KickoffWindowFilter;
+  label: string;
+  shortLabel: string;
+  minutes: number | null;
+}
+
+export const KICKOFF_WINDOW_OPTIONS: KickoffWindowOption[] = [
+  { key: 'ALL', label: 'Any Kickoff Time', shortLabel: 'Any Time', minutes: null },
+  { key: '30M', label: 'Starts in 30 min', shortLabel: '30 min', minutes: 30 },
+  { key: '1H', label: 'Starts in 1 hour', shortLabel: '1 hour', minutes: 60 },
+  { key: '2H', label: 'Starts in 2 hours', shortLabel: '2 hours', minutes: 120 },
+  { key: '4H', label: 'Starts in 4 hours', shortLabel: '4 hours', minutes: 240 },
+  { key: '6H', label: 'Starts in 6 hours', shortLabel: '6 hours', minutes: 360 },
+  { key: '12H', label: 'Starts in 12 hours', shortLabel: '12 hours', minutes: 720 },
+  { key: '24H', label: 'Starts in 24 hours', shortLabel: '24 hours', minutes: 1440 },
+];
+
+const KICKOFF_WINDOW_MINUTES: Record<Exclude<KickoffWindowFilter, 'ALL'>, number> = {
+  '30M': 30,
+  '1H': 60,
+  '2H': 120,
+  '4H': 240,
+  '6H': 360,
+  '12H': 720,
+  '24H': 1440,
+};
+
+export function normalizeKickoffWindowFilter(raw?: string | null): KickoffWindowFilter {
+  const upper = String(raw || 'ALL').trim().toUpperCase();
+  if (upper in KICKOFF_WINDOW_MINUTES) {
+    return upper as KickoffWindowFilter;
+  }
+  return 'ALL';
+}
+
+export function getKickoffWindowMinutes(filter?: string | null): number | null {
+  const normalized = normalizeKickoffWindowFilter(filter);
+  if (normalized === 'ALL') return null;
+  return KICKOFF_WINDOW_MINUTES[normalized];
+}
+
+export function matchesKickoffWindow(
+  fixture: {
+    status?: string;
+    match_state?: string;
+    score?: { home?: number; away?: number };
+    matchDate?: string;
+    kickOffTime?: string;
+    timestamp?: number | string;
+  },
+  windowFilter?: string | null,
+  nowMs: number = Date.now()
+): boolean {
+  const windowMinutes = getKickoffWindowMinutes(windowFilter);
+  if (windowMinutes === null) return true;
+
+  if (isMatchStarted(fixture, nowMs)) {
+    return false;
+  }
+
+  const hasValidEpoch = (() => {
+    if (fixture.timestamp === undefined || fixture.timestamp === null || fixture.timestamp === '') {
+      return false;
+    }
+    const num = Number(fixture.timestamp);
+    return Number.isFinite(num) && num > 0;
+  })();
+
+  if (!hasValidEpoch) {
+    const rawTime = String(fixture.kickOffTime || '').trim();
+    if (!rawTime) return false;
+    const upperTime = normalizeTimeStr(rawTime).toUpperCase();
+    if (['TBD', 'POSTPONED', 'PST', 'CANCELLED', 'CANCELED', 'CAN', 'LIVE', 'FT', 'HT', 'AET', 'AP', 'INT'].includes(upperTime)) {
+      return false;
+    }
+  }
+
+  const kickoffMs = getFixtureKickoffMs(fixture);
+  if (kickoffMs === null) return false;
+
+  const diffMs = kickoffMs - nowMs;
+  return diffMs > 0 && diffMs <= windowMinutes * 60_000;
+}

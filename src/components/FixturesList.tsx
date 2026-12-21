@@ -1,12 +1,16 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
-import { Ban, Calendar, ChevronDown, Flame, Star, Trophy } from 'lucide-react';
+import { Ban, Calendar, ChevronDown, Clock, Flame, Star, Trophy } from 'lucide-react';
 import { BetSelection, cleanFixtureId, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import {
+  KICKOFF_WINDOW_OPTIONS,
+  KickoffWindowFilter,
   getUtcDateStr,
   getCalendarStripDays,
   getDateFilterOptions,
   isMatchStarted,
+  matchesKickoffWindow,
+  normalizeKickoffWindowFilter,
   resolveDateFilter,
 } from '../core/dateUtils.js';
 import { foldLatinAccents, resolveFixtureAlignment } from '../core/feedParser.js';
@@ -44,11 +48,13 @@ import {
 } from '../core/leagueRules.js';
 import {
   Badge,
+  Button,
   EmptyState,
   FavoriteStarButton,
   LoadingState,
   PaginationBar,
   SegmentedTabs,
+  Select,
 } from './ui/index.js';
 
 interface FixturesListProps {
@@ -176,6 +182,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const [debouncedHistorySearch, setDebouncedHistorySearch] = useState<string>(searchQuery);
   const [isFilterOpen, setIsFilterOpen] = usePersistedState<boolean>('fixtures.isFilterOpen', false);
   const [probabilityRange, setProbabilityRange] = usePersistedState<string>('fixtures.probabilityRange', 'ALL');
+  const [kickoffWindow, setKickoffWindow] = usePersistedState<KickoffWindowFilter>('fixtures.kickoffWindow', 'ALL');
+  const normalizedKickoffWindow = normalizeKickoffWindowFilter(kickoffWindow);
   const cardsListTopRef = useRef<HTMLDivElement>(null);
   const [expandedLeagues, setExpandedLeagues] = usePersistedState<Record<string, boolean>>(
     'fixtures.expandedLeagues',
@@ -557,6 +565,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       }
     } else {
       void upcomingTimeBucket;
+      const nowMs = Date.now();
+      const applyTodayKickoffWindow =
+        canonicalDateFilter === 'TODAY' && normalizedKickoffWindow !== 'ALL';
       list = fixtures.filter((f) => {
         const cleanId = cleanFixtureId(f.id);
         if (liveScoresMap.has(f.id) || liveScoresMap.has(cleanId)) {
@@ -566,7 +577,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           const pairKey = `${normTeam(f.homeTeam)}__${normTeam(f.awayTeam)}`;
           if (liveTeamPairSet.has(pairKey)) return false;
         }
-        if (isMatchStarted(f)) {
+        if (isMatchStarted(f, nowMs)) {
+          return false;
+        }
+        if (applyTodayKickoffWindow && !matchesKickoffWindow(f, normalizedKickoffWindow, nowMs)) {
           return false;
         }
         return true;
@@ -596,6 +610,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     liveScoresByPair,
     liveTeamPairSet,
     upcomingTimeBucket,
+    canonicalDateFilter,
+    normalizedKickoffWindow,
     selectedLeague,
     mostLosingLeagues,
     topWinningLeagues,
@@ -699,6 +715,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     activeScope,
     selectedLeague,
     canonicalDateFilter,
+    normalizedKickoffWindow,
+    probabilityRange,
     marketChoiceFilter,
     sortBy,
     sig: cardsLeagueGroupsSignature,
@@ -709,6 +727,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       prev.activeScope !== activeScope ||
       prev.selectedLeague !== selectedLeague ||
       prev.canonicalDateFilter !== canonicalDateFilter ||
+      prev.normalizedKickoffWindow !== normalizedKickoffWindow ||
+      prev.probabilityRange !== probabilityRange ||
       prev.marketChoiceFilter !== marketChoiceFilter ||
       prev.sortBy !== sortBy;
     const populatedSigChanged =
@@ -718,6 +738,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       activeScope,
       selectedLeague,
       canonicalDateFilter,
+      normalizedKickoffWindow,
+      probabilityRange,
       marketChoiceFilter,
       sortBy,
       sig: cardsLeagueGroupsSignature || prev.sig,
@@ -727,7 +749,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       setCardsLeaguesPage(1);
       setCardsLeaguePages({});
     }
-  }, [activeScope, selectedLeague, canonicalDateFilter, marketChoiceFilter, sortBy, cardsLeagueGroupsSignature, setCardsLeaguesPage, setCardsLeaguePages]);
+  }, [activeScope, selectedLeague, canonicalDateFilter, normalizedKickoffWindow, probabilityRange, marketChoiceFilter, sortBy, cardsLeagueGroupsSignature, setCardsLeaguesPage, setCardsLeaguePages]);
 
   const totalCardsLeaguePages = Math.max(1, Math.ceil(groupedByLeague.length / cardsLeaguesPageSize));
   const safeCardsLeaguesPage = Math.min(cardsLeaguesPage, totalCardsLeaguePages);
@@ -781,16 +803,18 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     let count = 0;
     if (selectedLeague !== 'ALL') count++;
     if (canonicalDateFilter !== 'TODAY') count++;
+    if (canonicalDateFilter === 'TODAY' && normalizedKickoffWindow !== 'ALL') count++;
     if (searchQuery.trim().length > 0) count++;
     if (marketChoiceFilter !== 'MOST_LIKELY') count++;
     if (sortBy && sortBy !== 'DEFAULT') count++;
     if (probabilityRange !== 'ALL') count++;
     return count;
-  }, [selectedLeague, canonicalDateFilter, searchQuery, marketChoiceFilter, sortBy, probabilityRange]);
+  }, [selectedLeague, canonicalDateFilter, normalizedKickoffWindow, searchQuery, marketChoiceFilter, sortBy, probabilityRange]);
 
   const handleResetAllFilters = () => {
     onSelectLeague('ALL');
     setDateFilter('TODAY');
+    setKickoffWindow('ALL');
     setMarketChoiceFilter('MOST_LIKELY');
     setSearchQuery('');
     onSelectSortBy?.('DEFAULT');
@@ -827,10 +851,13 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     [liveScores, activeFilterCount]
   );
 
+  const activeKickoffOption = KICKOFF_WINDOW_OPTIONS.find((opt) => opt.key === normalizedKickoffWindow);
   const emptyTitle =
     activeScope === 'UPCOMING'
       ? canonicalDateFilter === 'TODAY'
-        ? 'No matches scheduled for today'
+        ? normalizedKickoffWindow !== 'ALL' && activeKickoffOption
+          ? `No matches starting in the next ${activeKickoffOption.shortLabel}`
+          : 'No matches scheduled for today'
         : 'No upcoming fixtures found'
       : activeScope === 'LIVE'
       ? 'No live matches found'
@@ -900,6 +927,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           onSelectLeague={onSelectLeague}
           dateFilter={canonicalDateFilter}
           setDateFilter={handleSelectDateFilter}
+          kickoffWindow={normalizedKickoffWindow}
+          setKickoffWindow={setKickoffWindow}
           marketChoiceFilter={marketChoiceFilter}
           setMarketChoiceFilter={setMarketChoiceFilter}
           probabilityRange={probabilityRange}
@@ -1045,6 +1074,42 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             })}
         </div>
 
+        {activeScope === 'UPCOMING' && canonicalDateFilter === 'TODAY' && (
+          <div className="flex items-center justify-between gap-2 flex-wrap px-3 py-1.5 rounded-xl bg-theme-card border border-theme-subdued">
+            <label
+              htmlFor="upcoming-today-kickoff-window"
+              className="text-xs font-medium text-theme-sub inline-flex items-center gap-1.5 shrink-0"
+            >
+              <Clock className="w-3.5 h-3.5 text-theme-primary shrink-0" />
+              <span>Today&apos;s kickoff</span>
+            </label>
+            <div className="flex items-center gap-2 min-w-0 flex-1 sm:flex-initial justify-end">
+              <Select
+                id="upcoming-today-kickoff-window"
+                selectSize="xs"
+                surface="subtle"
+                value={normalizedKickoffWindow}
+                onChange={(e) => setKickoffWindow(normalizeKickoffWindowFilter(e.target.value))}
+                aria-label="Filter today's upcoming matches by kickoff window"
+                containerClassName="min-w-[9.75rem] max-w-full"
+                options={KICKOFF_WINDOW_OPTIONS.map((opt) => ({
+                  value: opt.key,
+                  label: opt.label,
+                }))}
+              />
+              {normalizedKickoffWindow !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setKickoffWindow('ALL')}
+                  className="text-xs font-medium text-theme-danger hover:underline cursor-pointer shrink-0 px-1 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {activeMarketTabKey === 'POPULAR' && popularMarkets.length > 0 && (
           <div className="flex items-center gap-1.5 flex-wrap px-3 py-2 rounded-xl bg-theme-card border border-theme-subdued text-xs">
             <span className="text-xs font-medium text-theme-dim inline-flex items-center gap-1 shrink-0">
@@ -1079,6 +1144,15 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         <EmptyState
           icon={<Calendar className="w-5 h-5" />}
           title={emptyTitle}
+          actions={
+            activeScope === 'UPCOMING' &&
+            canonicalDateFilter === 'TODAY' &&
+            normalizedKickoffWindow !== 'ALL' ? (
+              <Button variant="secondary" size="xs" onClick={() => setKickoffWindow('ALL')}>
+                Show all today&apos;s matches
+              </Button>
+            ) : undefined
+          }
           minHeight="min-h-[9.75rem]"
         />
       ) : viewMode === 'CARDS' ? (

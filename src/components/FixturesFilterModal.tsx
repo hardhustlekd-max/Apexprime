@@ -1,6 +1,12 @@
 import React, { useMemo } from 'react';
-import { Ban, Filter, Layers, Percent, RotateCcw, Star, Trophy } from 'lucide-react';
-import { getDateFilterDisplayLabel, resolveDateFilter } from '../core/dateUtils.js';
+import { Ban, Clock, Filter, Layers, Percent, RotateCcw, Star, Trophy } from 'lucide-react';
+import {
+  KICKOFF_WINDOW_OPTIONS,
+  KickoffWindowFilter,
+  getDateFilterDisplayLabel,
+  normalizeKickoffWindowFilter,
+  resolveDateFilter,
+} from '../core/dateUtils.js';
 import {
   HISTORY_MARKET_CATEGORIES,
   HistoryMarketCategory,
@@ -20,6 +26,8 @@ interface FixturesFilterModalProps {
   onSelectLeague: (league: string) => void;
   dateFilter: string;
   setDateFilter: (d: string) => void;
+  kickoffWindow?: KickoffWindowFilter | string;
+  setKickoffWindow?: (w: KickoffWindowFilter) => void;
   marketChoiceFilter: string;
   setMarketChoiceFilter: (m: string) => void;
   probabilityRange: string;
@@ -46,6 +54,8 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
   onSelectLeague,
   dateFilter,
   setDateFilter,
+  kickoffWindow = 'ALL',
+  setKickoffWindow,
   marketChoiceFilter,
   setMarketChoiceFilter,
   probabilityRange,
@@ -275,6 +285,58 @@ export const FixturesFilterModal: React.FC<FixturesFilterModalProps> = React.mem
           </Select>
         </div>
       </div>
+
+      {/* Today's Kickoff Window Filter */}
+      {setKickoffWindow && (() => {
+        const isToday = canonicalDateFilter === 'TODAY';
+        const normalizedWindow = normalizeKickoffWindowFilter(kickoffWindow);
+        const effectiveWindow = isToday ? normalizedWindow : 'ALL';
+        return (
+          <div className="relative min-w-0">
+            <div className="flex items-center justify-between mb-1.5 gap-2">
+              <label
+                htmlFor="upcoming-kickoff-window-filter"
+                className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
+              >
+                <Clock className="w-3.5 h-3.5 text-theme-sub" />
+                <span>Kickoff window (Today)</span>
+              </label>
+              {effectiveWindow !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setKickoffWindow('ALL')}
+                  className="text-xs font-medium text-theme-danger hover:underline cursor-pointer rounded-md px-2 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                >
+                  Reset Window
+                </button>
+              )}
+            </div>
+            <Select
+              id="upcoming-kickoff-window-filter"
+              value={effectiveWindow}
+              onChange={(e) => {
+                const nextWindow = normalizeKickoffWindowFilter(e.target.value);
+                setKickoffWindow(nextWindow);
+                if (nextWindow !== 'ALL' && !isToday) {
+                  setDateFilter('TODAY');
+                }
+              }}
+              containerClassName="w-full"
+            >
+              {KICKOFF_WINDOW_OPTIONS.map((opt) => (
+                <option key={opt.key} value={opt.key} className="bg-theme-card text-theme-main">
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+            {!isToday && (
+              <p className="text-2xs text-theme-dim mt-1">
+                Applies to Today&apos;s matches (selecting a window switches Date range to Today).
+              </p>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Filter by Specific Market Type (All Market Types Including Combo Markets) */}
       <div className="relative min-w-0">
