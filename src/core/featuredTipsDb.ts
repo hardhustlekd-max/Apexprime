@@ -61,9 +61,13 @@ export function createEmptyFeaturedEvaluationSummary(): FeaturedTipsEvaluationSu
     slipWinRate: 0,
     slipFlatRoiPct: 0,
     byTier: {
+      SAFE_TREBLE: createEmptyTierStats(),
+      FOLD_5: createEmptyTierStats(),
+      FOLD_10: createEmptyTierStats(),
+      FOLD_15: createEmptyTierStats(),
+      FOLD_20: createEmptyTierStats(),
       SAFE_SINGLE: createEmptyTierStats(),
       SAFE_DOUBLE: createEmptyTierStats(),
-      SAFE_TREBLE: createEmptyTierStats(),
       LOW: createEmptyTierStats(),
       MEDIUM: createEmptyTierStats(),
       MEGA: createEmptyTierStats(),
@@ -184,7 +188,22 @@ class FeaturedTipsDatabase {
         row.target_max_odds !== null && row.target_max_odds !== undefined
           ? Number(row.target_max_odds)
           : undefined,
-      targetMinCombinedProb: regime === 'PRECISION_90' ? (tier === 'SAFE_SINGLE' ? 0.92 : 0.90) : undefined,
+      targetMinCombinedProb:
+        regime === 'PRECISION_90'
+          ? tier === 'SAFE_SINGLE'
+            ? 0.92
+            : tier === 'SAFE_TREBLE' || tier === 'SAFE_DOUBLE'
+            ? 0.90
+            : tier === 'FOLD_5'
+            ? Number((Math.pow(0.90, 5) * 0.95).toFixed(6))
+            : tier === 'FOLD_10'
+            ? Number((Math.pow(0.90, 10) * 0.95).toFixed(6))
+            : tier === 'FOLD_15'
+            ? Number((Math.pow(0.90, 15) * 0.95).toFixed(6))
+            : tier === 'FOLD_20'
+            ? Number((Math.pow(0.90, 20) * 0.95).toFixed(6))
+            : undefined
+          : undefined,
       available: true,
       legCount: Number(row.leg_count ?? legs.length),
       totalOdds: Number(row.total_odds ?? 1),
@@ -797,17 +816,21 @@ class FeaturedTipsDatabase {
           `SELECT * FROM featured_accumulators
            ORDER BY batch_date DESC,
              CASE tier
-               WHEN 'SAFE_SINGLE' THEN 1
-               WHEN 'SAFE_DOUBLE' THEN 2
-               WHEN 'SAFE_TREBLE' THEN 3
-               WHEN 'LOW' THEN 4
-               WHEN 'MEDIUM' THEN 5
-               WHEN 'MEGA' THEN 6
-               WHEN 'MEGA_50_200' THEN 7
-               WHEN 'MEGA_200_400' THEN 8
-               WHEN 'MEGA_400_800' THEN 9
-               WHEN 'MEGA_800_2000' THEN 10
-               ELSE 11
+               WHEN 'SAFE_TREBLE' THEN 1
+               WHEN 'FOLD_5' THEN 2
+               WHEN 'FOLD_10' THEN 3
+               WHEN 'FOLD_15' THEN 4
+               WHEN 'FOLD_20' THEN 5
+               WHEN 'SAFE_SINGLE' THEN 6
+               WHEN 'SAFE_DOUBLE' THEN 7
+               WHEN 'LOW' THEN 8
+               WHEN 'MEDIUM' THEN 9
+               WHEN 'MEGA' THEN 10
+               WHEN 'MEGA_50_200' THEN 11
+               WHEN 'MEGA_200_400' THEN 12
+               WHEN 'MEGA_400_800' THEN 13
+               WHEN 'MEGA_800_2000' THEN 14
+               ELSE 15
              END ASC`
         )
         .all() as any[];
@@ -854,9 +877,13 @@ class FeaturedTipsDatabase {
       summary.totalSlips = accumulators.length;
       let totalSlipProfitUnits = 0;
       const tierProfitUnits: Record<AccumulatorTier, number> = {
+        SAFE_TREBLE: 0,
+        FOLD_5: 0,
+        FOLD_10: 0,
+        FOLD_15: 0,
+        FOLD_20: 0,
         SAFE_SINGLE: 0,
         SAFE_DOUBLE: 0,
-        SAFE_TREBLE: 0,
         LOW: 0,
         MEDIUM: 0,
         MEGA: 0,
@@ -866,9 +893,13 @@ class FeaturedTipsDatabase {
         MEGA_800_2000: 0,
       };
       const tierOddsSum: Record<AccumulatorTier, number> = {
+        SAFE_TREBLE: 0,
+        FOLD_5: 0,
+        FOLD_10: 0,
+        FOLD_15: 0,
+        FOLD_20: 0,
         SAFE_SINGLE: 0,
         SAFE_DOUBLE: 0,
-        SAFE_TREBLE: 0,
         LOW: 0,
         MEDIUM: 0,
         MEGA: 0,

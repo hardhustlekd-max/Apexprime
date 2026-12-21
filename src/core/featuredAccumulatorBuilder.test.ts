@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildFeaturedAccumulators,
+  buildSpecsForProbabilityFilter,
   classifyFeaturedMarketTier,
   computeConservativeEffectiveProb,
   FeaturedCandidateFixture,
@@ -169,15 +170,20 @@ test('passesFeaturedDataQualityGate enforces completeness, volatility, and convi
   );
 });
 
-test('buildFeaturedAccumulators enforces >=90% combined prob, zero overlap, and league diversification', () => {
-  const pool: FeaturedCandidateFixture[] = [
-    makeCandidate('m1', 'L1', [makePick('DOUBLE_CHANCE_1X', 0.98, 1.06)]),
-    makeCandidate('m2', 'L1', [makePick('HOME_UNDER_25', 0.975, 1.07)]),
-    makeCandidate('m3', 'L2', [makePick('AWAY_UNDER_25', 0.97, 1.08)]),
-    makeCandidate('m4', 'L3', [makePick('DOUBLE_CHANCE_X2', 0.968, 1.08)]),
-    makeCandidate('m5', 'L4', [makePick('DOUBLE_CHANCE_1X', 0.966, 1.09)]),
-    makeCandidate('m6', 'L5', [makePick('AWAY_UNDER_25', 0.965, 1.09)]),
-  ];
+test('buildFeaturedAccumulators enforces precision tiers (3, 5, 10, 15, 20 legs) with zero Single/Double and league diversification', () => {
+  assert.deepEqual(
+    PRECISION_TIER_SPECS.map((s) => s.tier),
+    ['SAFE_TREBLE', 'FOLD_5', 'FOLD_10', 'FOLD_15', 'FOLD_20']
+  );
+
+  const pool: FeaturedCandidateFixture[] = Array.from({ length: 55 }, (_, i) =>
+    makeCandidate(
+      `m${i + 1}`,
+      `L${(i % 25) + 1}`,
+      [makePick('DOUBLE_CHANCE_1X', 0.975 - i * 0.0005, 1.07)],
+      0.95
+    )
+  );
 
   const { accumulators } = buildFeaturedAccumulators({
     batchDate: '2026-12-21',
@@ -185,23 +191,29 @@ test('buildFeaturedAccumulators enforces >=90% combined prob, zero overlap, and 
     specs: PRECISION_TIER_SPECS,
   });
 
-  const usedFixtures = new Set<string>();
-  for (const acc of accumulators) {
-    assert.equal(acc.available, true, `${acc.tier} should be available`);
-    assert.ok(acc.combinedProb >= (acc.targetMinCombinedProb ?? 0.90), `${acc.tier} combinedProb=${acc.combinedProb}`);
+  assert.equal(accumulators.some((a) => a.tier === 'SAFE_SINGLE' || a.tier === 'SAFE_DOUBLE'), false);
 
+  const usedFixtures = new Set<string>();
+  const expectedLegs = [3, 5, 10, 15, 20];
+  accumulators.forEach((acc, idx) => {
+    assert.equal(acc.available, true, `${acc.tier} should be available`);
+    assert.equal(acc.legCount, expectedLegs[idx]);
+    assert.ok(acc.combinedProb >= (acc.targetMinCombinedProb ?? 0), `${acc.tier} combinedProb=${acc.combinedProb}`);
+
+    const slipFixtures = new Set<string>();
     const leaguesInSlip = new Set<string>();
     for (const leg of acc.legs) {
-      assert.ok(!usedFixtures.has(leg.fixtureId), `fixture ${leg.fixtureId} reused across slips`);
+      assert.ok(!slipFixtures.has(leg.fixtureId), `duplicate fixture ${leg.fixtureId} inside ${acc.tier}`);
+      slipFixtures.add(leg.fixtureId);
+      assert.ok(!usedFixtures.has(leg.fixtureId), `fixture ${leg.fixtureId} reused across slips on 55-match slate`);
       usedFixtures.add(leg.fixtureId);
-      assert.ok(!leaguesInSlip.has(leg.league), `league ${leg.league} duplicated in ${acc.tier}`);
       leaguesInSlip.add(leg.league);
     }
-  }
+    assert.ok(leaguesInSlip.size >= Math.min(acc.legCount, 20));
+  });
 });
 
 test('buildFeaturedAccumulators withholds slips honestly on thin slates without lowering thresholds', () => {
-  // Only two 0.91 legs: combined 0.91 * 0.91 = 0.8281 < 0.90!
   const thinPool: FeaturedCandidateFixture[] = [
     makeCandidate('t1', 'L1', [makePick('DOUBLE_CHANCE_1X', 0.91, 1.12)]),
     makeCandidate('t2', 'L2', [makePick('DOUBLE_CHANCE_X2', 0.91, 1.12)]),
@@ -213,9 +225,9 @@ test('buildFeaturedAccumulators withholds slips honestly on thin slates without 
     specs: PRECISION_TIER_SPECS,
   });
 
-  assert.equal(accumulators.find((a) => a.tier === 'SAFE_SINGLE')?.available, false);
-  assert.equal(accumulators.find((a) => a.tier === 'SAFE_DOUBLE')?.available, false);
-  assert.equal(accumulators.find((a) => a.tier === 'SAFE_TREBLE')?.available, false);
+  for (const tier of ['SAFE_TREBLE', 'FOLD_5', 'FOLD_10', 'FOLD_15', 'FOLD_20'] as const) {
+    assert.equal(accumulators.find((a) => a.tier === tier)?.available, false);
+  }
 });
 
 test('market calibration shrinkage penalizes overconfident markets asymmetrically', () => {
@@ -239,3 +251,114 @@ test('market calibration shrinkage penalizes overconfident markets asymmetricall
   const calPos = applyMarketCalibration(0.88, 'DOUBLE_CHANCE_1X', snapPos);
   assert.ok(calPos <= 0.9001, `expected upward cap at +2pp, got ${calPos}`);
 });
+
+test('buildSpecsForProbabilityFilter builds 3, 5, 10, 15, and 20-leg slips respecting upper bounds and Tier B markets', () => {
+  const specs = buildSpecsForProbabilityFilter('RANGE_70_90');
+  assert.deepEqual(
+    specs.map((s) => [s.tier, s.maxLegs]),
+    [
+      ['SAFE_TREBLE', 3],
+      ['FOLD_5', 5],
+      ['FOLD_10', 10],
+      ['FOLD_15', 15],
+      ['FOLD_20', 20],
+    ]
+  );
+  assert.equal(specs[0].minLegEffectiveProb, 0.70);
+  assert.equal(specs[0].maxLegEffectiveProb, 0.90);
+
+  const pool: FeaturedCandidateFixture[] = [
+    ...Array.from({ length: 24 }, (_, i) =>
+      makeCandidate(
+        `r${i + 1}`,
+        `L${i + 1}`,
+        [makePick(i % 2 === 0 ? 'HOME_WIN' : 'DOUBLE_CHANCE_1X', Number((0.83 - i * 0.004).toFixed(4)), 1.24)]
+      )
+    ),
+    // Above upper bound (0.95 > 0.90) must be excluded in RANGE_70_90!
+    makeCandidate('too_high', 'L99', [makePick('DOUBLE_CHANCE_1X', 0.95, 1.06)]),
+    // Below lower bound (0.62 < 0.70) must be excluded in RANGE_70_90!
+    makeCandidate('too_low', 'L98', [makePick('HOME_WIN', 0.62, 1.65)]),
+  ];
+
+  const { accumulators } = buildFeaturedAccumulators({
+    batchDate: '2026-12-21',
+    primaryPool: pool,
+    specs,
+  });
+
+  for (const acc of accumulators) {
+    assert.equal(acc.available, true, `expected ${acc.tier} available under RANGE_70_90`);
+    const slipIds = new Set<string>();
+    for (const leg of acc.legs) {
+      assert.ok(leg.effectiveProb! >= 0.70 && leg.effectiveProb! <= 0.90, `leg prob ${leg.effectiveProb} out of 70-90%`);
+      assert.ok(leg.melbetOdds > 1.20, `expected leg odd > 1.20, got ${leg.melbetOdds}`);
+      assert.notEqual(leg.fixtureId, 'too_high');
+      assert.notEqual(leg.fixtureId, 'too_low');
+      assert.ok(!slipIds.has(leg.fixtureId), `duplicate leg inside ${acc.tier}`);
+      slipIds.add(leg.fixtureId);
+    }
+  }
+});
+
+test('buildSpecsForProbabilityFilter enforces strict >1.20 min leg odds by default while keeping probability bounds', () => {
+  const specs = buildSpecsForProbabilityFilter('GE_75'); // defaults to OVER_1_20 (> 1.20)
+  assert.equal(specs[0].minLegEffectiveProb, 0.75);
+  assert.equal(specs[0].minLegOdds, 1.20);
+  assert.equal(specs[0].minLegOddsExclusive, true);
+
+  const pool: FeaturedCandidateFixture[] = [
+    // Exact 1.20 and below must be strictly excluded under OVER_1_20 even if probability is higher
+    makeCandidate('exact_120', 'LEx1', [makePick('DOUBLE_CHANCE_1X', 0.88, 1.20)]),
+    makeCandidate('low_118', 'LEx2', [makePick('DOUBLE_CHANCE_X2', 0.89, 1.18)]),
+    // Odds > 1.20 with prob < 0.75 must be excluded by probability gate
+    makeCandidate('low_prob', 'LEx3', [makePick('HOME_WIN', 0.72, 1.35)]),
+    // 22 qualified legs (> 1.20 AND >= 75% prob)
+    ...Array.from({ length: 22 }, (_, i) =>
+      makeCandidate(`ok${i + 1}`, `L${i + 1}`, [
+        makePick(i % 2 === 0 ? 'HOME_UNDER_25' : 'AWAY_UNDER_25', Number((0.83 - i * 0.003).toFixed(4)), Number((1.22 + i * 0.01).toFixed(2))),
+      ])
+    ),
+  ];
+
+  const { accumulators } = buildFeaturedAccumulators({
+    batchDate: '2026-12-21',
+    primaryPool: pool,
+    specs,
+  });
+
+  for (const acc of accumulators) {
+    assert.equal(acc.available, true, `expected ${acc.tier} available under GE_75 + OVER_1_20`);
+    for (const leg of acc.legs) {
+      assert.ok(leg.melbetOdds > 1.20, `expected leg odd > 1.20, got ${leg.melbetOdds}`);
+      assert.ok((leg.effectiveProb ?? leg.modelProb) >= 0.75, `expected leg prob >= 75%, got ${leg.effectiveProb}`);
+      assert.notEqual(leg.fixtureId, 'exact_120');
+      assert.notEqual(leg.fixtureId, 'low_118');
+      assert.notEqual(leg.fixtureId, 'low_prob');
+    }
+  }
+});
+
+test('GE_1_20 accepts @1.20 odds inclusively while rejecting @1.19', () => {
+  const specs = buildSpecsForProbabilityFilter('GE_80', 'GE_1_20');
+  const pool: FeaturedCandidateFixture[] = [
+    makeCandidate('below_119', 'L1', [makePick('DOUBLE_CHANCE_1X', 0.85, 1.19)]),
+    makeCandidate('exact_120_a', 'L2', [makePick('DOUBLE_CHANCE_X2', 0.83, 1.20)]),
+    makeCandidate('exact_120_b', 'L3', [makePick('HOME_UNDER_25', 0.82, 1.20)]),
+    makeCandidate('above_122', 'L4', [makePick('AWAY_UNDER_25', 0.81, 1.22)]),
+  ];
+
+  const { accumulators } = buildFeaturedAccumulators({
+    batchDate: '2026-12-21',
+    primaryPool: pool,
+    specs,
+  });
+
+  const treble = accumulators.find((a) => a.tier === 'SAFE_TREBLE');
+  assert.equal(treble?.available, true);
+  assert.equal(treble?.legs.length, 3);
+  assert.equal(treble?.legs.some((l) => l.fixtureId === 'below_119'), false);
+  assert.equal(treble?.legs.some((l) => l.fixtureId === 'exact_120_a' && l.melbetOdds === 1.20), true);
+});
+
+

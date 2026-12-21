@@ -757,9 +757,13 @@ export type AccumulatorRegime = 'PRECISION_90' | 'LEGACY';
 export type FeaturedMarketTier = 'A' | 'B';
 
 export type AccumulatorTier =
+  | 'SAFE_TREBLE'
+  | 'FOLD_5'
+  | 'FOLD_10'
+  | 'FOLD_15'
+  | 'FOLD_20'
   | 'SAFE_SINGLE'
   | 'SAFE_DOUBLE'
-  | 'SAFE_TREBLE'
   | 'LOW'
   | 'MEDIUM'
   | 'MEGA'
@@ -769,12 +773,16 @@ export type AccumulatorTier =
   | 'MEGA_800_2000';
 
 export const PRECISION_ACCUMULATOR_TIERS: AccumulatorTier[] = [
-  'SAFE_SINGLE',
-  'SAFE_DOUBLE',
   'SAFE_TREBLE',
+  'FOLD_5',
+  'FOLD_10',
+  'FOLD_15',
+  'FOLD_20',
 ];
 
 export const LEGACY_ACCUMULATOR_TIERS: AccumulatorTier[] = [
+  'SAFE_SINGLE',
+  'SAFE_DOUBLE',
   'LOW',
   'MEDIUM',
   'MEGA',

@@ -56,9 +56,13 @@ type EvalSubView = 'SLIPS' | 'LEGS';
 type RegimeFilter = 'PRECISION_90' | 'LEGACY' | 'ALL';
 
 const TIER_META: Record<AccumulatorTier, { title: string; band: string }> = {
-  SAFE_SINGLE: { title: 'Single Banker', band: '92%+ · 1 leg' },
-  SAFE_DOUBLE: { title: 'Safe Double', band: '90%+ slip · 2 legs' },
-  SAFE_TREBLE: { title: 'Precision Treble', band: '90%+ slip · 3 legs' },
+  SAFE_TREBLE: { title: 'Precision Treble', band: '3 legs' },
+  FOLD_5: { title: '5-Fold Acca', band: '5 legs' },
+  FOLD_10: { title: '10-Fold Acca', band: '10 legs' },
+  FOLD_15: { title: '15-Fold Acca', band: '15 legs' },
+  FOLD_20: { title: '20-Fold Acca', band: '20 legs' },
+  SAFE_SINGLE: { title: 'Single Banker (Historical)', band: '1 leg' },
+  SAFE_DOUBLE: { title: 'Safe Double (Historical)', band: '2 legs' },
   LOW: { title: 'Low Risk', band: 'Legacy · 1.8x–3.5x' },
   MEDIUM: { title: 'Medium Target', band: 'Legacy · 3.5x–8x' },
   MEGA: { title: 'Mega Value', band: 'Legacy · 8x–50x' },
@@ -540,7 +544,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
         return (
           <div className="space-y-2.5">
             {(regimeFilter === 'PRECISION_90' || regimeFilter === 'ALL') && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {PRECISION_TIERS.map(renderTierCard)}
               </div>
             )}

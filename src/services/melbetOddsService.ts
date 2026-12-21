@@ -844,11 +844,24 @@ export class MelbetOddsService {
   private async fetchAllChampionships(
     signal?: AbortSignal
   ): Promise<{ totalRaw: number; championships: MelbetChampSummary[] }> {
-    const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
-      '/service-api/LineFeed/GetChampsZip?sport=1&lng=en',
+    let rawList: MelbetChampSummary[] = [];
+    // Prefer GetSportsShortZip because it includes CN (country name) for every championship.
+    const shortRes = await this.fetchMelbetJson<{ Value?: Array<{ I?: number; N?: string; L?: MelbetChampSummary[] }> }>(
+      '/service-api/LineFeed/GetSportsShortZip?sports=1&lng=en&withCountries=true',
       signal
-    );
-    const rawList = Array.isArray(res?.Value) ? res.Value : [];
+    ).catch(() => null);
+    const football = Array.isArray(shortRes?.Value)
+      ? shortRes.Value.find((s) => s?.I === 1 || String(s?.N || '').toLowerCase() === 'football')
+      : undefined;
+    if (football && Array.isArray(football.L) && football.L.length > 0) {
+      rawList = football.L;
+    } else {
+      const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
+        '/service-api/LineFeed/GetChampsZip?sport=1&lng=en',
+        signal
+      );
+      rawList = Array.isArray(res?.Value) ? res.Value : [];
+    }
     const seenIds = new Set<number>();
     const filtered: MelbetChampSummary[] = [];
 
@@ -1076,6 +1089,7 @@ export class MelbetOddsService {
         () => [] as ActiveMelbetLeague[]
       );
 
+      let failedChamps = 0;
       if (champs.length > 0 && !isStopped()) {
         const poolConcurrency = runtimeConstraints.isLowMemoryMode ? 6 : 10;
         let nextIdx = 0;
@@ -1085,16 +1099,25 @@ export class MelbetOddsService {
             const idx = nextIdx++;
             if (idx >= champs.length) break;
             const champ = champs[idx];
-            try {
-              const { games, usedChampZip } = await this.fetchAllGamesForChampionship(
-                champ,
-                options?.signal
-              );
-              if (usedChampZip) champZipExpanded++;
-              for (const g of games) {
-                ingestGame(g, champ);
+            let fetched = false;
+            for (let attempt = 0; attempt < 2 && !fetched && !isStopped(); attempt++) {
+              try {
+                const { games, usedChampZip } = await this.fetchAllGamesForChampionship(
+                  champ,
+                  options?.signal
+                );
+                if (usedChampZip) champZipExpanded++;
+                for (const g of games) {
+                  ingestGame(g, champ);
+                }
+                fetched = true;
+              } catch {
+                if (attempt === 0 && !isStopped()) {
+                  await new Promise((resolve) => setTimeout(resolve, 250));
+                }
               }
-            } catch {}
+            }
+            if (!fetched) failedChamps++;
             processedChamps++;
             if (processedChamps % 20 === 0) {
               await new Promise((resolve) => setImmediate(resolve));
@@ -1129,13 +1152,14 @@ export class MelbetOddsService {
         await db.saveUpcomingFixtures(scrapedFixtures);
 
         loggerService.addLog({
-          level: 'SUCCESS',
+          level: failedChamps > 0 ? 'WARN' : 'SUCCESS',
           category: 'DATA_FETCH',
           source: 'MelbetScraper',
-          message: `Scraped ${scrapedFixtures.length} upcoming fixtures across ${champs.length}/${totalRawChamps} Melbet championships (${minDate} to ${maxDate}, ${beyond7DaysCount} beyond 7 days)`,
+          message: `Scraped ${scrapedFixtures.length} upcoming fixtures across ${champs.length - failedChamps}/${champs.length} eligible Melbet championships (${totalRawChamps} total, ${minDate} to ${maxDate}, ${beyond7DaysCount} beyond 7 days${failedChamps > 0 ? `, ${failedChamps} failed` : ''})`,
           details: {
             count: scrapedFixtures.length,
             championshipsQueried: champs.length,
+            championshipsFailed: failedChamps,
             championshipsTotalRaw: totalRawChamps,
             champZipExpanded,
             rawGamesSeen,

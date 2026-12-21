@@ -28,15 +28,19 @@ import {
 } from '../core/types.js';
 import {
   buildFeaturedAccumulators,
+  buildSpecsForProbabilityFilter,
   classifyFeaturedMarketTier,
   computeConservativeEffectiveProb,
   FeaturedCandidateFixture,
+  matchesMinLegOddsConstraint,
   PRECISION_MAX_CONSENSUS_GAP,
   PRECISION_MAX_MELBET_ODD,
   PRECISION_MIN_MELBET_ODD,
   PRECISION_TARGET_SLIP_PROB,
   PRECISION_TIER_SPECS,
   QualifiedMarketPick,
+  resolveFeaturedMinOddsPreset,
+  resolveFeaturedProbFilterPreset,
 } from '../core/featuredAccumulatorBuilder.js';
 import {
   applyMarketCalibration,
@@ -131,6 +135,7 @@ class FixturesWorkerService {
   private historyQueryCache = new Map<string, CachedSerializedResponse>();
   private historyQueryInFlight = new Map<string, Promise<{ jsonPayload: string; etag: string }>>();
   private featuredTipsCache: CachedSerializedResponse | null = null;
+  private featuredTipsByRangeCache = new Map<string, CachedSerializedResponse>();
   private featuredEvaluationCache: CachedSerializedResponse | null = null;
   private valueEdgeEvaluationCache: CachedSerializedResponse | null = null;
   private leaguesCatalogCache: CachedSerializedResponse | null = null;
@@ -161,6 +166,7 @@ class FixturesWorkerService {
     this.queryCache.clear();
     this.historyQueryCache.clear();
     this.featuredTipsCache = null;
+    this.featuredTipsByRangeCache.clear();
     this.featuredEvaluationCache = null;
     this.valueEdgeEvaluationCache = null;
     this.leaguesCatalogCache = null;
@@ -233,6 +239,7 @@ class FixturesWorkerService {
       this.indexVersion++;
       this.queryCache.clear();
       this.featuredTipsCache = null;
+      this.featuredTipsByRangeCache.clear();
       this.valueEdgeEvaluationCache = null;
       this.liveQueryCache.clear();
       return;
@@ -255,6 +262,7 @@ class FixturesWorkerService {
     }
     this.queryCache.clear();
     this.featuredTipsCache = null;
+    this.featuredTipsByRangeCache.clear();
     this.featuredEvaluationCache = null;
     this.valueEdgeEvaluationCache = null;
     this.leaguesCatalogCache = null;
@@ -715,6 +723,7 @@ class FixturesWorkerService {
         }
         this.queryCache.clear();
         this.featuredTipsCache = null;
+        this.featuredTipsByRangeCache.clear();
         this.leaguesCatalogCache = null;
         this.liveQueryCache.clear();
         predMap.clear();
@@ -837,6 +846,7 @@ class FixturesWorkerService {
     this.queryCache.clear();
     if (anyStateTransition) {
       this.featuredTipsCache = null;
+      this.featuredTipsByRangeCache.clear();
     }
   }
 
@@ -1502,13 +1512,28 @@ class FixturesWorkerService {
    * Enforces asymmetric per-market empirical calibration shrinkage and bookmaker consensus agreement.
    * Never lowers thresholds on thin slates — reports exact gateFunnel rejection counts honestly.
    */
-  public async getFeaturedHighConfidenceTips(forceRefresh = false): Promise<{ jsonPayload: string; etag: string }> {
-    const MIN_TIER_A_PROB = 0.85;
-    const MIN_TIER_B_PROB = 0.90;
+  public async getFeaturedHighConfidenceTips(
+    forceRefresh = false,
+    probRange?: string,
+    minOdds?: string
+  ): Promise<{ jsonPayload: string; etag: string }> {
+    const preset = resolveFeaturedProbFilterPreset(probRange);
+    const oddsPreset = resolveFeaturedMinOddsPreset(minOdds);
+    const isDefaultPrecision = preset.isDefaultPrecision;
+    const isDefaultQuery = isDefaultPrecision && oddsPreset.isDefault;
+    const cacheKey = `${preset.key}::${oddsPreset.key}`;
+    const activeSpecs = buildSpecsForProbabilityFilter(preset.key, oddsPreset.key);
+    const MIN_TIER_A_PROB = isDefaultPrecision ? 0.85 : preset.minProb;
+    const MIN_TIER_B_PROB = isDefaultPrecision ? 0.90 : preset.minProb;
+    const MAX_TIER_PROB = isDefaultPrecision ? 0.995 : (preset.maxProb ?? 0.995);
     const MAX_FEATURED_PROB = 0.995;
-    const MIN_MELBET_ODD = PRECISION_MIN_MELBET_ODD;
-    const MAX_MELBET_ODD = PRECISION_MAX_MELBET_ODD;
-    const MAX_CONSENSUS_GAP = PRECISION_MAX_CONSENSUS_GAP;
+    const MIN_MELBET_ODD = Number((oddsPreset.exclusive ? oddsPreset.minOdds + 0.01 : oddsPreset.minOdds).toFixed(2));
+    const baseMaxOdd = isDefaultPrecision
+      ? PRECISION_MAX_MELBET_ODD
+      : Math.max(PRECISION_MAX_MELBET_ODD, preset.minProb < 0.75 ? 4.50 : 3.20);
+    const MAX_MELBET_ODD = Math.max(baseMaxOdd, oddsPreset.minOdds >= 1.30 ? 3.50 : baseMaxOdd);
+    const MAX_CONSENSUS_GAP = isDefaultPrecision ? PRECISION_MAX_CONSENSUS_GAP : 0.12;
+    const activeRegime = isDefaultPrecision ? 'PRECISION_90' : 'LEGACY';
     const todayStr = getUtcDateStr(0);
 
     const emptyFunnel = (): FeaturedGateFunnel => ({
@@ -1528,7 +1553,7 @@ class FixturesWorkerService {
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
         evOnly: false,
-        regime: 'PRECISION_90',
+        regime: activeRegime,
         batchDate: todayStr,
         count: 0,
         totalOdds: 1.0,
@@ -1536,15 +1561,15 @@ class FixturesWorkerService {
         accumulators: [],
         slateDiagnostics: {
           batchDate: todayStr,
-          regime: 'PRECISION_90',
-          targetSlipProbability: PRECISION_TARGET_SLIP_PROB,
+          regime: activeRegime,
+          targetSlipProbability: isDefaultPrecision ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
           minProbabilityRequired: MIN_TIER_A_PROB,
           minGroupOddsRequired: MIN_MELBET_ODD,
           totalUpcomingWithMelbetOdds: 0,
           qualifiedFixtureCount: 0,
           maxAchievableCombinedOdds: 1.0,
           isThinSlate: true,
-          thinSlateMessage: 'Database is paused. Resume SQLite to evaluate 90%+ precision accumulators.',
+          thinSlateMessage: 'Database is paused. Resume SQLite to evaluate accumulators.',
           gateFunnel: emptyFunnel(),
         } satisfies FeaturedSlateDiagnostics,
       } satisfies FeaturedTipsResponse);
@@ -1553,14 +1578,18 @@ class FixturesWorkerService {
 
     if (forceRefresh) {
       this.featuredTipsCache = null;
+      this.featuredTipsByRangeCache.clear();
     }
 
     await this.ensureIndexReady(forceRefresh);
 
-    if (this.featuredTipsCache && !forceRefresh && Date.now() - this.featuredTipsCache.timestamp < 30_000) {
+    const cachedEntry = isDefaultQuery
+      ? this.featuredTipsCache
+      : this.featuredTipsByRangeCache.get(cacheKey) || null;
+    if (cachedEntry && !forceRefresh && Date.now() - cachedEntry.timestamp < 30_000) {
       return {
-        jsonPayload: this.featuredTipsCache.jsonPayload,
-        etag: this.featuredTipsCache.etag,
+        jsonPayload: cachedEntry.jsonPayload,
+        etag: cachedEntry.etag,
       };
     }
 
@@ -1685,33 +1714,46 @@ class FixturesWorkerService {
         const mlTier = f.mostLikelyOutcome?.convictionTier || f.prediction?.mostLikelyOutcome?.convictionTier;
         const rawVL = f.prediction?.volatilityContext?.volatilityCoefficient ?? 1.0;
 
-        // Stage 1: Data quality & dynamic volatility gate (vL <= 1.15)
-        if (
-          !passesFeaturedDataQualityGate({
-            hasPrediction: Boolean(f.hasPrediction),
-            marketsCount: rec.fullMarkets?.length ?? 0,
-            convictionTier: mlTier,
-            volatilityCoefficient: rawVL,
-            completenessScore: f.completenessScore,
-          })
-        ) {
-          gateFunnel.rejectedDataQuality++;
-          continue;
+        // Stage 1: Data quality & dynamic volatility gate (strict in PRECISION_90; >=70% data in custom range mode)
+        if (isDefaultPrecision) {
+          if (
+            !passesFeaturedDataQualityGate({
+              hasPrediction: Boolean(f.hasPrediction),
+              marketsCount: rec.fullMarkets?.length ?? 0,
+              convictionTier: mlTier,
+              volatilityCoefficient: rawVL,
+              completenessScore: f.completenessScore,
+            })
+          ) {
+            gateFunnel.rejectedDataQuality++;
+            continue;
+          }
+        } else {
+          if (
+            !f.hasPrediction ||
+            (rec.fullMarkets?.length ?? 0) === 0 ||
+            (f.completenessScore !== undefined && f.completenessScore < 0.70)
+          ) {
+            gateFunnel.rejectedDataQuality++;
+            continue;
+          }
         }
 
-        // Stage 2: Proven winning league gate (no unproven or losing fallbacks)
+        // Stage 2: Proven winning league gate (strict in PRECISION_90; custom ranges still exclude simulation & most-losing leagues)
         const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
         const accStat = lookupLeagueAccuracy(f.league, f.leagueName);
         const isMostLosingLeague = Boolean(perfStat?.isMostLosing);
-        const isProvenLeague = evaluateFeaturedLeagueEligibility({
-          isSimulation: isSim,
-          isMostLosing: isMostLosingLeague,
-          perfSettled: perfStat?.settledCount,
-          perfWinRate: perfStat?.winRate,
-          perfIsTopWinning: perfStat?.isTopWinning,
-          accSettled: accStat?.settled,
-          accRate: accStat?.accuracy,
-        });
+        const isProvenLeague = isDefaultPrecision
+          ? evaluateFeaturedLeagueEligibility({
+              isSimulation: isSim,
+              isMostLosing: isMostLosingLeague,
+              perfSettled: perfStat?.settledCount,
+              perfWinRate: perfStat?.winRate,
+              perfIsTopWinning: perfStat?.isTopWinning,
+              accSettled: accStat?.settled,
+              accRate: accStat?.accuracy,
+            })
+          : !isSim && !isMostLosingLeague;
 
         if (!isProvenLeague) {
           gateFunnel.rejectedUnprovenLeague++;
@@ -1766,7 +1808,13 @@ class FixturesWorkerService {
           if (calibratedProb < minTierProb) continue;
 
           const melbetOdd = extractMelbetOddsServer(market.key, rec.marketOdds);
-          if (melbetOdd === null || melbetOdd < MIN_MELBET_ODD || melbetOdd > MAX_MELBET_ODD) continue;
+          if (
+            melbetOdd === null ||
+            !matchesMinLegOddsConstraint(melbetOdd, oddsPreset.minOdds, oddsPreset.exclusive) ||
+            melbetOdd > MAX_MELBET_ODD
+          ) {
+            continue;
+          }
           sawOddsAvailable = true;
 
           // Stage 4: Market-consensus agreement guard (blocks overconfident model outliers)
@@ -1775,13 +1823,14 @@ class FixturesWorkerService {
           if (consensusGap > MAX_CONSENSUS_GAP) continue;
           sawConsensusPass = true;
 
-          // Stage 5: Conservative effective probability must clear tier floor
+          // Stage 5: Conservative effective probability must clear selected range bounds
           const effectiveProb = computeConservativeEffectiveProb({
             calibratedProb,
             impliedProb,
             modelWeight: 0.65,
           });
           if (effectiveProb < minTierProb) continue;
+          if (!isDefaultPrecision && preset.maxProb !== undefined && effectiveProb > MAX_TIER_PROB) continue;
           sawProbPass = true;
 
           const evEdge = Number((effectiveProb * melbetOdd - 1).toFixed(4));
@@ -1978,15 +2027,25 @@ class FixturesWorkerService {
     });
 
     const primaryPool = sortedPrimaryEntries.map(toCandidateFixture);
+    const allEntries = sortEntriesByQuality(collectStrictCandidates(resolveDateFilter('ALL')).entries);
+    const fullPool = allEntries.map(toCandidateFixture);
 
-    const { accumulators } = buildFeaturedAccumulators({
+    const { accumulators, extraUsedCandidates } = buildFeaturedAccumulators({
       batchDate,
       primaryPool,
-      fullPool: [],
-      specs: PRECISION_TIER_SPECS,
+      fullPool,
+      specs: activeSpecs,
     });
 
-    const qualifyingEntries: CandidateTipEntry[] = sortedPrimaryEntries;
+    const primaryIds = new Set(sortedPrimaryEntries.map((e) => cleanFixtureId(e.record.slimFixture.id)));
+    const extraUsedIds = new Set(extraUsedCandidates.map((c) => cleanFixtureId(c.fixture.id)));
+    const qualifyingEntries: CandidateTipEntry[] = [
+      ...sortedPrimaryEntries,
+      ...allEntries.filter((e) => {
+        const cid = cleanFixtureId(e.record.slimFixture.id);
+        return !primaryIds.has(cid) && extraUsedIds.has(cid);
+      }),
+    ];
 
     let maxLeagueAccuracy = 0;
     for (const entry of qualifyingEntries) {
@@ -2028,7 +2087,7 @@ class FixturesWorkerService {
         consensusGap: entry.consensusGap,
         completenessScore: entry.completenessScore,
         marketTier: entry.marketTier,
-        regime: 'PRECISION_90',
+        regime: activeRegime,
         ...(entry.steamDelta !== undefined ? { steamDelta: entry.steamDelta } : {}),
       };
     });
@@ -2075,26 +2134,35 @@ class FixturesWorkerService {
 
     const availableTiersCount = accumulators.filter((a) => a.available).length;
     const isThinSlate = availableTiersCount < accumulators.length;
+    const oddFilterLabel = oddsPreset.minOdds > 1.05 ? ` with ${oddsPreset.shortLabel}` : '';
     let thinSlateMessage: string | undefined;
     if (tips.length === 0) {
       thinSlateMessage =
         gateFunnel.evaluatedCount > 0
-          ? `Thin slate: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all 90%+ precision gates (${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} below prob floor). No picks padded.`
-          : 'No upcoming Melbet-priced fixtures currently meet the 90%+ precision accumulator gates.';
+          ? isDefaultPrecision
+            ? `Thin slate: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all 90%+ precision gates${oddFilterLabel} (${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} below prob floor).`
+            : `No matches cleared ${preset.shortLabel}${oddFilterLabel} (${gateFunnel.evaluatedCount} evaluated · ${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} outside range). Try a wider range.`
+          : isDefaultPrecision
+          ? `No upcoming Melbet-priced fixtures currently meet the 90%+ precision accumulator gates${oddFilterLabel}.`
+          : `No upcoming Melbet-priced fixtures currently match ${preset.shortLabel}${oddFilterLabel}.`;
     } else if (availableTiersCount === 0) {
-      thinSlateMessage = `Thin slate: ${tips.length} safe fixture${tips.length === 1 ? '' : 's'} qualified, but none could form a 90%+ combined slip without lowering accuracy gates.`;
+      thinSlateMessage = isDefaultPrecision
+        ? `Thin slate: ${tips.length} safe fixture${tips.length === 1 ? '' : 's'} qualified${oddFilterLabel}, but none could form a 90%+ combined slip without lowering accuracy gates.`
+        : `${tips.length} fixture${tips.length === 1 ? '' : 's'} matched ${preset.shortLabel}${oddFilterLabel}, but could not fill an accumulator slip.`;
     } else if (availableTiersCount < accumulators.length) {
       const missingLabels = accumulators
         .filter((a) => !a.available)
-        .map((a) => a.tier)
+        .map((a) => a.label)
         .join(', ');
-      thinSlateMessage = `Selective slate: ${availableTiersCount} of ${accumulators.length} precision slips active. Withheld (${missingLabels}) rather than lowering the 90%+ slip target.`;
+      thinSlateMessage = isDefaultPrecision
+        ? `Selective slate: ${availableTiersCount} of ${accumulators.length} precision slips active${oddFilterLabel}. Withheld (${missingLabels}) rather than lowering the 90%+ slip target.`
+        : `${availableTiersCount} of ${accumulators.length} ${preset.shortLabel}${oddFilterLabel} slips active. Unavailable: ${missingLabels}.`;
     }
 
     const slateDiagnostics: FeaturedSlateDiagnostics = {
       batchDate,
-      regime: 'PRECISION_90',
-      targetSlipProbability: PRECISION_TARGET_SLIP_PROB,
+      regime: activeRegime,
+      targetSlipProbability: isDefaultPrecision ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
       minProbabilityRequired: MIN_TIER_A_PROB,
       minGroupOddsRequired: MIN_MELBET_ODD,
       totalUpcomingWithMelbetOdds,
@@ -2143,7 +2211,9 @@ class FixturesWorkerService {
       settledAt: null,
     }));
 
-    featuredTipsDb.saveDailySnapshot(batchDate, legRecords, accumulators);
+    if (isDefaultQuery) {
+      featuredTipsDb.saveDailySnapshot(batchDate, legRecords, accumulators);
+    }
 
     const maxEvEdge = tips.length > 0 ? Number(Math.max(...tips.map((t) => t.evEdge)).toFixed(4)) : 0;
     const avgEvEdge =
@@ -2154,7 +2224,7 @@ class FixturesWorkerService {
     const payloadObj: FeaturedTipsResponse = {
       success: true,
       evOnly: false,
-      regime: 'PRECISION_90',
+      regime: activeRegime,
       batchDate,
       count: tips.length,
       totalOdds: maxAchievableCombinedOdds,
@@ -2171,11 +2241,16 @@ class FixturesWorkerService {
     const jsonPayload = JSON.stringify(payloadObj);
     const etag = makeEtag(jsonPayload);
 
-    this.featuredTipsCache = {
+    const freshCacheEntry: CachedSerializedResponse = {
       jsonPayload,
       etag,
       timestamp: Date.now(),
     };
+    if (isDefaultQuery) {
+      this.featuredTipsCache = freshCacheEntry;
+    } else {
+      this.featuredTipsByRangeCache.set(cacheKey, freshCacheEntry);
+    }
 
     return { jsonPayload, etag };
   }

@@ -31,6 +31,13 @@ import {
 } from '../core/favoriteLeagues.js';
 import { isDisallowedMarketKey, PROBABILITY_RANGE_OPTIONS, matchesProbabilityRange } from '../core/marketEvaluator.js';
 import {
+  FEATURED_ACCA_MIN_ODDS_OPTIONS,
+  FEATURED_ACCA_PROB_RANGE_OPTIONS,
+  matchesMinLegOddsConstraint,
+  resolveFeaturedMinOddsPreset,
+  resolveFeaturedProbFilterPreset,
+} from '../core/featuredAccumulatorBuilder.js';
+import {
   Card,
   FavoriteStarButton,
   LoadingState,
@@ -87,9 +94,13 @@ const COMBO_SUBFILTER_META: Array<{ id: ComboSubFilter; label: string }> = [
 const PRECISION_TIERS: AccumulatorTier[] = PRECISION_ACCUMULATOR_TIERS;
 
 const TIER_SHORT_LABELS: Record<AccumulatorTier, { title: string; band: string }> = {
-  SAFE_SINGLE: { title: 'Single Banker', band: '92%+ target · 1 leg' },
-  SAFE_DOUBLE: { title: 'Safe Double', band: '90%+ slip · 2 legs' },
-  SAFE_TREBLE: { title: 'Precision Treble', band: '90%+ slip · 3 legs' },
+  SAFE_TREBLE: { title: 'Precision Treble', band: '3 legs' },
+  FOLD_5: { title: '5-Fold Acca', band: '5 legs' },
+  FOLD_10: { title: '10-Fold Acca', band: '10 legs' },
+  FOLD_15: { title: '15-Fold Acca', band: '15 legs' },
+  FOLD_20: { title: '20-Fold Acca', band: '20 legs' },
+  SAFE_SINGLE: { title: 'Single Banker', band: '1 leg' },
+  SAFE_DOUBLE: { title: 'Safe Double', band: '2 legs' },
   LOW: { title: 'Low Risk', band: 'Legacy' },
   MEDIUM: { title: 'Medium Target', band: 'Legacy' },
   MEGA: { title: 'Mega Value', band: 'Legacy' },
@@ -99,7 +110,18 @@ const TIER_SHORT_LABELS: Record<AccumulatorTier, { title: string; band: string }
   MEGA_800_2000: { title: 'Mega 800–2000x', band: 'Legacy' },
 };
 
-function getTierMeta(tier: AccumulatorTier, fallbackLabel?: string): { title: string; band: string } {
+function getTierMeta(
+  tier: AccumulatorTier,
+  fallbackLabel?: string,
+  isCustomRange = false,
+  legCount?: number
+): { title: string; band: string } {
+  if (isCustomRange && fallbackLabel) {
+    return {
+      title: fallbackLabel,
+      band: legCount ? `${legCount} ${legCount === 1 ? 'leg' : 'legs'}` : '',
+    };
+  }
   return TIER_SHORT_LABELS[tier] || { title: fallbackLabel || tier, band: '' };
 }
 
@@ -126,7 +148,13 @@ function computeClientFallbackOdds(prob: number): number {
 
 const EMPTY_COMBO_OPTIONS: FeaturedTipComboOptionDTO[] = [];
 
-function sanitizeFeaturedTips(rawTips: FeaturedTipDTO[] | undefined): FeaturedTipDTO[] {
+function sanitizeFeaturedTips(
+  rawTips: FeaturedTipDTO[] | undefined,
+  minProbFloor = STRICT_MIN_PROBABILITY,
+  maxProbCeiling?: number,
+  minLegOdds = PRECISION_MIN_ODD,
+  minLegOddsExclusive = false
+): FeaturedTipDTO[] {
   if (!Array.isArray(rawTips)) return [];
   return rawTips.filter((tip) => {
     if (!tip.isTopWinningLeague) return false;
@@ -134,8 +162,9 @@ function sanitizeFeaturedTips(rawTips: FeaturedTipDTO[] | undefined): FeaturedTi
     if (isDisallowedMarketKey(key)) return false;
     if (tip.convictionTier === 'SKIP') return false;
     const prob = Number(tip.effectiveProb ?? tip.market?.probability ?? 0);
-    if (!Number.isFinite(prob) || prob < STRICT_MIN_PROBABILITY) return false;
-    return Boolean(tip.hasScrapedOdds && tip.odds >= PRECISION_MIN_ODD);
+    if (!Number.isFinite(prob) || prob < minProbFloor - 1e-6) return false;
+    if (maxProbCeiling !== undefined && prob > maxProbCeiling + 1e-6) return false;
+    return Boolean(tip.hasScrapedOdds && matchesMinLegOddsConstraint(tip.odds, minLegOdds, minLegOddsExclusive));
   });
 }
 
@@ -581,7 +610,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   }
   const initialTipsSnap = initialTipsSnapRef.current;
   const initialSanitizedTips = useMemo(
-    () => sanitizeFeaturedTips(initialTipsSnap?.tips),
+    () => sanitizeFeaturedTips(initialTipsSnap?.tips, STRICT_MIN_PROBABILITY, undefined, 1.20, true),
     [initialTipsSnap]
   );
 
@@ -611,6 +640,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     () => initialTipsSnap?.slateDiagnostics || null
   );
   const [showGateFunnel, setShowGateFunnel] = useState<boolean>(false);
+  const [expandedAccaIds, setExpandedAccaIds] = useState<Record<string, boolean>>({});
   const [marketTierFilter, setMarketTierFilter] = usePersistedState<'ALL' | FeaturedMarketTier>(
     'featured.marketTierFilter',
     'ALL'
@@ -624,11 +654,19 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [topWinningOnly, setTopWinningOnly] = usePersistedState<boolean>('featured.topWinningOnly', false);
   const [excludeMostLosing, setExcludeMostLosing] = usePersistedState<boolean>('featured.excludeMostLosing', false);
   const [probabilityRange, setProbabilityRange] = usePersistedState<string>('featured.probabilityRange', 'ALL');
+  const [accaProbRange, setAccaProbRange] = usePersistedState<string>('featured.accaProbRange', 'PRECISION_90');
+  const [accaMinOdds, setAccaMinOdds] = usePersistedState<string>('featured.accaMinOdds', 'OVER_1_20');
+  const activeAccaPreset = useMemo(() => resolveFeaturedProbFilterPreset(accaProbRange), [accaProbRange]);
+  const activeMinOddsPreset = useMemo(() => resolveFeaturedMinOddsPreset(accaMinOdds), [accaMinOdds]);
+  const isCustomAccaRange = !activeAccaPreset.isDefaultPrecision;
+  const isCustomMinOdds = !activeMinOddsPreset.isDefault;
   const favorites = useFavoriteLeagues();
   const hasLoadedRef = useRef<boolean>(Boolean(initialTipsSnap));
   const tipsCountRef = useRef<number>(tips.length);
   tipsCountRef.current = tips.length;
   const prevRefreshKeyRef = useRef<number>(refreshKey);
+  const prevAccaRangeRef = useRef<string>(accaProbRange);
+  const prevMinOddsRef = useRef<string>(accaMinOdds);
 
   useEffect(() => {
     if (isLoadDataBlocked) {
@@ -647,15 +685,19 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     }
 
     const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
+    const isFilterChange =
+      accaProbRange !== prevAccaRangeRef.current || accaMinOdds !== prevMinOddsRef.current;
     prevRefreshKeyRef.current = refreshKey;
+    prevAccaRangeRef.current = accaProbRange;
+    prevMinOddsRef.current = accaMinOdds;
 
     let isCancelled = false;
     async function loadFeaturedTips() {
       try {
-        if (!hasLoadedRef.current && tipsCountRef.current === 0) {
+        if ((!hasLoadedRef.current && tipsCountRef.current === 0) || isFilterChange) {
           setIsLoading(true);
         }
-        const res = await EngineService.getFeaturedTips(isRefreshBump);
+        const res = await EngineService.getFeaturedTips(isRefreshBump, accaProbRange, accaMinOdds);
         if (!isCancelled) {
           if (res?.sqliteBlocked) {
             hasLoadedRef.current = false;
@@ -668,7 +710,15 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           if (!res.success && tipsCountRef.current > 0) {
             return;
           }
-          setTips(sanitizeFeaturedTips(res.tips));
+          setTips(
+            sanitizeFeaturedTips(
+              res.tips,
+              activeAccaPreset.minProb,
+              activeAccaPreset.maxProb,
+              activeMinOddsPreset.minOdds,
+              activeMinOddsPreset.exclusive
+            )
+          );
           setAccumulators(Array.isArray(res.accumulators) ? res.accumulators : []);
           setBatchDate(res.batchDate || res.slateDiagnostics?.batchDate || '');
           setSlateDiagnostics(res.slateDiagnostics || null);
@@ -689,7 +739,17 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     return () => {
       isCancelled = true;
     };
-  }, [isLoadDataEnabled, isLoadDataBlocked, refreshKey]);
+  }, [
+    isLoadDataEnabled,
+    isLoadDataBlocked,
+    refreshKey,
+    accaProbRange,
+    accaMinOdds,
+    activeAccaPreset.minProb,
+    activeAccaPreset.maxProb,
+    activeMinOddsPreset.minOdds,
+    activeMinOddsPreset.exclusive,
+  ]);
 
   const loadComboOptionsFallback = useCallback(
     async (fixtureId: string) => {
@@ -704,9 +764,13 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               (m) =>
                 m.key.startsWith('COMBO_') &&
                 !isDisallowedMarketKey(m.key) &&
-                m.probability >= STRICT_MIN_PROBABILITY &&
+                m.probability >= activeAccaPreset.minProb &&
                 typeof m.marketOdds === 'number' &&
-                m.marketOdds >= PRECISION_MIN_ODD
+                matchesMinLegOddsConstraint(
+                  m.marketOdds,
+                  activeMinOddsPreset.minOdds,
+                  activeMinOddsPreset.exclusive
+                )
             )
             .map((m) => ({
               market: m,
@@ -726,7 +790,14 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         setLoadingCombosForFixture((prev) => ({ ...prev, [fixtureId]: false }));
       }
     },
-    [isLoadDataEnabled, comboMarketsByFixture, loadingCombosForFixture]
+    [
+      isLoadDataEnabled,
+      comboMarketsByFixture,
+      loadingCombosForFixture,
+      activeAccaPreset.minProb,
+      activeMinOddsPreset.minOdds,
+      activeMinOddsPreset.exclusive,
+    ]
   );
 
   const expandedTipKeysRef = useRef(expandedTipKeys);
@@ -943,12 +1014,32 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     return avg * 100;
   }, [filteredTips]);
 
+  const handleAccaProbRangeChange = useCallback(
+    (nextRange: string) => {
+      setAccaProbRange(nextRange);
+      setActiveTierFilter('ALL');
+    },
+    [setAccaProbRange, setActiveTierFilter]
+  );
+
+  const handleAccaMinOddsChange = useCallback(
+    (nextMinOdds: string) => {
+      setAccaMinOdds(nextMinOdds);
+      setActiveTierFilter('ALL');
+    },
+    [setAccaMinOdds, setActiveTierFilter]
+  );
+
   if (isLoading && tips.length === 0) {
     return (
       <LoadingState
         variant="spinner"
         minHeight="min-h-[7.75rem]"
-        label="Evaluating 90%+ precision slips..."
+        label={
+          isCustomAccaRange || isCustomMinOdds
+            ? `Generating ${activeAccaPreset.shortLabel} (${activeMinOddsPreset.shortLabel}) accumulators...`
+            : 'Evaluating 90%+ precision slips (>1.20 odd/leg)...'
+        }
       />
     );
   }
@@ -981,7 +1072,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             <div className="font-semibold text-theme-main">{funnel.rejectedProbFloor}</div>
           </div>
           <div>
-            <div className="text-theme-sub">No safe market odds</div>
+            <div className="text-theme-sub">Below min odd / no market</div>
             <div className="font-semibold text-theme-main">{funnel.rejectedOddsUnavailable + funnel.rejectedMarketTier}</div>
           </div>
           <div>
@@ -993,26 +1084,64 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     );
   };
 
+  const renderAccaProbRangeSelect = () => (
+    <Select
+      selectSize="sm"
+      surface="card"
+      value={accaProbRange}
+      onChange={(e) => handleAccaProbRangeChange(e.target.value)}
+      aria-label="Select accumulator probability range filter"
+      options={FEATURED_ACCA_PROB_RANGE_OPTIONS.map((opt) => ({
+        value: opt.key,
+        label: opt.label,
+      }))}
+    />
+  );
+
+  const renderAccaMinOddsSelect = () => (
+    <Select
+      selectSize="sm"
+      surface="card"
+      value={accaMinOdds}
+      onChange={(e) => handleAccaMinOddsChange(e.target.value)}
+      aria-label="Select minimum odd per leg"
+      options={FEATURED_ACCA_MIN_ODDS_OPTIONS.map((opt) => ({
+        value: opt.key,
+        label: opt.label,
+      }))}
+    />
+  );
+
   if (tips.length === 0) {
     return (
       <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
         <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
-          <SectionHeader
-            title="90%+ Precision Accumulators"
-            icon={<Award className="w-4 h-4" />}
-            size="md"
-          />
-          <span className="text-xs font-medium text-theme-dim tabular-nums">
-            90%+ Slip Target · 1–3 Legs · Proven Leagues · Tier A/B Only
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <SectionHeader
+              title={isCustomAccaRange ? `${activeAccaPreset.shortLabel} Accumulators` : '90%+ Precision Accumulators'}
+              icon={<Award className="w-4 h-4" />}
+              size="md"
+            />
+            <span className="text-xs font-medium text-theme-dim tabular-nums">
+              {isCustomAccaRange
+                ? `${activeAccaPreset.shortLabel} Legs · ${activeMinOddsPreset.shortLabel} · 3–20 Legs · Tier A/B Markets`
+                : `Precision Accas · ${activeMinOddsPreset.shortLabel} · 3, 5, 10, 15 & 20 Legs · Tier A/B Only`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {renderAccaProbRangeSelect()}
+            {renderAccaMinOddsSelect()}
+          </div>
         </div>
         <div className="py-8 px-4 text-center space-y-2">
           <p className="text-sm font-medium text-theme-main">
-            No upcoming fixtures clear all 90%+ precision accumulator gates on this slate.
+            {isCustomAccaRange
+              ? `No upcoming fixtures match ${activeAccaPreset.shortLabel} (${activeMinOddsPreset.shortLabel}) on this slate.`
+              : `No upcoming fixtures clear all 90%+ precision gates (${activeMinOddsPreset.shortLabel}) on this slate.`}
           </p>
           <p className="text-xs text-theme-sub max-w-2xl mx-auto">
             {slateDiagnostics?.thinSlateMessage ||
-              'Thresholds are never lowered and unproven leagues are never padded into slips. Settle more predictions or wait for fresh Melbet-priced fixtures.'}
+              'Adjust the probability range or minimum odd selector above to generate accumulators from available Melbet-priced predictions.'}
           </p>
           {funnel && (
             <button
@@ -1030,7 +1159,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   }
 
   const renderAccumulatorCard = (acc: FeaturedAccumulatorGroupDTO) => {
-    const meta = getTierMeta(acc.tier, acc.label);
+    const meta = getTierMeta(acc.tier, acc.label, isCustomAccaRange, acc.legCount);
     const isTierFiltering = activeTierFilter === acc.tier;
     const allTierLegsInSlip =
       acc.available &&
@@ -1079,7 +1208,10 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 </span>
                 <span className="text-2xs font-medium text-theme-sub">
                   {acc.legCount} {acc.legCount === 1 ? 'leg' : 'legs'} ·{' '}
-                  {(acc.combinedProb * 100).toFixed(1)}% slip prob
+                  {acc.combinedProb < 0.01
+                    ? `${(acc.combinedProb * 100).toFixed(2)}%`
+                    : `${(acc.combinedProb * 100).toFixed(1)}%`}{' '}
+                  slip prob
                 </span>
               </div>
 
@@ -1095,37 +1227,67 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 </span>
               </div>
 
-              <div className="pt-1 space-y-0.5 text-2xs text-theme-sub">
-                {acc.legs.slice(0, 3).map((leg) => (
-                  <div
-                    key={leg.legId}
-                    className="flex items-center justify-between gap-2 truncate tabular-nums"
-                  >
-                    <span className="truncate text-theme-main">
-                      <TeamName
-                        name={leg.homeTeam}
-                        leagueName={leg.leagueName}
-                        fixtureId={leg.fixtureId}
-                      />{' '}
-                      <span className="text-theme-sub font-normal">vs</span>{' '}
-                      <TeamName
-                        name={leg.awayTeam}
-                        leagueName={leg.leagueName}
-                        fixtureId={leg.fixtureId}
-                      />
-                    </span>
-                    <span className="shrink-0 font-semibold text-theme-primary">
-                      @{leg.melbetOdds.toFixed(2)}
-                    </span>
+              {(() => {
+                const isAccaExpanded = Boolean(expandedAccaIds[acc.id]);
+                const visibleLegs = isAccaExpanded ? acc.legs : acc.legs.slice(0, 5);
+                return (
+                  <div className="pt-1 space-y-1 text-2xs text-theme-sub">
+                    <div
+                      className={
+                        isAccaExpanded && acc.legs.length > 6
+                          ? 'space-y-0.5 max-h-56 overflow-y-auto pr-1'
+                          : 'space-y-0.5'
+                      }
+                    >
+                      {visibleLegs.map((leg) => {
+                        const legProbPct = ((leg.effectiveProb ?? leg.modelProb) * 100).toFixed(1);
+                        return (
+                          <div
+                            key={leg.legId}
+                            className="flex items-center justify-between gap-2 truncate tabular-nums"
+                          >
+                            <span className="truncate text-theme-main">
+                              <TeamName
+                                name={leg.homeTeam}
+                                leagueName={leg.leagueName}
+                                fixtureId={leg.fixtureId}
+                              />{' '}
+                              <span className="text-theme-sub font-normal">vs</span>{' '}
+                              <TeamName
+                                name={leg.awayTeam}
+                                leagueName={leg.leagueName}
+                                fixtureId={leg.fixtureId}
+                              />
+                            </span>
+                            <span className="shrink-0 inline-flex items-center gap-1.5">
+                              <span className="text-theme-success font-medium">{legProbPct}%</span>
+                              <span className="font-semibold text-theme-primary">
+                                @{leg.melbetOdds.toFixed(2)}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {acc.legs.length > 5 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedAccaIds((prev) => ({
+                            ...prev,
+                            [acc.id]: !prev[acc.id],
+                          }))
+                        }
+                        className="text-2xs font-semibold text-theme-primary hover:underline cursor-pointer"
+                      >
+                        {isAccaExpanded
+                          ? 'Show fewer legs'
+                          : `Show all ${acc.legs.length} legs (+${acc.legs.length - 5} more)`}
+                      </button>
+                    )}
                   </div>
-                ))}
-                {acc.legs.length > 3 && (
-                  <div className="text-2xs text-theme-dim">
-                    +{acc.legs.length - 3} more high-confidence{' '}
-                    {acc.legs.length - 3 === 1 ? 'leg' : 'legs'}
-                  </div>
-                )}
-              </div>
+                );
+              })()}
             </>
           ) : (
             <div className="py-1 space-y-1">
@@ -1204,16 +1366,20 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
               <SectionHeader
-                title="90%+ Precision Slips"
+                title={isCustomAccaRange ? `${activeAccaPreset.shortLabel} Accumulators` : '90%+ Precision Slips'}
                 icon={<Layers className="w-4 h-4" />}
                 size="md"
               />
               <span className="text-xs text-theme-sub tabular-nums">
-                {activePrecisionCount}/{precisionAccumulators.length} active · Tier A/B anchors · Proven leagues
+                {activePrecisionCount}/{precisionAccumulators.length} active ·{' '}
+                {activeMinOddsPreset.shortLabel} ·{' '}
+                {isCustomAccaRange ? 'Custom prob · Tier A/B markets' : 'Tier A/B anchors · Proven leagues'}
                 {batchDate ? ` · ${batchDate}` : ''}
               </span>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {renderAccaProbRangeSelect()}
+              {renderAccaMinOddsSelect()}
               {funnel && (
                 <button
                   type="button"
@@ -1229,14 +1395,14 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                   onClick={() => setActiveTierFilter('ALL')}
                   className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer"
                 >
-                  Show All {tips.length} Safe Legs
+                  Show All {tips.length} {isCustomAccaRange ? 'Legs' : 'Safe Legs'}
                 </button>
               )}
             </div>
           </div>
 
           <div className="p-3">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {precisionAccumulators.map(renderAccumulatorCard)}
             </div>
           </div>
@@ -1371,7 +1537,9 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             <SectionHeader
               title={
                 activeTierFilter === 'ALL'
-                  ? 'Qualified 85%+ Anchor Pool'
+                  ? isCustomAccaRange
+                    ? `Qualified ${activeAccaPreset.shortLabel} Pool (${activeMinOddsPreset.shortLabel})`
+                    : `Qualified 85%+ Anchor Pool (${activeMinOddsPreset.shortLabel})`
                   : `${getTierMeta(activeTierFilter).title} Legs${
                       getTierMeta(activeTierFilter).band
                         ? ` (${getTierMeta(activeTierFilter).band})`

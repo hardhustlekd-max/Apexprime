@@ -92,10 +92,6 @@ export function isSimulationLeague(
   homeTeam?: string | null,
   awayTeam?: string | null
 ): boolean {
-  if (isBlockedLeague(league, leagueName, country, stage, leagueUrl)) {
-    return true;
-  }
-
   if (
     matchesSimulationCompetitionText(league) ||
     matchesSimulationCompetitionText(leagueName) ||

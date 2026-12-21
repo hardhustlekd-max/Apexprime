@@ -48,7 +48,13 @@ export function classifyFeaturedMarketTier(marketKey: string): FeaturedMarketTie
 }
 
 export function getTierRegime(tier: AccumulatorTier): AccumulatorRegime {
-  if (tier === 'SAFE_SINGLE' || tier === 'SAFE_DOUBLE' || tier === 'SAFE_TREBLE') {
+  if (
+    tier === 'SAFE_TREBLE' ||
+    tier === 'FOLD_5' ||
+    tier === 'FOLD_10' ||
+    tier === 'FOLD_15' ||
+    tier === 'FOLD_20'
+  ) {
     return 'PRECISION_90';
   }
   return 'LEGACY';
@@ -111,44 +117,135 @@ export interface AccumulatorTierSpec {
   minLegs: number;
   maxLegs: number;
   minLegEffectiveProb: number;
+  maxLegEffectiveProb?: number;
+  minLegOdds?: number;
+  minLegOddsExclusive?: boolean;
   minCombinedProb: number;
   kellyMultiplier: number;
   preferDistinctLeagues: boolean;
 }
 
+export interface FeaturedProbFilterPreset {
+  key: string;
+  label: string;
+  shortLabel: string;
+  minProb: number;
+  maxProb?: number;
+  isDefaultPrecision: boolean;
+}
+
+export const FEATURED_ACCA_PROB_RANGE_OPTIONS: FeaturedProbFilterPreset[] = [
+  { key: 'PRECISION_90', label: '90%+ Precision (Strict Default)', shortLabel: '90%+ Precision', minProb: 0.85, isDefaultPrecision: true },
+  { key: 'GE_90', label: '≥ 90% Leg Probability', shortLabel: '90%+', minProb: 0.90, isDefaultPrecision: false },
+  { key: 'GE_85', label: '≥ 85% Leg Probability', shortLabel: '85%+', minProb: 0.85, isDefaultPrecision: false },
+  { key: 'GE_80', label: '≥ 80% Leg Probability', shortLabel: '80%+', minProb: 0.80, isDefaultPrecision: false },
+  { key: 'GE_75', label: '≥ 75% Leg Probability', shortLabel: '75%+', minProb: 0.75, isDefaultPrecision: false },
+  { key: 'GE_70', label: '≥ 70% Leg Probability', shortLabel: '70%+', minProb: 0.70, isDefaultPrecision: false },
+  { key: 'RANGE_70_90', label: '70% – 90% Probability Range', shortLabel: '70–90%', minProb: 0.70, maxProb: 0.90, isDefaultPrecision: false },
+  { key: 'RANGE_50_70', label: '50% – 70% Probability Range', shortLabel: '50–70%', minProb: 0.50, maxProb: 0.70, isDefaultPrecision: false },
+  { key: 'GE_60', label: '≥ 60% Leg Probability', shortLabel: '60%+', minProb: 0.60, isDefaultPrecision: false },
+  { key: 'GE_50', label: '≥ 50% Leg Probability', shortLabel: '50%+', minProb: 0.50, isDefaultPrecision: false },
+];
+
+export interface FeaturedMinOddsPreset {
+  key: string;
+  label: string;
+  shortLabel: string;
+  minOdds: number;
+  exclusive: boolean;
+  isDefault: boolean;
+}
+
+export const FEATURED_ACCA_MIN_ODDS_OPTIONS: FeaturedMinOddsPreset[] = [
+  { key: 'OVER_1_20', label: '> 1.20 Min Odd / Leg (Default)', shortLabel: '>1.20 Odd/Leg', minOdds: 1.20, exclusive: true, isDefault: true },
+  { key: 'GE_1_20', label: '≥ 1.20 Min Odd / Leg', shortLabel: '≥1.20 Odd/Leg', minOdds: 1.20, exclusive: false, isDefault: false },
+  { key: 'ALL', label: 'Any Safe Odds (≥ 1.05)', shortLabel: '1.05+ Odd/Leg', minOdds: 1.05, exclusive: false, isDefault: false },
+  { key: 'GE_1_30', label: '≥ 1.30 Min Odd / Leg', shortLabel: '≥1.30 Odd/Leg', minOdds: 1.30, exclusive: false, isDefault: false },
+  { key: 'GE_1_40', label: '≥ 1.40 Min Odd / Leg', shortLabel: '≥1.40 Odd/Leg', minOdds: 1.40, exclusive: false, isDefault: false },
+  { key: 'GE_1_50', label: '≥ 1.50 Min Odd / Leg', shortLabel: '≥1.50 Odd/Leg', minOdds: 1.50, exclusive: false, isDefault: false },
+];
+
+export function resolveFeaturedMinOddsPreset(rawKey?: string | null): FeaturedMinOddsPreset {
+  const normalized = String(rawKey || '').trim().toUpperCase();
+  return (
+    FEATURED_ACCA_MIN_ODDS_OPTIONS.find((opt) => opt.key === normalized) ||
+    FEATURED_ACCA_MIN_ODDS_OPTIONS[0]
+  );
+}
+
+export function matchesMinLegOddsConstraint(
+  odds: number,
+  minLegOdds?: number,
+  exclusive = false
+): boolean {
+  if (!Number.isFinite(odds) || odds <= 1.0) return false;
+  if (minLegOdds === undefined || !Number.isFinite(minLegOdds)) return true;
+  return exclusive ? odds > minLegOdds + 1e-6 : odds >= minLegOdds - 1e-6;
+}
+
+export function resolveFeaturedProbFilterPreset(rawKey?: string | null): FeaturedProbFilterPreset {
+  const normalized = String(rawKey || '').trim().toUpperCase();
+  return (
+    FEATURED_ACCA_PROB_RANGE_OPTIONS.find((opt) => opt.key === normalized) ||
+    FEATURED_ACCA_PROB_RANGE_OPTIONS[0]
+  );
+}
+
+export function buildSpecsForProbabilityFilter(
+  rawKey?: string | null,
+  rawMinOddsKey?: string | null
+): AccumulatorTierSpec[] {
+  const preset = resolveFeaturedProbFilterPreset(rawKey);
+  const oddsPreset = resolveFeaturedMinOddsPreset(rawMinOddsKey);
+  const effectivePerLegMinOdd = oddsPreset.exclusive ? oddsPreset.minOdds + 0.01 : oddsPreset.minOdds;
+
+  if (preset.isDefaultPrecision) {
+    if (oddsPreset.key === 'ALL') {
+      return PRECISION_TIER_SPECS;
+    }
+    return PRECISION_TIER_SPECS.map((s) => ({
+      ...s,
+      minLegOdds: oddsPreset.minOdds,
+      minLegOddsExclusive: oddsPreset.exclusive,
+      targetMinOdds: Number(Math.max(s.targetMinOdds, Math.pow(effectivePerLegMinOdd, s.maxLegs)).toFixed(2)),
+    }));
+  }
+
+  const minLeg = preset.minProb;
+  const maxLeg = preset.maxProb;
+  const rangeTag = preset.shortLabel;
+
+  const legConfigs: Array<{ tier: AccumulatorTier; name: string; legs: number; kelly: number }> = [
+    { tier: 'SAFE_TREBLE', name: 'Treble (3 Legs)', legs: 3, kelly: 0.22 },
+    { tier: 'FOLD_5', name: '5-Fold Acca', legs: 5, kelly: 0.16 },
+    { tier: 'FOLD_10', name: '10-Fold Acca', legs: 10, kelly: 0.10 },
+    { tier: 'FOLD_15', name: '15-Fold Acca', legs: 15, kelly: 0.06 },
+    { tier: 'FOLD_20', name: '20-Fold Acca', legs: 20, kelly: 0.04 },
+  ];
+
+  return legConfigs.map(({ tier, name, legs, kelly }) => ({
+    tier,
+    regime: 'LEGACY',
+    label: `${name} (${rangeTag})`,
+    targetMinOdds: Number(Math.max(1.15, Math.pow(effectivePerLegMinOdd, legs)).toFixed(2)),
+    minLegs: legs,
+    maxLegs: legs,
+    minLegEffectiveProb: minLeg,
+    ...(maxLeg !== undefined ? { maxLegEffectiveProb: maxLeg } : {}),
+    minLegOdds: oddsPreset.minOdds,
+    minLegOddsExclusive: oddsPreset.exclusive,
+    minCombinedProb: Number(Math.max(1e-8, Math.pow(minLeg, legs) * 0.95).toFixed(8)),
+    kellyMultiplier: kelly,
+    preferDistinctLeagues: true,
+  }));
+}
+
 export const PRECISION_TIER_SPECS: AccumulatorTierSpec[] = [
-  {
-    tier: 'SAFE_SINGLE',
-    regime: 'PRECISION_90',
-    label: 'Single Banker (92%+)',
-    targetMinOdds: 1.05,
-    targetMaxOdds: 1.35,
-    minLegs: 1,
-    maxLegs: 1,
-    minLegEffectiveProb: 0.92,
-    minCombinedProb: 0.92,
-    kellyMultiplier: 0.40,
-    preferDistinctLeagues: true,
-  },
-  {
-    tier: 'SAFE_DOUBLE',
-    regime: 'PRECISION_90',
-    label: 'Safe Double (90%+ Slip)',
-    targetMinOdds: 1.10,
-    targetMaxOdds: 1.80,
-    minLegs: 2,
-    maxLegs: 2,
-    minLegEffectiveProb: 0.90,
-    minCombinedProb: PRECISION_TARGET_SLIP_PROB,
-    kellyMultiplier: 0.30,
-    preferDistinctLeagues: true,
-  },
   {
     tier: 'SAFE_TREBLE',
     regime: 'PRECISION_90',
-    label: 'Precision Treble (90%+ Slip)',
+    label: 'Precision Treble (3 Legs)',
     targetMinOdds: 1.15,
-    targetMaxOdds: 2.20,
     minLegs: 3,
     maxLegs: 3,
     minLegEffectiveProb: 0.92,
@@ -156,9 +253,57 @@ export const PRECISION_TIER_SPECS: AccumulatorTierSpec[] = [
     kellyMultiplier: 0.22,
     preferDistinctLeagues: true,
   },
+  {
+    tier: 'FOLD_5',
+    regime: 'PRECISION_90',
+    label: 'Precision 5-Fold (5 Legs)',
+    targetMinOdds: 1.28,
+    minLegs: 5,
+    maxLegs: 5,
+    minLegEffectiveProb: 0.90,
+    minCombinedProb: Number((Math.pow(0.90, 5) * 0.95).toFixed(6)),
+    kellyMultiplier: 0.16,
+    preferDistinctLeagues: true,
+  },
+  {
+    tier: 'FOLD_10',
+    regime: 'PRECISION_90',
+    label: 'Precision 10-Fold (10 Legs)',
+    targetMinOdds: 1.63,
+    minLegs: 10,
+    maxLegs: 10,
+    minLegEffectiveProb: 0.90,
+    minCombinedProb: Number((Math.pow(0.90, 10) * 0.95).toFixed(6)),
+    kellyMultiplier: 0.10,
+    preferDistinctLeagues: true,
+  },
+  {
+    tier: 'FOLD_15',
+    regime: 'PRECISION_90',
+    label: 'Precision 15-Fold (15 Legs)',
+    targetMinOdds: 2.08,
+    minLegs: 15,
+    maxLegs: 15,
+    minLegEffectiveProb: 0.90,
+    minCombinedProb: Number((Math.pow(0.90, 15) * 0.95).toFixed(6)),
+    kellyMultiplier: 0.06,
+    preferDistinctLeagues: true,
+  },
+  {
+    tier: 'FOLD_20',
+    regime: 'PRECISION_90',
+    label: 'Precision 20-Fold (20 Legs)',
+    targetMinOdds: 2.65,
+    minLegs: 20,
+    maxLegs: 20,
+    minLegEffectiveProb: 0.90,
+    minCombinedProb: Number((Math.pow(0.90, 20) * 0.95).toFixed(6)),
+    kellyMultiplier: 0.04,
+    preferDistinctLeagues: true,
+  },
 ];
 
-// Default active specs point strictly to the 90%+ precision short-slip tiers.
+// Default active specs point strictly to 3, 5, 10, 15, and 20 leg precision tiers.
 export const FEATURED_TIER_SPECS: AccumulatorTierSpec[] = PRECISION_TIER_SPECS;
 
 interface SelectedLegSlot {
@@ -178,7 +323,11 @@ function getLeagueKey(fixture: Fixture): string {
 
 function bestPickForPrecisionLeg(
   candidate: FeaturedCandidateFixture,
-  minLegEffectiveProb: number
+  minLegEffectiveProb: number,
+  maxLegEffectiveProb?: number,
+  enforceStrictTierBFloor = true,
+  minLegOdds?: number,
+  minLegOddsExclusive = false
 ): QualifiedMarketPick | null {
   let best: QualifiedMarketPick | null = null;
   let bestEff = -1;
@@ -186,14 +335,17 @@ function bestPickForPrecisionLeg(
   let bestComp = -Infinity;
 
   for (const pick of candidate.qualifiedPicks) {
+    if (!matchesMinLegOddsConstraint(pick.odds, minLegOdds, minLegOddsExclusive)) continue;
+
     const eff = getEffectiveProb(pick);
     if (eff < minLegEffectiveProb) continue;
+    if (maxLegEffectiveProb !== undefined && eff > maxLegEffectiveProb) continue;
 
     const mTier = pick.marketTier ?? classifyFeaturedMarketTier(pick.market.key);
     if (!mTier) continue;
 
-    // For Tier B markets, require stricter leg floor >= 0.90 regardless of tier spec
-    if (mTier === 'B' && eff < 0.90) continue;
+    // For Tier B markets, require stricter leg floor >= 0.90 in strict PRECISION_90 mode
+    if (enforceStrictTierBFloor && mTier === 'B' && eff < 0.90) continue;
 
     const tierScore = mTier === 'A' ? 2 : 1;
     if (
@@ -244,10 +396,18 @@ function solvePrecisionSlots(
 
   const eligible: SelectedLegSlot[] = [];
   const seenFixtures = new Set<string>();
+  const enforceStrictTierBFloor = spec.regime === 'PRECISION_90';
   for (const candidate of pool) {
     const cleanId = cleanFixtureId(candidate.fixture.id);
     if (seenFixtures.has(cleanId)) continue;
-    const pick = bestPickForPrecisionLeg(candidate, spec.minLegEffectiveProb);
+    const pick = bestPickForPrecisionLeg(
+      candidate,
+      spec.minLegEffectiveProb,
+      spec.maxLegEffectiveProb,
+      enforceStrictTierBFloor,
+      spec.minLegOdds,
+      spec.minLegOddsExclusive
+    );
     if (!pick) continue;
     seenFixtures.add(cleanId);
     eligible.push({ candidate, pick });
@@ -272,8 +432,41 @@ function solvePrecisionSlots(
     return null;
   }
 
-  // Cap search window to top 20 safest legs (targetLegs is 2 or 3, so max C(20,3)=1140 combinations).
-  const window = eligible.slice(0, 20);
+  // For 5, 10, 15, and 20-leg accumulators, use deterministic league-diversified selection in O(N).
+  if (targetLegs >= 4) {
+    const chosen: SelectedLegSlot[] = [];
+    const chosenFixtureIds = new Set<string>();
+    const usedLeagues = new Set<string>();
+
+    if (spec.preferDistinctLeagues) {
+      for (const slot of eligible) {
+        if (chosen.length >= targetLegs) break;
+        const lk = getLeagueKey(slot.candidate.fixture);
+        if (usedLeagues.has(lk)) continue;
+        usedLeagues.add(lk);
+        chosen.push(slot);
+        chosenFixtureIds.add(cleanFixtureId(slot.candidate.fixture.id));
+      }
+    }
+
+    if (chosen.length < targetLegs) {
+      for (const slot of eligible) {
+        if (chosen.length >= targetLegs) break;
+        const cid = cleanFixtureId(slot.candidate.fixture.id);
+        if (chosenFixtureIds.has(cid)) continue;
+        chosen.push(slot);
+        chosenFixtureIds.add(cid);
+      }
+    }
+
+    if (chosen.length === targetLegs && pickProductEffectiveProb(chosen) >= spec.minCombinedProb) {
+      return chosen;
+    }
+    return null;
+  }
+
+  // For 2- or 3-leg slips, search top 24 safest legs exhaustively for optimal joint probability & league diversity.
+  const window = eligible.slice(0, 24);
 
   const searchBest = (requireDistinctLeagues: boolean): SelectedLegSlot[] | null => {
     let bestCombo: SelectedLegSlot[] | null = null;
@@ -381,14 +574,39 @@ export function buildFeaturedAccumulators(params: {
       solved = solvePrecisionSlots(unusedAll, spec);
     }
 
+    // Pass 3: If remaining unused pool has fewer than spec.maxLegs (e.g. 15-fold or 20-fold on mid-size slates),
+    // allow independent slip construction across the full qualified pool (still distinct matches inside the slip).
+    if (!solved && combinedPool.length >= spec.maxLegs) {
+      solved = solvePrecisionSlots(combinedPool, spec);
+    }
+
     if (!solved || solved.length === 0) {
-      const eligibleCount = unusedAll.filter((c) => bestPickForPrecisionLeg(c, spec.minLegEffectiveProb)).length;
+      const eligibleCount = combinedPool.filter((c) =>
+        bestPickForPrecisionLeg(
+          c,
+          spec.minLegEffectiveProb,
+          spec.maxLegEffectiveProb,
+          spec.regime === 'PRECISION_90',
+          spec.minLegOdds,
+          spec.minLegOddsExclusive
+        )
+      ).length;
+      const rangeDesc =
+        spec.maxLegEffectiveProb !== undefined
+          ? `${(spec.minLegEffectiveProb * 100).toFixed(0)}%–${(spec.maxLegEffectiveProb * 100).toFixed(0)}%`
+          : `${(spec.minLegEffectiveProb * 100).toFixed(0)}%+`;
+      const oddDesc =
+        spec.minLegOdds !== undefined && spec.minLegOdds > 1.05
+          ? ` with ${spec.minLegOddsExclusive ? '>' : '≥'}${spec.minLegOdds.toFixed(2)} odd/leg`
+          : '';
       const unavailableReason =
         combinedPool.length === 0
-          ? 'No upcoming verified fixtures passed the data-quality, proven-league, and Tier A/B safety gates.'
+          ? spec.regime === 'PRECISION_90'
+            ? `No upcoming verified fixtures passed the data-quality, proven-league, and Tier A/B safety gates${oddDesc}.`
+            : `No upcoming fixtures matched the ${rangeDesc} probability range${oddDesc}.`
           : eligibleCount < spec.maxLegs
-          ? `Only ${eligibleCount} unused safe fixture${eligibleCount === 1 ? '' : 's'} cleared the ${(spec.minLegEffectiveProb * 100).toFixed(0)}%+ leg floor (needs ${spec.maxLegs} distinct matches). Thresholds are never lowered.`
-          : `Available safe legs cannot reach the ${(spec.minCombinedProb * 100).toFixed(0)}%+ combined slip probability target without lowering accuracy gates.`;
+          ? `Only ${eligibleCount} qualified fixture${eligibleCount === 1 ? '' : 's'} matched ${rangeDesc}${oddDesc} (needs ${spec.maxLegs} distinct matches).`
+          : `Available legs cannot reach the ${(spec.minCombinedProb * 100).toFixed(2)}%+ combined slip probability target.`;
 
       return {
         id: `${batchDate}_${spec.tier}`,

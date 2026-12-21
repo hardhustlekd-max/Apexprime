@@ -128,7 +128,9 @@ fixturesRouter.get('/leagues', async (_req, res) => {
 fixturesRouter.get('/featured-tips', async (req, res) => {
   try {
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
-    const result = await fixturesWorkerService.getFeaturedHighConfidenceTips(forceRefresh);
+    const probRange = typeof req.query.probRange === 'string' ? req.query.probRange : undefined;
+    const minOdds = typeof req.query.minOdds === 'string' ? req.query.minOdds : undefined;
+    const result = await fixturesWorkerService.getFeaturedHighConfidenceTips(forceRefresh, probRange, minOdds);
 
     res.setHeader('ETag', result.etag);
     res.setHeader('Cache-Control', 'private, no-cache, stale-while-revalidate=60');
