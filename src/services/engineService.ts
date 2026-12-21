@@ -431,7 +431,8 @@ export class EngineService {
   public static async getFeaturedTips(
     forceRefresh = false,
     probRange?: string,
-    minOdds?: string
+    minOdds?: string,
+    dayRange?: string
   ): Promise<FeaturedTipsResponse> {
     if (this.isClientLoadDataBlocked()) {
       return { success: true, count: 0, totalOdds: 1.0, tips: [], accumulators: [], sqliteBlocked: true };
@@ -439,9 +440,11 @@ export class EngineService {
 
     const normalizedRange = (probRange || 'PRECISION_90').trim().toUpperCase();
     const normalizedMinOdds = (minOdds || 'OVER_1_20').trim().toUpperCase();
+    const normalizedDayRange = (dayRange || 'TODAY').trim().toUpperCase();
     const isDefaultRange = normalizedRange === 'PRECISION_90' || normalizedRange === '';
     const isDefaultMinOdds = normalizedMinOdds === 'OVER_1_20' || normalizedMinOdds === '';
-    const isDefaultQuery = isDefaultRange && isDefaultMinOdds;
+    const isDefaultDayRange = normalizedDayRange === 'TODAY' || normalizedDayRange === '';
+    const isDefaultQuery = isDefaultRange && isDefaultMinOdds && isDefaultDayRange;
 
     if (isDefaultQuery && !forceRefresh && this.inFlightFeaturedTipsPromise) {
       return this.inFlightFeaturedTipsPromise;
@@ -453,6 +456,7 @@ export class EngineService {
       if (forceRefresh) params.set('force', '1');
       if (!isDefaultRange) params.set('probRange', normalizedRange);
       if (!isDefaultMinOdds) params.set('minOdds', normalizedMinOdds);
+      if (!isDefaultDayRange) params.set('dayRange', normalizedDayRange);
       const qs = params.toString();
       const url = qs ? `/api/fixtures/featured-tips?${qs}` : '/api/fixtures/featured-tips';
       const headers: Record<string, string> = { Accept: 'application/json' };

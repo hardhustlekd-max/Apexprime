@@ -32,9 +32,12 @@ import {
 } from '../core/favoriteLeagues.js';
 import { isDisallowedMarketKey, PROBABILITY_RANGE_OPTIONS, matchesProbabilityRange } from '../core/marketEvaluator.js';
 import {
+  FEATURED_ACCA_DAY_RANGE_OPTIONS,
   FEATURED_ACCA_MIN_ODDS_OPTIONS,
   FEATURED_ACCA_PROB_RANGE_OPTIONS,
+  matchesFeaturedDayRange,
   matchesMinLegOddsConstraint,
+  resolveFeaturedDayRangePreset,
   resolveFeaturedMinOddsPreset,
   resolveFeaturedProbFilterPreset,
 } from '../core/featuredAccumulatorBuilder.js';
@@ -177,7 +180,8 @@ function sanitizeFeaturedTips(
   minProbFloor = STRICT_MIN_PROBABILITY,
   maxProbCeiling?: number,
   minLegOdds = PRECISION_MIN_ODD,
-  minLegOddsExclusive = false
+  minLegOddsExclusive = false,
+  dayRangeKey?: string
 ): FeaturedTipDTO[] {
   if (!Array.isArray(rawTips)) return [];
   return rawTips.filter((tip) => {
@@ -185,6 +189,7 @@ function sanitizeFeaturedTips(
     const key = String(tip.market?.key || '').toUpperCase();
     if (isDisallowedMarketKey(key)) return false;
     if (tip.convictionTier === 'SKIP') return false;
+    if (dayRangeKey && !matchesFeaturedDayRange(tip.fixture, dayRangeKey)) return false;
     const prob = Number(tip.effectiveProb ?? tip.market?.probability ?? 0);
     if (!Number.isFinite(prob) || prob < minProbFloor - 1e-6) return false;
     if (maxProbCeiling !== undefined && prob > maxProbCeiling + 1e-6) return false;
@@ -628,16 +633,43 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
 }) => {
+  const [accaProbRange, setAccaProbRange] = usePersistedState<string>('featured.accaProbRange', 'PRECISION_90');
+  const [accaMinOdds, setAccaMinOdds] = usePersistedState<string>('featured.accaMinOdds', 'OVER_1_20');
+  const [accaDayRange, setAccaDayRange] = usePersistedState<string>('featured.accaDayRange', 'TODAY');
+  const activeAccaPreset = useMemo(() => resolveFeaturedProbFilterPreset(accaProbRange), [accaProbRange]);
+  const activeMinOddsPreset = useMemo(() => resolveFeaturedMinOddsPreset(accaMinOdds), [accaMinOdds]);
+  const activeDayRangePreset = useMemo(() => resolveFeaturedDayRangePreset(accaDayRange), [accaDayRange]);
+  const isCustomAccaRange = !activeAccaPreset.isDefaultPrecision;
+  const isCustomMinOdds = !activeMinOddsPreset.isDefault;
+  const isCustomDayRange = !activeDayRangePreset.isDefault;
+  const isUsingDefaultSnapshotFilters =
+    activeAccaPreset.isDefaultPrecision && activeMinOddsPreset.isDefault && activeDayRangePreset.isDefault;
+
   const initialTipsSnapRef = useRef<ReturnType<typeof EngineService.getCachedFeaturedTipsSnapshotSync> | undefined>(
     undefined
   );
   if (initialTipsSnapRef.current === undefined) {
     initialTipsSnapRef.current = EngineService.getCachedFeaturedTipsSnapshotSync();
   }
-  const initialTipsSnap = initialTipsSnapRef.current;
+  const initialTipsSnap = isUsingDefaultSnapshotFilters ? initialTipsSnapRef.current : null;
   const initialSanitizedTips = useMemo(
-    () => sanitizeFeaturedTips(initialTipsSnap?.tips, STRICT_MIN_PROBABILITY, undefined, 1.20, true),
-    [initialTipsSnap]
+    () =>
+      sanitizeFeaturedTips(
+        initialTipsSnap?.tips,
+        activeAccaPreset.minProb,
+        activeAccaPreset.maxProb,
+        activeMinOddsPreset.minOdds,
+        activeMinOddsPreset.exclusive,
+        activeDayRangePreset.key
+      ),
+    [
+      initialTipsSnap,
+      activeAccaPreset.minProb,
+      activeAccaPreset.maxProb,
+      activeMinOddsPreset.minOdds,
+      activeMinOddsPreset.exclusive,
+      activeDayRangePreset.key,
+    ]
   );
 
   const [tips, setTips] = useState<FeaturedTipDTO[]>(() => initialSanitizedTips);
@@ -680,12 +712,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [topWinningOnly, setTopWinningOnly] = usePersistedState<boolean>('featured.topWinningOnly', false);
   const [excludeMostLosing, setExcludeMostLosing] = usePersistedState<boolean>('featured.excludeMostLosing', false);
   const [probabilityRange, setProbabilityRange] = usePersistedState<string>('featured.probabilityRange', 'ALL');
-  const [accaProbRange, setAccaProbRange] = usePersistedState<string>('featured.accaProbRange', 'PRECISION_90');
-  const [accaMinOdds, setAccaMinOdds] = usePersistedState<string>('featured.accaMinOdds', 'OVER_1_20');
-  const activeAccaPreset = useMemo(() => resolveFeaturedProbFilterPreset(accaProbRange), [accaProbRange]);
-  const activeMinOddsPreset = useMemo(() => resolveFeaturedMinOddsPreset(accaMinOdds), [accaMinOdds]);
-  const isCustomAccaRange = !activeAccaPreset.isDefaultPrecision;
-  const isCustomMinOdds = !activeMinOddsPreset.isDefault;
   const favorites = useFavoriteLeagues();
   const hasLoadedRef = useRef<boolean>(Boolean(initialTipsSnap));
   const tipsCountRef = useRef<number>(tips.length);
@@ -693,6 +719,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const prevRefreshKeyRef = useRef<number>(refreshKey);
   const prevAccaRangeRef = useRef<string>(accaProbRange);
   const prevMinOddsRef = useRef<string>(accaMinOdds);
+  const prevDayRangeRef = useRef<string>(accaDayRange);
 
   useEffect(() => {
     if (isLoadDataBlocked) {
@@ -712,10 +739,13 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
 
     const isRefreshBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
     const isFilterChange =
-      accaProbRange !== prevAccaRangeRef.current || accaMinOdds !== prevMinOddsRef.current;
+      accaProbRange !== prevAccaRangeRef.current ||
+      accaMinOdds !== prevMinOddsRef.current ||
+      accaDayRange !== prevDayRangeRef.current;
     prevRefreshKeyRef.current = refreshKey;
     prevAccaRangeRef.current = accaProbRange;
     prevMinOddsRef.current = accaMinOdds;
+    prevDayRangeRef.current = accaDayRange;
 
     let isCancelled = false;
     async function loadFeaturedTips() {
@@ -723,7 +753,12 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         if ((!hasLoadedRef.current && tipsCountRef.current === 0) || isFilterChange) {
           setIsLoading(true);
         }
-        const res = await EngineService.getFeaturedTips(isRefreshBump, accaProbRange, accaMinOdds);
+        const res = await EngineService.getFeaturedTips(
+          isRefreshBump,
+          accaProbRange,
+          accaMinOdds,
+          accaDayRange
+        );
         if (!isCancelled) {
           if (res?.sqliteBlocked) {
             hasLoadedRef.current = false;
@@ -742,7 +777,8 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               activeAccaPreset.minProb,
               activeAccaPreset.maxProb,
               activeMinOddsPreset.minOdds,
-              activeMinOddsPreset.exclusive
+              activeMinOddsPreset.exclusive,
+              activeDayRangePreset.key
             )
           );
           setAccumulators(Array.isArray(res.accumulators) ? res.accumulators : []);
@@ -771,10 +807,12 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     refreshKey,
     accaProbRange,
     accaMinOdds,
+    accaDayRange,
     activeAccaPreset.minProb,
     activeAccaPreset.maxProb,
     activeMinOddsPreset.minOdds,
     activeMinOddsPreset.exclusive,
+    activeDayRangePreset.key,
   ]);
 
   const loadComboOptionsFallback = useCallback(
@@ -1056,15 +1094,23 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     [setAccaMinOdds, setActiveTierFilter]
   );
 
+  const handleAccaDayRangeChange = useCallback(
+    (nextDayRange: string) => {
+      setAccaDayRange(nextDayRange);
+      setActiveTierFilter('ALL');
+    },
+    [setAccaDayRange, setActiveTierFilter]
+  );
+
   if (isLoading && tips.length === 0) {
     return (
       <LoadingState
         variant="spinner"
         minHeight="min-h-[7.75rem]"
         label={
-          isCustomAccaRange || isCustomMinOdds
-            ? `Generating ${activeAccaPreset.shortLabel} (${activeMinOddsPreset.shortLabel}) accumulators...`
-            : 'Evaluating 90%+ precision slips (>1.20 odd/leg)...'
+          isCustomAccaRange || isCustomMinOdds || isCustomDayRange
+            ? `Generating ${activeAccaPreset.shortLabel} · ${activeMinOddsPreset.shortLabel} (${activeDayRangePreset.shortLabel}) accumulators...`
+            : 'Evaluating 90%+ precision slips (>1.20 odd/leg · Today)...'
         }
       />
     );
@@ -1110,6 +1156,20 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     );
   };
 
+  const renderAccaDayRangeSelect = () => (
+    <Select
+      selectSize="sm"
+      surface="card"
+      value={accaDayRange}
+      onChange={(e) => handleAccaDayRangeChange(e.target.value)}
+      aria-label="Select accumulator day range"
+      options={FEATURED_ACCA_DAY_RANGE_OPTIONS.map((opt) => ({
+        value: opt.key,
+        label: opt.label,
+      }))}
+    />
+  );
+
   const renderAccaProbRangeSelect = () => (
     <Select
       selectSize="sm"
@@ -1150,11 +1210,12 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             />
             <span className="text-xs font-medium text-theme-dim tabular-nums">
               {isCustomAccaRange
-                ? `${activeAccaPreset.shortLabel} Legs · ${activeMinOddsPreset.shortLabel} · 3–20 Legs · Tier A/B Markets`
-                : `Precision Accas · ${activeMinOddsPreset.shortLabel} · 3, 5, 10, 15 & 20 Legs · Tier A/B Only`}
+                ? `${activeDayRangePreset.shortLabel} · ${activeAccaPreset.shortLabel} Legs · ${activeMinOddsPreset.shortLabel} · 3–20 Legs · Tier A/B Markets`
+                : `${activeDayRangePreset.shortLabel} · Precision Accas · ${activeMinOddsPreset.shortLabel} · 3, 5, 10, 15 & 20 Legs · Tier A/B Only`}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {renderAccaDayRangeSelect()}
             {renderAccaProbRangeSelect()}
             {renderAccaMinOddsSelect()}
           </div>
@@ -1162,12 +1223,12 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         <div className="py-8 px-4 text-center space-y-2">
           <p className="text-sm font-medium text-theme-main">
             {isCustomAccaRange
-              ? `No upcoming fixtures match ${activeAccaPreset.shortLabel} (${activeMinOddsPreset.shortLabel}) on this slate.`
-              : `No upcoming fixtures clear all 90%+ precision gates (${activeMinOddsPreset.shortLabel}) on this slate.`}
+              ? `No upcoming fixtures in ${activeDayRangePreset.label} match ${activeAccaPreset.shortLabel} (${activeMinOddsPreset.shortLabel}).`
+              : `No upcoming fixtures in ${activeDayRangePreset.label} clear all 90%+ precision gates (${activeMinOddsPreset.shortLabel}).`}
           </p>
           <p className="text-xs text-theme-sub max-w-2xl mx-auto">
             {slateDiagnostics?.thinSlateMessage ||
-              'Adjust the probability range or minimum odd selector above to generate accumulators from available Melbet-priced predictions.'}
+              'Adjust the day range, probability range, or minimum odd selector above to generate accumulators from available Melbet-priced predictions.'}
           </p>
           {funnel && (
             <button
@@ -1429,12 +1490,14 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               />
               <span className="text-xs text-theme-sub tabular-nums">
                 {activePrecisionCount}/{precisionAccumulators.length} active ·{' '}
+                {activeDayRangePreset.shortLabel} ·{' '}
                 {activeMinOddsPreset.shortLabel} ·{' '}
                 {isCustomAccaRange ? 'Custom prob · Tier A/B markets' : 'Tier A/B anchors · Proven leagues'}
-                {batchDate ? ` · ${batchDate}` : ''}
+                {batchDate && activeDayRangePreset.days === 1 ? ` · ${batchDate}` : ''}
               </span>
             </div>
             <div className="flex items-center gap-2.5 flex-wrap">
+              {renderAccaDayRangeSelect()}
               {renderAccaProbRangeSelect()}
               {renderAccaMinOddsSelect()}
               {funnel && (

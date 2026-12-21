@@ -8,7 +8,7 @@ import {
   Fixture,
   MarketOption,
 } from './types.js';
-import { normalizeDateStr } from './dateUtils.js';
+import { matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
 
 export const PRECISION_TARGET_SLIP_PROB = 0.90;
 export const PRECISION_MAX_CONSENSUS_GAP = 0.06;
@@ -189,6 +189,59 @@ export function resolveFeaturedProbFilterPreset(rawKey?: string | null): Feature
     FEATURED_ACCA_PROB_RANGE_OPTIONS.find((opt) => opt.key === normalized) ||
     FEATURED_ACCA_PROB_RANGE_OPTIONS[0]
   );
+}
+
+export interface FeaturedDayRangePreset {
+  key: string;
+  label: string;
+  shortLabel: string;
+  days: number;
+  isDefault: boolean;
+}
+
+export const FEATURED_ACCA_DAY_RANGE_OPTIONS: FeaturedDayRangePreset[] = [
+  { key: 'TODAY', label: 'Today Only', shortLabel: 'Today', days: 1, isDefault: true },
+  { key: 'DAYS_2', label: 'Next 2 Days', shortLabel: '2 Days', days: 2, isDefault: false },
+  { key: 'DAYS_3', label: 'Next 3 Days', shortLabel: '3 Days', days: 3, isDefault: false },
+  { key: 'DAYS_4', label: 'Next 4 Days', shortLabel: '4 Days', days: 4, isDefault: false },
+  { key: 'DAYS_5', label: 'Next 5 Days', shortLabel: '5 Days', days: 5, isDefault: false },
+  { key: 'DAYS_7', label: 'Next 7 Days', shortLabel: '7 Days', days: 7, isDefault: false },
+];
+
+export function resolveFeaturedDayRangePreset(rawKey?: string | null): FeaturedDayRangePreset {
+  const normalized = String(rawKey || '').trim().toUpperCase();
+  if (!normalized || normalized === 'TODAY' || normalized === '1' || normalized === '1D' || normalized === 'DAY_1' || normalized === 'DAYS_1') {
+    return FEATURED_ACCA_DAY_RANGE_OPTIONS[0];
+  }
+  if (normalized === '2' || normalized === '2D' || normalized === 'NEXT_2_DAYS') {
+    return FEATURED_ACCA_DAY_RANGE_OPTIONS[1];
+  }
+  if (normalized === '3' || normalized === '3D' || normalized === 'NEXT_3_DAYS') {
+    return FEATURED_ACCA_DAY_RANGE_OPTIONS[2];
+  }
+  if (normalized === '4' || normalized === '4D' || normalized === 'NEXT_4_DAYS') {
+    return FEATURED_ACCA_DAY_RANGE_OPTIONS[3];
+  }
+  if (normalized === '5' || normalized === '5D' || normalized === 'NEXT_5_DAYS') {
+    return FEATURED_ACCA_DAY_RANGE_OPTIONS[4];
+  }
+  if (normalized === '7' || normalized === '7D' || normalized === 'NEXT_7_DAYS' || normalized === 'THIS_WEEK') {
+    return FEATURED_ACCA_DAY_RANGE_OPTIONS[5];
+  }
+  return (
+    FEATURED_ACCA_DAY_RANGE_OPTIONS.find((opt) => opt.key === normalized) ||
+    FEATURED_ACCA_DAY_RANGE_OPTIONS[0]
+  );
+}
+
+export function matchesFeaturedDayRange(
+  fixture: { matchDate?: string; kickOffTime?: string; timestamp?: number },
+  rawKey?: string | null,
+  baseDate: Date = new Date()
+): boolean {
+  const preset = resolveFeaturedDayRangePreset(rawKey);
+  const resolved = resolveDateFilter(preset.key, baseDate);
+  return matchesResolvedDateFilter(fixture, resolved);
 }
 
 export function buildSpecsForProbabilityFilter(

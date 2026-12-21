@@ -5,10 +5,14 @@ import {
   buildSpecsForProbabilityFilter,
   classifyFeaturedMarketTier,
   computeConservativeEffectiveProb,
+  FEATURED_ACCA_DAY_RANGE_OPTIONS,
   FeaturedCandidateFixture,
+  matchesFeaturedDayRange,
   PRECISION_TIER_SPECS,
   QualifiedMarketPick,
+  resolveFeaturedDayRangePreset,
 } from './featuredAccumulatorBuilder.js';
+import { getUtcDateStr } from './dateUtils.js';
 import {
   applyMarketCalibration,
   buildMarketCalibrationFromRows,
@@ -338,6 +342,53 @@ test('buildSpecsForProbabilityFilter enforces strict >1.20 min leg odds by defau
     }
   }
 });
+
+test('FEATURED_ACCA_DAY_RANGE_OPTIONS supports Today, 2, 3, 4, 5, and 7 day windows accurately', () => {
+  assert.deepEqual(
+    FEATURED_ACCA_DAY_RANGE_OPTIONS.map((o) => [o.key, o.days]),
+    [
+      ['TODAY', 1],
+      ['DAYS_2', 2],
+      ['DAYS_3', 3],
+      ['DAYS_4', 4],
+      ['DAYS_5', 5],
+      ['DAYS_7', 7],
+    ]
+  );
+
+  assert.equal(resolveFeaturedDayRangePreset(undefined).key, 'TODAY');
+  assert.equal(resolveFeaturedDayRangePreset('DAYS_4').days, 4);
+  assert.equal(resolveFeaturedDayRangePreset('DAYS_5').days, 5);
+  assert.equal(resolveFeaturedDayRangePreset('7D').key, 'DAYS_7');
+
+  const base = new Date('2026-12-21T10:00:00Z');
+  const d0 = { matchDate: getUtcDateStr(0, base), kickOffTime: '18:00' };
+  const d1 = { matchDate: getUtcDateStr(1, base), kickOffTime: '18:00' };
+  const d2 = { matchDate: getUtcDateStr(2, base), kickOffTime: '18:00' };
+  const d3 = { matchDate: getUtcDateStr(3, base), kickOffTime: '18:00' };
+  const d4 = { matchDate: getUtcDateStr(4, base), kickOffTime: '18:00' };
+  const d6 = { matchDate: getUtcDateStr(6, base), kickOffTime: '18:00' };
+  const d7 = { matchDate: getUtcDateStr(7, base), kickOffTime: '18:00' };
+
+  assert.equal(matchesFeaturedDayRange(d0, 'TODAY', base), true);
+  assert.equal(matchesFeaturedDayRange(d1, 'TODAY', base), false);
+
+  assert.equal(matchesFeaturedDayRange(d1, 'DAYS_2', base), true);
+  assert.equal(matchesFeaturedDayRange(d2, 'DAYS_2', base), false);
+
+  assert.equal(matchesFeaturedDayRange(d2, 'DAYS_3', base), true);
+  assert.equal(matchesFeaturedDayRange(d3, 'DAYS_3', base), false);
+
+  assert.equal(matchesFeaturedDayRange(d3, 'DAYS_4', base), true);
+  assert.equal(matchesFeaturedDayRange(d4, 'DAYS_4', base), false);
+
+  assert.equal(matchesFeaturedDayRange(d4, 'DAYS_5', base), true);
+  assert.equal(matchesFeaturedDayRange(d6, 'DAYS_5', base), false);
+
+  assert.equal(matchesFeaturedDayRange(d6, 'DAYS_7', base), true);
+  assert.equal(matchesFeaturedDayRange(d7, 'DAYS_7', base), false);
+});
+
 
 test('GE_1_20 accepts @1.20 odds inclusively while rejecting @1.19', () => {
   const specs = buildSpecsForProbabilityFilter('GE_80', 'GE_1_20');

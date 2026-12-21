@@ -356,14 +356,7 @@ export type ResolvedDateFilter =
   | { kind: 'SINGLE'; canonicalKey: string; targetDate: string; dayIndex: number | null }
   | {
       kind: 'RANGE';
-      canonicalKey:
-        | 'NEXT_3_DAYS'
-        | 'THIS_WEEK'
-        | 'LAST_3_DAYS'
-        | 'LAST_7_DAYS'
-        | 'LAST_14_DAYS'
-        | 'LAST_30_DAYS'
-        | 'LAST_90_DAYS';
+      canonicalKey: string;
       startDate: string;
       endDate: string;
     };
@@ -521,13 +514,34 @@ export function resolveDateFilter(
     };
   }
 
-  if (upper === 'NEXT_3_DAYS') {
+  if (upper === 'NEXT_3_DAYS' || upper === 'DAYS_3') {
     return {
       kind: 'RANGE',
-      canonicalKey: 'NEXT_3_DAYS',
+      canonicalKey: upper === 'DAYS_3' ? 'DAYS_3' : 'NEXT_3_DAYS',
       startDate: getUtcDateStr(0, baseDate),
       endDate: getUtcDateStr(2, baseDate),
     };
+  }
+
+  const forwardDaysMatch = upper.match(/^(?:DAYS|NEXT)_(\d+)(?:_DAYS)?$/);
+  if (forwardDaysMatch) {
+    const daysCount = parseInt(forwardDaysMatch[1], 10);
+    if (Number.isFinite(daysCount) && daysCount >= 1 && daysCount <= 30) {
+      if (daysCount === 1) {
+        return {
+          kind: 'SINGLE',
+          canonicalKey: 'TODAY',
+          targetDate: getUtcDateStr(0, baseDate),
+          dayIndex: 0,
+        };
+      }
+      return {
+        kind: 'RANGE',
+        canonicalKey: upper,
+        startDate: getUtcDateStr(0, baseDate),
+        endDate: getUtcDateStr(daysCount - 1, baseDate),
+      };
+    }
   }
 
   if (upper === 'THIS_WEEK') {

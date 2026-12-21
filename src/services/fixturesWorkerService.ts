@@ -39,6 +39,7 @@ import {
   PRECISION_TARGET_SLIP_PROB,
   PRECISION_TIER_SPECS,
   QualifiedMarketPick,
+  resolveFeaturedDayRangePreset,
   resolveFeaturedMinOddsPreset,
   resolveFeaturedProbFilterPreset,
 } from '../core/featuredAccumulatorBuilder.js';
@@ -1515,13 +1516,15 @@ class FixturesWorkerService {
   public async getFeaturedHighConfidenceTips(
     forceRefresh = false,
     probRange?: string,
-    minOdds?: string
+    minOdds?: string,
+    dayRange?: string
   ): Promise<{ jsonPayload: string; etag: string }> {
     const preset = resolveFeaturedProbFilterPreset(probRange);
     const oddsPreset = resolveFeaturedMinOddsPreset(minOdds);
+    const dayPreset = resolveFeaturedDayRangePreset(dayRange);
     const isDefaultPrecision = preset.isDefaultPrecision;
-    const isDefaultQuery = isDefaultPrecision && oddsPreset.isDefault;
-    const cacheKey = `${preset.key}::${oddsPreset.key}`;
+    const isDefaultQuery = isDefaultPrecision && oddsPreset.isDefault && dayPreset.isDefault;
+    const cacheKey = `${preset.key}::${oddsPreset.key}::${dayPreset.key}`;
     const activeSpecs = buildSpecsForProbabilityFilter(preset.key, oddsPreset.key);
     const MIN_TIER_A_PROB = isDefaultPrecision ? 0.85 : preset.minProb;
     const MIN_TIER_B_PROB = isDefaultPrecision ? 0.90 : preset.minProb;
@@ -1555,12 +1558,16 @@ class FixturesWorkerService {
         evOnly: false,
         regime: activeRegime,
         batchDate: todayStr,
+        dayRange: dayPreset.key,
+        dayRangeLabel: dayPreset.label,
         count: 0,
         totalOdds: 1.0,
         tips: [],
         accumulators: [],
         slateDiagnostics: {
           batchDate: todayStr,
+          dayRange: dayPreset.key,
+          dayRangeLabel: dayPreset.label,
           regime: activeRegime,
           targetSlipProbability: isDefaultPrecision ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
           minProbabilityRequired: MIN_TIER_A_PROB,
@@ -1940,51 +1947,14 @@ class FixturesWorkerService {
       return { entries, totalUpcomingWithMelbetOdds, gateFunnel };
     };
 
-    // Prioritize TODAY if it yields precision candidates; otherwise scan nearest upcoming matchday
-    const todayResolved = resolveDateFilter('TODAY');
-    let batchDate = todayStr;
-    let { entries: primaryEntries, totalUpcomingWithMelbetOdds, gateFunnel } =
-      collectStrictCandidates(todayResolved);
-
-    if (primaryEntries.length === 0) {
-      const availableDates = Array.from(
-        new Set(
-          this.records
-            .filter(
-              (r) =>
-                r.slimFixture.hasPrediction &&
-                r.marketOdds?.provider === 'MELBET' &&
-                !r.isLiveInDb &&
-                !isMatchStarted(r.slimFixture) &&
-                r.slimFixture.status !== 'FINISHED' &&
-                r.slimFixture.status !== 'CANCELLED' &&
-                r.slimFixture.status !== 'POSTPONED'
-            )
-            .map((r) => normalizeDateStr(r.slimFixture.matchDate))
-            .filter(Boolean)
-        )
-      ).sort();
-
-      for (const dateStr of availableDates) {
-        const nextScan = collectStrictCandidates(resolveDateFilter(dateStr));
-        if (nextScan.entries.length > 0) {
-          primaryEntries = nextScan.entries;
-          totalUpcomingWithMelbetOdds = nextScan.totalUpcomingWithMelbetOdds;
-          gateFunnel = nextScan.gateFunnel;
-          batchDate = dateStr;
-          break;
-        }
-      }
-    }
-
-    if (primaryEntries.length === 0) {
-      const allScan = collectStrictCandidates(resolveDateFilter('ALL'));
-      totalUpcomingWithMelbetOdds = allScan.totalUpcomingWithMelbetOdds;
-      gateFunnel = allScan.gateFunnel;
-      if (allScan.entries.length > 0) {
-        primaryEntries = allScan.entries;
-      }
-    }
+    // Strictly constrain accumulator generation & legs to the selected day range (Today, 2, 3, 4, 5, or 7 Days)
+    const dayRangeResolved = resolveDateFilter(dayPreset.key);
+    const batchDate = todayStr;
+    const {
+      entries: primaryEntries,
+      totalUpcomingWithMelbetOdds,
+      gateFunnel,
+    } = collectStrictCandidates(dayRangeResolved);
 
     const sortEntriesByQuality = (list: CandidateTipEntry[]) =>
       list.slice().sort((a, b) => {
@@ -2026,14 +1996,12 @@ class FixturesWorkerService {
       completenessScore: entry.completenessScore,
     });
 
-    const primaryPool = sortedPrimaryEntries.map(toCandidateFixture);
-    const allEntries = sortEntriesByQuality(collectStrictCandidates(resolveDateFilter('ALL')).entries);
-    const fullPool = allEntries.map(toCandidateFixture);
+    const rangePool = sortedPrimaryEntries.map(toCandidateFixture);
 
     const { accumulators, extraUsedCandidates } = buildFeaturedAccumulators({
       batchDate,
-      primaryPool,
-      fullPool,
+      primaryPool: rangePool,
+      fullPool: rangePool,
       specs: activeSpecs,
     });
 
@@ -2041,7 +2009,7 @@ class FixturesWorkerService {
     const extraUsedIds = new Set(extraUsedCandidates.map((c) => cleanFixtureId(c.fixture.id)));
     const qualifyingEntries: CandidateTipEntry[] = [
       ...sortedPrimaryEntries,
-      ...allEntries.filter((e) => {
+      ...sortedPrimaryEntries.filter((e) => {
         const cid = cleanFixtureId(e.record.slimFixture.id);
         return !primaryIds.has(cid) && extraUsedIds.has(cid);
       }),
@@ -2135,32 +2103,35 @@ class FixturesWorkerService {
     const availableTiersCount = accumulators.filter((a) => a.available).length;
     const isThinSlate = availableTiersCount < accumulators.length;
     const oddFilterLabel = oddsPreset.minOdds > 1.05 ? ` with ${oddsPreset.shortLabel}` : '';
+    const dayRangeDesc = dayPreset.days === 1 ? 'for Today' : `in ${dayPreset.label}`;
     let thinSlateMessage: string | undefined;
     if (tips.length === 0) {
       thinSlateMessage =
         gateFunnel.evaluatedCount > 0
           ? isDefaultPrecision
-            ? `Thin slate: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all 90%+ precision gates${oddFilterLabel} (${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} below prob floor).`
-            : `No matches cleared ${preset.shortLabel}${oddFilterLabel} (${gateFunnel.evaluatedCount} evaluated · ${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} outside range). Try a wider range.`
+            ? `Thin slate ${dayRangeDesc}: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all 90%+ precision gates${oddFilterLabel} (${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} below prob floor).`
+            : `No matches ${dayRangeDesc} cleared ${preset.shortLabel}${oddFilterLabel} (${gateFunnel.evaluatedCount} evaluated · ${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} outside range). Try a wider day or probability range.`
           : isDefaultPrecision
-          ? `No upcoming Melbet-priced fixtures currently meet the 90%+ precision accumulator gates${oddFilterLabel}.`
-          : `No upcoming Melbet-priced fixtures currently match ${preset.shortLabel}${oddFilterLabel}.`;
+          ? `No upcoming Melbet-priced fixtures ${dayRangeDesc} currently meet the 90%+ precision accumulator gates${oddFilterLabel}.`
+          : `No upcoming Melbet-priced fixtures ${dayRangeDesc} currently match ${preset.shortLabel}${oddFilterLabel}.`;
     } else if (availableTiersCount === 0) {
       thinSlateMessage = isDefaultPrecision
-        ? `Thin slate: ${tips.length} safe fixture${tips.length === 1 ? '' : 's'} qualified${oddFilterLabel}, but none could form a 90%+ combined slip without lowering accuracy gates.`
-        : `${tips.length} fixture${tips.length === 1 ? '' : 's'} matched ${preset.shortLabel}${oddFilterLabel}, but could not fill an accumulator slip.`;
+        ? `Thin slate ${dayRangeDesc}: ${tips.length} safe fixture${tips.length === 1 ? '' : 's'} qualified${oddFilterLabel}, but none could form a 90%+ combined slip without lowering accuracy gates.`
+        : `${tips.length} fixture${tips.length === 1 ? '' : 's'} ${dayRangeDesc} matched ${preset.shortLabel}${oddFilterLabel}, but could not fill an accumulator slip.`;
     } else if (availableTiersCount < accumulators.length) {
       const missingLabels = accumulators
         .filter((a) => !a.available)
         .map((a) => a.label)
         .join(', ');
       thinSlateMessage = isDefaultPrecision
-        ? `Selective slate: ${availableTiersCount} of ${accumulators.length} precision slips active${oddFilterLabel}. Withheld (${missingLabels}) rather than lowering the 90%+ slip target.`
-        : `${availableTiersCount} of ${accumulators.length} ${preset.shortLabel}${oddFilterLabel} slips active. Unavailable: ${missingLabels}.`;
+        ? `Selective slate (${dayPreset.shortLabel}): ${availableTiersCount} of ${accumulators.length} precision slips active${oddFilterLabel}. Withheld (${missingLabels}) rather than lowering the 90%+ slip target.`
+        : `${availableTiersCount} of ${accumulators.length} ${preset.shortLabel}${oddFilterLabel} slips active (${dayPreset.shortLabel}). Unavailable: ${missingLabels}.`;
     }
 
     const slateDiagnostics: FeaturedSlateDiagnostics = {
       batchDate,
+      dayRange: dayPreset.key,
+      dayRangeLabel: dayPreset.label,
       regime: activeRegime,
       targetSlipProbability: isDefaultPrecision ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
       minProbabilityRequired: MIN_TIER_A_PROB,
@@ -2226,6 +2197,8 @@ class FixturesWorkerService {
       evOnly: false,
       regime: activeRegime,
       batchDate,
+      dayRange: dayPreset.key,
+      dayRangeLabel: dayPreset.label,
       count: tips.length,
       totalOdds: maxAchievableCombinedOdds,
       avgEvEdge,

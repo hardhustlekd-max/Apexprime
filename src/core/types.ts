@@ -903,6 +903,8 @@ export interface FeaturedAccumulatorGroupDTO {
 
 export interface FeaturedSlateDiagnostics {
   batchDate: string;
+  dayRange?: string;
+  dayRangeLabel?: string;
   regime?: AccumulatorRegime;
   targetSlipProbability?: number;
   minProbabilityRequired: number;
@@ -1002,6 +1004,8 @@ export interface FeaturedTipsResponse {
   evOnly?: boolean;
   regime?: AccumulatorRegime;
   batchDate?: string;
+  dayRange?: string;
+  dayRangeLabel?: string;
   count: number;
   totalOdds: number;
   avgEvEdge?: number;

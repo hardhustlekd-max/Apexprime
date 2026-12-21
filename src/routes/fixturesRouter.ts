@@ -130,7 +130,8 @@ fixturesRouter.get('/featured-tips', async (req, res) => {
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
     const probRange = typeof req.query.probRange === 'string' ? req.query.probRange : undefined;
     const minOdds = typeof req.query.minOdds === 'string' ? req.query.minOdds : undefined;
-    const result = await fixturesWorkerService.getFeaturedHighConfidenceTips(forceRefresh, probRange, minOdds);
+    const dayRange = typeof req.query.dayRange === 'string' ? req.query.dayRange : undefined;
+    const result = await fixturesWorkerService.getFeaturedHighConfidenceTips(forceRefresh, probRange, minOdds, dayRange);
 
     res.setHeader('ETag', result.etag);
     res.setHeader('Cache-Control', 'private, no-cache, stale-while-revalidate=60');
