@@ -775,12 +775,14 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
                                       name={leg.homeTeam}
                                       leagueName={leg.leagueName}
                                       fixtureId={leg.fixtureId}
+                                      disabled
                                     />{' '}
                                     <span className="text-theme-sub font-normal">vs</span>{' '}
                                     <TeamName
                                       name={leg.awayTeam}
                                       leagueName={leg.leagueName}
                                       fixtureId={leg.fixtureId}
+                                      disabled
                                     />
                                   </div>
                                   <div className="text-2xs text-theme-sub">
@@ -893,6 +895,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
                           leagueCode={leg.league}
                           leagueName={leg.leagueName}
                           fixtureId={leg.fixtureId}
+                          disabled
                         />{' '}
                         <span className="text-theme-sub font-normal">vs</span>{' '}
                         <TeamName
@@ -900,6 +903,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
                           leagueCode={leg.league}
                           leagueName={leg.leagueName}
                           fixtureId={leg.fixtureId}
+                          disabled
                         />
                       </span>
                       {hasScore && (

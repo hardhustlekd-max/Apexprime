@@ -13,6 +13,7 @@ import {
   AccumulatorTier,
   BetSelection,
   FeaturedAccumulatorGroupDTO,
+  FeaturedAccumulatorLegItem,
   FeaturedMarketTier,
   FeaturedSlateDiagnostics,
   FeaturedTipComboOptionDTO,
@@ -92,6 +93,29 @@ const COMBO_SUBFILTER_META: Array<{ id: ComboSubFilter; label: string }> = [
 ];
 
 const PRECISION_TIERS: AccumulatorTier[] = PRECISION_ACCUMULATOR_TIERS;
+
+function toMinimalFixtureFromAccaLeg(leg: FeaturedAccumulatorLegItem): Fixture {
+  const hasScore =
+    leg.homeScore !== null &&
+    leg.homeScore !== undefined &&
+    leg.awayScore !== null &&
+    leg.awayScore !== undefined;
+  return {
+    id: leg.fixtureId,
+    providerId: 'FLASHSCORE',
+    league: leg.league || '',
+    leagueName: leg.leagueName || 'Competition',
+    homeTeam: leg.homeTeam,
+    awayTeam: leg.awayTeam,
+    matchDate: leg.matchDate,
+    kickOffTime: leg.kickOffTime,
+    timestamp: leg.timestamp,
+    status: leg.status === 'VOID' ? 'CANCELLED' : hasScore ? 'FINISHED' : 'SCHEDULED',
+    score: hasScore
+      ? { home: Number(leg.homeScore), away: Number(leg.awayScore) }
+      : undefined,
+  };
+}
 
 const TIER_SHORT_LABELS: Record<AccumulatorTier, { title: string; band: string }> = {
   SAFE_TREBLE: { title: 'Precision Treble', band: '3 legs' },
@@ -321,6 +345,7 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
                 leagueCode={fixture.league}
                 leagueName={fixture.leagueName || fixture.stage}
                 fixtureId={fixture.id}
+                disabled
               />{' '}
               <span className="text-theme-sub font-normal">vs</span>{' '}
               <TeamName
@@ -329,6 +354,7 @@ const FeaturedTipItem: React.FC<FeaturedTipItemProps> = React.memo(({
                 leagueCode={fixture.league}
                 leagueName={fixture.leagueName || fixture.stage}
                 fixtureId={fixture.id}
+                disabled
               />
             </div>
 
@@ -1241,22 +1267,53 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                     >
                       {visibleLegs.map((leg) => {
                         const legProbPct = ((leg.effectiveProb ?? leg.modelProb) * 100).toFixed(1);
+                        const handleOpenLegDetail = onSelectDetail
+                          ? () => onSelectDetail(toMinimalFixtureFromAccaLeg(leg))
+                          : undefined;
                         return (
                           <div
                             key={leg.legId}
-                            className="flex items-center justify-between gap-2 truncate tabular-nums"
+                            role={handleOpenLegDetail ? 'button' : undefined}
+                            tabIndex={handleOpenLegDetail ? 0 : undefined}
+                            onClick={handleOpenLegDetail}
+                            onKeyDown={
+                              handleOpenLegDetail
+                                ? (e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      handleOpenLegDetail();
+                                    }
+                                  }
+                                : undefined
+                            }
+                            title={
+                              handleOpenLegDetail
+                                ? `View match details for ${leg.homeTeam} vs ${leg.awayTeam}`
+                                : undefined
+                            }
+                            className={`flex items-center justify-between gap-2 truncate tabular-nums rounded-md px-1 -mx-1 py-0.5 transition-colors ${
+                              handleOpenLegDetail
+                                ? 'cursor-pointer hover:bg-theme-subtle hover:text-theme-primary group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent'
+                                : ''
+                            }`}
                           >
-                            <span className="truncate text-theme-main">
+                            <span
+                              className={`truncate text-theme-main ${
+                                handleOpenLegDetail ? 'group-hover:text-theme-primary transition-colors' : ''
+                              }`}
+                            >
                               <TeamName
                                 name={leg.homeTeam}
                                 leagueName={leg.leagueName}
                                 fixtureId={leg.fixtureId}
+                                disabled
                               />{' '}
                               <span className="text-theme-sub font-normal">vs</span>{' '}
                               <TeamName
                                 name={leg.awayTeam}
                                 leagueName={leg.leagueName}
                                 fixtureId={leg.fixtureId}
+                                disabled
                               />
                             </span>
                             <span className="shrink-0 inline-flex items-center gap-1.5">

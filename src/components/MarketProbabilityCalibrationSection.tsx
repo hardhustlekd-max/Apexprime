@@ -568,6 +568,7 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
                             leagueCode={pred.fixture?.league}
                             leagueName={pred.leagueName}
                             fixtureId={pred.fixture?.id}
+                            disabled
                           />{' '}
                           <span className="text-theme-sub font-normal">vs</span>{' '}
                           <TeamName
@@ -575,6 +576,7 @@ export const MarketProbabilityCalibrationSection: React.FC<MarketProbabilityCali
                             leagueCode={pred.fixture?.league}
                             leagueName={pred.leagueName}
                             fixtureId={pred.fixture?.id}
+                            disabled
                           />
                         </span>
                         <span className="ml-2 text-xs font-semibold text-theme-sub tabular-nums">

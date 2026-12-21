@@ -642,7 +642,7 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                                 badge={nextMatch.homeBadge}
                                 leagueCode={nextMatch.league}
                                 leagueName={nextMatch.leagueName}
-                                disabled={nextMatch.homeTeam.toLowerCase() === displayName.toLowerCase()}
+                                disabled
                                 className={
                                   nextMatch.homeTeam.toLowerCase() === displayName.toLowerCase()
                                     ? 'text-theme-primary'
@@ -662,7 +662,7 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                                 badge={nextMatch.awayBadge}
                                 leagueCode={nextMatch.league}
                                 leagueName={nextMatch.leagueName}
-                                disabled={nextMatch.awayTeam.toLowerCase() === displayName.toLowerCase()}
+                                disabled
                                 className={
                                   nextMatch.awayTeam.toLowerCase() === displayName.toLowerCase()
                                     ? 'text-theme-primary'
@@ -798,6 +798,7 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                                         name={m.opponent}
                                         leagueCode={m.leagueCode}
                                         leagueName={m.competition}
+                                        disabled={Boolean(linkedFixture)}
                                         className="font-semibold text-sm text-theme-main truncate"
                                       />
                                     </div>
@@ -978,7 +979,7 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                                       badge={f.homeBadge}
                                       leagueCode={f.league}
                                       leagueName={f.leagueName}
-                                      disabled={f.homeTeam.toLowerCase() === displayName.toLowerCase()}
+                                      disabled
                                       className={f.homeTeam.toLowerCase() === displayName.toLowerCase() ? 'text-theme-primary' : ''}
                                     />
                                     <span className="text-theme-dim font-normal text-xs">
@@ -991,7 +992,7 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                                       badge={f.awayBadge}
                                       leagueCode={f.league}
                                       leagueName={f.leagueName}
-                                      disabled={f.awayTeam.toLowerCase() === displayName.toLowerCase()}
+                                      disabled
                                       className={f.awayTeam.toLowerCase() === displayName.toLowerCase() ? 'text-theme-primary' : ''}
                                     />
                                   </div>
@@ -1079,6 +1080,7 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                                           name={m.opponent}
                                           leagueCode={m.leagueCode}
                                           leagueName={m.competition}
+                                          disabled={Boolean(linkedFixture)}
                                           className="font-semibold text-theme-main truncate"
                                         />
                                         {m.opponentElo && (

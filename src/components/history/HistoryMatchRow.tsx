@@ -133,6 +133,7 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                 leagueCode={row.fixture.league}
                 leagueName={row.leagueLabel}
                 fixtureId={row.fixture.id}
+                disabled
               />{' '}
               <span className="text-theme-sub font-normal">vs</span>{' '}
               <TeamName
@@ -141,6 +142,7 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                 leagueCode={row.fixture.league}
                 leagueName={row.leagueLabel}
                 fixtureId={row.fixture.id}
+                disabled
               />
             </span>
           </div>

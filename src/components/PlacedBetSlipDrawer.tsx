@@ -510,12 +510,14 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
                             name={sel.homeTeam}
                             leagueName={sel.leagueName}
                             fixtureId={sel.fixtureId}
+                            disabled
                           />{' '}
                           <span className="text-theme-sub font-normal">vs</span>{' '}
                           <TeamName
                             name={sel.awayTeam}
                             leagueName={sel.leagueName}
                             fixtureId={sel.fixtureId}
+                            disabled
                           />
                         </div>
 

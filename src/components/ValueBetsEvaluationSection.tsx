@@ -577,6 +577,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
                           leagueCode={rec.league}
                           leagueName={rec.leagueName}
                           fixtureId={rec.fixtureId}
+                          disabled
                         />{' '}
                         <span className="text-theme-sub font-normal">vs</span>{' '}
                         <TeamName
@@ -584,6 +585,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
                           leagueCode={rec.league}
                           leagueName={rec.leagueName}
                           fixtureId={rec.fixtureId}
+                          disabled
                         />
                       </span>
                       {hasScore && (

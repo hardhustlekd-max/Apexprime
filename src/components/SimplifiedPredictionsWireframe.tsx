@@ -264,6 +264,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
               leagueCode={fixture.league}
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
+              disabled
               className="font-semibold text-sm truncate whitespace-nowrap text-theme-main"
               title={fixture.homeTeam}
             />
@@ -291,6 +292,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
               leagueCode={fixture.league}
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
+              disabled
               className="font-normal text-sm truncate whitespace-nowrap text-theme-sub"
               title={fixture.awayTeam}
             />

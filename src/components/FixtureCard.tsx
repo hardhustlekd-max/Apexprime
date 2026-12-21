@@ -252,6 +252,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
               leagueCode={fixture.league}
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
+              disabled
               className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap"
               title={fixture.homeTeam}
             />
@@ -274,6 +275,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
               leagueCode={fixture.league}
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
+              disabled
               className="text-sm sm:text-[0.9375rem] font-semibold text-theme-main truncate whitespace-nowrap"
               title={fixture.awayTeam}
             />
