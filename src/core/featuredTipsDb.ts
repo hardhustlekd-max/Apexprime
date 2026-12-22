@@ -77,6 +77,7 @@ export function createEmptyFeaturedEvaluationSummary(): FeaturedTipsEvaluationSu
       MEGA_800_2000: createEmptyTierStats(),
     },
     byRegime: {
+      VALUE_PRECISION: createEmptyTierStats(),
       PRECISION_90: createEmptyTierStats(),
       LEGACY: createEmptyTierStats(),
     },
@@ -99,6 +100,11 @@ class FeaturedTipsDatabase {
       ['consensus_gap', 'REAL'],
       ['completeness_score', 'REAL'],
       ['market_tier', 'TEXT'],
+      ['raw_model_prob', 'REAL'],
+      ['calibrated_prob', 'REAL'],
+      ['devigged_market_prob', 'REAL'],
+      ['overround', 'REAL'],
+      ['regime', 'TEXT'],
     ];
     for (const [col, def] of cols) {
       try {
@@ -106,6 +112,11 @@ class FeaturedTipsDatabase {
       } catch {
         // Column already exists
       }
+    }
+    try {
+      sqliteDb.exec(`ALTER TABLE featured_accumulators ADD COLUMN regime TEXT`);
+    } catch {
+      // Column already exists
     }
     this.precisionColsEnsured = true;
   }
@@ -161,6 +172,26 @@ class FeaturedTipsDatabase {
           ? Number(row.completeness_score)
           : undefined,
       marketTier,
+      rawModelProb:
+        row.raw_model_prob !== null && row.raw_model_prob !== undefined
+          ? Number(row.raw_model_prob)
+          : undefined,
+      calibratedProb:
+        row.calibrated_prob !== null && row.calibrated_prob !== undefined
+          ? Number(row.calibrated_prob)
+          : undefined,
+      deviggedMarketProb:
+        row.devigged_market_prob !== null && row.devigged_market_prob !== undefined
+          ? Number(row.devigged_market_prob)
+          : undefined,
+      overround:
+        row.overround !== null && row.overround !== undefined
+          ? Number(row.overround)
+          : undefined,
+      regime:
+        row.regime === 'VALUE_PRECISION' || row.regime === 'PRECISION_90' || row.regime === 'LEGACY'
+          ? (row.regime as AccumulatorRegime)
+          : undefined,
       tiers: Array.isArray(tiers) ? tiers : [],
       status: (String(row.status || 'PENDING').toUpperCase() as FeaturedTipStatus) || 'PENDING',
       homeScore:
@@ -176,7 +207,11 @@ class FeaturedTipsDatabase {
   private mapAccumulatorRow(row: any): FeaturedAccumulatorGroupDTO {
     const legs = safeParseJson<FeaturedAccumulatorLegItem[]>(row.legs_json, []);
     const tier = String(row.tier).toUpperCase() as AccumulatorTier;
-    const regime = getTierRegime(tier);
+    const rawRegime = row.regime ? String(row.regime).toUpperCase() : '';
+    const regime: AccumulatorRegime =
+      rawRegime === 'VALUE_PRECISION' || rawRegime === 'PRECISION_90' || rawRegime === 'LEGACY'
+        ? (rawRegime as AccumulatorRegime)
+        : getTierRegime(tier);
     return {
       id: String(row.id),
       batchDate: String(row.batch_date),
@@ -375,10 +410,11 @@ class FeaturedTipsDatabase {
           model_prob, melbet_odds, fair_odds, ev_edge, kelly_fraction,
           composite_score, conviction_tier, conviction_score, league_accuracy,
           steam_delta, tiers_json, effective_prob, consensus_gap, completeness_score, market_tier,
+          raw_model_prob, calibrated_prob, devigged_market_prob, overround, regime,
           status, home_score, away_score,
           snapshot_locked, created_at, settled_at
         ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `);
       const updatePendingLegStmt = sqliteDb.prepare(`
@@ -388,7 +424,8 @@ class FeaturedTipsDatabase {
             fair_odds = ?, ev_edge = ?, kelly_fraction = ?, composite_score = ?,
             conviction_tier = ?, conviction_score = ?, league_accuracy = ?,
             steam_delta = ?, tiers_json = ?,
-            effective_prob = ?, consensus_gap = ?, completeness_score = ?, market_tier = ?
+            effective_prob = ?, consensus_gap = ?, completeness_score = ?, market_tier = ?,
+            raw_model_prob = ?, calibrated_prob = ?, devigged_market_prob = ?, overround = ?, regime = ?
         WHERE id = ?
       `);
 
@@ -397,15 +434,15 @@ class FeaturedTipsDatabase {
       );
       const insertAccaStmt = sqliteDb.prepare(`
         INSERT INTO featured_accumulators (
-          id, batch_date, tier, label, target_min_odds, target_max_odds,
+          id, batch_date, tier, regime, label, target_min_odds, target_max_odds,
           leg_count, total_odds, combined_prob, avg_ev_edge, recommended_stake_fraction,
           legs_json, status, won_legs, lost_legs, void_legs,
           effective_settled_odds, settled_return_units, snapshot_locked, created_at, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const updatePendingAccaStmt = sqliteDb.prepare(`
         UPDATE featured_accumulators
-        SET label = ?, target_min_odds = ?, target_max_odds = ?, leg_count = ?,
+        SET regime = ?, label = ?, target_min_odds = ?, target_max_odds = ?, leg_count = ?,
             total_odds = ?, combined_prob = ?, avg_ev_edge = ?,
             recommended_stake_fraction = ?, legs_json = ?
         WHERE id = ?
@@ -451,6 +488,11 @@ class FeaturedTipsDatabase {
               leg.consensusGap ?? null,
               leg.completenessScore ?? null,
               leg.marketTier ?? null,
+              leg.rawModelProb ?? null,
+              leg.calibratedProb ?? null,
+              leg.deviggedMarketProb ?? null,
+              leg.overround ?? null,
+              leg.regime ?? null,
               'PENDING',
               null,
               null,
@@ -488,6 +530,11 @@ class FeaturedTipsDatabase {
                 leg.consensusGap ?? null,
                 leg.completenessScore ?? null,
                 leg.marketTier ?? null,
+                leg.rawModelProb ?? null,
+                leg.calibratedProb ?? null,
+                leg.deviggedMarketProb ?? null,
+                leg.overround ?? null,
+                leg.regime ?? null,
                 existing.id
               );
               changed = true;
@@ -506,6 +553,7 @@ class FeaturedTipsDatabase {
               accId,
               batchDate,
               acc.tier,
+              acc.regime ?? getTierRegime(acc.tier),
               acc.label,
               acc.targetMinOdds,
               acc.targetMaxOdds ?? null,
@@ -538,6 +586,7 @@ class FeaturedTipsDatabase {
             );
             if (!anyStarted) {
               updatePendingAccaStmt.run(
+                acc.regime ?? getTierRegime(acc.tier),
                 acc.label,
                 acc.targetMinOdds,
                 acc.targetMaxOdds ?? null,
@@ -909,10 +958,12 @@ class FeaturedTipsDatabase {
         MEGA_800_2000: 0,
       };
       const regimeProfitUnits: Record<AccumulatorRegime, number> = {
+        VALUE_PRECISION: 0,
         PRECISION_90: 0,
         LEGACY: 0,
       };
       const regimeOddsSum: Record<AccumulatorRegime, number> = {
+        VALUE_PRECISION: 0,
         PRECISION_90: 0,
         LEGACY: 0,
       };
@@ -979,7 +1030,7 @@ class FeaturedTipsDatabase {
           bucket.total > 0 ? Number((tierOddsSum[tier] / bucket.total).toFixed(2)) : 0;
       }
 
-      for (const regime of ['PRECISION_90', 'LEGACY'] as AccumulatorRegime[]) {
+      for (const regime of ['VALUE_PRECISION', 'PRECISION_90', 'LEGACY'] as AccumulatorRegime[]) {
         const bucket = summary.byRegime![regime];
         bucket.settled = bucket.won + bucket.lost;
         bucket.winRate =

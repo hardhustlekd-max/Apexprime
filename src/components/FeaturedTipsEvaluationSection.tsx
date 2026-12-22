@@ -53,10 +53,10 @@ interface FeaturedTipsEvaluationSectionProps {
 }
 
 type EvalSubView = 'SLIPS' | 'LEGS';
-type RegimeFilter = 'PRECISION_90' | 'LEGACY' | 'ALL';
+type RegimeFilter = 'VALUE_PRECISION' | 'PRECISION_90' | 'LEGACY' | 'ALL';
 
 const TIER_META: Record<AccumulatorTier, { title: string; band: string }> = {
-  SAFE_TREBLE: { title: 'Precision Treble', band: '3 legs' },
+  SAFE_TREBLE: { title: 'Value Treble', band: '3 legs' },
   FOLD_5: { title: '5-Fold Acca', band: '5 legs' },
   FOLD_10: { title: '10-Fold Acca', band: '10 legs' },
   FOLD_15: { title: '15-Fold Acca', band: '15 legs' },
@@ -169,7 +169,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   );
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [subView, setSubView] = useState<EvalSubView>('SLIPS');
-  const [regimeFilter, setRegimeFilter] = useState<RegimeFilter>('PRECISION_90');
+  const [regimeFilter, setRegimeFilter] = useState<RegimeFilter>('VALUE_PRECISION');
   const [tierFilter, setTierFilter] = useState<'ALL' | AccumulatorTier>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | FeaturedTipStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -244,6 +244,10 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   const allSlips = report?.accumulators || [];
   const allLegs = report?.legs || [];
 
+  const valuePrecisionSlipsCount = useMemo(
+    () => allSlips.filter((s) => (s.regime ?? getTierRegime(s.tier)) === 'VALUE_PRECISION').length,
+    [allSlips]
+  );
   const precisionSlipsCount = useMemo(
     () => allSlips.filter((s) => (s.regime ?? getTierRegime(s.tier)) === 'PRECISION_90').length,
     [allSlips]
@@ -254,8 +258,11 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   );
 
   const legRegime = (leg: FeaturedTipLegRecord): AccumulatorRegime => {
-    if (leg.marketTier === 'A' || leg.marketTier === 'B') return 'PRECISION_90';
-    if ((leg.tiers || []).some((t) => getTierRegime(t) === 'PRECISION_90')) return 'PRECISION_90';
+    if (leg.regime === 'VALUE_PRECISION' || leg.regime === 'PRECISION_90' || leg.regime === 'LEGACY') {
+      return leg.regime;
+    }
+    if (leg.marketTier === 'A' || leg.marketTier === 'B') return 'VALUE_PRECISION';
+    if ((leg.tiers || []).some((t) => getTierRegime(t) === 'VALUE_PRECISION')) return 'VALUE_PRECISION';
     return 'LEGACY';
   };
 
@@ -327,11 +334,13 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
             size="md"
           />
           <span className="text-xs text-theme-sub">
-            {regimeFilter === 'PRECISION_90'
+            {regimeFilter === 'VALUE_PRECISION'
+              ? '70–80%+ EV slips · Power-devigged · Pre-kickoff snapshots'
+              : regimeFilter === 'PRECISION_90'
               ? '90%+ precision slips · Pre-kickoff snapshots · Separate from legacy archive'
               : regimeFilter === 'LEGACY'
               ? 'Historical legacy archive (read-only baseline)'
-              : 'Combined precision and legacy snapshot history'}
+              : 'Combined EV, precision, and legacy snapshot history'}
           </span>
         </div>
 
@@ -350,7 +359,8 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <SegmentedTabs<RegimeFilter>
           items={[
-            { id: 'PRECISION_90', label: '90%+ Precision Slips', count: precisionSlipsCount },
+            { id: 'VALUE_PRECISION', label: '70–80%+ EV Slips', count: valuePrecisionSlipsCount },
+            { id: 'PRECISION_90', label: '90%+ Precision', count: precisionSlipsCount },
             { id: 'LEGACY', label: 'Legacy Archive', count: legacySlipsCount },
             { id: 'ALL', label: 'All History', count: allSlips.length },
           ]}
@@ -368,7 +378,9 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       {/* 4-Column KPI Strip (scoped to active regime) */}
       {summary && (() => {
         const activeRegimeStats =
-          regimeFilter === 'PRECISION_90'
+          regimeFilter === 'VALUE_PRECISION'
+            ? summary.byRegime?.VALUE_PRECISION
+            : regimeFilter === 'PRECISION_90'
             ? summary.byRegime?.PRECISION_90
             : regimeFilter === 'LEGACY'
             ? summary.byRegime?.LEGACY
@@ -396,7 +408,12 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
                 ).toFixed(1)
               )
             : 0;
-        const targetLabel = regimeFilter === 'PRECISION_90' ? 'Slip Win Rate (90%+ Target)' : 'Accumulator Slip Win Rate';
+        const targetLabel =
+          regimeFilter === 'VALUE_PRECISION'
+            ? 'Slip Win Rate (+EV Regime)'
+            : regimeFilter === 'PRECISION_90'
+            ? 'Slip Win Rate (90%+ Target)'
+            : 'Accumulator Slip Win Rate';
 
         return (
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
@@ -543,7 +560,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
 
         return (
           <div className="space-y-2.5">
-            {(regimeFilter === 'PRECISION_90' || regimeFilter === 'ALL') && (
+            {(regimeFilter === 'VALUE_PRECISION' || regimeFilter === 'PRECISION_90' || regimeFilter === 'ALL') && (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {PRECISION_TIERS.map(renderTierCard)}
               </div>

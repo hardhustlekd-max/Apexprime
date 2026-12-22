@@ -438,10 +438,10 @@ export class EngineService {
       return { success: true, count: 0, totalOdds: 1.0, tips: [], accumulators: [], sqliteBlocked: true };
     }
 
-    const normalizedRange = (probRange || 'PRECISION_90').trim().toUpperCase();
+    const normalizedRange = (probRange || 'VALUE_PRECISION_70_80').trim().toUpperCase();
     const normalizedMinOdds = (minOdds || 'OVER_1_20').trim().toUpperCase();
     const normalizedDayRange = (dayRange || 'TODAY').trim().toUpperCase();
-    const isDefaultRange = normalizedRange === 'PRECISION_90' || normalizedRange === '';
+    const isDefaultRange = normalizedRange === 'VALUE_PRECISION_70_80' || normalizedRange === '';
     const isDefaultMinOdds = normalizedMinOdds === 'OVER_1_20' || normalizedMinOdds === '';
     const isDefaultDayRange = normalizedDayRange === 'TODAY' || normalizedDayRange === '';
     const isDefaultQuery = isDefaultRange && isDefaultMinOdds && isDefaultDayRange;
@@ -595,6 +595,7 @@ export class EngineService {
           MEGA_800_2000: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         },
         byRegime: {
+          VALUE_PRECISION: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           PRECISION_90: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           LEGACY: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         },

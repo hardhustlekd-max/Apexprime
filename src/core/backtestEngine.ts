@@ -755,6 +755,12 @@ export function runRealModelWalkForwardBacktest(
     ['OVER_25', []],
     ['OVER_35', []],
     ['BTTS_YES', []],
+    ['DOUBLE_CHANCE_1X', []],
+    ['DOUBLE_CHANCE_X2', []],
+    ['HOME_UNDER_25', []],
+    ['AWAY_UNDER_25', []],
+    ['HOME_WIN', []],
+    ['AWAY_WIN', []],
   ]);
 
   const preEvalCandidateCount = Math.max(0, warmupCount - calStart);
@@ -838,6 +844,28 @@ export function runRealModelWalkForwardBacktest(
         calBinaryMap.get('OVER_25')!.push({ prob: prediction.over25Prob, actual: tot >= 3 ? 1 : 0 });
         calBinaryMap.get('OVER_35')!.push({ prob: prediction.over35Prob, actual: tot >= 4 ? 1 : 0 });
         calBinaryMap.get('BTTS_YES')!.push({ prob: prediction.bttsProb, actual: m.fthg > 0 && m.ftag > 0 ? 1 : 0 });
+        const normH = prediction.homeWinProb / pSum;
+        const normD = prediction.drawProb / pSum;
+        const normA = prediction.awayWinProb / pSum;
+        calBinaryMap.get('HOME_WIN')!.push({ prob: normH, actual: m.ftr === 'H' ? 1 : 0 });
+        calBinaryMap.get('AWAY_WIN')!.push({ prob: normA, actual: m.ftr === 'A' ? 1 : 0 });
+        calBinaryMap.get('DOUBLE_CHANCE_1X')!.push({ prob: Math.min(0.99, normH + normD), actual: m.ftr !== 'A' ? 1 : 0 });
+        calBinaryMap.get('DOUBLE_CHANCE_X2')!.push({ prob: Math.min(0.99, normD + normA), actual: m.ftr !== 'H' ? 1 : 0 });
+        const mat = prediction.probabilityMatrix;
+        if (mat && mat.length > 0) {
+          let hOver25 = 0;
+          let aOver25 = 0;
+          for (let h = 0; h < mat.length; h++) {
+            const row = mat[h];
+            for (let a = 0; a < row.length; a++) {
+              const p = row[a] || 0;
+              if (h >= 3) hOver25 += p;
+              if (a >= 3) aOver25 += p;
+            }
+          }
+          calBinaryMap.get('HOME_UNDER_25')!.push({ prob: Math.max(0.01, Math.min(0.99, 1 - hOver25)), actual: m.fthg <= 2 ? 1 : 0 });
+          calBinaryMap.get('AWAY_UNDER_25')!.push({ prob: Math.max(0.01, Math.min(0.99, 1 - aOver25)), actual: m.ftag <= 2 ? 1 : 0 });
+        }
       }
     }
 
@@ -851,7 +879,7 @@ export function runRealModelWalkForwardBacktest(
 
   const causalCalibrationProfile =
     calOneX2Samples.length >= 40
-      ? fitCalibrationProfileFromSamples(calOneX2Samples, calBinaryMap, `${modelVersion}_platt`)
+      ? fitCalibrationProfileFromSamples(calOneX2Samples, calBinaryMap, `${modelVersion}_platt_v2`, 'STATS_ONLY')
       : null;
 
   causalEloMap = ApexEngine.computeAugmentedEloRatings(priorMatches, volFn);

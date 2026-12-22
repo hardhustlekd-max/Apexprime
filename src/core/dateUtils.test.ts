@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   KICKOFF_WINDOW_OPTIONS,
+  getFixtureUtcDate,
   getKickoffWindowMinutes,
   matchesKickoffWindow,
+  matchesResolvedDateFilter,
   normalizeKickoffWindowFilter,
+  resolveDateFilter,
 } from './dateUtils.js';
 
 test('KICKOFF_WINDOW_OPTIONS covers ALL and 30m..24h presets in order', () => {
@@ -98,4 +101,56 @@ test('matchesKickoffWindow accurately checks exact boundaries and excludes start
   // ALL filter disables kickoff window filtering
   assert.equal(matchesKickoffWindow(makeFixture('TBD'), 'ALL', nowMs), true);
   assert.equal(matchesKickoffWindow(in18h, 'ALL', nowMs), true);
+});
+
+test('getFixtureUtcDate always returns canonical UTC date regardless of local timezone', () => {
+  // 2026-12-22T23:30:00Z is Dec 23 in UTC+2/+3 and Dec 22 in UTC/UTC-8
+  const lateUtcTs = Math.floor(Date.UTC(2026, 11, 22, 23, 30, 0) / 1000);
+  assert.equal(
+    getFixtureUtcDate({ matchDate: '2026-12-23', kickOffTime: '01:30', timestamp: lateUtcTs }),
+    '2026-12-22'
+  );
+
+  // 2026-12-23T01:30:00Z is Dec 22 in UTC-8 (PST) and Dec 23 in UTC
+  const earlyUtcTs = Math.floor(Date.UTC(2026, 11, 23, 1, 30, 0) / 1000);
+  assert.equal(
+    getFixtureUtcDate({ matchDate: '2026-12-22', kickOffTime: '17:30', timestamp: earlyUtcTs }),
+    '2026-12-23'
+  );
+
+  // Falls back to normalized matchDate when timestamp and clock time are missing
+  assert.equal(
+    getFixtureUtcDate({ matchDate: '2026-12-24', kickOffTime: 'TBD' }),
+    '2026-12-24'
+  );
+});
+
+test('matchesResolvedDateFilter assigns a fixture to exactly one canonical UTC day and range', () => {
+  const earlyUtcTs = Math.floor(Date.UTC(2026, 11, 23, 1, 30, 0) / 1000);
+  const fixture = {
+    matchDate: '2026-12-22', // stale local date from non-UTC source
+    kickOffTime: '17:30',
+    timestamp: earlyUtcTs,
+  };
+
+  assert.equal(matchesResolvedDateFilter(fixture, resolveDateFilter('2026-12-22')), false);
+  assert.equal(matchesResolvedDateFilter(fixture, resolveDateFilter('2026-12-23')), true);
+  assert.equal(
+    matchesResolvedDateFilter(fixture, {
+      kind: 'RANGE',
+      canonicalKey: 'RANGE_TEST',
+      startDate: '2026-12-20',
+      endDate: '2026-12-22',
+    }),
+    false
+  );
+  assert.equal(
+    matchesResolvedDateFilter(fixture, {
+      kind: 'RANGE',
+      canonicalKey: 'RANGE_TEST',
+      startDate: '2026-12-23',
+      endDate: '2026-12-24',
+    }),
+    true
+  );
 });

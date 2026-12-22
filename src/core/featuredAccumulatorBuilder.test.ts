@@ -4,13 +4,20 @@ import {
   buildFeaturedAccumulators,
   buildSpecsForProbabilityFilter,
   classifyFeaturedMarketTier,
+  classifyMarketFamily,
+  computeAccumulatorKellyStake,
   computeConservativeEffectiveProb,
   FEATURED_ACCA_DAY_RANGE_OPTIONS,
   FeaturedCandidateFixture,
+  getTierMaxStakeCap,
   matchesFeaturedDayRange,
+  MAX_FIXTURE_REUSE_SLIPS,
   PRECISION_TIER_SPECS,
   QualifiedMarketPick,
+  resolveDeviggedMarketProb,
   resolveFeaturedDayRangePreset,
+  resolveFeaturedProbFilterPreset,
+  VALUE_PRECISION_TIER_SPECS,
 } from './featuredAccumulatorBuilder.js';
 import { getUtcDateStr } from './dateUtils.js';
 import {
@@ -78,16 +85,19 @@ function makeCandidate(
   };
 }
 
-test('classifyFeaturedMarketTier separates Tier A/B from quarantined markets', () => {
+test('classifyFeaturedMarketTier separates Tier A/B from quarantined fragile markets', () => {
   assert.equal(classifyFeaturedMarketTier('DOUBLE_CHANCE_1X'), 'A');
   assert.equal(classifyFeaturedMarketTier('DOUBLE_CHANCE_X2'), 'A');
   assert.equal(classifyFeaturedMarketTier('HOME_UNDER_25'), 'A');
   assert.equal(classifyFeaturedMarketTier('AWAY_UNDER_25'), 'A');
-  assert.equal(classifyFeaturedMarketTier('HOME_UNDER_15'), 'A');
-  assert.equal(classifyFeaturedMarketTier('AWAY_UNDER_15'), 'A');
   assert.equal(classifyFeaturedMarketTier('UNDER_35'), 'B');
   assert.equal(classifyFeaturedMarketTier('HOME_WIN'), 'B');
-  // Quarantined markets must return null
+  assert.equal(classifyFeaturedMarketTier('AWAY_WIN'), 'B');
+  // Quarantined fragile markets must return null
+  assert.equal(classifyFeaturedMarketTier('HOME_UNDER_15'), null);
+  assert.equal(classifyFeaturedMarketTier('AWAY_UNDER_15'), null);
+  assert.equal(classifyFeaturedMarketTier('HOME_OVER_05'), null);
+  assert.equal(classifyFeaturedMarketTier('AWAY_OVER_05'), null);
   assert.equal(classifyFeaturedMarketTier('OVER_15'), null);
   assert.equal(classifyFeaturedMarketTier('UNDER_45'), null);
   assert.equal(classifyFeaturedMarketTier('COMBO_1X_OVER_15'), null);
@@ -95,13 +105,13 @@ test('classifyFeaturedMarketTier separates Tier A/B from quarantined markets', (
   assert.equal(classifyFeaturedMarketTier('MULTIGOALS_1_3'), null);
 });
 
-test('computeConservativeEffectiveProb never exceeds calibrated probability', () => {
+test('computeConservativeEffectiveProb never exceeds calibrated probability and uses 0.55 weight', () => {
   const eff1 = computeConservativeEffectiveProb({ calibratedProb: 0.92, impliedProb: 0.96 });
   assert.equal(eff1, 0.92);
 
   const eff2 = computeConservativeEffectiveProb({ calibratedProb: 0.94, impliedProb: 0.88 });
   assert.ok(eff2 < 0.94 && eff2 > 0.88);
-  assert.equal(eff2, Number((0.94 * 0.65 + 0.88 * 0.35).toFixed(4)));
+  assert.equal(eff2, Number((0.94 * 0.55 + 0.88 * 0.45).toFixed(4)));
 });
 
 test('evaluateFeaturedLeagueEligibility rejects unproven and losing leagues strictly', () => {
@@ -172,6 +182,16 @@ test('passesFeaturedDataQualityGate enforces completeness, volatility, and convi
     }),
     false
   );
+  assert.equal(
+    passesFeaturedDataQualityGate({
+      hasPrediction: true,
+      marketsCount: 10,
+      convictionTier: 'HIGH',
+      volatilityCoefficient: 1.0,
+      completenessScore: undefined,
+    }),
+    false
+  );
 });
 
 test('buildFeaturedAccumulators enforces precision tiers (3, 5, 10, 15, 20 legs) with zero Single/Double and league diversification', () => {
@@ -180,11 +200,12 @@ test('buildFeaturedAccumulators enforces precision tiers (3, 5, 10, 15, 20 legs)
     ['SAFE_TREBLE', 'FOLD_5', 'FOLD_10', 'FOLD_15', 'FOLD_20']
   );
 
+  const diversifiedMarkets: MarketKey[] = ['DOUBLE_CHANCE_1X', 'DOUBLE_CHANCE_X2', 'HOME_UNDER_25', 'AWAY_UNDER_25', 'UNDER_35', 'HOME_WIN', 'AWAY_WIN'];
   const pool: FeaturedCandidateFixture[] = Array.from({ length: 55 }, (_, i) =>
     makeCandidate(
       `m${i + 1}`,
       `L${(i % 25) + 1}`,
-      [makePick('DOUBLE_CHANCE_1X', 0.975 - i * 0.0005, 1.07)],
+      [makePick(diversifiedMarkets[i % diversifiedMarkets.length], 0.975 - i * 0.0005, 1.07)],
       0.95
     )
   );
@@ -271,12 +292,14 @@ test('buildSpecsForProbabilityFilter builds 3, 5, 10, 15, and 20-leg slips respe
   assert.equal(specs[0].minLegEffectiveProb, 0.70);
   assert.equal(specs[0].maxLegEffectiveProb, 0.90);
 
+  const diversifiedRangeMarkets: MarketKey[] = ['HOME_WIN', 'DOUBLE_CHANCE_1X', 'HOME_UNDER_25', 'UNDER_35'];
   const pool: FeaturedCandidateFixture[] = [
-    ...Array.from({ length: 24 }, (_, i) =>
+    // 40 fixtures across 4 distinct market families (10 per family) to test all 5 tiers under strict diversity & reuse caps
+    ...Array.from({ length: 40 }, (_, i) =>
       makeCandidate(
         `r${i + 1}`,
         `L${i + 1}`,
-        [makePick(i % 2 === 0 ? 'HOME_WIN' : 'DOUBLE_CHANCE_1X', Number((0.83 - i * 0.004).toFixed(4)), 1.24)]
+        [makePick(diversifiedRangeMarkets[i % diversifiedRangeMarkets.length], Number((0.83 - i * 0.002).toFixed(4)), 1.24)]
       )
     ),
     // Above upper bound (0.95 > 0.90) must be excluded in RANGE_70_90!
@@ -317,12 +340,13 @@ test('buildSpecsForProbabilityFilter enforces strict >1.20 min leg odds by defau
     makeCandidate('low_118', 'LEx2', [makePick('DOUBLE_CHANCE_X2', 0.89, 1.18)]),
     // Odds > 1.20 with prob < 0.75 must be excluded by probability gate
     makeCandidate('low_prob', 'LEx3', [makePick('HOME_WIN', 0.72, 1.35)]),
-    // 22 qualified legs (> 1.20 AND >= 75% prob)
-    ...Array.from({ length: 22 }, (_, i) =>
-      makeCandidate(`ok${i + 1}`, `L${i + 1}`, [
-        makePick(i % 2 === 0 ? 'HOME_UNDER_25' : 'AWAY_UNDER_25', Number((0.83 - i * 0.003).toFixed(4)), Number((1.22 + i * 0.01).toFixed(2))),
-      ])
-    ),
+    // 40 qualified legs (> 1.20 AND >= 75% prob) across 4 distinct market families
+    ...Array.from({ length: 40 }, (_, i) => {
+      const mks: MarketKey[] = ['HOME_UNDER_25', 'DOUBLE_CHANCE_1X', 'UNDER_35', 'HOME_WIN'];
+      return makeCandidate(`ok${i + 1}`, `L${i + 1}`, [
+        makePick(mks[i % mks.length], Number((0.83 - i * 0.0015).toFixed(4)), Number((1.22 + i * 0.005).toFixed(2))),
+      ]);
+    }),
   ];
 
   const { accumulators } = buildFeaturedAccumulators({
@@ -411,5 +435,128 @@ test('GE_1_20 accepts @1.20 odds inclusively while rejecting @1.19', () => {
   assert.equal(treble?.legs.some((l) => l.fixtureId === 'below_119'), false);
   assert.equal(treble?.legs.some((l) => l.fixtureId === 'exact_120_a' && l.melbetOdds === 1.20), true);
 });
+
+test('resolveDeviggedMarketProb removes overround via power method across 3-way, 2-way, DC, and fallback', () => {
+  const fetchedAt = new Date().toISOString();
+  const threeWay = resolveDeviggedMarketProb('HOME_WIN', 1.85, {
+    provider: 'MELBET',
+    homeOdds: 1.85,
+    drawOdds: 3.60,
+    awayOdds: 4.20,
+    fetchedAt,
+  });
+  assert.equal(threeWay.devigSource, 'POWER_3WAY');
+  assert.ok(threeWay.overround > 1.04);
+  assert.ok(threeWay.fairProb < 1 / 1.85);
+
+  const twoWay = resolveDeviggedMarketProb('UNDER_35', 1.35, {
+    provider: 'MELBET',
+    under35Odds: 1.35,
+    over35Odds: 3.20,
+    fetchedAt,
+  });
+  assert.equal(twoWay.devigSource, 'POWER_2WAY');
+  assert.ok(twoWay.fairProb < 1 / 1.35);
+
+  const dc = resolveDeviggedMarketProb('DOUBLE_CHANCE_1X', 1.25, {
+    provider: 'MELBET',
+    dc1XOdds: 1.25,
+    dc12Odds: 1.30,
+    dcX2Odds: 2.00,
+    fetchedAt,
+  });
+  assert.equal(dc.devigSource, 'POWER_DC');
+  assert.ok(dc.fairProb > 0.65 && dc.fairProb < 0.85, `unexpected dc fairProb ${dc.fairProb}`);
+  assert.ok(dc.fairProb < 1 / 1.25, `expected dc fairProb below raw implied 0.80, got ${dc.fairProb}`);
+
+  const fallback = resolveDeviggedMarketProb('HOME_UNDER_25', 1.30, null);
+  assert.equal(fallback.devigSource, 'FALLBACK_DISCOUNT');
+  assert.ok(fallback.fairProb < 1 / 1.30);
+});
+
+test('computeAccumulatorKellyStake returns strictly 0 on EV <= 0 and honors tier caps', () => {
+  assert.equal(
+    computeAccumulatorKellyStake({
+      combinedProb: 0.50,
+      totalOdds: 1.95,
+      kellyMultiplier: 0.25,
+      maxStakeCap: 0.03,
+    }),
+    0
+  );
+  assert.equal(
+    computeAccumulatorKellyStake({
+      combinedProb: 0.50,
+      totalOdds: 2.00,
+      kellyMultiplier: 0.25,
+      maxStakeCap: 0.03,
+    }),
+    0
+  );
+  const pos = computeAccumulatorKellyStake({
+    combinedProb: 0.60,
+    totalOdds: 2.00,
+    kellyMultiplier: 0.25,
+    maxStakeCap: getTierMaxStakeCap(3),
+  });
+  assert.ok(pos > 0 && pos <= 0.03);
+  assert.equal(getTierMaxStakeCap(5), 0.02);
+  assert.equal(getTierMaxStakeCap(10), 0.01);
+  assert.equal(getTierMaxStakeCap(15), 0.005);
+  assert.equal(getTierMaxStakeCap(20), 0.005);
+});
+
+test('VALUE_PRECISION_70_80 is default preset and enforces market-family (<=40%) and reuse (<=2) caps', () => {
+  assert.equal(resolveFeaturedProbFilterPreset(undefined).key, 'VALUE_PRECISION_70_80');
+  assert.equal(resolveFeaturedProbFilterPreset('').isDefaultPrecision, true);
+  assert.equal(VALUE_PRECISION_TIER_SPECS[0].regime, 'VALUE_PRECISION');
+
+  const markets: MarketKey[] = ['DOUBLE_CHANCE_1X', 'HOME_UNDER_25', 'UNDER_35', 'HOME_WIN', 'AWAY_WIN'];
+  const pool: FeaturedCandidateFixture[] = Array.from({ length: 24 }, (_, i) =>
+    makeCandidate(`v${i + 1}`, `L${i + 1}`, [
+      makePick(markets[i % markets.length], Number((0.80 - i * 0.001).toFixed(4)), 1.32),
+    ])
+  );
+
+  const { accumulators } = buildFeaturedAccumulators({
+    batchDate: '2026-12-22',
+    primaryPool: pool,
+    specs: VALUE_PRECISION_TIER_SPECS,
+  });
+
+  const fixtureUseCounts = new Map<string, number>();
+  for (const acc of accumulators) {
+    if (!acc.available) continue;
+    const famCounts = new Map<string, number>();
+    const famCap = acc.legCount <= 3 ? 2 : Math.ceil(acc.legCount * 0.40);
+    for (const leg of acc.legs) {
+      fixtureUseCounts.set(leg.fixtureId, (fixtureUseCounts.get(leg.fixtureId) ?? 0) + 1);
+      const fam = classifyMarketFamily(String(leg.marketKey));
+      famCounts.set(fam, (famCounts.get(fam) ?? 0) + 1);
+    }
+    for (const count of famCounts.values()) {
+      assert.ok(count <= famCap, `market family cap violated in ${acc.tier}: ${count} > ${famCap}`);
+    }
+    assert.ok(acc.avgLegProb !== undefined && acc.avgLegProb >= 0.72);
+    assert.ok(acc.slipEv !== undefined && acc.slipEv > 0);
+    assert.ok((acc.marketFamilyCount ?? 0) >= 2);
+  }
+  for (const count of fixtureUseCounts.values()) {
+    assert.ok(count <= MAX_FIXTURE_REUSE_SLIPS, `fixture reused ${count} times (> ${MAX_FIXTURE_REUSE_SLIPS})`);
+  }
+});
+
+test('full-band hierarchical calibration shrinks overconfident 70-84% predictions', () => {
+  const rows = Array.from({ length: 60 }, (_, i) => ({
+    homeScore: i < 39 ? 1 : 0, // 65% actual win rate
+    awayScore: i < 39 ? 0 : 2,
+    markets: [{ key: 'HOME_WIN', probability: 0.78 }],
+  }));
+  const snap = buildMarketCalibrationFromRows(rows, { priorStrength: 25 });
+  assert.ok(snap.overallBrierScore !== undefined && snap.overallBrierScore > 0);
+  const calibrated = applyMarketCalibration(0.78, 'HOME_WIN', snap);
+  assert.ok(calibrated < 0.75, `expected full-band shrinkage below 0.75, got ${calibrated}`);
+});
+
 
 

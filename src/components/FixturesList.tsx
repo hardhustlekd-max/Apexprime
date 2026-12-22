@@ -1145,12 +1145,34 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           icon={<Calendar className="w-5 h-5" />}
           title={emptyTitle}
           actions={
-            activeScope === 'UPCOMING' &&
-            canonicalDateFilter === 'TODAY' &&
-            normalizedKickoffWindow !== 'ALL' ? (
-              <Button variant="secondary" size="xs" onClick={() => setKickoffWindow('ALL')}>
-                Show all today&apos;s matches
-              </Button>
+            activeScope === 'UPCOMING' ? (
+              canonicalDateFilter === 'TODAY' && normalizedKickoffWindow !== 'ALL' ? (
+                <>
+                  <Button variant="secondary" size="xs" onClick={() => setKickoffWindow('ALL')}>
+                    Show all today&apos;s matches
+                  </Button>
+                  {activeFilterCount > 1 && (
+                    <Button variant="ghost" size="xs" onClick={handleResetAllFilters}>
+                      Reset filters
+                    </Button>
+                  )}
+                </>
+              ) : canonicalDateFilter === 'TODAY' ? (
+                <>
+                  <Button variant="secondary" size="xs" onClick={() => handleSelectDateFilter('ALL')}>
+                    Show all upcoming dates
+                  </Button>
+                  {activeFilterCount > 0 && (
+                    <Button variant="ghost" size="xs" onClick={handleResetAllFilters}>
+                      Reset filters
+                    </Button>
+                  )}
+                </>
+              ) : activeFilterCount > 0 ? (
+                <Button variant="secondary" size="xs" onClick={handleResetAllFilters}>
+                  Reset filters
+                </Button>
+              ) : undefined
             ) : undefined
           }
           minHeight="min-h-[9.75rem]"

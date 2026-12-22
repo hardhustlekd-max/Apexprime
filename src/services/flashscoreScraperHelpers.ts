@@ -155,8 +155,8 @@ export class ScraperCircuitBreaker {
   private successCount = 0;
   private lastFailureTime = 0;
   private state: CircuitState = 'CLOSED';
-  private failureThreshold = 5;
-  private resetTimeoutMs = 30000;
+  private failureThreshold = 12;
+  private resetTimeoutMs = 15000;
 
   public async execute<T>(fn: () => Promise<T>): Promise<T> {
     const now = Date.now();

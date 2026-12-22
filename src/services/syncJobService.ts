@@ -855,23 +855,30 @@ export class SyncJobService {
                 .slice(0, 35);
 
               const deadlineMs = Date.now() + 45_000;
-              for (const item of lowAlignmentLeagues) {
+              const alignBatchSize = 4;
+              for (let i = 0; i < lowAlignmentLeagues.length; i += alignBatchSize) {
                 if (this.isTerminated(jobId) || Date.now() >= deadlineMs) break;
-                const reg = regByCode.get(item.code);
-                let path = reg?.flashscoreUrl;
-                if (!path) {
-                  path =
-                    (await flashscoreScraperService.discoverFlashscoreTournamentPath(
-                      reg?.country,
-                      reg?.leagueName || item.name,
-                      item.code
-                    )) || undefined;
-                }
-                if (path) {
-                  await flashscoreScraperService
-                    .scrapeLeagueUpcomingFixtures(path, item.code, reg?.leagueName || item.name, reg?.country)
-                    .catch(() => ({ scrapedCount: 0, scheduledMatchIds: [] }));
-                }
+                const batch = lowAlignmentLeagues.slice(i, i + alignBatchSize);
+                await Promise.allSettled(
+                  batch.map(async (item) => {
+                    if (this.isTerminated(jobId) || Date.now() >= deadlineMs) return;
+                    const reg = regByCode.get(item.code);
+                    let path = reg?.flashscoreUrl;
+                    if (!path) {
+                      path =
+                        (await flashscoreScraperService.discoverFlashscoreTournamentPath(
+                          reg?.country,
+                          reg?.leagueName || item.name,
+                          item.code
+                        )) || undefined;
+                    }
+                    if (path) {
+                      await flashscoreScraperService
+                        .scrapeLeagueUpcomingFixtures(path, item.code, reg?.leagueName || item.name, reg?.country)
+                        .catch(() => ({ scrapedCount: 0, scheduledMatchIds: [] }));
+                    }
+                  })
+                );
               }
             } catch {}
           }

@@ -752,7 +752,7 @@ export interface FeaturedTipComboOptionDTO {
   kellyStakeFraction?: number;
 }
 
-export type AccumulatorRegime = 'PRECISION_90' | 'LEGACY';
+export type AccumulatorRegime = 'VALUE_PRECISION' | 'PRECISION_90' | 'LEGACY';
 
 export type FeaturedMarketTier = 'A' | 'B';
 
@@ -807,6 +807,9 @@ export interface FeaturedGateFunnel {
   rejectedProbFloor: number;
   rejectedConsensusGap: number;
   rejectedOddsUnavailable: number;
+  rejectedNegativeEv?: number;
+  rejectedAdverseSteam?: number;
+  rejectedCorrelationReuse?: number;
   passedCount: number;
 }
 
@@ -818,6 +821,9 @@ export interface FeaturedTipDTO {
   evEdge: number;
   fairOdds: number;
   impliedProb: number;
+  deviggedMarketProb?: number;
+  rawModelProb?: number;
+  overround?: number;
   kellyStakeFraction: number;
   minEvRequired?: number;
   comboMarkets?: FeaturedTipComboOptionDTO[];
@@ -857,6 +863,10 @@ export interface FeaturedAccumulatorLegItem {
   marketKey: MarketKey | string;
   marketName: string;
   modelProb: number;
+  rawModelProb?: number;
+  calibratedProb?: number;
+  deviggedMarketProb?: number;
+  overround?: number;
   melbetOdds: number;
   fairOdds: number;
   evEdge: number;
@@ -869,6 +879,7 @@ export interface FeaturedAccumulatorLegItem {
   consensusGap?: number;
   completenessScore?: number;
   marketTier?: FeaturedMarketTier;
+  reuseCount?: number;
   status: FeaturedTipStatus;
   homeScore?: number | null;
   awayScore?: number | null;
@@ -888,7 +899,12 @@ export interface FeaturedAccumulatorGroupDTO {
   legCount: number;
   totalOdds: number;
   combinedProb: number;
+  avgLegProb?: number;
+  slipEv?: number;
   avgEvEdge: number;
+  leagueCount?: number;
+  marketFamilyCount?: number;
+  marketMix?: Record<string, number>;
   recommendedStakeFraction: number;
   legs: FeaturedAccumulatorLegItem[];
   status: FeaturedTipStatus;
@@ -931,6 +947,10 @@ export interface FeaturedTipLegRecord {
   marketKey: MarketKey | string;
   marketName: string;
   modelProb: number;
+  rawModelProb?: number;
+  calibratedProb?: number;
+  deviggedMarketProb?: number;
+  overround?: number;
   melbetOdds: number;
   fairOdds: number;
   evEdge: number;
@@ -944,6 +964,7 @@ export interface FeaturedTipLegRecord {
   consensusGap?: number;
   completenessScore?: number;
   marketTier?: FeaturedMarketTier;
+  regime?: AccumulatorRegime;
   tiers: AccumulatorTier[];
   status: FeaturedTipStatus;
   homeScore?: number | null;

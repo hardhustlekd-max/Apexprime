@@ -1052,7 +1052,7 @@ export class FlashscoreScraperService {
         db.upsertLeagueRegistryBatch(Array.from(merged.values()));
       }
 
-      if (melbetLoaded) {
+      if (melbetLoaded && melbetOddsService.getCachedMelbetLeagues().length >= 20 && merged.size >= 20) {
         db.purgeNonMelbetLeagues(
           (code, leagueName, country, stage) =>
             melbetOddsService.isLeagueOnMelbet(code, leagueName, country, stage),

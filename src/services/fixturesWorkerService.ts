@@ -27,6 +27,7 @@ import {
   StandingsCatalogItem,
 } from '../core/types.js';
 import {
+  ADVERSE_STEAM_REJECT_THRESHOLD,
   buildFeaturedAccumulators,
   buildSpecsForProbabilityFilter,
   classifyFeaturedMarketTier,
@@ -35,13 +36,18 @@ import {
   matchesMinLegOddsConstraint,
   PRECISION_MAX_CONSENSUS_GAP,
   PRECISION_MAX_MELBET_ODD,
-  PRECISION_MIN_MELBET_ODD,
+  PRECISION_MIN_COMPLETENESS_SCORE,
   PRECISION_TARGET_SLIP_PROB,
-  PRECISION_TIER_SPECS,
   QualifiedMarketPick,
+  resolveDeviggedMarketProb,
   resolveFeaturedDayRangePreset,
   resolveFeaturedMinOddsPreset,
   resolveFeaturedProbFilterPreset,
+  VALUE_MAX_CONSENSUS_GAP_LOWER,
+  VALUE_MAX_CONSENSUS_GAP_UPPER,
+  VALUE_PRECISION_DEFAULT_MIN_EV,
+  VALUE_PRECISION_TIER_A_MIN_PROB,
+  VALUE_PRECISION_TIER_B_MIN_PROB,
 } from '../core/featuredAccumulatorBuilder.js';
 import {
   applyMarketCalibration,
@@ -51,7 +57,7 @@ import {
 } from '../core/featuredCalibration.js';
 import { ApexEngine } from '../core/poisson.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
-import { getFixtureKickoffMs, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
+import { getFixtureKickoffMs, getFixtureUtcDate, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
 import { cleanStr, getLeagueAliases, isExcludedLeague, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
 import {
   CompetitionContext,
@@ -1159,7 +1165,8 @@ class FixturesWorkerService {
       if (activeSingleDateObj) {
         if (!matchesResolvedDateFilter(f, activeSingleDateObj)) continue;
       } else if (hasDateRange) {
-        if (f.matchDate < startDate! || f.matchDate > endDate!) continue;
+        const fixtureDate = getFixtureUtcDate(f) || f.matchDate;
+        if (fixtureDate < startDate! || fixtureDate > endDate!) continue;
       } else if (resolvedDateFilter !== 'ALL') {
         if (!matchesResolvedDateFilter(f, resolvedDateObj)) continue;
       }
@@ -1177,7 +1184,17 @@ class FixturesWorkerService {
         ? filtered // already sorted by popularity + datetime descending in index!
         : sortFixturesForQuery(filtered, sortBy, marketFilter);
 
-    if (sorted.length === 0 && effectiveRawFilter.toUpperCase() === 'TODAY' && nonLiveRecords.length > 0 && !dateParam && !startDate && !endDate) {
+    // Only auto-widen to ALL when the caller explicitly requested AUTO with no narrowing filters.
+    // Explicit TODAY requests must strictly reflect today's schedule so UI labels never mismatch results.
+    const isUnfilteredAutoDate =
+      rawDateFilter.toUpperCase() === 'AUTO' &&
+      !checkLeague &&
+      !hasSearch &&
+      marketFilter === 'MOST_LIKELY' &&
+      !dateParam &&
+      !startDate &&
+      !endDate;
+    if (sorted.length === 0 && isUnfilteredAutoDate && nonLiveRecords.length > 0) {
       const fallbackFiltered: Fixture[] = [];
       for (const r of nonLiveRecords) {
         const f = r.slimFixture;
@@ -1522,21 +1539,46 @@ class FixturesWorkerService {
     const preset = resolveFeaturedProbFilterPreset(probRange);
     const oddsPreset = resolveFeaturedMinOddsPreset(minOdds);
     const dayPreset = resolveFeaturedDayRangePreset(dayRange);
+    const isValuePrecision = preset.key === 'VALUE_PRECISION_70_80';
+    const isStrict90 = preset.key === 'PRECISION_90';
     const isDefaultPrecision = preset.isDefaultPrecision;
     const isDefaultQuery = isDefaultPrecision && oddsPreset.isDefault && dayPreset.isDefault;
     const cacheKey = `${preset.key}::${oddsPreset.key}::${dayPreset.key}`;
     const activeSpecs = buildSpecsForProbabilityFilter(preset.key, oddsPreset.key);
-    const MIN_TIER_A_PROB = isDefaultPrecision ? 0.85 : preset.minProb;
-    const MIN_TIER_B_PROB = isDefaultPrecision ? 0.90 : preset.minProb;
-    const MAX_TIER_PROB = isDefaultPrecision ? 0.995 : (preset.maxProb ?? 0.995);
+    const MIN_TIER_A_PROB = isValuePrecision
+      ? VALUE_PRECISION_TIER_A_MIN_PROB
+      : isStrict90
+      ? 0.85
+      : preset.minProb;
+    const MIN_TIER_B_PROB = isValuePrecision
+      ? VALUE_PRECISION_TIER_B_MIN_PROB
+      : isStrict90
+      ? 0.90
+      : preset.minProb;
+    const MAX_TIER_PROB = isDefaultPrecision || isStrict90 ? 0.995 : (preset.maxProb ?? 0.995);
     const MAX_FEATURED_PROB = 0.995;
     const MIN_MELBET_ODD = Number((oddsPreset.exclusive ? oddsPreset.minOdds + 0.01 : oddsPreset.minOdds).toFixed(2));
-    const baseMaxOdd = isDefaultPrecision
+    const baseMaxOdd = isValuePrecision
+      ? 2.80
+      : isStrict90
       ? PRECISION_MAX_MELBET_ODD
       : Math.max(PRECISION_MAX_MELBET_ODD, preset.minProb < 0.75 ? 4.50 : 3.20);
     const MAX_MELBET_ODD = Math.max(baseMaxOdd, oddsPreset.minOdds >= 1.30 ? 3.50 : baseMaxOdd);
-    const MAX_CONSENSUS_GAP = isDefaultPrecision ? PRECISION_MAX_CONSENSUS_GAP : 0.12;
-    const activeRegime = isDefaultPrecision ? 'PRECISION_90' : 'LEGACY';
+    const MAX_CONSENSUS_GAP_UPPER = isValuePrecision
+      ? VALUE_MAX_CONSENSUS_GAP_UPPER
+      : isStrict90
+      ? PRECISION_MAX_CONSENSUS_GAP
+      : 0.08;
+    const MIN_CONSENSUS_GAP_LOWER = isValuePrecision
+      ? VALUE_MAX_CONSENSUS_GAP_LOWER
+      : isStrict90
+      ? -0.10
+      : -0.12;
+    const activeRegime = isValuePrecision
+      ? 'VALUE_PRECISION'
+      : isStrict90
+      ? 'PRECISION_90'
+      : 'LEGACY';
     const todayStr = getUtcDateStr(0);
 
     const emptyFunnel = (): FeaturedGateFunnel => ({
@@ -1547,6 +1589,9 @@ class FixturesWorkerService {
       rejectedProbFloor: 0,
       rejectedConsensusGap: 0,
       rejectedOddsUnavailable: 0,
+      rejectedNegativeEv: 0,
+      rejectedAdverseSteam: 0,
+      rejectedCorrelationReuse: 0,
       passedCount: 0,
     });
 
@@ -1569,7 +1614,7 @@ class FixturesWorkerService {
           dayRange: dayPreset.key,
           dayRangeLabel: dayPreset.label,
           regime: activeRegime,
-          targetSlipProbability: isDefaultPrecision ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
+          targetSlipProbability: isStrict90 ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
           minProbabilityRequired: MIN_TIER_A_PROB,
           minGroupOddsRequired: MIN_MELBET_ODD,
           totalUpcomingWithMelbetOdds: 0,
@@ -1651,13 +1696,15 @@ class FixturesWorkerService {
       const so = odds.steamDeltaOver25;
       if (
         marketKey === 'HOME_WIN' ||
-        marketKey === 'DOUBLE_CHANCE_1X'
+        marketKey === 'DOUBLE_CHANCE_1X' ||
+        marketKey === 'AWAY_UNDER_25'
       ) {
         return sh;
       }
       if (
         marketKey === 'AWAY_WIN' ||
-        marketKey === 'DOUBLE_CHANCE_X2'
+        marketKey === 'DOUBLE_CHANCE_X2' ||
+        marketKey === 'HOME_UNDER_25'
       ) {
         return sh !== undefined ? Number((-sh).toFixed(4)) : undefined;
       }
@@ -1674,6 +1721,9 @@ class FixturesWorkerService {
       evEdge: number;
       fairOdds: number;
       impliedProb: number;
+      deviggedMarketProb: number;
+      rawModelProb: number;
+      overround: number;
       effectiveProb: number;
       calibratedProb: number;
       consensusGap: number;
@@ -1721,46 +1771,39 @@ class FixturesWorkerService {
         const mlTier = f.mostLikelyOutcome?.convictionTier || f.prediction?.mostLikelyOutcome?.convictionTier;
         const rawVL = f.prediction?.volatilityContext?.volatilityCoefficient ?? 1.0;
 
-        // Stage 1: Data quality & dynamic volatility gate (strict in PRECISION_90; >=70% data in custom range mode)
-        if (isDefaultPrecision) {
-          if (
-            !passesFeaturedDataQualityGate({
-              hasPrediction: Boolean(f.hasPrediction),
-              marketsCount: rec.fullMarkets?.length ?? 0,
-              convictionTier: mlTier,
-              volatilityCoefficient: rawVL,
-              completenessScore: f.completenessScore,
-            })
-          ) {
-            gateFunnel.rejectedDataQuality++;
-            continue;
-          }
-        } else {
-          if (
-            !f.hasPrediction ||
-            (rec.fullMarkets?.length ?? 0) === 0 ||
-            (f.completenessScore !== undefined && f.completenessScore < 0.70)
-          ) {
-            gateFunnel.rejectedDataQuality++;
-            continue;
-          }
+        // Stage 1: Permanent data quality, conviction, and volatility gate (ALWAYS ON across all ranges)
+        if (
+          !passesFeaturedDataQualityGate({
+            hasPrediction: Boolean(f.hasPrediction),
+            marketsCount: rec.fullMarkets?.length ?? 0,
+            convictionTier: mlTier,
+            volatilityCoefficient: rawVL,
+            completenessScore: f.completenessScore,
+            minCompleteness: PRECISION_MIN_COMPLETENESS_SCORE,
+          })
+        ) {
+          gateFunnel.rejectedDataQuality++;
+          continue;
         }
 
-        // Stage 2: Proven winning league gate (strict in PRECISION_90; custom ranges still exclude simulation & most-losing leagues)
+        // Stage 2: League safety gate (strict proven winning leagues in VALUE_PRECISION / PRECISION_90; sim/volatile/most-losing ALWAYS excluded)
         const perfStat = lookupLeaguePerformance(f.league, f.leagueName);
         const accStat = lookupLeagueAccuracy(f.league, f.leagueName);
         const isMostLosingLeague = Boolean(perfStat?.isMostLosing);
-        const isProvenLeague = isDefaultPrecision
-          ? evaluateFeaturedLeagueEligibility({
-              isSimulation: isSim,
-              isMostLosing: isMostLosingLeague,
-              perfSettled: perfStat?.settledCount,
-              perfWinRate: perfStat?.winRate,
-              perfIsTopWinning: perfStat?.isTopWinning,
-              accSettled: accStat?.settled,
-              accRate: accStat?.accuracy,
-            })
-          : !isSim && !isMostLosingLeague;
+        const isVolatileLeague =
+          isKnownVolatileLeague(f.leagueName) || isKnownVolatileLeague(f.league);
+        const isProvenLeague =
+          isValuePrecision || isStrict90
+            ? evaluateFeaturedLeagueEligibility({
+                isSimulation: isSim,
+                isMostLosing: isMostLosingLeague || isVolatileLeague,
+                perfSettled: perfStat?.settledCount,
+                perfWinRate: perfStat?.winRate,
+                perfIsTopWinning: perfStat?.isTopWinning,
+                accSettled: accStat?.settled,
+                accRate: accStat?.accuracy,
+              })
+            : !isSim && !isMostLosingLeague && !isVolatileLeague;
 
         if (!isProvenLeague) {
           gateFunnel.rejectedUnprovenLeague++;
@@ -1768,8 +1811,14 @@ class FixturesWorkerService {
         }
 
         const vL = Math.max(0.75, Math.min(1.15, rawVL));
-        const minEvRequired = Number((minEvBase * vL).toFixed(4));
+        const minEvRequired = isValuePrecision
+          ? Number(Math.max(VALUE_PRECISION_DEFAULT_MIN_EV, minEvBase * vL * 0.5).toFixed(4))
+          : isStrict90
+          ? Number(Math.max(0, minEvBase * vL * 0.5).toFixed(4))
+          : 0;
         const kellyScale = Number((kellyBase / vL).toFixed(4));
+        const predTotalXG =
+          Number(f.prediction?.homeXG ?? 0) + Number(f.prediction?.awayXG ?? 0);
         const leagueAccuracy =
           accStat && accStat.settled > 0
             ? accStat.accuracy
@@ -1796,21 +1845,25 @@ class FixturesWorkerService {
         const fixtureQualifiedPicks: QualifiedMarketPick[] = [];
         let sawTierMarket = false;
         let sawOddsAvailable = false;
-        let sawProbPass = false;
         let sawConsensusPass = false;
+        let sawSteamPass = false;
+        let sawProbPass = false;
+        let sawEvPass = false;
 
         for (const market of rec.fullMarkets!) {
-          // Stage 3: Strict Tier A / B safe market allowlist (note: intentionally bypasses WORKER_TRIVIAL_EXTREME_KEYS so HOME_UNDER_25 & AWAY_UNDER_25 remain eligible!)
+          // Stage 3: Unified Tier A / B safe market allowlist (HOME_UNDER_15/AWAY_UNDER_15/OVER_05 quarantined)
           if (isDisallowedMarketKey(market.key)) continue;
           const marketTier = classifyFeaturedMarketTier(market.key);
           if (!marketTier) continue;
+          // Extra conservative goal ceiling guard on UNDER_35 in VALUE_PRECISION
+          if (isValuePrecision && market.key === 'UNDER_35' && predTotalXG > 2.35) continue;
           sawTierMarket = true;
 
-          const rawProb = Number(market.probability ?? 0);
-          if (!Number.isFinite(rawProb) || rawProb <= 0 || rawProb >= MAX_FEATURED_PROB) continue;
+          const rawModelProb = Number(market.probability ?? 0);
+          if (!Number.isFinite(rawModelProb) || rawModelProb <= 0 || rawModelProb >= MAX_FEATURED_PROB) continue;
 
-          // Asymmetric empirical shrinkage calibration
-          const calibratedProb = applyMarketCalibration(rawProb, market.key, calibrationSnapshot);
+          // Full-band hierarchical empirical shrinkage calibration
+          const calibratedProb = applyMarketCalibration(rawModelProb, market.key, calibrationSnapshot);
           const minTierProb = marketTier === 'A' ? MIN_TIER_A_PROB : MIN_TIER_B_PROB;
           if (calibratedProb < minTierProb) continue;
 
@@ -1824,42 +1877,59 @@ class FixturesWorkerService {
           }
           sawOddsAvailable = true;
 
-          // Stage 4: Market-consensus agreement guard (blocks overconfident model outliers)
-          const impliedProb = Number((1 / melbetOdd).toFixed(4));
+          // Stage 4: Power-devigged fair market probability (removes bookmaker vig bias)
+          const devig = resolveDeviggedMarketProb(market.key, melbetOdd, rec.marketOdds);
+          const impliedProb = devig.fairProb;
           const consensusGap = Number((calibratedProb - impliedProb).toFixed(4));
-          if (consensusGap > MAX_CONSENSUS_GAP) continue;
+          if (consensusGap > MAX_CONSENSUS_GAP_UPPER || consensusGap < MIN_CONSENSUS_GAP_LOWER) continue;
           sawConsensusPass = true;
 
-          // Stage 5: Conservative effective probability must clear selected range bounds
+          // Stage 5: Permanent adverse steam guard (ALWAYS ON across all ranges)
+          const steamDelta = resolvePickSteamDelta(market.key, rec.marketOdds);
+          if (steamDelta !== undefined && steamDelta < ADVERSE_STEAM_REJECT_THRESHOLD) continue;
+          sawSteamPass = true;
+
+          // Stage 6: Conservative effective probability blending calibrated model with vig-free market
           const effectiveProb = computeConservativeEffectiveProb({
             calibratedProb,
             impliedProb,
-            modelWeight: 0.65,
+            modelWeight: 0.55,
           });
           if (effectiveProb < minTierProb) continue;
-          if (!isDefaultPrecision && preset.maxProb !== undefined && effectiveProb > MAX_TIER_PROB) continue;
+          if (!isDefaultPrecision && !isStrict90 && preset.maxProb !== undefined && effectiveProb > MAX_TIER_PROB) continue;
           sawProbPass = true;
 
+          // Stage 7: Strict +EV gate against actual offered Melbet odds
           const evEdge = Number((effectiveProb * melbetOdd - 1).toFixed(4));
           const isPositiveEV = Number.isFinite(evEdge) && evEdge >= minEvRequired;
+          if (isValuePrecision && !isPositiveEV) continue;
+          if (isStrict90 && evEdge < 0) continue;
+          sawEvPass = true;
+
           const b = melbetOdd - 1;
           const fullKelly = b > 0 ? Math.max(0, (effectiveProb * b - (1 - effectiveProb)) / b) : 0;
-          const kellyStakeFraction = Number(Math.min(0.25, fullKelly * kellyScale).toFixed(4));
+          const kellyStakeFraction = evEdge > 0 ? Number(Math.min(0.15, fullKelly * kellyScale).toFixed(4)) : 0;
           const fairOdds = Number(Math.max(1.01, Math.min(100, 1 / effectiveProb)).toFixed(2));
-          const steamDelta = resolvePickSteamDelta(market.key, rec.marketOdds);
 
-          const probScore = Math.max(0, effectiveProb - MIN_TIER_A_PROB) * 500;
-          const tierBonus = marketTier === 'A' ? 12 : 0;
-          const agreementBonus = Math.max(0, (MAX_CONSENSUS_GAP - Math.max(0, consensusGap)) * 120);
-          const leagueAccBonus =
+          // Risk-adjusted composite score prioritizing EV, calibration stability, and low volatility
+          const tierBonus = marketTier === 'A' ? 10 : 0;
+          const calBonus =
             leagueAccuracy !== undefined && (leagueSettledMatches ?? 0) >= 10
-              ? (leagueAccuracy - 65) * 0.4
+              ? (leagueAccuracy - 65) * 0.35
               : 0;
-          const convictionBonus =
-            mlTier === 'ELITE' ? 10 : mlTier === 'HIGH' ? 6 : mlTier === 'MEDIUM' ? 2 : 0;
           const steamBonus = steamDelta !== undefined && steamDelta > 0.01 ? 4 : 0;
+          const clampedEv = Math.max(0, Math.min(0.12, evEdge));
           const compositeScore = Number(
-            (50 + probScore + tierBonus + agreementBonus + leagueAccBonus + convictionBonus + steamBonus).toFixed(2)
+            (
+              50 +
+              40 * (effectiveProb - 0.65) +
+              180 * clampedEv +
+              tierBonus +
+              calBonus +
+              steamBonus -
+              30 * Math.abs(consensusGap) -
+              15 * Math.max(0, vL - 1.0)
+            ).toFixed(2)
           );
 
           const enrichedMarket: MarketOption = {
@@ -1878,6 +1948,9 @@ class FixturesWorkerService {
             evEdge,
             fairOdds,
             impliedProb,
+            deviggedMarketProb: devig.fairProb,
+            rawModelProb: Number(rawModelProb.toFixed(4)),
+            overround: devig.overround,
             kellyStakeFraction,
             compositeScore,
             steamDelta,
@@ -1895,8 +1968,12 @@ class FixturesWorkerService {
             gateFunnel.rejectedOddsUnavailable++;
           } else if (!sawConsensusPass) {
             gateFunnel.rejectedConsensusGap++;
+          } else if (!sawSteamPass) {
+            gateFunnel.rejectedAdverseSteam = (gateFunnel.rejectedAdverseSteam ?? 0) + 1;
           } else if (!sawProbPass) {
             gateFunnel.rejectedProbFloor++;
+          } else if (!sawEvPass) {
+            gateFunnel.rejectedNegativeEv = (gateFunnel.rejectedNegativeEv ?? 0) + 1;
           } else {
             gateFunnel.rejectedProbFloor++;
           }
@@ -1906,11 +1983,16 @@ class FixturesWorkerService {
         gateFunnel.passedCount++;
 
         fixtureQualifiedPicks.sort((a, b) => {
-          const effDiff = (b.effectiveProb ?? 0) - (a.effectiveProb ?? 0);
-          if (Math.abs(effDiff) > 0.0005) return effDiff;
+          if (isStrict90) {
+            const effDiff = (b.effectiveProb ?? 0) - (a.effectiveProb ?? 0);
+            if (Math.abs(effDiff) > 0.0005) return effDiff;
+          } else {
+            const compDiff = b.compositeScore - a.compositeScore;
+            if (Math.abs(compDiff) > 0.01) return compDiff;
+          }
           const tierDiff = (b.marketTier === 'A' ? 2 : 1) - (a.marketTier === 'A' ? 2 : 1);
           if (tierDiff !== 0) return tierDiff;
-          return b.compositeScore - a.compositeScore;
+          return b.evEdge - a.evEdge;
         });
 
         const bestPick = fixtureQualifiedPicks[0];
@@ -1921,6 +2003,9 @@ class FixturesWorkerService {
           evEdge: bestPick.evEdge,
           fairOdds: bestPick.fairOdds,
           impliedProb: bestPick.impliedProb,
+          deviggedMarketProb: bestPick.deviggedMarketProb ?? bestPick.impliedProb,
+          rawModelProb: bestPick.rawModelProb ?? bestPick.market.probability,
+          overround: bestPick.overround ?? 1.0,
           effectiveProb: bestPick.effectiveProb ?? bestPick.market.probability,
           calibratedProb: bestPick.calibratedProb ?? bestPick.market.probability,
           consensusGap: bestPick.consensusGap ?? 0,
@@ -1958,11 +2043,16 @@ class FixturesWorkerService {
 
     const sortEntriesByQuality = (list: CandidateTipEntry[]) =>
       list.slice().sort((a, b) => {
-        const effDiff = b.effectiveProb - a.effectiveProb;
-        if (Math.abs(effDiff) > 0.0005) return effDiff;
+        if (isStrict90) {
+          const effDiff = b.effectiveProb - a.effectiveProb;
+          if (Math.abs(effDiff) > 0.0005) return effDiff;
+        } else {
+          const compDiff = b.compositeScore - a.compositeScore;
+          if (Math.abs(compDiff) > 0.01) return compDiff;
+        }
         const tierDiff = (b.marketTier === 'A' ? 2 : 1) - (a.marketTier === 'A' ? 2 : 1);
         if (tierDiff !== 0) return tierDiff;
-        return b.compositeScore - a.compositeScore;
+        return b.evEdge - a.evEdge;
       });
 
     const sortedPrimaryEntries = sortEntriesByQuality(primaryEntries);
@@ -1975,6 +2065,9 @@ class FixturesWorkerService {
         evEdge: entry.evEdge,
         fairOdds: entry.fairOdds,
         impliedProb: entry.impliedProb,
+        deviggedMarketProb: entry.deviggedMarketProb,
+        rawModelProb: entry.rawModelProb,
+        overround: entry.overround,
         kellyStakeFraction: entry.kellyStakeFraction,
         compositeScore: entry.compositeScore,
         steamDelta: entry.steamDelta,
@@ -2033,6 +2126,9 @@ class FixturesWorkerService {
         evEdge: entry.evEdge,
         fairOdds: entry.fairOdds,
         impliedProb: entry.impliedProb,
+        deviggedMarketProb: entry.deviggedMarketProb,
+        rawModelProb: entry.rawModelProb,
+        overround: entry.overround,
         kellyStakeFraction: entry.kellyStakeFraction,
         minEvRequired: entry.minEvRequired,
         leagueAccuracy: entry.leagueAccuracy,
@@ -2104,26 +2200,36 @@ class FixturesWorkerService {
     const isThinSlate = availableTiersCount < accumulators.length;
     const oddFilterLabel = oddsPreset.minOdds > 1.05 ? ` with ${oddsPreset.shortLabel}` : '';
     const dayRangeDesc = dayPreset.days === 1 ? 'for Today' : `in ${dayPreset.label}`;
+    const steamRej = gateFunnel.rejectedAdverseSteam ?? 0;
+    const evRej = gateFunnel.rejectedNegativeEv ?? 0;
     let thinSlateMessage: string | undefined;
     if (tips.length === 0) {
       thinSlateMessage =
         gateFunnel.evaluatedCount > 0
-          ? isDefaultPrecision
-            ? `Thin slate ${dayRangeDesc}: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all 90%+ precision gates${oddFilterLabel} (${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} below prob floor).`
-            : `No matches ${dayRangeDesc} cleared ${preset.shortLabel}${oddFilterLabel} (${gateFunnel.evaluatedCount} evaluated · ${gateFunnel.rejectedDataQuality} data quality · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${gateFunnel.rejectedProbFloor} outside range). Try a wider day or probability range.`
-          : isDefaultPrecision
+          ? isValuePrecision
+            ? `Thin slate ${dayRangeDesc}: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all +EV precision gates${oddFilterLabel} (${gateFunnel.rejectedDataQuality} data/volatility · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedOddsUnavailable} odds range · ${gateFunnel.rejectedConsensusGap} market disagreement · ${steamRej} adverse steam · ${evRej} negative EV · ${gateFunnel.rejectedProbFloor} prob floor).`
+            : isStrict90
+            ? `Thin slate ${dayRangeDesc}: ${gateFunnel.evaluatedCount} Melbet-priced upcoming fixtures evaluated, 0 passed all 90%+ precision gates${oddFilterLabel} (${gateFunnel.rejectedDataQuality} data/volatility · ${gateFunnel.rejectedUnprovenLeague} unproven/losing league · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${steamRej} adverse steam · ${evRej} negative EV · ${gateFunnel.rejectedProbFloor} below prob floor).`
+            : `No matches ${dayRangeDesc} cleared ${preset.shortLabel}${oddFilterLabel} (${gateFunnel.evaluatedCount} evaluated · ${gateFunnel.rejectedDataQuality} data/volatility · ${gateFunnel.rejectedOddsUnavailable} below min odd · ${gateFunnel.rejectedConsensusGap} market disagreement · ${steamRej} adverse steam · ${gateFunnel.rejectedProbFloor} outside range). Try a wider day or probability range.`
+          : isValuePrecision
+          ? `No upcoming Melbet-priced fixtures ${dayRangeDesc} currently clear the 70–80%+ EV gates${oddFilterLabel}.`
+          : isStrict90
           ? `No upcoming Melbet-priced fixtures ${dayRangeDesc} currently meet the 90%+ precision accumulator gates${oddFilterLabel}.`
           : `No upcoming Melbet-priced fixtures ${dayRangeDesc} currently match ${preset.shortLabel}${oddFilterLabel}.`;
     } else if (availableTiersCount === 0) {
-      thinSlateMessage = isDefaultPrecision
+      thinSlateMessage = isValuePrecision
+        ? `Thin slate ${dayRangeDesc}: ${tips.length} +EV fixture${tips.length === 1 ? '' : 's'} qualified${oddFilterLabel}, but could not build diversified slips without violating reuse/market-family caps.`
+        : isStrict90
         ? `Thin slate ${dayRangeDesc}: ${tips.length} safe fixture${tips.length === 1 ? '' : 's'} qualified${oddFilterLabel}, but none could form a 90%+ combined slip without lowering accuracy gates.`
-        : `${tips.length} fixture${tips.length === 1 ? '' : 's'} ${dayRangeDesc} matched ${preset.shortLabel}${oddFilterLabel}, but could not fill an accumulator slip.`;
+        : `${tips.length} fixture${tips.length === 1 ? '' : 's'} ${dayRangeDesc} matched ${preset.shortLabel}${oddFilterLabel}, but could not fill diversified accumulator slips.`;
     } else if (availableTiersCount < accumulators.length) {
       const missingLabels = accumulators
         .filter((a) => !a.available)
         .map((a) => a.label)
         .join(', ');
-      thinSlateMessage = isDefaultPrecision
+      thinSlateMessage = isValuePrecision
+        ? `Selective slate (${dayPreset.shortLabel}): ${availableTiersCount} of ${accumulators.length} +EV slips active${oddFilterLabel}. Withheld (${missingLabels}) to preserve +EV, market-family, and reuse caps.`
+        : isStrict90
         ? `Selective slate (${dayPreset.shortLabel}): ${availableTiersCount} of ${accumulators.length} precision slips active${oddFilterLabel}. Withheld (${missingLabels}) rather than lowering the 90%+ slip target.`
         : `${availableTiersCount} of ${accumulators.length} ${preset.shortLabel}${oddFilterLabel} slips active (${dayPreset.shortLabel}). Unavailable: ${missingLabels}.`;
     }
@@ -2133,7 +2239,7 @@ class FixturesWorkerService {
       dayRange: dayPreset.key,
       dayRangeLabel: dayPreset.label,
       regime: activeRegime,
-      targetSlipProbability: isDefaultPrecision ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
+      targetSlipProbability: isStrict90 ? PRECISION_TARGET_SLIP_PROB : preset.minProb,
       minProbabilityRequired: MIN_TIER_A_PROB,
       minGroupOddsRequired: MIN_MELBET_ODD,
       totalUpcomingWithMelbetOdds,
@@ -2144,7 +2250,7 @@ class FixturesWorkerService {
       ...(thinSlateMessage ? { thinSlateMessage } : {}),
     };
 
-    // Persist pre-kickoff snapshot to SQLite (safe no-op after kickoff; legacy rows stay untouched)
+    // Persist pre-kickoff snapshot to SQLite (safe no-op after kickoff; raw/calibrated/devigged stored separately)
     const nowIso = new Date().toISOString();
     const legRecords: FeaturedTipLegRecord[] = tips.map((tip) => ({
       id: `${batchDate}_${cleanFixtureId(tip.fixture.id)}`,
@@ -2159,7 +2265,12 @@ class FixturesWorkerService {
       timestamp: tip.fixture.timestamp,
       marketKey: tip.market.key,
       marketName: tip.market.name,
-      modelProb: Number((tip.effectiveProb ?? tip.market.probability).toFixed(4)),
+      modelProb: Number((tip.rawModelProb ?? tip.market.probability).toFixed(4)),
+      rawModelProb: tip.rawModelProb,
+      calibratedProb: tip.calibratedProb,
+      deviggedMarketProb: tip.deviggedMarketProb,
+      overround: tip.overround,
+      regime: activeRegime,
       melbetOdds: Number(tip.odds.toFixed(2)),
       fairOdds: Number(tip.fairOdds.toFixed(2)),
       evEdge: Number(tip.evEdge.toFixed(4)),
@@ -2182,7 +2293,7 @@ class FixturesWorkerService {
       settledAt: null,
     }));
 
-    if (isDefaultQuery) {
+    if (isDefaultQuery || isValuePrecision || isStrict90) {
       featuredTipsDb.saveDailySnapshot(batchDate, legRecords, accumulators);
     }
 

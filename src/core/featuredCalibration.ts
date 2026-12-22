@@ -5,6 +5,8 @@ import {
 } from './featuredAccumulatorBuilder.js';
 import { isSqliteEnabled, sqliteDb } from './sqliteClient.js';
 
+export type ProbabilityBandKey = '50_69' | '70_79' | '80_84' | '85_89' | '90_PLUS';
+
 export interface MarketCalibrationBucket {
   marketKey: string;
   count: number;
@@ -14,25 +16,41 @@ export interface MarketCalibrationBucket {
   actualWinRate: number;
   rawBias: number;
   shrunkBias: number;
+  brierScore?: number;
+  logLoss?: number;
 }
 
 export interface MarketCalibrationSnapshot {
   computedAt: number;
   totalFinishedMatches: number;
   buckets: Map<string, MarketCalibrationBucket>;
+  bandBuckets: Map<ProbabilityBandKey, MarketCalibrationBucket>;
+  overallBrierScore?: number;
+  overallLogLoss?: number;
 }
 
-const CALIBRATION_PRIOR_STRENGTH = 25;
-const CALIBRATION_MIN_PROB_FOR_FIT = 0.80;
-const CALIBRATION_MAX_NEGATIVE_BIAS = -0.12;
+const CALIBRATION_PRIOR_STRENGTH = 20;
+const BAND_PRIOR_STRENGTH = 25;
+// Cover 0.50-0.99 so the overconfident 70-84% bands are calibrated instead of blind-spotted at >=0.80
+const CALIBRATION_MIN_PROB_FOR_FIT = 0.50;
+const CALIBRATION_MAX_NEGATIVE_BIAS = -0.18;
 const CALIBRATION_MAX_POSITIVE_BIAS = 0.02;
 const CALIBRATION_CACHE_TTL_MS = 10 * 60 * 1000;
 
 let cachedCalibration: MarketCalibrationSnapshot | null = null;
 
+export function getProbabilityBandKey(prob: number): ProbabilityBandKey {
+  if (prob >= 0.90) return '90_PLUS';
+  if (prob >= 0.85) return '85_89';
+  if (prob >= 0.80) return '80_84';
+  if (prob >= 0.70) return '70_79';
+  return '50_69';
+}
+
 /**
- * Pure helper to build shrinkage-calibrated bias estimates per Tier A/B market from settled rows.
- * Shared by live server evaluation and walk-forward backtests.
+ * Pure helper to build hierarchical Bayesian shrinkage calibration across BOTH global
+ * probability bands (50-69%, 70-79%, 80-84%, 85-89%, 90%+) and individual Tier A/B markets.
+ * Also records Brier Score & Log-Loss so calibration quality is auditable.
  */
 export function buildMarketCalibrationFromRows(
   rows: Array<{
@@ -42,17 +60,34 @@ export function buildMarketCalibrationFromRows(
   }>,
   options?: {
     priorStrength?: number;
+    bandPriorStrength?: number;
     minProb?: number;
     maxNegativeBias?: number;
     maxPositiveBias?: number;
   }
 ): MarketCalibrationSnapshot {
   const prior = options?.priorStrength ?? CALIBRATION_PRIOR_STRENGTH;
+  const bandPrior = options?.bandPriorStrength ?? BAND_PRIOR_STRENGTH;
   const minProb = options?.minProb ?? CALIBRATION_MIN_PROB_FOR_FIT;
   const maxNeg = options?.maxNegativeBias ?? CALIBRATION_MAX_NEGATIVE_BIAS;
   const maxPos = options?.maxPositiveBias ?? CALIBRATION_MAX_POSITIVE_BIAS;
 
-  const accum = new Map<string, { count: number; wins: number; sumPred: number }>();
+  type Acc = { count: number; wins: number; sumPred: number; sumBrier: number; sumLogLoss: number };
+  const marketAccum = new Map<string, Acc>();
+  const bandAccum = new Map<ProbabilityBandKey, Acc>();
+  let totalCount = 0;
+  let totalBrier = 0;
+  let totalLogLoss = 0;
+
+  const pushAcc = (acc: Acc, prob: number, won: boolean) => {
+    const y = won ? 1 : 0;
+    const pClip = Math.max(1e-4, Math.min(1 - 1e-4, prob));
+    acc.count += 1;
+    acc.wins += y;
+    acc.sumPred += prob;
+    acc.sumBrier += (prob - y) * (prob - y);
+    acc.sumLogLoss += -(y * Math.log(pClip) + (1 - y) * Math.log(1 - pClip));
+  };
 
   for (const row of rows) {
     if (!Number.isFinite(row.homeScore) || !Number.isFinite(row.awayScore)) continue;
@@ -64,24 +99,33 @@ export function buildMarketCalibrationFromRows(
 
       const outcome = evaluateMarketOutcome(key, row.homeScore, row.awayScore);
       if (outcome !== 'WON' && outcome !== 'LOST') continue;
+      const won = outcome === 'WON';
 
-      const bucket = accum.get(key) || { count: 0, wins: 0, sumPred: 0 };
-      bucket.count += 1;
-      if (outcome === 'WON') bucket.wins += 1;
-      bucket.sumPred += prob;
-      accum.set(key, bucket);
+      const mAcc = marketAccum.get(key) || { count: 0, wins: 0, sumPred: 0, sumBrier: 0, sumLogLoss: 0 };
+      pushAcc(mAcc, prob, won);
+      marketAccum.set(key, mAcc);
+
+      const band = getProbabilityBandKey(prob);
+      const bAcc = bandAccum.get(band) || { count: 0, wins: 0, sumPred: 0, sumBrier: 0, sumLogLoss: 0 };
+      pushAcc(bAcc, prob, won);
+      bandAccum.set(band, bAcc);
+
+      const y = won ? 1 : 0;
+      const pClip = Math.max(1e-4, Math.min(1 - 1e-4, prob));
+      totalCount += 1;
+      totalBrier += (prob - y) * (prob - y);
+      totalLogLoss += -(y * Math.log(pClip) + (1 - y) * Math.log(1 - pClip));
     }
   }
 
-  const buckets = new Map<string, MarketCalibrationBucket>();
-  for (const [marketKey, stats] of accum.entries()) {
+  const finalizeBucket = (label: string, stats: Acc, shrinkPrior: number): MarketCalibrationBucket => {
     const avgPredicted = stats.sumPred / stats.count;
     const actualWinRate = stats.wins / stats.count;
     const rawBias = actualWinRate - avgPredicted;
-    const shrunk = (stats.count / (stats.count + prior)) * rawBias;
+    const shrunk = (stats.count / (stats.count + shrinkPrior)) * rawBias;
     const shrunkBias = Math.max(maxNeg, Math.min(maxPos, shrunk));
-    buckets.set(marketKey, {
-      marketKey,
+    return {
+      marketKey: label,
       count: stats.count,
       wins: stats.wins,
       sumPredicted: Number(stats.sumPred.toFixed(4)),
@@ -89,18 +133,33 @@ export function buildMarketCalibrationFromRows(
       actualWinRate: Number(actualWinRate.toFixed(4)),
       rawBias: Number(rawBias.toFixed(4)),
       shrunkBias: Number(shrunkBias.toFixed(4)),
-    });
+      brierScore: Number((stats.sumBrier / stats.count).toFixed(4)),
+      logLoss: Number((stats.sumLogLoss / stats.count).toFixed(4)),
+    };
+  };
+
+  const buckets = new Map<string, MarketCalibrationBucket>();
+  for (const [marketKey, stats] of marketAccum.entries()) {
+    buckets.set(marketKey, finalizeBucket(marketKey, stats, prior));
+  }
+
+  const bandBuckets = new Map<ProbabilityBandKey, MarketCalibrationBucket>();
+  for (const [bandKey, stats] of bandAccum.entries()) {
+    bandBuckets.set(bandKey, finalizeBucket(bandKey, stats, bandPrior));
   }
 
   return {
     computedAt: Date.now(),
     totalFinishedMatches: rows.length,
     buckets,
+    bandBuckets,
+    overallBrierScore: totalCount > 0 ? Number((totalBrier / totalCount).toFixed(4)) : undefined,
+    overallLogLoss: totalCount > 0 ? Number((totalLogLoss / totalCount).toFixed(4)) : undefined,
   };
 }
 
 /**
- * Loads empirical per-market calibration snapshot from settled predictions in SQLite.
+ * Loads empirical hierarchical calibration snapshot from settled predictions in SQLite.
  * Cached for 10 minutes unless forced.
  */
 export function getEmpiricalMarketCalibration(forceRefresh = false): MarketCalibrationSnapshot {
@@ -109,7 +168,7 @@ export function getEmpiricalMarketCalibration(forceRefresh = false): MarketCalib
   }
 
   if (!isSqliteEnabled()) {
-    return { computedAt: Date.now(), totalFinishedMatches: 0, buckets: new Map() };
+    return { computedAt: Date.now(), totalFinishedMatches: 0, buckets: new Map(), bandBuckets: new Map() };
   }
 
   try {
@@ -162,7 +221,7 @@ export function getEmpiricalMarketCalibration(forceRefresh = false): MarketCalib
     return cachedCalibration;
   } catch (err: any) {
     console.warn('[FeaturedCalibration] Failed loading market calibration:', err?.message);
-    return { computedAt: Date.now(), totalFinishedMatches: 0, buckets: new Map() };
+    return { computedAt: Date.now(), totalFinishedMatches: 0, buckets: new Map(), bandBuckets: new Map() };
   }
 }
 
@@ -171,7 +230,10 @@ export function clearEmpiricalMarketCalibrationCache(): void {
 }
 
 /**
- * Applies asymmetric shrinkage calibration to a raw model probability for a specific market key.
+ * Applies hierarchical Bayesian shrinkage calibration:
+ * - Global probability-band bias acts as a prior (correcting systemic overconfidence even at moderate n)
+ * - Market-specific bias blends in smoothly as market sample count grows
+ * - Asymmetric bounds cap upward credit tightly (+2 pp) while allowing real downward shrinkage (-18 pp)
  */
 export function applyMarketCalibration(
   rawModelProb: number,
@@ -180,11 +242,25 @@ export function applyMarketCalibration(
 ): number {
   const base = Math.max(0.01, Math.min(0.995, Number(rawModelProb) || 0));
   const key = String(marketKey || '').trim().toUpperCase();
-  const bucket = snapshot.buckets.get(key);
-  if (!bucket || bucket.count < 10) {
-    return Number(base.toFixed(4));
+  const bandKey = getProbabilityBandKey(base);
+  const bandBucket = snapshot.bandBuckets?.get(bandKey);
+  const marketBucket = snapshot.buckets.get(key);
+
+  const bandPriorBias = bandBucket && bandBucket.count >= 8 ? bandBucket.shrunkBias : 0;
+
+  let combinedBias = bandPriorBias;
+  if (marketBucket && marketBucket.count >= 6) {
+    const mktWeight = marketBucket.count / (marketBucket.count + CALIBRATION_PRIOR_STRENGTH);
+    combinedBias = (1 - mktWeight) * bandPriorBias + mktWeight * marketBucket.shrunkBias;
   }
-  return Number(Math.max(0.01, Math.min(0.995, base + bucket.shrunkBias)).toFixed(4));
+
+  // Extra conservative shrinkage for historically high-variance Under/Away markets when sample is still thin
+  if ((key === 'UNDER_35' || key === 'AWAY_WIN') && (!marketBucket || marketBucket.count < 15)) {
+    combinedBias = Math.min(combinedBias, -0.02);
+  }
+
+  const boundedBias = Math.max(CALIBRATION_MAX_NEGATIVE_BIAS, Math.min(CALIBRATION_MAX_POSITIVE_BIAS, combinedBias));
+  return Number(Math.max(0.01, Math.min(0.995, base + boundedBias)).toFixed(4));
 }
 
 export interface FeaturedLeagueEligibilityInput {
@@ -199,8 +275,7 @@ export interface FeaturedLeagueEligibilityInput {
 }
 
 /**
- * Strict proven-league gate for 90%+ Featured Accumulators.
- * Unproven leagues (fewer than 10 settled matches) and underperforming leagues (<55%) are strictly rejected.
+ * Strict proven-league gate for default Value Precision / 90%+ Featured Accumulators.
  */
 export function evaluateFeaturedLeagueEligibility(input: FeaturedLeagueEligibilityInput): boolean {
   if (input.isVolatile || input.isSimulation || input.isMostLosing) {
@@ -222,7 +297,8 @@ export function evaluateFeaturedLeagueEligibility(input: FeaturedLeagueEligibili
 }
 
 /**
- * Strict data-quality gate for 90%+ Featured Accumulators.
+ * Permanent data-quality, conviction, and volatility gate active across ALL probability ranges.
+ * Rejects missing/undefined completenessScore so incomplete fixtures can never bypass the gate.
  */
 export function passesFeaturedDataQualityGate(params: {
   hasPrediction: boolean;
@@ -230,15 +306,18 @@ export function passesFeaturedDataQualityGate(params: {
   convictionTier?: string;
   volatilityCoefficient?: number;
   completenessScore?: number;
+  minCompleteness?: number;
 }): boolean {
   if (!params.hasPrediction || params.marketsCount <= 0) return false;
   if (params.convictionTier === 'SKIP') return false;
   const vL = params.volatilityCoefficient ?? 1.0;
-  if (Number.isFinite(vL) && vL > 1.15) return false;
-  if (params.completenessScore !== undefined) {
-    if (!Number.isFinite(params.completenessScore) || params.completenessScore < PRECISION_MIN_COMPLETENESS_SCORE) {
-      return false;
-    }
+  if (!Number.isFinite(vL) || vL > 1.15) return false;
+  const minComp = params.minCompleteness ?? PRECISION_MIN_COMPLETENESS_SCORE;
+  if (params.completenessScore === undefined || !Number.isFinite(params.completenessScore)) {
+    return false;
+  }
+  if (params.completenessScore < minComp) {
+    return false;
   }
   return true;
 }

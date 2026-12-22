@@ -40,9 +40,11 @@ const MELBET_HEADERS: Record<string, string> = {
 const LISTING_CACHE_TTL_MS = 3 * 60 * 1000;
 const SEARCH_CACHE_TTL_MS = 2 * 60 * 1000;
 const GAME_ID_CACHE_TTL_MS = 5 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = runtimeConstraints.isRailwayRuntime ? 4500 : 5000;
+const REQUEST_TIMEOUT_MS = runtimeConstraints.isRailwayRuntime ? 8500 : 10000;
 const ORIGIN_BLOCK_COOLDOWN_MS = 2 * 60 * 1000;
-const ORIGIN_TRANSIENT_COOLDOWN_MS = 20 * 1000;
+const ORIGIN_SOFT_RATE_LIMIT_COOLDOWN_MS = 8 * 1000;
+const ORIGIN_HARD_BLOCK_THRESHOLD = 3;
+const ORIGIN_TRANSIENT_COOLDOWN_MS = 12 * 1000;
 
 export interface MelbetFixtureLookup {
   matchId?: string;
@@ -251,6 +253,7 @@ export class MelbetOddsService {
   private preferredOriginIndex = 0;
   private originCooldownUntil: number[] = ALLOWLISTED_MELBET_ORIGINS.map(() => 0);
   private originHardBlockUntil: number[] = ALLOWLISTED_MELBET_ORIGINS.map(() => 0);
+  private originConsecutiveBlocks: number[] = ALLOWLISTED_MELBET_ORIGINS.map(() => 0);
   private activeLeaguesCache: { fetchedAt: number; leagues: ActiveMelbetLeague[] } | null = null;
   private activeLeaguesPromise: Promise<ActiveMelbetLeague[]> | null = null;
   private melbetAliasSet = new Set<string>();
@@ -372,11 +375,27 @@ export class MelbetOddsService {
 
     this.activeLeaguesPromise = (async () => {
       try {
-        const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
-          '/service-api/LineFeed/GetChampsZip?sport=1&lng=en',
+        // Prefer GetSportsShortZip because it includes CN (country name) for every championship,
+        // keeping codes & countries consistent with fetchAllChampionships() and isLeagueOnMelbet().
+        let rawList: MelbetChampSummary[] = [];
+        const shortRes = await this.fetchMelbetJson<{
+          Value?: Array<{ I?: number; N?: string; L?: MelbetChampSummary[] }>;
+        }>(
+          '/service-api/LineFeed/GetSportsShortZip?sports=1&lng=en&withCountries=true',
           options?.signal
-        );
-        const rawList = Array.isArray(res?.Value) ? res.Value : [];
+        ).catch(() => null);
+        const football = Array.isArray(shortRes?.Value)
+          ? shortRes.Value.find((s) => s?.I === 1 || String(s?.N || '').toLowerCase() === 'football')
+          : undefined;
+        if (football && Array.isArray(football.L) && football.L.length > 0) {
+          rawList = football.L;
+        } else {
+          const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
+            '/service-api/LineFeed/GetChampsZip?sport=1&lng=en',
+            options?.signal
+          );
+          rawList = Array.isArray(res?.Value) ? res.Value : [];
+        }
         if (rawList.length === 0) {
           return this.activeLeaguesCache?.leagues || [];
         }
@@ -580,8 +599,23 @@ export class MelbetOddsService {
         if (!res.ok) {
           const now = Date.now();
           if (res.status === 403 || res.status === 429) {
-            this.originCooldownUntil[idx] = now + ORIGIN_BLOCK_COOLDOWN_MS;
-            this.originHardBlockUntil[idx] = now + ORIGIN_BLOCK_COOLDOWN_MS;
+            this.originConsecutiveBlocks[idx] = (this.originConsecutiveBlocks[idx] || 0) + 1;
+            const retryAfterHeader = res.headers.get('retry-after');
+            const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+            const headerCooldownMs =
+              Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                ? Math.min(ORIGIN_BLOCK_COOLDOWN_MS, Math.max(1000, retryAfterSec * 1000))
+                : 0;
+            if (this.originConsecutiveBlocks[idx] >= ORIGIN_HARD_BLOCK_THRESHOLD) {
+              const hardCooldown = headerCooldownMs || ORIGIN_BLOCK_COOLDOWN_MS;
+              this.originCooldownUntil[idx] = now + hardCooldown;
+              this.originHardBlockUntil[idx] = now + hardCooldown;
+            } else {
+              const softCooldown =
+                headerCooldownMs ||
+                ORIGIN_SOFT_RATE_LIMIT_COOLDOWN_MS + Math.floor(Math.random() * 2000);
+              this.originCooldownUntil[idx] = now + softCooldown;
+            }
           } else if (res.status >= 500) {
             this.originCooldownUntil[idx] = now + ORIGIN_TRANSIENT_COOLDOWN_MS;
           }
@@ -597,6 +631,7 @@ export class MelbetOddsService {
           this.preferredOriginIndex = idx;
           this.originCooldownUntil[idx] = 0;
           this.originHardBlockUntil[idx] = 0;
+          this.originConsecutiveBlocks[idx] = 0;
           return json;
         }
       } catch {
@@ -845,22 +880,31 @@ export class MelbetOddsService {
     signal?: AbortSignal
   ): Promise<{ totalRaw: number; championships: MelbetChampSummary[] }> {
     let rawList: MelbetChampSummary[] = [];
-    // Prefer GetSportsShortZip because it includes CN (country name) for every championship.
-    const shortRes = await this.fetchMelbetJson<{ Value?: Array<{ I?: number; N?: string; L?: MelbetChampSummary[] }> }>(
-      '/service-api/LineFeed/GetSportsShortZip?sports=1&lng=en&withCountries=true',
-      signal
-    ).catch(() => null);
-    const football = Array.isArray(shortRes?.Value)
-      ? shortRes.Value.find((s) => s?.I === 1 || String(s?.N || '').toLowerCase() === 'football')
-      : undefined;
-    if (football && Array.isArray(football.L) && football.L.length > 0) {
-      rawList = football.L;
-    } else {
+    // Retry discovery up to 3 times so a single timeout/429 never degrades the scrape to the 50-item featured feed.
+    for (let attempt = 0; attempt < 3 && rawList.length === 0 && !signal?.aborted; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 400 * attempt + Math.floor(Math.random() * 200)));
+      }
+      // Prefer GetSportsShortZip because it includes CN (country name) for every championship.
+      const shortRes = await this.fetchMelbetJson<{ Value?: Array<{ I?: number; N?: string; L?: MelbetChampSummary[] }> }>(
+        '/service-api/LineFeed/GetSportsShortZip?sports=1&lng=en&withCountries=true',
+        signal
+      ).catch(() => null);
+      const football = Array.isArray(shortRes?.Value)
+        ? shortRes.Value.find((s) => s?.I === 1 || String(s?.N || '').toLowerCase() === 'football')
+        : undefined;
+      if (football && Array.isArray(football.L) && football.L.length > 0) {
+        rawList = football.L;
+        break;
+      }
       const res = await this.fetchMelbetJson<{ Value?: MelbetChampSummary[] }>(
         '/service-api/LineFeed/GetChampsZip?sport=1&lng=en',
         signal
-      );
-      rawList = Array.isArray(res?.Value) ? res.Value : [];
+      ).catch(() => null);
+      if (Array.isArray(res?.Value) && res.Value.length > 0) {
+        rawList = res.Value;
+        break;
+      }
     }
     const seenIds = new Set<number>();
     const filtered: MelbetChampSummary[] = [];
@@ -892,7 +936,8 @@ export class MelbetOddsService {
     signal?: AbortSignal
   ): Promise<{ games: MelbetGameSummary[]; usedChampZip: boolean }> {
     // Get1x2_VZip silently caps responses at 50 items, whereas GetChampZip returns the full Value.G list.
-    const needsFullChampZip = typeof champ.GC === 'number' && champ.GC > 50;
+    const expectedCount = typeof champ.GC === 'number' ? champ.GC : 0;
+    const needsFullChampZip = expectedCount > 50;
     if (!needsFullChampZip) {
       const res = await this.fetchMelbetJson<{ Value?: MelbetGameSummary[] }>(
         `/service-api/LineFeed/Get1x2_VZip?sports=1&champs=${encodeURIComponent(
@@ -901,7 +946,10 @@ export class MelbetOddsService {
         signal
       );
       const games = Array.isArray(res?.Value) ? res.Value : [];
-      if (games.length < 50) {
+      if (games.length > 0 && games.length < 50) {
+        return { games, usedChampZip: false };
+      }
+      if (games.length === 0 && expectedCount === 0) {
         return { games, usedChampZip: false };
       }
     }
@@ -1091,7 +1139,7 @@ export class MelbetOddsService {
 
       let failedChamps = 0;
       if (champs.length > 0 && !isStopped()) {
-        const poolConcurrency = runtimeConstraints.isLowMemoryMode ? 6 : 10;
+        const poolConcurrency = runtimeConstraints.isLowMemoryMode ? 4 : 6;
         let nextIdx = 0;
         let processedChamps = 0;
         const worker = async () => {
@@ -1100,7 +1148,7 @@ export class MelbetOddsService {
             if (idx >= champs.length) break;
             const champ = champs[idx];
             let fetched = false;
-            for (let attempt = 0; attempt < 2 && !fetched && !isStopped(); attempt++) {
+            for (let attempt = 0; attempt < 3 && !fetched && !isStopped(); attempt++) {
               try {
                 const { games, usedChampZip } = await this.fetchAllGamesForChampionship(
                   champ,
@@ -1112,8 +1160,10 @@ export class MelbetOddsService {
                 }
                 fetched = true;
               } catch {
-                if (attempt === 0 && !isStopped()) {
-                  await new Promise((resolve) => setTimeout(resolve, 250));
+                if (attempt < 2 && !isStopped()) {
+                  await new Promise((resolve) =>
+                    setTimeout(resolve, 300 * (attempt + 1) + Math.floor(Math.random() * 150))
+                  );
                 }
               }
             }
@@ -1127,6 +1177,13 @@ export class MelbetOddsService {
         await Promise.all(
           Array.from({ length: Math.min(poolConcurrency, champs.length) }, () => worker())
         );
+      } else if (champs.length === 0) {
+        loggerService.addLog({
+          level: 'WARN',
+          category: 'DATA_FETCH',
+          source: 'MelbetScraper',
+          message: 'Melbet championship discovery returned 0 leagues after retries; falling back to featured feed without purging existing data.',
+        });
       }
 
       // Supplement with top featured LineFeed listing (captures featured clashes even if a champ lagged)
@@ -1140,7 +1197,12 @@ export class MelbetOddsService {
         }
       }
 
-      if (this.hasActiveMelbetLeaguesLoaded()) {
+      const isHealthyFullScrape =
+        champs.length > 0 &&
+        failedChamps < Math.max(1, Math.floor(champs.length * 0.5)) &&
+        scrapedFixtures.length > 0;
+
+      if (isHealthyFullScrape && this.hasActiveMelbetLeaguesLoaded()) {
         db.purgeNonMelbetLeagues((code, leagueName, country, stage) =>
           this.isLeagueOnMelbet(code, leagueName, country, stage)
         );
@@ -1148,7 +1210,9 @@ export class MelbetOddsService {
 
       if (scrapedFixtures.length > 0) {
         predictionsDb.syncMissingUpcomingPredictionsFromUpcomingTable();
-        db.purgeUnstartedLegacyUpcomingFixtures();
+        if (isHealthyFullScrape) {
+          db.purgeUnstartedLegacyUpcomingFixtures();
+        }
         await db.saveUpcomingFixtures(scrapedFixtures);
 
         loggerService.addLog({

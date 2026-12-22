@@ -682,6 +682,13 @@ const MINOR_NON_DATA_COUNTRIES = new Set([
   'djibouti', 'eswatini', 'burundi', 'chad', 'central african republic', 'eritrea'
 ]);
 
+const MINOR_NON_DATA_COUNTRY_REGEX = new RegExp(
+  `\\b(?:${Array.from(MINOR_NON_DATA_COUNTRIES)
+    .map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'))
+    .join('|')})\\b`,
+  'i'
+);
+
 /**
  * Checks whether a league belongs to an obscure, lower-tier amateur, or non-globally tracked competition.
  */
@@ -706,8 +713,8 @@ export function isUnsupportedMinorLeague(
 
   if (!combined) return false;
 
-  for (const countryName of MINOR_NON_DATA_COUNTRIES) {
-    if (combined.includes(countryName)) return true;
+  if (MINOR_NON_DATA_COUNTRY_REGEX.test(combined)) {
+    return true;
   }
 
   return MINOR_AMATEUR_LEAGUE_PATTERNS.some((pattern) => pattern.test(combined));
@@ -759,20 +766,20 @@ export function isExcludedLeague(
     countryLower === 'liberia' ||
     countryLower === 'cameroon' ||
     countryLower === 'iraq' ||
-    codeLower.startsWith('bra') ||
-    codeLower.startsWith('lbr') ||
-    codeLower.startsWith('cmr') ||
-    codeLower.startsWith('irq') ||
+    /^(?:bra\d*(?:_|$)|brazil(?:_|$)|brasileir)/.test(codeLower) ||
+    /^(?:lbr\d*(?:_|$)|liberia(?:_|$))/.test(codeLower) ||
+    /^(?:cmr\d*(?:_|$)|cameroon(?:_|$))/.test(codeLower) ||
+    /^(?:irq\d*(?:_|$)|iraq(?:_|$))/.test(codeLower) ||
     urlLower.includes('/football/brazil') ||
     urlLower.includes('/football/liberia') ||
     urlLower.includes('/football/cameroon') ||
     urlLower.includes('/football/iraq') ||
-    nameLower.includes('brazil') ||
+    /\bbrazil\b/.test(nameLower) ||
     nameLower.includes('brasileirao') ||
     nameLower.includes('campeonato brasileiro') ||
-    nameLower.includes('liberia') ||
-    nameLower.includes('cameroon') ||
-    nameLower.includes('iraq')
+    /\bliberia\b/.test(nameLower) ||
+    /\bcameroon\b/.test(nameLower) ||
+    /\biraq\b/.test(nameLower)
   ) {
     return true;
   }

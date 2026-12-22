@@ -121,7 +121,7 @@ function toMinimalFixtureFromAccaLeg(leg: FeaturedAccumulatorLegItem): Fixture {
 }
 
 const TIER_SHORT_LABELS: Record<AccumulatorTier, { title: string; band: string }> = {
-  SAFE_TREBLE: { title: 'Precision Treble', band: '3 legs' },
+  SAFE_TREBLE: { title: 'Value Treble', band: '3 legs' },
   FOLD_5: { title: '5-Fold Acca', band: '5 legs' },
   FOLD_10: { title: '10-Fold Acca', band: '10 legs' },
   FOLD_15: { title: '15-Fold Acca', band: '15 legs' },
@@ -633,13 +633,14 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
 }) => {
-  const [accaProbRange, setAccaProbRange] = usePersistedState<string>('featured.accaProbRange', 'PRECISION_90');
+  const [accaProbRange, setAccaProbRange] = usePersistedState<string>('featured.accaProbRange.v2', 'VALUE_PRECISION_70_80');
   const [accaMinOdds, setAccaMinOdds] = usePersistedState<string>('featured.accaMinOdds', 'OVER_1_20');
   const [accaDayRange, setAccaDayRange] = usePersistedState<string>('featured.accaDayRange', 'TODAY');
   const activeAccaPreset = useMemo(() => resolveFeaturedProbFilterPreset(accaProbRange), [accaProbRange]);
   const activeMinOddsPreset = useMemo(() => resolveFeaturedMinOddsPreset(accaMinOdds), [accaMinOdds]);
   const activeDayRangePreset = useMemo(() => resolveFeaturedDayRangePreset(accaDayRange), [accaDayRange]);
   const isCustomAccaRange = !activeAccaPreset.isDefaultPrecision;
+  const isStrict90Range = activeAccaPreset.key === 'PRECISION_90';
   const isCustomMinOdds = !activeMinOddsPreset.isDefault;
   const isCustomDayRange = !activeDayRangePreset.isDefault;
   const isUsingDefaultSnapshotFilters =
@@ -1110,7 +1111,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         label={
           isCustomAccaRange || isCustomMinOdds || isCustomDayRange
             ? `Generating ${activeAccaPreset.shortLabel} · ${activeMinOddsPreset.shortLabel} (${activeDayRangePreset.shortLabel}) accumulators...`
-            : 'Evaluating 90%+ precision slips (>1.20 odd/leg · Today)...'
+            : 'Evaluating 70–80%+ EV slips (>1.20 odd/leg · Today)...'
         }
       />
     );
@@ -1122,13 +1123,13 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
     if (!funnel) return null;
     return (
       <div className="border-t border-theme-subdued bg-theme-subtle px-4 py-3 text-xs tabular-nums">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
           <div>
             <div className="text-theme-sub">Evaluated</div>
             <div className="font-semibold text-theme-main">{funnel.evaluatedCount}</div>
           </div>
           <div>
-            <div className="text-theme-sub">Data quality rejected</div>
+            <div className="text-theme-sub">Data / volatility</div>
             <div className="font-semibold text-theme-main">{funnel.rejectedDataQuality}</div>
           </div>
           <div>
@@ -1140,12 +1141,24 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             <div className="font-semibold text-theme-main">{funnel.rejectedConsensusGap}</div>
           </div>
           <div>
+            <div className="text-theme-sub">Adverse steam drift</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedAdverseSteam ?? 0}</div>
+          </div>
+          <div>
             <div className="text-theme-sub">Below prob floor</div>
             <div className="font-semibold text-theme-main">{funnel.rejectedProbFloor}</div>
           </div>
           <div>
+            <div className="text-theme-sub">Negative EV / vig drag</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedNegativeEv ?? 0}</div>
+          </div>
+          <div>
             <div className="text-theme-sub">Below min odd / no market</div>
             <div className="font-semibold text-theme-main">{funnel.rejectedOddsUnavailable + funnel.rejectedMarketTier}</div>
+          </div>
+          <div>
+            <div className="text-theme-sub">Correlation / reuse cap</div>
+            <div className="font-semibold text-theme-main">{funnel.rejectedCorrelationReuse ?? 0}</div>
           </div>
           <div>
             <div className="text-theme-sub">Passed all gates</div>
@@ -1204,14 +1217,22 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap">
             <SectionHeader
-              title={isCustomAccaRange ? `${activeAccaPreset.shortLabel} Accumulators` : '90%+ Precision Accumulators'}
+              title={
+                isStrict90Range
+                  ? '90%+ Precision Accumulators'
+                  : isCustomAccaRange
+                  ? `${activeAccaPreset.shortLabel} Accumulators`
+                  : '70–80%+ EV Accumulators'
+              }
               icon={<Award className="w-4 h-4" />}
               size="md"
             />
             <span className="text-xs font-medium text-theme-dim tabular-nums">
-              {isCustomAccaRange
-                ? `${activeDayRangePreset.shortLabel} · ${activeAccaPreset.shortLabel} Legs · ${activeMinOddsPreset.shortLabel} · 3–20 Legs · Tier A/B Markets`
-                : `${activeDayRangePreset.shortLabel} · Precision Accas · ${activeMinOddsPreset.shortLabel} · 3, 5, 10, 15 & 20 Legs · Tier A/B Only`}
+              {isStrict90Range
+                ? `${activeDayRangePreset.shortLabel} · Ultra-Strict 90% · ${activeMinOddsPreset.shortLabel} · 3–20 Legs · Tier A/B`
+                : isCustomAccaRange
+                ? `${activeDayRangePreset.shortLabel} · ${activeAccaPreset.shortLabel} Legs · ${activeMinOddsPreset.shortLabel} · Safety Guards On`
+                : `${activeDayRangePreset.shortLabel} · +EV Devigged · ${activeMinOddsPreset.shortLabel} · 3, 5, 10, 15 & 20 Legs · Tier A/B`}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -1222,9 +1243,11 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         </div>
         <div className="py-8 px-4 text-center space-y-2">
           <p className="text-sm font-medium text-theme-main">
-            {isCustomAccaRange
+            {isStrict90Range
+              ? `No upcoming fixtures in ${activeDayRangePreset.label} clear all 90%+ precision gates (${activeMinOddsPreset.shortLabel}).`
+              : isCustomAccaRange
               ? `No upcoming fixtures in ${activeDayRangePreset.label} match ${activeAccaPreset.shortLabel} (${activeMinOddsPreset.shortLabel}).`
-              : `No upcoming fixtures in ${activeDayRangePreset.label} clear all 90%+ precision gates (${activeMinOddsPreset.shortLabel}).`}
+              : `No upcoming fixtures in ${activeDayRangePreset.label} clear all +EV and safety gates (${activeMinOddsPreset.shortLabel}).`}
           </p>
           <p className="text-xs text-theme-sub max-w-2xl mx-auto">
             {slateDiagnostics?.thinSlateMessage ||
@@ -1253,9 +1276,15 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       acc.legs.length > 0 &&
       acc.legs.every((leg) => resolvedMarketByFixture.get(leg.fixtureId) === leg.marketKey);
     const avgTierProbPct =
-      acc.legs.length > 0
-        ? (acc.legs.reduce((sum, l) => sum + l.modelProb, 0) / acc.legs.length) * 100
+      acc.avgLegProb !== undefined
+        ? acc.avgLegProb * 100
+        : acc.legs.length > 0
+        ? (acc.legs.reduce((sum, l) => sum + (l.effectiveProb ?? l.modelProb), 0) / acc.legs.length) * 100
         : 0;
+    const slipEvVal =
+      acc.slipEv !== undefined ? acc.slipEv : acc.combinedProb * acc.totalOdds - 1;
+    const slipEvPct = slipEvVal * 100;
+    const isHighVarianceFold = acc.legCount >= 10;
 
     return (
       <div
@@ -1294,25 +1323,38 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                   {acc.totalOdds.toFixed(2)}x
                 </span>
                 <span className="text-2xs font-medium text-theme-sub">
-                  {acc.legCount} {acc.legCount === 1 ? 'leg' : 'legs'} ·{' '}
                   {acc.combinedProb < 0.01
                     ? `${(acc.combinedProb * 100).toFixed(2)}%`
                     : `${(acc.combinedProb * 100).toFixed(1)}%`}{' '}
-                  slip prob
+                  fair hit prob
                 </span>
               </div>
 
               <div className="flex items-center gap-1.5 text-2xs text-theme-sub tabular-nums flex-wrap">
-                <span className="font-semibold text-theme-success">
-                  Avg {avgTierProbPct.toFixed(1)}% Model
+                <span className="font-semibold text-theme-main">
+                  Avg {avgTierProbPct.toFixed(1)}%/leg
                 </span>
                 <span aria-hidden="true" className="text-theme-dim">·</span>
-                <span>
+                <span className={`font-semibold ${slipEvVal > 0 ? 'text-theme-success' : 'text-theme-danger'}`}>
+                  {slipEvPct >= 0 ? '+' : ''}{slipEvPct.toFixed(1)}% EV
+                </span>
+                <span aria-hidden="true" className="text-theme-dim">·</span>
+                <span className={acc.recommendedStakeFraction > 0 ? 'text-theme-primary font-medium' : 'text-theme-dim'}>
                   {acc.recommendedStakeFraction > 0
                     ? `Stake ${(acc.recommendedStakeFraction * 100).toFixed(1)}% Kelly`
-                    : `Avg @${Math.pow(acc.totalOdds, 1 / Math.max(1, acc.legCount)).toFixed(2)}`}
+                    : '0.0% Stake (Skip)'}
                 </span>
               </div>
+
+              {(acc.leagueCount !== undefined || acc.marketFamilyCount !== undefined) && (
+                <div className="text-2xs text-theme-dim tabular-nums">
+                  {acc.leagueCount ?? 0} {acc.leagueCount === 1 ? 'league' : 'leagues'}
+                  {acc.marketFamilyCount !== undefined
+                    ? ` · ${acc.marketFamilyCount} market ${acc.marketFamilyCount === 1 ? 'family' : 'families'}`
+                    : ''}
+                  {isHighVarianceFold ? ' · High variance (compound odds)' : ''}
+                </div>
+              )}
 
               {(() => {
                 const isAccaExpanded = Boolean(expandedAccaIds[acc.id]);
@@ -1378,6 +1420,14 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                               />
                             </span>
                             <span className="shrink-0 inline-flex items-center gap-1.5">
+                              {leg.reuseCount !== undefined && leg.reuseCount > 1 && (
+                                <span
+                                  className="text-2xs text-theme-dim font-medium"
+                                  title={`Reused across ${leg.reuseCount} slips (capped at 2)`}
+                                >
+                                  ×{leg.reuseCount}
+                                </span>
+                              )}
                               <span className="text-theme-success font-medium">{legProbPct}%</span>
                               <span className="font-semibold text-theme-primary">
                                 @{leg.melbetOdds.toFixed(2)}
@@ -1413,7 +1463,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 Withheld on this slate
               </div>
               <p className="text-2xs text-theme-sub leading-relaxed">
-                {acc.unavailableReason || 'Insufficient verified safe legs to meet the 90%+ combined slip probability target.'}
+                {acc.unavailableReason || 'Insufficient verified +EV legs to satisfy diversity, reuse, and safety gates.'}
               </p>
             </div>
           )}
@@ -1484,7 +1534,13 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           <div className="min-h-[2.75rem] px-4 py-2.5 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
               <SectionHeader
-                title={isCustomAccaRange ? `${activeAccaPreset.shortLabel} Accumulators` : '90%+ Precision Slips'}
+                title={
+                  isStrict90Range
+                    ? '90%+ Precision Slips'
+                    : isCustomAccaRange
+                    ? `${activeAccaPreset.shortLabel} Accumulators`
+                    : '70–80%+ EV Slips'
+                }
                 icon={<Layers className="w-4 h-4" />}
                 size="md"
               />
@@ -1492,7 +1548,11 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 {activePrecisionCount}/{precisionAccumulators.length} active ·{' '}
                 {activeDayRangePreset.shortLabel} ·{' '}
                 {activeMinOddsPreset.shortLabel} ·{' '}
-                {isCustomAccaRange ? 'Custom prob · Tier A/B markets' : 'Tier A/B anchors · Proven leagues'}
+                {isStrict90Range
+                  ? 'Tier A/B anchors · Proven leagues'
+                  : isCustomAccaRange
+                  ? 'Custom prob · Safety guards on'
+                  : 'Devigged +EV · Tier A/B · Diversified'}
                 {batchDate && activeDayRangePreset.days === 1 ? ` · ${batchDate}` : ''}
               </span>
             </div>

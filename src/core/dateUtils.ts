@@ -325,16 +325,16 @@ export function formatMatchDateTime(
 }
 
 /**
- * Convenience helper to return formatted UTC match date (YYYY-MM-DD).
+ * Convenience helper to return canonical UTC match date (YYYY-MM-DD).
  */
 export function getFixtureUtcDate(
   fixture: { matchDate?: string; kickOffTime?: string; timestamp?: number | string }
 ): string {
-  return formatMatchDateTime(
-    fixture.matchDate || '',
-    fixture.kickOffTime || '',
-    fixture.timestamp
-  ).dateStr;
+  const kickoffMs = getFixtureKickoffMs(fixture);
+  if (kickoffMs !== null) {
+    return getStandardDateStr(kickoffMs);
+  }
+  return fixture.matchDate ? normalizeDateStr(fixture.matchDate) : '';
 }
 
 export interface CalendarStripDay {
@@ -583,17 +583,16 @@ export function matchesResolvedDateFilter(
 ): boolean {
   if (resolved.kind === 'ALL') return true;
 
-  const matchDateNorm = normalizeDateStr(fixture.matchDate || '');
-  const utcDateNorm = normalizeDateStr(getFixtureUtcDate(fixture));
+  const canonicalDate =
+    getFixtureUtcDate(fixture) ||
+    (fixture.matchDate ? normalizeDateStr(fixture.matchDate) : '');
+  if (!canonicalDate) return false;
 
   if (resolved.kind === 'SINGLE') {
-    return matchDateNorm === resolved.targetDate || utcDateNorm === resolved.targetDate;
+    return canonicalDate === resolved.targetDate;
   }
 
-  return (
-    (matchDateNorm >= resolved.startDate && matchDateNorm <= resolved.endDate) ||
-    (utcDateNorm >= resolved.startDate && utcDateNorm <= resolved.endDate)
-  );
+  return canonicalDate >= resolved.startDate && canonicalDate <= resolved.endDate;
 }
 
 /**

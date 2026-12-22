@@ -1019,6 +1019,13 @@ export function matchesProbabilityRange(probability: number, range: string | und
 }
 
 export function getFixtureProbabilityForFilter(fixture: Fixture, marketFilter?: string): number {
+  if (
+    fixture.activeMarketPick &&
+    typeof fixture.activeMarketPick.probability === 'number' &&
+    Number.isFinite(fixture.activeMarketPick.probability)
+  ) {
+    return fixture.activeMarketPick.probability;
+  }
   if (!fixture.prediction) return 0;
   const p = fixture.prediction;
   if (marketFilter === 'OVER_UNDER') {

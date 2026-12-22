@@ -18,6 +18,7 @@ export interface CalibrationProfile {
   version: string;
   fittedAt: string;
   sampleCount: number;
+  regime?: 'ODDS_ANCHORED' | 'STATS_ONLY';
   oneX2: OneX2CalibrationParams;
   binary: Partial<Record<MarketKey, BinaryPlattParams>>;
 }
@@ -286,11 +287,23 @@ export function fitOneX2Calibration(samples: OneX2CalibrationSample[]): OneX2Cal
 export function fitCalibrationProfileFromSamples(
   oneX2Samples: OneX2CalibrationSample[],
   binarySamplesMap: Map<MarketKey, BinaryCalibrationSample[]>,
-  version = 'phase5_causal_platt_v1'
+  version = 'phase5_causal_platt_v2',
+  regime: 'ODDS_ANCHORED' | 'STATS_ONLY' = 'STATS_ONLY'
 ): CalibrationProfile {
   const oneX2 = fitOneX2Calibration(oneX2Samples);
   const binary: Partial<Record<MarketKey, BinaryPlattParams>> = {};
-  const targetKeys: MarketKey[] = ['OVER_15', 'OVER_25', 'OVER_35', 'BTTS_YES'];
+  const targetKeys: MarketKey[] = [
+    'OVER_15',
+    'OVER_25',
+    'OVER_35',
+    'BTTS_YES',
+    'DOUBLE_CHANCE_1X',
+    'DOUBLE_CHANCE_X2',
+    'HOME_UNDER_25',
+    'AWAY_UNDER_25',
+    'HOME_WIN',
+    'AWAY_WIN',
+  ];
 
   for (const mk of targetKeys) {
     const list = binarySamplesMap.get(mk) || [];
@@ -301,6 +314,7 @@ export function fitCalibrationProfileFromSamples(
     version,
     fittedAt: new Date().toISOString(),
     sampleCount: oneX2Samples.length,
+    regime,
     oneX2,
     binary,
   };
