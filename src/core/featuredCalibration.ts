@@ -29,7 +29,7 @@ export interface MarketCalibrationSnapshot {
   overallLogLoss?: number;
 }
 
-const CALIBRATION_PRIOR_STRENGTH = 20;
+const CALIBRATION_PRIOR_STRENGTH = 15;
 const BAND_PRIOR_STRENGTH = 25;
 // Cover 0.50-0.99 so the overconfident 70-84% bands are calibrated instead of blind-spotted at >=0.80
 const CALIBRATION_MIN_PROB_FOR_FIT = 0.50;
@@ -105,16 +105,20 @@ export function buildMarketCalibrationFromRows(
       pushAcc(mAcc, prob, won);
       marketAccum.set(key, mAcc);
 
-      const band = getProbabilityBandKey(prob);
-      const bAcc = bandAccum.get(band) || { count: 0, wins: 0, sumPred: 0, sumBrier: 0, sumLogLoss: 0 };
-      pushAcc(bAcc, prob, won);
-      bandAccum.set(band, bAcc);
+      // Keep UNDER_35 in its own heavily shrunk market bucket, but exclude it from the
+      // shared global band prior so it doesn't poison well-calibrated markets like OVER_15 / DC_X2.
+      if (key !== 'UNDER_35') {
+        const band = getProbabilityBandKey(prob);
+        const bAcc = bandAccum.get(band) || { count: 0, wins: 0, sumPred: 0, sumBrier: 0, sumLogLoss: 0 };
+        pushAcc(bAcc, prob, won);
+        bandAccum.set(band, bAcc);
 
-      const y = won ? 1 : 0;
-      const pClip = Math.max(1e-4, Math.min(1 - 1e-4, prob));
-      totalCount += 1;
-      totalBrier += (prob - y) * (prob - y);
-      totalLogLoss += -(y * Math.log(pClip) + (1 - y) * Math.log(1 - pClip));
+        const y = won ? 1 : 0;
+        const pClip = Math.max(1e-4, Math.min(1 - 1e-4, prob));
+        totalCount += 1;
+        totalBrier += (prob - y) * (prob - y);
+        totalLogLoss += -(y * Math.log(pClip) + (1 - y) * Math.log(1 - pClip));
+      }
     }
   }
 

@@ -42,6 +42,7 @@ import {
   resolveFeaturedProbFilterPreset,
 } from '../core/featuredAccumulatorBuilder.js';
 import {
+  Button,
   Card,
   FavoriteStarButton,
   LoadingState,
@@ -185,7 +186,7 @@ function sanitizeFeaturedTips(
 ): FeaturedTipDTO[] {
   if (!Array.isArray(rawTips)) return [];
   return rawTips.filter((tip) => {
-    if (!tip.isTopWinningLeague) return false;
+    if (tip.isMostLosingLeague) return false;
     const key = String(tip.market?.key || '').toUpperCase();
     if (isDisallowedMarketKey(key)) return false;
     if (tip.convictionTier === 'SKIP') return false;
@@ -907,12 +908,12 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       if (!raw || raw.length === 0) {
         map.set(fid, EMPTY_COMBO_OPTIONS);
       } else {
-        const filtered = raw.filter((c) => c.market.probability >= STRICT_MIN_PROBABILITY);
+        const filtered = raw.filter((c) => c.market.probability >= activeAccaPreset.minProb);
         map.set(fid, filtered.length > 0 ? filtered : EMPTY_COMBO_OPTIONS);
       }
     }
     return map;
-  }, [tips, comboMarketsByFixture]);
+  }, [tips, comboMarketsByFixture, activeAccaPreset.minProb]);
 
   const activeTierFixtureIds = useMemo(() => {
     if (activeTierFilter === 'ALL') return null;
@@ -1253,15 +1254,35 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             {slateDiagnostics?.thinSlateMessage ||
               'Adjust the day range, probability range, or minimum odd selector above to generate accumulators from available Melbet-priced predictions.'}
           </p>
-          {funnel && (
-            <button
-              type="button"
-              onClick={() => setShowGateFunnel((prev) => !prev)}
-              className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer"
-            >
-              {showGateFunnel ? 'Hide Gate Funnel Breakdown' : 'Show Gate Funnel Breakdown'}
-            </button>
-          )}
+          <div className="flex items-center justify-center gap-2 flex-wrap pt-1">
+            {activeDayRangePreset.key !== 'DAYS_7' && (
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => setAccaDayRange('DAYS_7')}
+              >
+                Show Next 7 Days
+              </Button>
+            )}
+            {activeMinOddsPreset.key === 'OVER_1_20' && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => setAccaMinOdds('GE_1_20')}
+              >
+                Include @1.20 Odds
+              </Button>
+            )}
+            {funnel && (
+              <button
+                type="button"
+                onClick={() => setShowGateFunnel((prev) => !prev)}
+                className="text-xs font-semibold text-theme-primary hover:underline cursor-pointer px-2"
+              >
+                {showGateFunnel ? 'Hide Gate Funnel Breakdown' : 'Show Gate Funnel Breakdown'}
+              </button>
+            )}
+          </div>
         </div>
         {showGateFunnel && renderGateFunnelPanel()}
       </Card>

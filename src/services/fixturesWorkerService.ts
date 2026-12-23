@@ -1831,7 +1831,7 @@ class FixturesWorkerService {
         const isCleanUnproven = leagueTier === 'CLEAN_UNPROVEN';
 
         const vL = Math.max(0.75, Math.min(1.15, rawVL));
-        const unprovenEvBuffer = isCleanUnproven ? 0.005 : 0;
+        const unprovenEvBuffer = isCleanUnproven ? 0.003 : 0;
         const minEvRequired = isValuePrecision
           ? Number((Math.max(VALUE_PRECISION_DEFAULT_MIN_EV, minEvBase * vL * 0.25) + unprovenEvBuffer).toFixed(4))
           : isStrict90
@@ -2177,7 +2177,7 @@ class FixturesWorkerService {
         leagueWonMatches: entry.leagueWonMatches,
         isHighestAccuracyLeague:
           entry.leagueAccuracy !== undefined && maxLeagueAccuracy > 0 && entry.leagueAccuracy === maxLeagueAccuracy,
-        isTopWinningLeague: true,
+        isTopWinningLeague: entry.isTopWinningLeague,
         topWinningRank: entry.topWinningRank,
         isMostLosingLeague: false,
         mostLosingRank: entry.mostLosingRank,
