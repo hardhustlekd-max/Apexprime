@@ -21,9 +21,10 @@ import {
   Clock,
   X,
   AlertTriangle,
-  Calendar,
   Percent,
   Filter,
+  SlidersHorizontal,
+  RotateCcw,
   Search,
   MinusCircle,
   Trophy,
@@ -39,7 +40,6 @@ import {
 import {
   normalizeDateStr,
   normalizeTimeStr,
-  getHistoryDateFilterOptions,
   matchesDateFilter,
 } from '../core/dateUtils.js';
 import {
@@ -47,7 +47,6 @@ import {
   HistoryMarketCategory,
   HISTORY_MARKET_CATEGORIES,
   MarketOutcomeState,
-  SPECIFIC_MARKET_OPTIONS_BY_CATEGORY,
   TRIVIAL_EXTREME_LINES,
   evaluateFixtureForMarketFilter,
   evaluateMarketOutcome,
@@ -105,6 +104,7 @@ import {
   parseCalibrationTelemetry,
 } from './history/historyHelpers.js';
 import { HistoryMatchRow } from './history/HistoryMatchRow.js';
+import { HistoryEvaluationFilterModal } from './history/HistoryEvaluationFilterModal.js';
 
 export { PROB_RANGE_OPTIONS, matchesProbabilityRange };
 
@@ -187,10 +187,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     'ALL'
   );
   const [sortMode, setSortMode] = usePersistedState<HistorySortMode>('history.sortMode', 'DATE_DESC');
-  const [isFiltersExpanded, setIsFiltersExpanded] = usePersistedState<boolean>(
-    'history.isFiltersExpanded',
-    false
-  );
+  const [isFilterModalOpen, setIsFilterModalOpen] = useState<boolean>(false);
 
   // Bottom Pagination & Expanded Match Audit States
   const [currentPage, setCurrentPage] = usePersistedState<number>('history.currentPage', 1);
@@ -1788,474 +1785,162 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         />
       ) : (
         <>
-      {/* Expandable Filter Accordion: Market Scope Tabs (including Combos) + Full Filter Controls */}
-      <Card surface="default" padding="none" radius="2xl" className="overflow-hidden">
-        <div
-          className={`w-full min-h-[2.75rem] flex items-center justify-between gap-2 px-3.5 py-2 select-none transition-colors ${
-            isFiltersExpanded
-              ? 'bg-theme-card border-b border-theme-subdued'
-              : 'bg-transparent hover:bg-theme-subtle/50'
-          }`}
-        >
-          <button
-            id="history-filters-accordion-toggle"
-            type="button"
-            onClick={() => setIsFiltersExpanded((prev) => !prev)}
-            aria-expanded={isFiltersExpanded}
-            aria-controls="history-filters-accordion-panel"
-            className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left cursor-pointer rounded-lg py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-          >
-            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-              <Filter className="w-3.5 h-3.5 text-theme-primary shrink-0" />
-              <span className="text-xs font-semibold text-theme-main">
-                Market &amp; Evaluation Filters
-              </span>
-              <span className="text-2xs font-normal tabular-nums text-theme-sub truncate">
-                · {activeCategoryLabel} · {totalItems} of {totalRawCount}{' '}
-                {importedEvaluation ? 'imported' : 'historical'} matches
-              </span>
-              {activeFilterCount > 0 && (
-                <Badge variant="accent" size="xs">
-                  {activeFilterCount} active
-                </Badge>
-              )}
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0 text-xs font-medium text-theme-sub">
-              <span className="hidden sm:inline text-2xs">
-                {isFiltersExpanded ? 'Hide' : 'Expand'}
-              </span>
-              <ChevronDown
-                className={`w-4 h-4 transition-transform duration-150 ${
-                  isFiltersExpanded ? 'rotate-180 text-theme-primary' : ''
-                }`}
-              />
-            </div>
-          </button>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            {(topWinningLeagues.length > 0 || allTopWinningRefs.length > 0 || selectedLeague === 'TOP_WINNING') && (
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedLeague((prev) =>
-                    prev === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING'
-                  )
-                }
-                aria-pressed={selectedLeague === 'TOP_WINNING'}
-                title={
-                  selectedLeague === 'TOP_WINNING'
-                    ? 'Show all leagues'
-                    : `Filter by Top Winning Leagues (${topWinningAggregate.winRate}% avg win)`
-                }
-                className={`h-[1.75rem] px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  selectedLeague === 'TOP_WINNING'
-                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                    : 'bg-theme-subtle border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-card font-medium'
-                }`}
-              >
-                <Trophy
-                  className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'TOP_WINNING' ? 'text-theme-primary' : 'text-theme-success'
-                  }`}
-                />
-                <span className="hidden sm:inline">Top Winning</span>
-                <span className="sm:hidden">Top</span>
-                <span className="tabular-nums opacity-75">({topWinningLeagues.length || allTopWinningRefs.length})</span>
-              </button>
-            )}
-
-            {(mostLosingLeagues.length > 0 || allMostLosingRefs.length > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedLeague((prev) =>
-                    prev === 'EXCLUDE_LOSING' ? 'ALL' : 'EXCLUDE_LOSING'
-                  )
-                }
-                aria-pressed={selectedLeague === 'EXCLUDE_LOSING'}
-                title={
-                  selectedLeague === 'EXCLUDE_LOSING'
-                    ? 'Include all leagues'
-                    : `Exclude ${mostLosingLeagues.length || allMostLosingRefs.length} most losing leagues (${mostLosingAggregate.lossRate}% avg loss)`
-                }
-                className={`h-[1.75rem] px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  selectedLeague === 'EXCLUDE_LOSING'
-                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                    : 'bg-theme-subtle border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-card font-medium'
-                }`}
-              >
-                <Ban
-                  className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'EXCLUDE_LOSING' ? 'text-theme-primary' : 'text-theme-danger'
-                  }`}
-                />
-                <span className="hidden sm:inline">Excl. Losing</span>
-                <span className="sm:hidden">Excl.</span>
-                <span className="tabular-nums opacity-75">({mostLosingLeagues.length || allMostLosingRefs.length})</span>
-              </button>
-            )}
-
-            {hasActiveFilters && (
-              <Button
-                variant="subtle"
-                size="xs"
-                onClick={resetAllFilters}
-                title="Reset all market, search, date, confidence, outcome, and sort filters"
-              >
-                <span>Reset</span>
-              </Button>
-            )}
-          </div>
+      {/* Evaluation Filter Toolbar + Modal Trigger (Icon-Only Anchored Right) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+        <div className="min-w-0 flex-1 flex items-center gap-1.5 text-xs text-theme-sub tabular-nums">
+          <span className="font-medium text-theme-main truncate">{activeCategoryLabel}</span>
+          <span aria-hidden="true" className="text-theme-dim">
+            ·
+          </span>
+          <span className="truncate">
+            {totalItems.toLocaleString()} of {totalRawCount.toLocaleString()}{' '}
+            {importedEvaluation ? 'imported' : 'matches'}
+          </span>
         </div>
 
-        <div
-          id="history-filters-accordion-panel"
-          aria-labelledby="history-filters-accordion-toggle"
-          data-open={isFiltersExpanded ? 'true' : 'false'}
-          aria-hidden={!isFiltersExpanded}
-          className="accordion-grid"
-        >
-          <div className="accordion-inner">
-            <div className="p-3 sm:p-3.5 space-y-2.5">
-                {/* Wrapping Market Scope Selector covering All, Combos, 1X2, Over/Under, DC/DNB, BTTS, Team, Specials */}
-                <div
-                  role="group"
-                  aria-label="Filter historical evaluation by market category"
-                  className="flex flex-wrap items-center gap-1.5"
-                >
-                  {marketTabItems.map((item) => {
-                    const isActive = marketCategory === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        aria-pressed={isActive}
-                        onClick={() => {
-                          setMarketCategory(item.id);
-                          setSpecificMarket('AUTO');
-                        }}
-                        className={`h-7 px-2.5 rounded-lg border text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                          isActive
-                            ? 'border-theme-primary bg-theme-primary-subtle text-theme-primary font-semibold'
-                            : 'border-theme-subdued bg-theme-subtle/70 text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
-                        }`}
-                      >
-                        <span className="whitespace-nowrap">{item.label}</span>
-                        <span
-                          className={`text-2xs tabular-nums ${
-                            isActive ? 'text-theme-primary' : 'text-theme-dim'
-                          }`}
-                        >
-                          {item.count}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+          {(topWinningLeagues.length > 0 ||
+            allTopWinningRefs.length > 0 ||
+            selectedLeague === 'TOP_WINNING') && (
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedLeague((prev) => (prev === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING'))
+              }
+              aria-pressed={selectedLeague === 'TOP_WINNING'}
+              title={
+                selectedLeague === 'TOP_WINNING'
+                  ? 'Show all leagues'
+                  : `Filter by Top Winning Leagues (${topWinningAggregate.winRate}% avg win)`
+              }
+              className={`h-[2.2rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                selectedLeague === 'TOP_WINNING'
+                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
+              }`}
+            >
+              <Trophy
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  selectedLeague === 'TOP_WINNING' ? 'text-theme-primary' : 'text-theme-success'
+                }`}
+              />
+              <span className="hidden sm:inline">Top Winning</span>
+              <span className="sm:hidden">Top</span>
+              <span className="tabular-nums opacity-75">
+                {topWinningLeagues.length || allTopWinningRefs.length}
+              </span>
+            </button>
+          )}
 
-                {/* Responsive 7-Control Filter Matrix (2 balanced rows on desktop) */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-          {/* Search Team or Match */}
-          <div className="space-y-1 sm:col-span-2 lg:col-span-2">
-            <label
-              htmlFor="history-search-input"
-              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
+          {(mostLosingLeagues.length > 0 ||
+            allMostLosingRefs.length > 0 ||
+            selectedLeague === 'EXCLUDE_LOSING') && (
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedLeague((prev) =>
+                  prev === 'EXCLUDE_LOSING' ? 'ALL' : 'EXCLUDE_LOSING'
+                )
+              }
+              aria-pressed={selectedLeague === 'EXCLUDE_LOSING'}
+              title={
+                selectedLeague === 'EXCLUDE_LOSING'
+                  ? 'Include all leagues'
+                  : `Exclude ${mostLosingLeagues.length || allMostLosingRefs.length} most losing leagues (${mostLosingAggregate.lossRate}% avg loss)`
+              }
+              className={`h-[2.2rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                selectedLeague === 'EXCLUDE_LOSING'
+                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
+              }`}
             >
-              <Search className="w-3.5 h-3.5 text-theme-sub" />
-              <span>Search match</span>
-            </label>
-            <Input
-              id="history-search-input"
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onClear={() => setSearchQuery('')}
-              placeholder="Search team, league, or market..."
-              inputSize="sm"
-              surface="subtle"
-              leftIcon={<Search className="w-3.5 h-3.5" />}
-            />
-          </div>
+              <Ban
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  selectedLeague === 'EXCLUDE_LOSING' ? 'text-theme-primary' : 'text-theme-danger'
+                }`}
+              />
+              <span className="hidden sm:inline">Excl. Losing</span>
+              <span className="sm:hidden">Excl.</span>
+              <span className="tabular-nums opacity-75">
+                {mostLosingLeagues.length || allMostLosingRefs.length}
+              </span>
+            </button>
+          )}
 
-          {/* Filter by League */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-1.5">
-              <label
-                htmlFor="history-league-filter"
-                className="text-xs font-medium text-theme-dim flex items-center gap-1.5 shrink-0"
-              >
-                <Trophy className="w-3.5 h-3.5 text-theme-sub" />
-                <span>League</span>
-              </label>
-              <div className="flex items-center gap-1 min-w-0">
-                {topWinningLeagues.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedLeague((prev) => (prev === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING'))
-                    }
-                    title={`Filter by Top Winning Leagues (${topWinningAggregate.winRate}% avg win)`}
-                    className={`text-2xs font-medium px-1.5 py-0.5 rounded-md whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                      selectedLeague === 'TOP_WINNING'
-                        ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                        : 'text-theme-success hover:bg-theme-subtle'
-                    }`}
-                  >
-                    Top ({topWinningLeagues.length || allTopWinningRefs.length})
-                  </button>
-                )}
-                {(mostLosingLeagues.length > 0 || allMostLosingRefs.length > 0) && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedLeague((prev) =>
-                        prev === 'EXCLUDE_LOSING' ? 'ALL' : 'EXCLUDE_LOSING'
-                      )
-                    }
-                    title={`Exclude Most Losing Leagues (${mostLosingAggregate.lossRate}% avg loss)`}
-                    className={`text-2xs font-medium px-1.5 py-0.5 rounded-md whitespace-nowrap cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                      selectedLeague === 'EXCLUDE_LOSING'
-                        ? 'bg-theme-primary text-theme-primary-text font-semibold'
-                        : 'text-theme-danger hover:bg-theme-subtle'
-                    }`}
-                  >
-                    Excl. ({mostLosingLeagues.length || allMostLosingRefs.length})
-                  </button>
-                )}
-              </div>
-            </div>
-            <Select
-              id="history-league-filter"
-              aria-label="Filter predictions by league"
-              value={selectedLeague}
-              onChange={(e) => setSelectedLeague(e.target.value)}
-              surface="subtle"
-              selectSize="sm"
-              containerClassName="w-full"
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              title="Reset all filters"
+              aria-label="Reset all filters"
+              className="h-[2.2rem] px-2.5 rounded-xl border border-theme-subdued bg-theme-card hover:bg-theme-subtle text-xs font-medium text-theme-sub hover:text-theme-main inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
             >
-              <option value="ALL" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
-                All Leagues ({totalRawCount})
-              </option>
-              {(topWinningLeagues.length > 0 || allTopWinningRefs.length > 0) && (
-                <option value="TOP_WINNING" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
-                  Top Winning Leagues ({topWinningLeagues.length || allTopWinningRefs.length} · {topWinningAggregate.winRate}% win)
-                </option>
-              )}
-              {(mostLosingLeagues.length > 0 || allMostLosingRefs.length > 0) && (
-                <option value="EXCLUDE_LOSING" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
-                  Exclude Most Losing Leagues ({mostLosingLeagues.length || allMostLosingRefs.length} · {mostLosingAggregate.lossRate}% loss)
-                </option>
-              )}
-              {favorites.length > 0 && (
-                <option value="FAVORITES" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
-                  Favorite Leagues ({favorites.length})
-                </option>
-              )}
-              {topWinningLeagues.length > 0 && (
-                <optgroup label="Top Winning Leagues (By Eval Win)">
-                  {topWinningLeagues.map((opt) => (
-                    <option
-                      key={`top-${opt.value}`}
-                      value={opt.value}
-                      className="bg-[var(--bg-primary)] text-[var(--text-primary)]"
-                    >
-                      #{opt.topWinningRank} {opt.label} ({opt.winRate}% · {opt.won}W-{opt.lost}L)
-                      {opt.isFav ? ' · Fav' : ''}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {mostLosingLeagues.length > 0 && (
-                <optgroup label="Most Losing Leagues (Excluded)">
-                  {mostLosingLeagues.map((opt) => (
-                    <option
-                      key={`losing-${opt.value}`}
-                      value={opt.value}
-                      className="bg-[var(--bg-primary)] text-[var(--text-primary)]"
-                    >
-                      #{opt.mostLosingRank} {opt.label} ({opt.lossRate}% loss · {opt.won}W-{opt.lost}L)
-                      {opt.isFav ? ' · Fav' : ''}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {otherLeagueOptions.length > 0 && (
-                <optgroup
-                  label={
-                    topWinningLeagues.length > 0 || mostLosingLeagues.length > 0
-                      ? 'Other Evaluated Leagues'
-                      : 'Leagues'
-                  }
-                >
-                  {otherLeagueOptions.map((opt) => (
-                    <option
-                      key={`other-${opt.value}`}
-                      value={opt.value}
-                      className="bg-[var(--bg-primary)] text-[var(--text-primary)]"
-                    >
-                      {opt.label} ({opt.count}
-                      {opt.settled > 0 ? ` · ${opt.winRate}%` : ''})
-                      {opt.isFav ? ' · Fav' : ''}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </Select>
-          </div>
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Reset</span>
+            </button>
+          )}
 
-          {/* Specific Market (including Combo markets) */}
-          <div className="space-y-1">
-            <label
-              htmlFor="history-specific-market"
-              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
-            >
-              <Layers className="w-3.5 h-3.5 text-theme-sub" />
-              <span>Specific market</span>
-            </label>
-            <Select
-              id="history-specific-market"
-              aria-label="Filter by specific market"
-              value={specificMarket}
-              onChange={(e) => setSpecificMarket(e.target.value)}
-              surface="subtle"
-              selectSize="sm"
-              containerClassName="w-full"
-            >
-              <option value="AUTO" className="bg-[var(--bg-primary)] text-[var(--text-primary)]">
-                Best Pick ({activeCategoryLabel})
-              </option>
-              {marketCategory === 'ALL' ? (
-                HISTORY_MARKET_CATEGORIES.filter((c) => c.id !== 'ALL').map((cat) => (
-                  <optgroup key={cat.id} label={cat.label}>
-                    {SPECIFIC_MARKET_OPTIONS_BY_CATEGORY[
-                      cat.id as Exclude<HistoryMarketCategory, 'ALL'>
-                    ].map((opt) => (
-                      <option
-                        key={opt.key}
-                        value={opt.key}
-                        className="bg-[var(--bg-primary)] text-[var(--text-primary)]"
-                      >
-                        {opt.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))
-              ) : (
-                SPECIFIC_MARKET_OPTIONS_BY_CATEGORY[marketCategory].map((opt) => (
-                  <option
-                    key={opt.key}
-                    value={opt.key}
-                    className="bg-[var(--bg-primary)] text-[var(--text-primary)]"
-                  >
-                    {opt.label}
-                  </option>
-                ))
-              )}
-            </Select>
-          </div>
+          <button
+            id="history-filters-modal-btn"
+            type="button"
+            onClick={() => setIsFilterModalOpen(true)}
+            aria-label={
+              activeFilterCount > 0
+                ? `Open evaluation filters (${activeFilterCount} active)`
+                : 'Open evaluation filters'
+            }
+            title="Filter & Sort"
+            className={`h-[2.2rem] min-w-[2.2rem] px-2.5 rounded-xl border inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+              activeFilterCount > 0
+                ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-subtle'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4 shrink-0" />
+            {activeFilterCount > 0 && (
+              <span className="h-[1.125rem] min-w-[1.125rem] px-1 rounded-md bg-theme-primary text-theme-primary-text text-2xs font-bold tabular-nums inline-flex items-center justify-center leading-none">
+                {activeFilterCount}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
 
-          {/* Date Filter */}
-          <div className="space-y-1">
-            <label
-              htmlFor="history-date-filter"
-              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
-            >
-              <Calendar className="w-3.5 h-3.5 text-theme-sub" />
-              <span>Date filter</span>
-            </label>
-            <Select
-              id="history-date-filter"
-              aria-label="Filter predictions by date"
-              value={dateFilter}
-              onChange={(e) => setDateFilter(e.target.value)}
-              surface="subtle"
-              selectSize="sm"
-              containerClassName="w-full"
-              options={getHistoryDateFilterOptions().map((opt) => ({
-                value: opt.key,
-                label: opt.label,
-              }))}
-            />
-          </div>
-
-          {/* Probability Range Filter */}
-          <div className="space-y-1">
-            <label
-              htmlFor="history-prob-filter"
-              className="text-xs font-medium text-theme-dim flex items-center gap-1.5"
-            >
-              <Percent className="w-3.5 h-3.5 text-theme-sub" />
-              <span>Probability %</span>
-            </label>
-            <Select
-              id="history-prob-filter"
-              aria-label="Filter predictions by probability range"
-              value={probFilter}
-              onChange={(e) => setProbFilter(e.target.value)}
-              surface="subtle"
-              selectSize="sm"
-              containerClassName="w-full"
-              options={PROB_RANGE_OPTIONS}
-            />
-          </div>
-
-          {/* Result Status */}
-          <div className="space-y-1">
-            <label
-              htmlFor="history-outcome-filter"
-              className="text-xs font-medium text-theme-dim block"
-            >
-              Result status
-            </label>
-            <Select
-              id="history-outcome-filter"
-              aria-label="Filter by evaluation result status"
-              value={outcomeFilter}
-              onChange={(e) => setOutcomeFilter(e.target.value as EvaluationOutcomeFilter)}
-              surface="subtle"
-              selectSize="sm"
-              containerClassName="w-full"
-              options={[
-                { value: 'ALL', label: 'All Outcomes' },
-                { value: 'WON', label: 'Hits / Won' },
-                { value: 'LOST', label: 'Missed / Lost' },
-                { value: 'VOID', label: 'Void (DNB Draw)' },
-                ...(importedEvaluation
-                  ? [{ value: 'PENDING', label: 'Pending FT' }]
-                  : []),
-              ]}
-            />
-          </div>
-
-          {/* Sort Order */}
-          <div className="space-y-1">
-            <label
-              htmlFor="history-sort-mode"
-              className="text-2xs font-medium text-theme-sub uppercase tracking-[0.05em] block"
-            >
-              Sort Order
-            </label>
-            <Select
-              id="history-sort-mode"
-              aria-label="Sort predictions"
-              value={sortMode}
-              onChange={(e) => setSortMode(e.target.value as HistorySortMode)}
-              surface="subtle"
-              selectSize="sm"
-              containerClassName="w-full"
-              options={[
-                { value: 'DATE_DESC', label: 'Newest Date First' },
-                { value: 'PROB_DESC', label: 'Highest Probability %' },
-                { value: 'PROB_ASC', label: 'Lowest Probability %' },
-              ]}
-            />
-          </div>
-                </div>
-              </div>
-            </div>
-          </div>
-      </Card>
+      <HistoryEvaluationFilterModal
+        isOpen={isFilterModalOpen}
+        onClose={() => setIsFilterModalOpen(false)}
+        marketCategory={marketCategory}
+        setMarketCategory={setMarketCategory}
+        specificMarket={specificMarket}
+        setSpecificMarket={setSpecificMarket}
+        activeCategoryLabel={activeCategoryLabel}
+        marketTabItems={marketTabItems}
+        searchQuery={searchQuery}
+        setSearchQuery={setSearchQuery}
+        selectedLeague={selectedLeague}
+        setSelectedLeague={setSelectedLeague}
+        dateFilter={dateFilter}
+        setDateFilter={setDateFilter}
+        probFilter={probFilter}
+        setProbFilter={setProbFilter}
+        outcomeFilter={outcomeFilter}
+        setOutcomeFilter={setOutcomeFilter}
+        sortMode={sortMode}
+        setSortMode={setSortMode}
+        hasImportedEvaluation={Boolean(importedEvaluation)}
+        totalRawCount={totalRawCount}
+        totalFilteredCount={totalItems}
+        favoritesCount={favorites.length}
+        topWinningLeagues={topWinningLeagues}
+        mostLosingLeagues={mostLosingLeagues}
+        otherLeagueOptions={otherLeagueOptions}
+        topWinningCount={topWinningLeagues.length || allTopWinningRefs.length}
+        mostLosingCount={mostLosingLeagues.length || allMostLosingRefs.length}
+        topWinningWinRate={topWinningAggregate.winRate}
+        mostLosingLossRate={mostLosingAggregate.lossRate}
+        activeFilterCount={activeFilterCount}
+        onResetFilters={resetAllFilters}
+      />
 
       {/* Imported File Info Strip (when evaluating uploaded JSON) */}
       {importedEvaluation && (
@@ -2975,6 +2660,18 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         <EmptyState
           icon={<Filter className="w-5 h-5" />}
           title="No matching predictions found"
+          actions={
+            hasActiveFilters ? (
+              <>
+                <Button variant="secondary" size="xs" onClick={() => setIsFilterModalOpen(true)}>
+                  Adjust filters
+                </Button>
+                <Button variant="ghost" size="xs" onClick={resetAllFilters}>
+                  Reset filters
+                </Button>
+              </>
+            ) : undefined
+          }
           minHeight="min-h-[9.75rem]"
         />
       ) : (

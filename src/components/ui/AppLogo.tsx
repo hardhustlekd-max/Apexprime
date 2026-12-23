@@ -13,6 +13,7 @@ export type AppLogoVariant =
 
 export interface AppLogoProps {
   size?: number;
+  usePx?: boolean;
   variant?: AppLogoVariant;
   mode?: ThemeMode;
   className?: string;
@@ -90,6 +91,7 @@ function normalizeVariant(id?: string | null): AppLogoVariant {
 
 export const AppLogo: React.FC<AppLogoProps> = ({
   size = 32,
+  usePx = false,
   variant,
   mode,
   className = '',
@@ -126,8 +128,8 @@ export const AppLogo: React.FC<AppLogoProps> = ({
       aria-label={title}
       className={`shrink-0 block ${className}`}
       style={{
-        width: `${size / 16}rem`,
-        height: `${size / 16}rem`,
+        width: usePx ? `${size}px` : `${size / 16}rem`,
+        height: usePx ? `${size}px` : `${size / 16}rem`,
         background: 'transparent',
       }}
     >
