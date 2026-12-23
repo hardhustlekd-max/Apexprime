@@ -134,17 +134,6 @@ export class CompletenessService {
     const registryByCode = new Map(registryList.map((r) => [r.leagueCode.toLowerCase(), r]));
     const histCountByLeague = db.getLeagueRegistryMatchCountMap();
 
-    const scrapedMap = new Map<string, any>();
-    for (const sm of scrapedMatches) {
-      if (sm.matchId) {
-        scrapedMap.set(sm.matchId, sm);
-        scrapedMap.set(`fs_${sm.matchId}`, sm);
-      }
-      if (sm.home?.name && sm.away?.name) {
-        scrapedMap.set(`${sm.home.name.toLowerCase()}__${sm.away.name.toLowerCase()}`, sm);
-      }
-    }
-
     const leagueCountCache = new Map<string, number>();
     const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
 
@@ -213,7 +202,6 @@ export class CompletenessService {
         fEval,
         allMatches,
         cachedH2H,
-        scrapedMap,
         {
           leagueCountCache,
           standingsTable: fixtureStandings,

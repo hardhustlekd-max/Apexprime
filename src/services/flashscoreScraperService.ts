@@ -37,6 +37,7 @@ export type { CircuitState };
 import { GLOBAL_LEAGUES_DATASET } from '../core/globalLeaguesDataset.js';
 import {
   getCurrentSeason,
+  getSeasonForDateStr,
   getUtcDateStr,
   matchesDateFilter,
   normalizeDateStr,
@@ -212,7 +213,7 @@ export class FlashscoreScraperService {
               historicalMatchesToSave.push({
                 id: `fs_hist_${m.matchId}`,
                 div: code,
-                season: getCurrentSeason(),
+                season: getSeasonForDateStr(dateStr),
                 matchDate: dateStr,
                 homeTeam: m.homeTeam,
                 awayTeam: m.awayTeam,
@@ -287,21 +288,6 @@ export class FlashscoreScraperService {
   }
 
 
-  /**
-   * Disabled automatic upcoming-fixture fetcher.
-   * Upcoming fixture fetching is strictly limited to the manual Full Sync process (Melbet).
-   */
-  public async ensureUpcomingMultiDayCoverage(): Promise<void> {
-    return;
-  }
-
-  /**
-   * Read-only upcoming fixture accessor backed by SQLite.
-   * Upcoming fixture ingestion runs strictly via Melbet inside the manual Full Sync process.
-   */
-  async getUpcomingFixtures(dateFilter?: string, _forceRefresh = false): Promise<Fixture[]> {
-    return isSqliteEnabled() ? db.getUpcomingFixtures(undefined, dateFilter) : [];
-  }
 
   /**
    * Scrapes multi-day upcoming Flashscore fixtures (days 0..7) and saves them into flashscore_scraped_matches
@@ -1468,7 +1454,7 @@ export class FlashscoreScraperService {
         historicalMatches.push({
           id: `fs_hist_${m.matchId}`,
           div: code,
-          season: getCurrentSeason(),
+          season: getSeasonForDateStr(dateStr),
           matchDate: dateStr,
           homeTeam: m.homeTeam,
           awayTeam: m.awayTeam,

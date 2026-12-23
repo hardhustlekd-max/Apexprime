@@ -327,22 +327,32 @@ function runChronologicalWalkForward(
 
     // Point B: Early-season prior shrinkage scaled by V_L
     const wPrior = useCalibration ? 5 * vL : 5;
-    const avgLeaguePerTeam = (avgHome + avgAway) / 2;
+    const effLeaguePriorW = useCalibration ? lPriorW * vL : lPriorW;
+    const adjAvgHome = (lStat.homeGoals + effLeaguePriorW * 1.56) / (lStat.count + effLeaguePriorW);
+    const adjAvgAway = (lStat.awayGoals + effLeaguePriorW * 1.24) / (lStat.count + effLeaguePriorW);
+    const avgLeaguePerTeam = (adjAvgHome + adjAvgAway) / 2;
     const hAttackAdj = ((hSt.wGfSum + wPrior * avgLeaguePerTeam) / (hSt.wN + wPrior)) / avgLeaguePerTeam;
     const hDefenseAdj = ((hSt.wGaSum + wPrior * avgLeaguePerTeam) / (hSt.wN + wPrior)) / avgLeaguePerTeam;
     const aAttackAdj = ((aSt.wGfSum + wPrior * avgLeaguePerTeam) / (aSt.wN + wPrior)) / avgLeaguePerTeam;
     const aDefenseAdj = ((aSt.wGaSum + wPrior * avgLeaguePerTeam) / (aSt.wN + wPrior)) / avgLeaguePerTeam;
 
+    // Embed residual Elo directly into scoring rates (aligned with ApexEngine.predictMatch; no post-hoc temp scaling)
+    const eloPureDiff = hElo - aElo;
+    const minSampleCount = Math.min(hSt.count, aSt.count);
+    const eloResidualW = Math.max(0.25, 1.0 - minSampleCount / 18);
+    const eloMultH = Math.max(0.84, Math.min(1.20, Math.pow(10, (eloPureDiff * eloResidualW) / 1800)));
+    const eloMultA = Math.max(0.84, Math.min(1.20, Math.pow(10, (-eloPureDiff * eloResidualW) / 1800)));
+
     const lambda = Math.max(
       0.22,
-      Math.min(4.0, avgHome * Math.pow(hAttackAdj * aDefenseAdj, 0.88))
+      Math.min(4.0, adjAvgHome * Math.pow(hAttackAdj * aDefenseAdj, 0.90) * eloMultH)
     );
     const mu = Math.max(
       0.22,
-      Math.min(4.0, avgAway * Math.pow(aAttackAdj * hDefenseAdj, 0.88))
+      Math.min(4.0, adjAvgAway * Math.pow(aAttackAdj * hDefenseAdj, 0.90) * eloMultA)
     );
 
-    // Bivariate Dixon-Coles 7x7 raw probabilities
+    // Bivariate Dixon-Coles 7x7 probabilities (V_L acts structurally through K_eff & prior shrinkage, T = 1.0)
     let pH = 0;
     let pD = 0;
     let pA = 0;
@@ -358,22 +368,12 @@ function runChronologicalWalkForward(
         else pA += p;
       }
     }
-    pH /= totalP || 1;
-    pD /= totalP || 1;
-    pA /= totalP || 1;
-
-    const eloExp = ApexEngine.getEloWinExpectancy(hElo, aElo, matchHA);
-    let mixH = 0.85 * pH + 0.15 * eloExp.homeWinProb;
-    let mixD = 0.85 * pD + 0.15 * eloExp.drawProb;
-    let mixA = 0.85 * pA + 0.15 * eloExp.awayWinProb;
-
-    if (useCalibration) {
-      // Point C: Post-processing temperature scaling T = V_L ^ alpha
-      const scaled = ApexEngine.applyTemperatureScaling(mixH, mixD, mixA, vL, alpha);
-      mixH = scaled.homeWinProb;
-      mixD = scaled.drawProb;
-      mixA = scaled.awayWinProb;
-    }
+    const mixH = pH / (totalP || 1);
+    const mixD = pD / (totalP || 1);
+    const mixA = pA / (totalP || 1);
+    void alpha;
+    void avgHome;
+    void avgAway;
 
     samples.push({
       matchIndex: i,
@@ -637,34 +637,15 @@ export function runOutOfSampleVolatilityBacktest(
     vlMap.set(rec.league_id, rec.is_fallback ? 1.0 : rec.volatility_coefficient);
   }
 
-  // Cross-validate alpha in [0.5, 1.5] minimizing combined Log-Loss + ECE on validation split
-  const alphaCandidates = [0.5, 0.75, 1.0, 1.25, 1.5];
-  let bestAlpha = 1.0;
-  let bestScore = Infinity;
+  // Live ApexEngine fixes temperature = 1.0 and expresses V_L structurally via K_eff,
+  // prior shrinkage, and dispersion sigma; evaluate structural calibration directly.
+  const bestAlpha = 1.0;
 
-  const cvIdArray = new Set<number>();
   const testIndexSet = new Set<number>();
   for (let i = 0; i < sorted.length; i++) {
-    if (cvIds.has(sorted[i].id)) cvIdArray.add(i);
     if (testIds.has(sorted[i].id)) testIndexSet.add(i);
   }
-
-  for (const candAlpha of alphaCandidates) {
-    const walk = runChronologicalWalkForward(sorted, {
-      volatilityLookup: vlMap,
-      temperatureAlpha: candAlpha,
-      usePipelineCalibration: true,
-    });
-    const cvSamples = walk.samples.filter((s) => cvIdArray.has(s.matchIndex));
-    if (cvSamples.length === 0) continue;
-    const ll = computeMulticlassLogLoss(cvSamples);
-    const { ece } = computeExpectedCalibrationError(cvSamples, 10);
-    const objective = ll + 0.5 * ece;
-    if (objective < bestScore) {
-      bestScore = objective;
-      bestAlpha = candAlpha;
-    }
-  }
+  void cvIds;
 
   const finalRecords = adjustedRecords.map((r) => ({
     ...r,

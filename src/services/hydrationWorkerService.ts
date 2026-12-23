@@ -3,7 +3,7 @@ import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { isMatchStarted, getFixtureKickoffMs } from '../core/dateUtils.js';
 import { isExcludedLeague } from '../core/leagueMapper.js';
-import { getLeaguePopularityScore } from '../core/leaguePriority.js';
+import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
 import { H2H_PARSER_VERSION, isPopulatedH2HMeasurement } from '../core/feedParser.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { completenessService, DetailedCompletenessSummary } from '../core/completenessService.js';
@@ -439,7 +439,8 @@ export class HydrationWorkerService {
         if (this.processedInSession > 0) {
           completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
           try {
-            ServerEngine.refreshAndPersistLeagueRules();
+            ServerEngine.invalidateHistoricalUniverseCache();
+            ServerEngine.ensureVolatilitiesAndRulesFresh();
           } catch {}
           melbetOddsService.trimIdleCaches();
         }
@@ -482,6 +483,13 @@ export class HydrationWorkerService {
 
         // Cooperative micro-yield between individual tasks
         await new Promise((r) => setTimeout(r, 40));
+      }
+
+      if (touchedLeagueCodes.size > 0) {
+        try {
+          ServerEngine.invalidateHistoricalUniverseCache();
+          ServerEngine.ensureVolatilitiesAndRulesFresh();
+        } catch {}
       }
 
       if (touchedFixtureIds.size > 0 || touchedLeagueCodes.size > 0) {
@@ -549,6 +557,7 @@ export class HydrationWorkerService {
             archiveMatchesCount: Math.max(prevCount, matches.length),
           },
         ]);
+        ServerEngine.invalidateHistoricalUniverseCache();
         return { status: 'COMPLETED', leagueCode };
       }
       return {
@@ -598,6 +607,9 @@ export class HydrationWorkerService {
           shouldStop: () => this.stopRequested || !isScrapingEnabled() || Boolean(this.pauseCheck?.()),
         }
       );
+      if (enriched > 0) {
+        ServerEngine.invalidateHistoricalUniverseCache();
+      }
       return {
         status: enriched > 0 ? 'COMPLETED' : 'SKIPPED',
         reason: enriched === 0 ? 'No shot telemetry returned' : undefined,
@@ -684,6 +696,7 @@ export class HydrationWorkerService {
         const lCode = (f.league || '').toLowerCase().trim();
         return Boolean(lCode && touchedLeagueCodes.has(lCode));
       })
+      .sort((a, b) => getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b))
       .slice(0, 80);
 
     if (candidateFixtures.length === 0) return;
@@ -693,16 +706,6 @@ export class HydrationWorkerService {
     const scrapedMatches = db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
     const allMatches = ServerEngine.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
     const standingsLookup = ServerEngine.buildStandingsLookup(db.getAllLeagueStandingsTables());
-    const scrapedMap = new Map<string, any>();
-    for (const sm of scrapedMatches) {
-      if (sm.matchId) {
-        scrapedMap.set(sm.matchId, sm);
-        scrapedMap.set(`fs_${sm.matchId}`, sm);
-      }
-      if (sm.home?.name && sm.away?.name) {
-        scrapedMap.set(`${sm.home.name.toLowerCase()}__${sm.away.name.toLowerCase()}`, sm);
-      }
-    }
 
     const leagueCountCache = new Map<string, number>();
     const targetsToRepredict: Fixture[] = [];
@@ -734,7 +737,6 @@ export class HydrationWorkerService {
         fWithOdds,
         allMatches,
         cachedH2H,
-        scrapedMap,
         { leagueCountCache, standingsTable, quiet: true }
       );
 

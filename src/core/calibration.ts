@@ -35,14 +35,52 @@ export interface BinaryCalibrationSample {
   actual: 0 | 1;
 }
 
-let activeCalibrationProfile: CalibrationProfile | null = null;
+let activeStatsOnlyCalibrationProfile: CalibrationProfile | null = null;
+let activeOddsAnchoredCalibrationProfile: CalibrationProfile | null = null;
 
 export function setActiveCalibrationProfile(profile: CalibrationProfile | null): void {
-  activeCalibrationProfile = profile;
+  if (!profile) {
+    activeStatsOnlyCalibrationProfile = null;
+    activeOddsAnchoredCalibrationProfile = null;
+    return;
+  }
+  if (profile.regime === 'ODDS_ANCHORED') {
+    activeOddsAnchoredCalibrationProfile = profile;
+  } else {
+    activeStatsOnlyCalibrationProfile = profile;
+  }
 }
 
-export function getActiveCalibrationProfile(): CalibrationProfile | null {
-  return activeCalibrationProfile;
+export function getActiveCalibrationProfile(
+  regime?: 'ODDS_ANCHORED' | 'STATS_ONLY'
+): CalibrationProfile | null {
+  if (regime === 'ODDS_ANCHORED') return activeOddsAnchoredCalibrationProfile;
+  if (regime === 'STATS_ONLY') return activeStatsOnlyCalibrationProfile;
+  return activeOddsAnchoredCalibrationProfile || activeStatsOnlyCalibrationProfile;
+}
+
+/**
+ * Resolves the calibration profile strictly matching the prediction's data regime.
+ * Prevents STATS_ONLY Platt distortions from being applied to Melbet-anchored predictions.
+ */
+export function getCalibrationProfileForRegime(
+  explicitProfile: CalibrationProfile | null | undefined,
+  regime: 'ODDS_ANCHORED' | 'STATS_ONLY'
+): CalibrationProfile | null {
+  if (explicitProfile === null) return null;
+  if (explicitProfile !== undefined) {
+    if (regime === 'ODDS_ANCHORED') {
+      return explicitProfile.regime === 'ODDS_ANCHORED'
+        ? explicitProfile
+        : activeOddsAnchoredCalibrationProfile;
+    }
+    return !explicitProfile.regime || explicitProfile.regime === 'STATS_ONLY'
+      ? explicitProfile
+      : activeStatsOnlyCalibrationProfile;
+  }
+  return regime === 'ODDS_ANCHORED'
+    ? activeOddsAnchoredCalibrationProfile
+    : activeStatsOnlyCalibrationProfile;
 }
 
 function clampProb(p: number): number {

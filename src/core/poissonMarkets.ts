@@ -95,6 +95,37 @@ function computeRecentConcededAvg(recent?: Array<{ goalsAgainst?: number }>): nu
 }
 
 /**
+ * Derives consistent effectiveMinDepth across stored prediction payloads so callers
+ * outside ServerEngine do not silently degrade or mismatch depth gating.
+ */
+export function inferEffectiveMinDepthFromPrediction(
+  prediction: PoissonPrediction,
+  fallbackMostLikely?: { effectiveMinDepth?: number }
+): number | undefined {
+  const stored = fallbackMostLikely?.effectiveMinDepth ?? prediction.mostLikelyOutcome?.effectiveMinDepth;
+  const hasXgCounts =
+    prediction.xgBreakdown?.homeRollingMatchesEvaluated !== undefined &&
+    prediction.xgBreakdown?.awayRollingMatchesEvaluated !== undefined;
+  const h2hRecentMin = Math.min(
+    prediction.measurements?.h2h?.homeRecentMatches?.length ?? 0,
+    prediction.measurements?.h2h?.awayRecentMatches?.length ?? 0
+  );
+  const standingsPlayedMin = Math.min(
+    prediction.standingsContext?.home?.played ?? 0,
+    prediction.standingsContext?.away?.played ?? 0
+  );
+  const actualRolling = hasXgCounts
+    ? Math.min(
+        prediction.xgBreakdown!.homeRollingMatchesEvaluated!,
+        prediction.xgBreakdown!.awayRollingMatchesEvaluated!
+      )
+    : h2hRecentMin;
+  const observed = Math.max(actualRolling, standingsPlayedMin >= 2 ? standingsPlayedMin : 0);
+  if (stored !== undefined) return Math.max(stored, observed);
+  return observed > 0 ? observed : undefined;
+}
+
+/**
  * Computes all derived betting market probabilities, EV edges, Kelly stakes,
  * and conviction-gated most likely outcome from a Poisson prediction.
  */
@@ -446,18 +477,26 @@ export function calculatePredictionMarkets(
     prediction.measurements?.h2h?.homeRecentMatches?.length ?? 0,
     prediction.measurements?.h2h?.awayRecentMatches?.length ?? 0
   );
+  const standingsPlayedMin = Math.min(
+    prediction.standingsContext?.home?.played ?? 0,
+    prediction.standingsContext?.away?.played ?? 0
+  );
   const actualRollingMinDepth = hasXgMatchCounts
     ? Math.min(
         prediction.xgBreakdown!.homeRollingMatchesEvaluated!,
         prediction.xgBreakdown!.awayRollingMatchesEvaluated!
       )
     : h2hRecentMin;
+  const effectiveObservedDepth = Math.max(actualRollingMinDepth, standingsPlayedMin >= 2 ? standingsPlayedMin : 0);
+  const storedEffectiveDepth = prediction.mostLikelyOutcome?.effectiveMinDepth;
   const inferredMinDepth =
     options?.effectiveMinDepth !== undefined
       ? hasXgMatchCounts
-        ? Math.min(options.effectiveMinDepth, actualRollingMinDepth)
+        ? Math.min(options.effectiveMinDepth, Math.max(actualRollingMinDepth, standingsPlayedMin >= 2 ? standingsPlayedMin : 0))
         : options.effectiveMinDepth
-      : actualRollingMinDepth;
+      : storedEffectiveDepth !== undefined
+      ? Math.max(storedEffectiveDepth, effectiveObservedDepth)
+      : effectiveObservedDepth;
 
   const hasStandings = Boolean(prediction.standingsContext?.home && prediction.standingsContext?.away);
   const hasMarketOdds = Boolean(oddsObj);

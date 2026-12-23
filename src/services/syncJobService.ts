@@ -78,7 +78,7 @@ function attachPredictionsToLiveScores(liveScores: LiveScore[]): Fixture[] {
       kickOffTime: s.status === 'FINISHED' ? 'FT' : s.minute ? `${s.minute}'` : 'Live',
       homeTeam: s.homeTeam || stored?.homeTeam || '',
       awayTeam: s.awayTeam || stored?.awayTeam || '',
-      status: 'LIVE' as const,
+      status: s.status === 'FINISHED' ? ('FINISHED' as const) : ('LIVE' as const),
       minute: s.minute,
       score: { home: s.homeScore, away: s.awayScore },
     };
@@ -1150,20 +1150,9 @@ export class SyncJobService {
         }
       }
 
-      if (isSqliteEnabled()) {
-        try {
-          ServerEngine.refreshAndPersistLeagueRules();
-        } catch {}
-        try {
-          leaguePerformanceDb.recomputeAndPersistRankings();
-        } catch {}
-      }
-
-      const histPredCount = predictionsDb.countHistoricalPredictions();
-
       // Step 8: Scrape active live scores (pure data scraping, no prediction calculation)
       this.updateProgress(jobId, {
-        progress: 92,
+        progress: 91,
         stepIndex: 8,
         totalSteps: 8,
         currentStep: 'Scraping active live scores and updating database...',
@@ -1189,6 +1178,21 @@ export class SyncJobService {
       if (this.isTerminated(jobId)) return;
 
       if (isSqliteEnabled()) {
+        // Strict post-sync ordering: invalidate historical cache -> settle newly scraped finished results ->
+        // refresh Volatilities -> League Rules -> League Performance Rankings -> rebuild worker index
+        try {
+          ServerEngine.invalidateHistoricalUniverseCache();
+        } catch {}
+        try {
+          await predictionsDb.reconcileStaleMatches(true);
+        } catch {}
+        try {
+          const { allMatches } = ServerEngine.ensureVolatilitiesAndRulesFresh();
+          ServerEngine.ensureCalibrationProfileFresh(allMatches);
+        } catch {}
+        try {
+          leaguePerformanceDb.recomputeAndPersistRankings();
+        } catch {}
         try {
           if (getAutoOptimizeDbEnabled()) {
             runSqliteStorageMaintenance({
@@ -1199,11 +1203,11 @@ export class SyncJobService {
           } else {
             checkpointSqliteWal('PASSIVE');
           }
-          ServerEngine.invalidateHistoricalUniverseCache();
           fixturesWorkerService.invalidate('all');
           await fixturesWorkerService.ensureIndexReady(true);
         } catch {}
       }
+      const histPredCount = predictionsDb.countHistoricalPredictions();
       invalidatePublicPerformanceCache();
 
       if (isSqliteEnabled() && isScrapingEnabled() && !this.isTerminated(jobId)) {
@@ -1317,12 +1321,12 @@ export class SyncJobService {
 
       if (!isSqliteEnabled() || this.isTerminated(jobId)) return;
 
-      const upcoming = getUnstartedUpcomingFixturesForPrediction();
+      let upcoming = getUnstartedUpcomingFixturesForPrediction();
       this.touchHeartbeat(jobId);
 
-      const totalCount = upcoming.length;
+      const initialCount = upcoming.length;
 
-      if (totalCount === 0) {
+      if (initialCount === 0) {
         let backfilledCompleted = 0;
         if (options.resetData) {
           await predictionsDb.clearPredictions('all', 'reset_predictions');
@@ -1357,44 +1361,34 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 2: Either reset all prediction data & measurement caches or refresh upcoming predictions only
-      this.updateProgress(jobId, {
-        progress: 15,
-        stepIndex: 2,
-        totalSteps: 3,
-        upcomingCount: totalCount,
-        matchesCount: 0,
-        skippedCount: 0,
-        currentStep: options.resetData
-          ? `Resetting all existing prediction data and caches before calculating all-market & combo predictions for ${totalCount} matches...`
-          : `Refreshing all-market & combo predictions for ${totalCount} upcoming matches in SQLite database...`,
-      });
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      let backfilledCount = 0;
-      await this.runStepWithTimeout(
-        jobId,
-        options.resetData ? 'Resetting existing prediction data' : 'Purging upcoming predictions',
-        90_000,
-        async () => {
-          if (options.resetData) {
-            await predictionsDb.clearPredictions('all', 'reset_predictions');
-            db.clearAllPredictionData();
-          } else {
-            await predictionsDb.clearPredictions('upcoming', 'update_predictions');
-            backfilledCount = predictionsDb.backfillAllMarketPredictionsSync().updatedCount;
-          }
-        }
-      );
+      // Explicit destructive reset runs before hydration when user opted into resetting existing data;
+      // non-reset updates keep existing upcoming predictions visible until hydration finishes cleanly.
+      if (options.resetData) {
+        this.updateProgress(jobId, {
+          progress: 14,
+          stepIndex: 2,
+          totalSteps: 3,
+          upcomingCount: initialCount,
+          matchesCount: 0,
+          skippedCount: 0,
+          currentStep: `Resetting all existing prediction data and caches before calculating all-market & combo predictions for ${initialCount} matches...`,
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        await this.runStepWithTimeout(jobId, 'Resetting existing prediction data', 90_000, async () => {
+          await predictionsDb.clearPredictions('all', 'reset_predictions');
+          db.clearAllPredictionData();
+        });
+      }
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 2b: Hydrate fresh Melbet odds (respecting kickoff-proximity TTLs) + bounded H2H/tactical context when scraping is enabled
+      // Step 2: Hydrate fresh Melbet odds (respecting kickoff-proximity TTLs) + bounded H2H/tactical context BEFORE calculating predictions
       if (isScrapingEnabled() && isSqliteEnabled() && !this.isTerminated(jobId)) {
         this.updateProgress(jobId, {
           progress: 18,
           stepIndex: 2,
           totalSteps: 3,
-          upcomingCount: totalCount,
+          upcomingCount: initialCount,
           currentStep: 'Refreshing imminent Melbet odds, missing H2H, and tactical absences before running prediction engine...',
         });
         await this.runStepWithTimeout(
@@ -1403,6 +1397,7 @@ export class SyncJobService {
           35_000,
           () =>
             melbetOddsService.prefetchOddsForUpcomingFixtures(upcoming, 120, 6, undefined, {
+              skipPredictionSync: true,
               shouldStop: () => this.isTerminated(jobId),
               signal: this.abortControllers.get(jobId)?.signal,
             })
@@ -1455,16 +1450,40 @@ export class SyncJobService {
           .catch(() => 0);
       }
 
-      // Step 3: Recalculate all-market + combo predictions in chunks using DB + Melbet odds data
+      if (this.isTerminated(jobId)) return;
+
+      // Re-query unstarted upcoming fixtures after hydration so newly scraped tactical metadata/odds are attached
+      // and any fixtures that kicked off during Step 2 are excluded cleanly before purging upcoming predictions.
+      upcoming = getUnstartedUpcomingFixturesForPrediction();
+      const totalCount = upcoming.length;
+      ServerEngine.invalidateHistoricalUniverseCache();
+
+      if (!options.resetData) {
+        this.updateProgress(jobId, {
+          progress: 21,
+          stepIndex: 2,
+          totalSteps: 3,
+          upcomingCount: totalCount,
+          currentStep: `Preparing fresh prediction slate for ${totalCount} unstarted matches...`,
+        });
+        await this.runStepWithTimeout(jobId, 'Refreshing upcoming prediction slate', 90_000, async () => {
+          await predictionsDb.clearPredictions('upcoming', 'update_predictions');
+        });
+      }
+
+      if (this.isTerminated(jobId)) return;
+
+      // Step 3: Recalculate all-market + combo predictions in chunks using fresh DB + Melbet odds data
       const existingCompletedCount = predictionsDb.count('completed');
       this.updateProgress(jobId, {
         progress: 22,
         stepIndex: 3,
         totalSteps: 3,
+        upcomingCount: totalCount,
         currentStep: `Calculating Melbet-calibrated markets & combo predictions for ${totalCount} matches in chunks...`,
       });
 
-      const { predictedCount, skippedCount } = await this.runStepWithTimeout(
+      const { predictedCount, skippedCount, melbetOddsCount, highData90Count } = await this.runStepWithTimeout(
         jobId,
         'Prediction calculation',
         PREDICTION_JOB_MAX_DURATION_MS - 60_000,
@@ -1513,6 +1532,7 @@ export class SyncJobService {
           checkpointSqliteWal('PASSIVE');
           fixturesWorkerService.invalidate();
           await fixturesWorkerService.ensureIndexReady(true);
+          await fixturesWorkerService.getFeaturedHighConfidenceTips(true).catch(() => null);
         } catch {}
       }
       invalidatePublicPerformanceCache();
@@ -1531,9 +1551,7 @@ export class SyncJobService {
 
       const finalStats = await collectEngineStatsSummary();
       const totalPredictionsCount = finalStats.predictionsCount;
-      const backfillSuffix =
-        backfilledCount > 0 ? ` Refreshed ${backfilledCount} historical records with full combo markets.` : '';
-      const finalMessage = `Successfully calculated all-market & combo predictions for ${predictedCount} upcoming matches (${skippedCount} skipped due to missing team history/standings or <70% data completeness).${backfillSuffix}`;
+      const finalMessage = `Successfully calculated all-market & combo predictions for ${predictedCount} upcoming matches (${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data, ${skippedCount} skipped).`;
 
       const now = Date.now();
       this.updateProgress(jobId, {
@@ -1553,8 +1571,8 @@ export class SyncJobService {
         level: 'SUCCESS',
         category: 'PREDICTION',
         source: 'SyncJobService',
-        message: `Prediction update job ${jobId} completed: ${predictedCount} predicted, ${skippedCount} skipped`,
-        details: { predictedCount, skippedCount, totalUpcoming: totalCount, totalPredictionsCount },
+        message: `Prediction update job ${jobId} completed: ${predictedCount} predicted (${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data), ${skippedCount} skipped`,
+        details: { predictedCount, skippedCount, melbetOddsCount, highData90Count, totalUpcoming: totalCount, totalPredictionsCount },
       });
 
       if (isSqliteEnabled() && isScrapingEnabled()) {

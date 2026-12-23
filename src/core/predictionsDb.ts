@@ -10,6 +10,9 @@ import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from './fee
 import { featuredTipsDb } from './featuredTipsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import { ApexEngine } from './poisson.js';
+import { inferEffectiveMinDepthFromPrediction } from './poissonMarkets.js';
+import { resolveTierRuleFallback } from './leagueRules.js';
+import { db } from './db.js';
 import { isAboveMinRecommendationOdds } from './oddsMath.js';
 import { leaguePerformanceDb } from './leaguePerformanceDb.js';
 import type { MostLosingLeagueRef, TopWinningLeagueRef } from './topWinningLeagues.js';
@@ -296,7 +299,14 @@ export class PredictionsDB {
             activeSettings,
             f.homeTeam || r.home_team,
             f.awayTeam || r.away_team,
-            oddsRef
+            oddsRef,
+            {
+              effectiveMinDepth: inferEffectiveMinDepthFromPrediction(pred, mlo),
+              leagueRule:
+                pred.leagueRuleContext ||
+                db.getLeagueRule(f.league || r.league, f.leagueName || r.league_name) ||
+                resolveTierRuleFallback(f.league || r.league, f.leagueName || r.league_name, f.stage),
+            }
           );
           const nextTip = calc.mostLikelyOutcome;
           const nextFixture: Fixture = {
@@ -328,7 +338,7 @@ export class PredictionsDB {
 
       const upcomingRows = sqliteDb
         .prepare(`
-          SELECT id, home_team, away_team, status, prediction_json, markets_json, best_value_market_json, market_odds_json
+          SELECT id, league, league_name, stage, home_team, away_team, status, prediction_json, markets_json, best_value_market_json, market_odds_json
           FROM upcoming_fixtures
           WHERE prediction_json IS NOT NULL
             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'POSTPONED', 'CANCELLED', 'CANCELED')
@@ -375,7 +385,14 @@ export class PredictionsDB {
             activeSettings,
             ur.home_team,
             ur.away_team,
-            oddsRef
+            oddsRef,
+            {
+              effectiveMinDepth: inferEffectiveMinDepthFromPrediction(pred, mlo),
+              leagueRule:
+                pred.leagueRuleContext ||
+                db.getLeagueRule(ur.league, ur.league_name) ||
+                resolveTierRuleFallback(ur.league, ur.league_name, ur.stage),
+            }
           );
           const { measurements: _pm, marketOdds: _pmo, mostLikelyOutcome: _pml, ...restPred } = {
             ...pred,
@@ -755,7 +772,14 @@ export class PredictionsDB {
                 activeSettings,
                 f.homeTeam,
                 f.awayTeam,
-                oddsRef
+                oddsRef,
+                {
+                  effectiveMinDepth: inferEffectiveMinDepthFromPrediction(pred, bestTip),
+                  leagueRule:
+                    pred.leagueRuleContext ||
+                    db.getLeagueRule(f.league, f.leagueName) ||
+                    resolveTierRuleFallback(f.league, f.leagueName, f.stage),
+                }
               );
               if (!resolvedMarkets || resolvedMarkets.length === 0 || violatesFloor) {
                 resolvedMarkets = calc.markets;
@@ -1586,12 +1610,14 @@ export class PredictionsDB {
     try {
       const rows = sqliteDb
         .prepare(
-          `SELECT fixture_id, home_team, away_team, tip_key, match_state, full_fixture_json
+          `SELECT fixture_id, league, league_name, home_team, away_team, tip_key, match_state, full_fixture_json
            FROM predictions
            WHERE full_fixture_json IS NOT NULL`
         )
         .all() as Array<{
           fixture_id: string;
+          league: string | null;
+          league_name: string | null;
           home_team: string;
           away_team: string;
           tip_key: string | null;
@@ -1632,7 +1658,18 @@ export class PredictionsDB {
               activeSettings,
               parsed.homeTeam || row.home_team,
               parsed.awayTeam || row.away_team,
-              parsed.marketOdds || parsed.prediction.marketOdds
+              parsed.marketOdds || parsed.prediction.marketOdds,
+              {
+                effectiveMinDepth: inferEffectiveMinDepthFromPrediction(parsed.prediction, currentMostLikely),
+                leagueRule:
+                  parsed.prediction.leagueRuleContext ||
+                  db.getLeagueRule(parsed.league || row.league, parsed.leagueName || row.league_name) ||
+                  resolveTierRuleFallback(
+                    parsed.league || row.league,
+                    parsed.leagueName || row.league_name,
+                    parsed.stage
+                  ),
+              }
             );
 
             const targetMostLikely =
@@ -2395,7 +2432,9 @@ export class PredictionsDB {
 
       if (updatedCount > 0) {
         console.log(`[PredictionsDB] Local reconciliation updated ${updatedCount} prediction record(s).`);
+        this.cachedLeagueAccuracies = null;
         this.recomputeAndPersistLeagueRankings();
+        notifyDbMutation('predictions');
       } else if (leaguePerformanceDb.getPersistedRankings(false).length === 0 && this.countHistoricalPredictions() > 0) {
         this.recomputeAndPersistLeagueRankings();
       }
@@ -2553,11 +2592,13 @@ export class PredictionsDB {
 
       const totalResolved = feedMatchedCount + dcUpdatedCount;
       if (dcUpdatedCount > 0) {
+        this.cachedLeagueAccuracies = null;
         this.recomputeAndPersistLeagueRankings();
         featuredTipsDb.reconcileFeaturedTipsOutcomes();
         try {
           valueEdgeDb.reconcileValueEdgeOutcomes();
         } catch {}
+        notifyDbMutation('predictions');
       }
       if (totalResolved > 0) {
         loggerService.addLog({
@@ -2689,7 +2730,18 @@ export class PredictionsDB {
                     parsedFixture.prediction,
                     DEFAULT_ENGINE_SETTINGS,
                     r.home_team,
-                    r.away_team
+                    r.away_team,
+                    parsedFixture.marketOdds || parsedFixture.prediction.marketOdds,
+                    {
+                      effectiveMinDepth: inferEffectiveMinDepthFromPrediction(
+                        parsedFixture.prediction,
+                        parsedFixture.mostLikelyOutcome
+                      ),
+                      leagueRule:
+                        parsedFixture.prediction.leagueRuleContext ||
+                        db.getLeagueRule(r.league, r.league_name) ||
+                        resolveTierRuleFallback(r.league, r.league_name, r.stage),
+                    }
                   ).markets
                 : [];
             if (rawMarkets.length > 0) {

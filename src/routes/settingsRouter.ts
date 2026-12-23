@@ -576,8 +576,6 @@ const toggleLoadDataHandler = async (req: any, res: any) => {
 };
 
 settingsRouter.post('/load-data-toggle', requireAdmin, toggleLoadDataHandler);
-settingsRouter.post('/sqlite-toggle', requireAdmin, toggleLoadDataHandler);
-settingsRouter.post('/scraping-toggle', requireAdmin, toggleLoadDataHandler);
 
 settingsRouter.get('/scraper-status', (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');

@@ -3,7 +3,7 @@ import { predictionsDb } from '../core/predictionsDb.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, Fixture, HeadToHeadMeasurement, TeamFormMatch, TeamStatsSummary } from '../core/types.js';
-import { getRelativeDateStr, normalizeDateStr } from '../core/dateUtils.js';
+import { getRelativeDateStr, isMatchStarted, normalizeDateStr } from '../core/dateUtils.js';
 import { convertHistoricalMatchToFixture, flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
@@ -13,6 +13,7 @@ import {
   H2H_PARSER_VERSION,
 } from '../core/feedParser.js';
 import { ApexEngine } from '../core/poisson.js';
+import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { hasMinOddsFloorViolation, isDisallowedMarketKey } from '../core/marketEvaluator.js';
@@ -265,12 +266,24 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
     }
   }
 
+  const statusUpperInitial = String(stored.status || 'SCHEDULED').toUpperCase();
+  const isUnstartedMatch =
+    statusUpperInitial !== 'FINISHED' &&
+    statusUpperInitial !== 'FT' &&
+    statusUpperInitial !== 'AET' &&
+    statusUpperInitial !== 'AP' &&
+    statusUpperInitial !== 'LIVE' &&
+    statusUpperInitial !== 'POSTPONED' &&
+    statusUpperInitial !== 'CANCELLED' &&
+    statusUpperInitial !== 'CANCELED' &&
+    !isMatchStarted(stored);
+
   const needsH2HTask = !hasFullTeamForm;
-  const needsOddsTask = !stored.marketOdds && stored.status !== 'FINISHED' && isScrapingEnabled();
+  const needsOddsTask = !stored.marketOdds && isUnstartedMatch && isScrapingEnabled();
   const hasMissingOrVenue = (stored.information || []).some((i) =>
     /missing|injury|referee|venue/i.test(i.category || '')
   );
-  const needsTacticalTask = !hasMissingOrVenue && stored.status !== 'FINISHED' && isScrapingEnabled();
+  const needsTacticalTask = !hasMissingOrVenue && isUnstartedMatch && isScrapingEnabled();
 
   const h2hPromise = needsH2HTask
     ? withTimeoutFallback(
@@ -440,13 +453,29 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
     }
   }
 
-  // Re-run the unified Poisson engine when:
-  // 1) Newly fetched Melbet odds upgrade a match without Melbet anchoring, OR
-  // 2) Live Melbet line steam updated since the stored prediction's odds snapshot, OR
-  // 3) Newly fetched missing-player tactical absences have not yet been reflected in tacticalNotes.
+  // Re-run or initialize the unified Poisson engine strictly on unstarted fixtures when:
+  // 1) No prediction existed yet and on-demand hydration brings data availability >= 70%, OR
+  // 2) Newly fetched Melbet odds upgrade a match without Melbet anchoring, OR
+  // 3) Live Melbet line steam updated since the stored prediction's odds snapshot, OR
+  // 4) Newly fetched missing-player tactical absences have not yet been reflected in tacticalNotes, OR
+  // 5) On-demand H2H hydration materially improved recent/H2H sample depth over the stored snapshot.
+  const prevHomeRecentLen = existingH2H?.homeRecentMatches?.length ?? 0;
+  const prevAwayRecentLen = existingH2H?.awayRecentMatches?.length ?? 0;
+  const nextHomeRecentLen = stored.measurements?.h2h?.homeRecentMatches?.length ?? 0;
+  const nextAwayRecentLen = stored.measurements?.h2h?.awayRecentMatches?.length ?? 0;
+  const upgradedH2HDepth = Boolean(
+    isUnstartedMatch &&
+      stored.prediction &&
+      resolvedH2H &&
+      isPopulatedH2HMeasurement(resolvedH2H) &&
+      ((nextHomeRecentLen >= prevHomeRecentLen + 3 && prevHomeRecentLen < 6) ||
+        (nextAwayRecentLen >= prevAwayRecentLen + 3 && prevAwayRecentLen < 6) ||
+        ((resolvedH2H.matchesCount || 0) > 0 && (existingH2H?.matchesCount || 0) === 0))
+  );
+  const needsInitialPredict = Boolean(isUnstartedMatch && !stored.prediction);
   const needsMelbetRepredict = Boolean(
-    stored.prediction &&
-      stored.status !== 'FINISHED' &&
+    isUnstartedMatch &&
+      stored.prediction &&
       stored.marketOdds?.provider === 'MELBET' &&
       (stored.prediction?.marketOdds?.provider !== 'MELBET' ||
         (stored.marketOdds.oddsUpdatedAt &&
@@ -460,41 +489,53 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
     )
   );
   const needsTacticalRepredict = Boolean(
-    stored.prediction &&
-      stored.status !== 'FINISHED' &&
+    isUnstartedMatch &&
+      stored.prediction &&
       (scrapedHomeMissing > 0 || scrapedAwayMissing > 0) &&
       !existingNotesHaveMissing
   );
 
-  if (needsMelbetRepredict || needsTacticalRepredict) {
+  if (needsInitialPredict || needsMelbetRepredict || needsTacticalRepredict || upgradedH2HDepth) {
     try {
       const settings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
       const allMatches = ServerEngine.getUnifiedHistoricalUniverse();
-      const repredicted = ServerEngine.predictFixtureUnified(
+      const availability = ServerEngine.calculateDataAvailability(
         stored,
         allMatches,
-        settings,
         stored.measurements?.h2h || null,
-        {
-          information: stored.information,
-          stage: stored.stage,
-          ...(scrapedHomeMissing > 0 ? { homeMissingCount: scrapedHomeMissing } : {}),
-          ...(scrapedAwayMissing > 0 ? { awayMissingCount: scrapedAwayMissing } : {}),
-        }
+        { quiet: true }
       );
-      if (repredicted.prediction) {
-        repredicted.marketOdds = stored.marketOdds;
-        repredicted.prediction.marketOdds = stored.marketOdds;
-        repredicted.markets = (repredicted.markets || []).filter((m) => !isDisallowedMarketKey(m.key));
-        stored = {
-          ...stored,
-          ...repredicted,
-        };
-        try {
-          db.saveUpcomingFixturesSync([stored]);
-          predictionsDb.savePredictionsSync([stored], { quiet: true });
-        } catch {
-          // Non-fatal persistence safeguard
+      const shouldPredict = !needsInitialPredict || availability.isEligible;
+
+      if (shouldPredict) {
+        const repredicted = ServerEngine.predictFixtureUnified(
+          stored,
+          allMatches,
+          settings,
+          stored.measurements?.h2h || null,
+          {
+            information: stored.information,
+            stage: stored.stage,
+            ...(scrapedHomeMissing > 0 ? { homeMissingCount: scrapedHomeMissing } : {}),
+            ...(scrapedAwayMissing > 0 ? { awayMissingCount: scrapedAwayMissing } : {}),
+          }
+        );
+        if (repredicted.prediction) {
+          repredicted.marketOdds = stored.marketOdds;
+          repredicted.prediction.marketOdds = stored.marketOdds;
+          repredicted.markets = (repredicted.markets || []).filter((m) => !isDisallowedMarketKey(m.key));
+          stored = {
+            ...stored,
+            ...repredicted,
+            completenessScore: availability.score,
+            missingPillars: availability.missingFields,
+          };
+          try {
+            db.saveUpcomingFixturesSync([stored]);
+            predictionsDb.savePredictionsSync([stored], { quiet: true });
+          } catch {
+            // Non-fatal persistence safeguard
+          }
         }
       }
     } catch (repredErr: any) {
@@ -552,12 +593,20 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
         ...stored.prediction,
         marketOdds: stored.marketOdds || stored.prediction.marketOdds,
       };
+      const effectiveMinDepth = inferEffectiveMinDepthFromPrediction(
+        updatedPrediction,
+        stored.mostLikelyOutcome
+      );
       const recalc = ApexEngine.calculateMarkets(
         updatedPrediction,
         settings,
         stored.homeTeam,
         stored.awayTeam,
-        stored.marketOdds
+        stored.marketOdds,
+        {
+          effectiveMinDepth,
+          leagueRule: updatedPrediction.leagueRuleContext,
+        }
       );
       stored.prediction = {
         ...updatedPrediction,
@@ -566,7 +615,7 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
       };
       stored.markets = recalc.markets.filter((m) => !isDisallowedMarketKey(m.key));
       stored.mostLikelyOutcome = recalc.mostLikelyOutcome;
-      if (violatesMinOddsFloor && String(stored.status || '').toUpperCase() !== 'FINISHED') {
+      if (violatesMinOddsFloor && isUnstartedMatch) {
         try {
           db.saveUpcomingFixturesSync([stored]);
           predictionsDb.savePredictionsSync([stored], { quiet: true });

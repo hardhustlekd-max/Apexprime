@@ -1,5 +1,5 @@
-import { cleanFixtureId, Fixture, LeagueCode, MarketKey, ScrapedMarketOdds } from '../core/types.js';
-import { getUtcDateStr, matchesDateFilter } from '../core/dateUtils.js';
+import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, Fixture, LeagueCode, MarketKey, ScrapedMarketOdds } from '../core/types.js';
+import { getUtcDateStr, isMatchStarted, matchesDateFilter } from '../core/dateUtils.js';
 import { foldLatinAccents, resolveTeamCohort, teamMatchScore } from '../core/feedParser.js';
 import {
   classifyLeagueTier,
@@ -17,6 +17,9 @@ import { isDisallowedMarketKey } from '../core/marketEvaluator.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { valueEdgeDb } from '../core/valueEdgeDb.js';
+import { ApexEngine } from '../core/poisson.js';
+import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js';
+import { resolveTierRuleFallback } from '../core/leagueRules.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { getLeaguePriority } from '../core/leaguePriority.js';
@@ -868,13 +871,6 @@ export class MelbetOddsService {
     return null;
   }
 
-  /**
-   * Disabled automatic upcoming-fixture fetcher.
-   * Upcoming fixture fetching is strictly limited to the manual Full Sync process.
-   */
-  public async ensureUpcomingMultiDayCoverage(): Promise<void> {
-    return;
-  }
 
   private async fetchAllChampionships(
     signal?: AbortSignal
@@ -1848,12 +1844,109 @@ export class MelbetOddsService {
       if (!result) return null;
 
       if (isSqliteEnabled() && !options?.skipDbSave) {
-        return db.saveMatchOddsCache(cleanId, result) || result;
+        const mergedOdds = db.saveMatchOddsCache(cleanId, result) || result;
+        this.syncUpdatedOddsToPredictions([{ cleanId, mergedOdds }]);
+        return mergedOdds;
       }
 
       return result;
     } catch {
       return null;
+    }
+  }
+
+  private syncUpdatedOddsToPredictions(
+    entries: Array<{ cleanId: string; mergedOdds: ScrapedMarketOdds; candidateFixture?: Fixture }>
+  ): void {
+    if (!isSqliteEnabled() || entries.length === 0) return;
+    try {
+      const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
+      const fixturesToResyncPredictions: Fixture[] = [];
+      const fixturesToSaveValueEdge: Fixture[] = [];
+
+      for (const entry of entries) {
+        const target = entry.candidateFixture;
+        const predictedFixture = predictionsDb.getPredictionById(entry.cleanId);
+        const baseFixture = target?.prediction ? target : predictedFixture;
+
+        if (baseFixture && baseFixture.prediction) {
+          const statusUpper = String(baseFixture.status || 'SCHEDULED').toUpperCase();
+          const isImmutableStatus =
+            statusUpper === 'FINISHED' ||
+            statusUpper === 'FT' ||
+            statusUpper === 'AET' ||
+            statusUpper === 'AP' ||
+            statusUpper === 'LIVE' ||
+            statusUpper === 'POSTPONED' ||
+            statusUpper === 'CANCELLED' ||
+            statusUpper === 'CANCELED' ||
+            (baseFixture as any).match_state === 'completed' ||
+            isMatchStarted(baseFixture);
+
+          if (!isImmutableStatus) {
+            const updatedPred = {
+              ...baseFixture.prediction,
+              marketOdds: entry.mergedOdds,
+            };
+            const leagueRule =
+              updatedPred.leagueRuleContext ||
+              db.getLeagueRule(baseFixture.league, baseFixture.leagueName) ||
+              resolveTierRuleFallback(baseFixture.league, baseFixture.leagueName, baseFixture.stage);
+            const effectiveMinDepth = inferEffectiveMinDepthFromPrediction(
+              updatedPred,
+              baseFixture.mostLikelyOutcome
+            );
+            const calc = ApexEngine.calculateMarkets(
+              updatedPred,
+              activeSettings,
+              baseFixture.homeTeam,
+              baseFixture.awayTeam,
+              entry.mergedOdds,
+              { effectiveMinDepth, leagueRule }
+            );
+            const syncedFixture: Fixture = {
+              ...baseFixture,
+              marketOdds: entry.mergedOdds,
+              markets: calc.markets,
+              mostLikelyOutcome: calc.mostLikelyOutcome,
+              prediction: {
+                ...updatedPred,
+                mostLikelyOutcome: calc.mostLikelyOutcome,
+                bestValueBet: calc.bestValueBet,
+              },
+            };
+            if (target) {
+              target.marketOdds = entry.mergedOdds;
+              target.markets = syncedFixture.markets;
+              target.mostLikelyOutcome = syncedFixture.mostLikelyOutcome;
+              target.prediction = syncedFixture.prediction;
+            }
+            fixturesToResyncPredictions.push(syncedFixture);
+            fixturesToSaveValueEdge.push(syncedFixture);
+            continue;
+          }
+        }
+
+        if (target) {
+          target.marketOdds = entry.mergedOdds;
+          if (target.prediction) {
+            fixturesToSaveValueEdge.push(target);
+          }
+        } else if (predictedFixture?.prediction) {
+          predictedFixture.marketOdds = entry.mergedOdds;
+          fixturesToSaveValueEdge.push(predictedFixture);
+        }
+      }
+
+      if (fixturesToResyncPredictions.length > 0) {
+        db.saveUpcomingFixturesSync(fixturesToResyncPredictions);
+        predictionsDb.savePredictionsSync(fixturesToResyncPredictions, { quiet: true });
+      }
+      if (fixturesToSaveValueEdge.length > 0) {
+        valueEdgeDb.saveValueEdgeRecommendations(fixturesToSaveValueEdge);
+      }
+    } catch (err: any) {
+      console.warn('[MelbetOddsService] Non-fatal odds-to-prediction sync notice:', err?.message);
     }
   }
 
@@ -1867,7 +1960,12 @@ export class MelbetOddsService {
     limit = 200,
     concurrency = 6,
     onProgress?: (processed: number, total: number, fetchedCount: number) => void,
-    options?: { forceRefreshAll?: boolean; shouldStop?: () => boolean; signal?: AbortSignal }
+    options?: {
+      forceRefreshAll?: boolean;
+      skipPredictionSync?: boolean;
+      shouldStop?: () => boolean;
+      signal?: AbortSignal;
+    }
   ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
 
@@ -1965,26 +2063,23 @@ export class MelbetOddsService {
       const batchToSave = pendingBatch.splice(0, pendingBatch.length);
       try {
         const mergedMap = db.saveMatchOddsBatch(batchToSave);
-        const fixturesToSaveValueEdge: Fixture[] = [];
+        if (options?.skipPredictionSync) {
+          for (const [cleanId, mergedOdds] of mergedMap.entries()) {
+            const target = candidateByCleanId.get(cleanId);
+            candidateByCleanId.delete(cleanId);
+            if (target) {
+              target.marketOdds = mergedOdds;
+            }
+          }
+          return;
+        }
+        const entries: Array<{ cleanId: string; mergedOdds: ScrapedMarketOdds; candidateFixture?: Fixture }> = [];
         for (const [cleanId, mergedOdds] of mergedMap.entries()) {
           const target = candidateByCleanId.get(cleanId);
           candidateByCleanId.delete(cleanId);
-          if (target) {
-            target.marketOdds = mergedOdds;
-            if (target.prediction) {
-              fixturesToSaveValueEdge.push(target);
-              continue;
-            }
-          }
-          const predictedFixture = predictionsDb.getPredictionById(cleanId);
-          if (predictedFixture && predictedFixture.prediction) {
-            predictedFixture.marketOdds = mergedOdds;
-            fixturesToSaveValueEdge.push(predictedFixture);
-          }
+          entries.push({ cleanId, mergedOdds, candidateFixture: target });
         }
-        if (fixturesToSaveValueEdge.length > 0) {
-          valueEdgeDb.saveValueEdgeRecommendations(fixturesToSaveValueEdge);
-        }
+        this.syncUpdatedOddsToPredictions(entries);
       } catch (err: any) {
         console.warn('[MelbetOddsService] Non-fatal batch save notice:', err?.message);
       } finally {

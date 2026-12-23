@@ -22,6 +22,9 @@ import {
   TRIVIAL_EXTREME_LINES,
 } from './marketEvaluator.js';
 import { ApexEngine } from './poisson.js';
+import { inferEffectiveMinDepthFromPrediction } from './poissonMarkets.js';
+import { resolveTierRuleFallback } from './leagueRules.js';
+import { db } from './db.js';
 import { isAboveMinRecommendationOdds } from './oddsMath.js';
 import { isSqliteEnabled, notifyDbMutation, sqliteDb } from './sqliteClient.js';
 
@@ -209,7 +212,14 @@ class ValueEdgeDatabase {
         activeSettings,
         f.homeTeam,
         f.awayTeam,
-        melbetOdds
+        melbetOdds,
+        {
+          effectiveMinDepth: inferEffectiveMinDepthFromPrediction(f.prediction, f.mostLikelyOutcome),
+          leagueRule:
+            f.prediction.leagueRuleContext ||
+            (isSqliteEnabled() ? db.getLeagueRule(f.league, f.leagueName) : null) ||
+            resolveTierRuleFallback(f.league, f.leagueName, f.stage),
+        }
       );
       markets = calc.markets || markets;
     }

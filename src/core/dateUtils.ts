@@ -25,6 +25,23 @@ export function getCurrentSeason(): string {
 }
 
 /**
+ * Derives the football season string (e.g. 2024/2025) from a specific match date string.
+ * Falls back to getCurrentSeason() only if dateStr cannot be parsed.
+ */
+export function getSeasonForDateStr(dateStr?: string): string {
+  if (!dateStr) return getCurrentSeason();
+  const norm = normalizeDateStr(dateStr);
+  const m = norm.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return getCurrentSeason();
+  const year = parseInt(m[1], 10);
+  const monthZeroIdx = parseInt(m[2], 10) - 1;
+  if (!Number.isFinite(year) || !Number.isFinite(monthZeroIdx) || monthZeroIdx < 0 || monthZeroIdx > 11) {
+    return getCurrentSeason();
+  }
+  return monthZeroIdx >= 6 ? `${year}/${year + 1}` : `${year - 1}/${year}`;
+}
+
+/**
  * Gets current UTC date string (YYYY-MM-DD).
  */
 export function getUtcDateStr(offsetDays = 0, baseDate: Date = new Date()): string {

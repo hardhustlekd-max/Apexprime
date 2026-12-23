@@ -56,12 +56,11 @@ import {
   applyCalibrationToOneX2,
   applyPlattCalibration,
   CalibrationProfile,
-  getActiveCalibrationProfile,
+  getCalibrationProfileForRegime,
 } from './calibration.js';
 import { ConvictionTier } from './types.js';
 import {
   simulateMatchMonteCarlo as runMatchMonteCarlo,
-  simulateSeasonMonteCarlo as runSeasonMonteCarlo,
 } from './poissonMonteCarlo.js';
 import { calculatePredictionMarkets } from './poissonMarkets.js';
 
@@ -1396,13 +1395,14 @@ export class ApexEngine {
    */
   public static computeAugmentedEloRatings(
     allMatches: HistoricalMatch[],
-    getVolatility?: (div?: string, leagueName?: string) => number
+    getVolatility?: (div?: string, leagueName?: string) => number,
+    referenceDateMs?: number
   ): Map<string, number> {
     const ratings = new Map<string, number>();
     const sorted = [...allMatches].sort(
       (a, b) => this.getDateMs(a.matchDate) - this.getDateMs(b.matchDate)
     );
-    const now = Date.now();
+    const now = referenceDateMs && Number.isFinite(referenceDateMs) && referenceDateMs > 0 ? referenceDateMs : Date.now();
     const BASE_K = 28;
 
     for (let i = 0; i < sorted.length; i++) {
@@ -2052,49 +2052,6 @@ export class ApexEngine {
     };
   }
 
-  // =========================================================================
-  // VOLATILITY CALIBRATION HELPERS (POINTS C & D)
-  // =========================================================================
-
-  /**
-   * Point C: Post-Processing Probability Calibration (Temperature Scaling)
-   * P_calibrated_i = exp(log(P_raw_i) / T) / sum_j exp(log(P_raw_j) / T), where T = V_L ^ alpha
-   */
-  public static applyTemperatureScaling(
-    homeWinRaw: number,
-    drawRaw: number,
-    awayWinRaw: number,
-    volatilityCoefficient = 1.0,
-    alpha = 1.0
-  ): {
-    homeWinProb: number;
-    drawProb: number;
-    awayWinProb: number;
-    temperature: number;
-  } {
-    const vL = Math.max(0.75, Math.min(1.35, Number.isFinite(volatilityCoefficient) ? volatilityCoefficient : 1.0));
-    const safeAlpha = Math.max(0.5, Math.min(1.5, Number.isFinite(alpha) ? alpha : 1.0));
-    const temperature = Math.pow(vL, safeAlpha);
-
-    const eps = 1e-6;
-    const raw = [
-      Math.max(eps, homeWinRaw),
-      Math.max(eps, drawRaw),
-      Math.max(eps, awayWinRaw),
-    ];
-    const scaledLogits = raw.map((p) => Math.log(p) / temperature);
-    const maxLogit = Math.max(scaledLogits[0], scaledLogits[1], scaledLogits[2]);
-    const exps = scaledLogits.map((l) => Math.exp(l - maxLogit));
-    const sumExp = exps[0] + exps[1] + exps[2] || 1.0;
-
-    return {
-      homeWinProb: exps[0] / sumExp,
-      drawProb: exps[1] / sumExp,
-      awayWinProb: exps[2] / sumExp,
-      temperature: Number(temperature.toFixed(4)),
-    };
-  }
-
   /**
    * Competition-variance Monte Carlo Match Simulation.
    * Delegates to pure simulator in ./poissonMonteCarlo.ts.
@@ -2112,29 +2069,6 @@ export class ApexEngine {
     return runMatchMonteCarlo(homeLambda, awayMu, volatilityCoefficient, options);
   }
 
-  /**
-   * Monte Carlo Season Simulator using σ_effective = σ_base * V_L match variance shocks.
-   * Delegates to pure simulator in ./poissonMonteCarlo.ts.
-   */
-  public static simulateSeasonMonteCarlo(
-    scheduledFixtures: Array<{ homeTeam: string; awayTeam: string; homeLambda: number; awayMu: number }>,
-    volatilityCoefficient = 1.0,
-    options?: {
-      simulations?: number;
-      sigmaBase?: number;
-      seedKey?: string;
-    }
-  ): Array<{
-    team: string;
-    avgPoints: number;
-    pointsStdDev: number;
-    titleWinProb: number;
-    top4Prob: number;
-    bottom3Prob: number;
-  }> {
-    return runSeasonMonteCarlo(scheduledFixtures, volatilityCoefficient, options);
-  }
-
   // =========================================================================
   // PILLAR 4: BIVARIATE DIXON-COLES GOAL MODEL & PROBABILITY CALCULATION
   // =========================================================================
@@ -2146,7 +2080,6 @@ export class ApexEngine {
    * - Early-season prior shrinkage scaled by V_L
    * - Tactical context & rest day adjustments
    * - Bivariate Dixon-Coles goal model with low-scoring correlation correction (ρ = -0.11)
-   * - Post-processing Temperature Scaling (T = V_L ^ α)
    * - Monte Carlo variance simulation (σ = σ_base * V_L)
    */
   public static predictMatch(
@@ -2279,25 +2212,43 @@ export class ApexEngine {
       return 1.0;
     };
 
-    // 1. Augmented Elo Ratings (recompute if causal filter stripped future matches, or augment with causalH2H if override lacks either team)
+    // 1. Augmented Elo Ratings (avoid O(N log N) rebuild per fixture when precomputed eloRatingsMapOverride is valid)
+    const eloRefMs = beforeMs > 0 ? beforeMs : undefined;
     let eloRatingsMap =
       !universeWasFiltered && eloRatingsMapOverride
         ? eloRatingsMapOverride
-        : this.computeAugmentedEloRatings(historicalUniverse, historicalVolLookup);
+        : this.computeAugmentedEloRatings(historicalUniverse, historicalVolLookup, eloRefMs);
     let homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
     let awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
+    const missingEloTeam = !eloRatingsMap.has(homeEloJoinKey) || !eloRatingsMap.has(awayEloJoinKey);
     if (
       causalH2H &&
-      (universeWasFiltered || !eloRatingsMapOverride || !eloRatingsMap.has(homeEloJoinKey) || !eloRatingsMap.has(awayEloJoinKey)) &&
+      (universeWasFiltered || !eloRatingsMapOverride || missingEloTeam) &&
       ((causalH2H.homeRecentMatches && causalH2H.homeRecentMatches.length > 0) ||
         (causalH2H.awayRecentMatches && causalH2H.awayRecentMatches.length > 0))
     ) {
-      const augmented = this.augmentHistoricalMatchesWithH2H(historicalUniverse, [
-        { ...causalH2H, homeClub: causalH2H.homeClub || homeTeam, awayClub: causalH2H.awayClub || awayTeam },
-      ]);
-      eloRatingsMap = this.computeAugmentedEloRatings(augmented, historicalVolLookup);
-      homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
-      awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
+      if (!universeWasFiltered && eloRatingsMapOverride && missingEloTeam) {
+        // Compute incremental Elo only on the fixture's causal H2H slice instead of re-sorting the full historical universe
+        const localH2HMatches = this.augmentHistoricalMatchesWithH2H([], [
+          { ...causalH2H, homeClub: causalH2H.homeClub || homeTeam, awayClub: causalH2H.awayClub || awayTeam },
+        ]);
+        if (localH2HMatches.length > 0) {
+          const localEloMap = this.computeAugmentedEloRatings(localH2HMatches, historicalVolLookup, eloRefMs);
+          if (!eloRatingsMap.has(homeEloJoinKey)) {
+            homeElo = this.getTeamElo(homeTeam, localEloMap, homeElo, matchCompCtx);
+          }
+          if (!eloRatingsMap.has(awayEloJoinKey)) {
+            awayElo = this.getTeamElo(awayTeam, localEloMap, awayElo, matchCompCtx);
+          }
+        }
+      } else {
+        const augmented = this.augmentHistoricalMatchesWithH2H(historicalUniverse, [
+          { ...causalH2H, homeClub: causalH2H.homeClub || homeTeam, awayClub: causalH2H.awayClub || awayTeam },
+        ]);
+        eloRatingsMap = this.computeAugmentedEloRatings(augmented, historicalVolLookup, eloRefMs);
+        homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
+        awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
+      }
     }
 
     const rawRuleInput = options?.leagueRule ?? volatilityConfig?.leagueRule;
@@ -2667,9 +2618,10 @@ export class ApexEngine {
       ? causalH2H!
       : this.computeHeadToHead(homeTeam, awayTeam, historicalUniverse.length > 0 ? historicalUniverse : causalLeagueMatches);
 
-    // Compute recency-weighted H2H multipliers capped strictly at [0.94, 1.06] (±6% max)
-    let h2hMultiplierHome = Math.max(0.94, Math.min(1.06, h2h.h2hMultiplierHome ?? 1.0));
-    let h2hMultiplierAway = Math.max(0.94, Math.min(1.06, h2h.h2hMultiplierAway ?? 1.0));
+    // Compute recency-weighted H2H multipliers with Bayesian sample shrinkage capped at [0.96, 1.04]
+    // so direct H2H never double-counts form already captured in Elo and rolling xG
+    let h2hMultiplierHome = Math.max(0.96, Math.min(1.04, h2h.h2hMultiplierHome ?? 1.0));
+    let h2hMultiplierAway = Math.max(0.96, Math.min(1.04, h2h.h2hMultiplierAway ?? 1.0));
     if (h2h.recentH2H && h2h.recentH2H.length > 0) {
       const refNowMs = beforeMs > 0 ? beforeMs : Date.now();
       let wDiff = 0;
@@ -2693,10 +2645,10 @@ export class ApexEngine {
         wTot += wt;
       }
       if (wTot > 0) {
-        // Capped to ±6% max swing to prevent historical anomalies from overpowering current team quality
-        const swing = (wDiff / wTot) * 0.04 + (wGoals / wTot) * 0.02;
-        h2hMultiplierHome = Number(Math.max(0.94, Math.min(1.06, 1.0 + swing)).toFixed(3));
-        h2hMultiplierAway = Number(Math.max(0.94, Math.min(1.06, 1.0 - swing)).toFixed(3));
+        const h2hSampleShrink = wTot / (wTot + 4.0);
+        const swing = ((wDiff / wTot) * 0.032 + (wGoals / wTot) * 0.014) * h2hSampleShrink;
+        h2hMultiplierHome = Number(Math.max(0.96, Math.min(1.04, 1.0 + swing)).toFixed(3));
+        h2hMultiplierAway = Number(Math.max(0.96, Math.min(1.04, 1.0 - swing)).toFixed(3));
         if (h2hMultiplierHome !== h2h.h2hMultiplierHome || h2hMultiplierAway !== h2h.h2hMultiplierAway) {
           h2h = { ...h2h, h2hMultiplierHome, h2hMultiplierAway };
         }
@@ -2915,11 +2867,15 @@ export class ApexEngine {
           }
         : undefined;
 
-    // Apply Bayesian-learned League Rule goal scaling (tapered smoothly as empirical league matches grow
-    // so cleanLeagueSample averaging isn't double-counted). Do NOT apply a blind ceiling curb that squashes genuine high-scoring games.
-    const empGoalSampleShare = mLeague / (mLeague + 35);
-    const taperedRuleGoalScale =
-      activeLeagueRule.goalScale * (1 - empGoalSampleShare * 0.45) + 1.0 * (empGoalSampleShare * 0.45);
+    // Apply small-sample League Rule goal scaling that converges smoothly to 1.0 as empirical
+    // league matches and standings samples accumulate (no permanent double-discounting).
+    const empGoalSampleShare = mLeague / (mLeague + 18);
+    const hasSolidStandingsEnv = Boolean(homeSnap && awaySnap && homeSnap.played >= 6 && awaySnap.played >= 6);
+    const rawTaperedGoalScale =
+      activeLeagueRule.goalScale * (1 - empGoalSampleShare) + 1.0 * empGoalSampleShare;
+    const taperedRuleGoalScale = hasSolidStandingsEnv
+      ? 1.0 + (rawTaperedGoalScale - 1.0) * 0.35
+      : rawTaperedGoalScale;
     homeLambda *= taperedRuleGoalScale;
     awayMu *= taperedRuleGoalScale;
 
@@ -3173,11 +3129,17 @@ export class ApexEngine {
           const sh = marketOdds.steamDeltaHome ?? 0;
           const so = marketOdds.steamDeltaOver25 ?? 0;
           let targetH = mktHomeProb;
+          let targetD = mktDrawProb;
           let targetA = mktAwayProb;
           let targetO25 = mktOver25Prob;
           if (Math.abs(sh) >= 0.02) {
-            targetH = Math.min(0.95, Math.max(0.03, mktHomeProb + sh * 0.35));
-            targetA = Math.min(0.95, Math.max(0.03, mktAwayProb - sh * 0.35));
+            targetH = Math.min(0.95, Math.max(0.02, mktHomeProb + sh * 0.35));
+            targetA = Math.min(0.95, Math.max(0.02, mktAwayProb - sh * 0.35));
+            // Enforce strict 1X2 probability simplex after steam adjustment
+            const targetSum = targetH + targetD + targetA || 1;
+            targetH /= targetSum;
+            targetD /= targetSum;
+            targetA /= targetSum;
           }
           if (Math.abs(so) >= 0.02 && targetO25 !== undefined) {
             targetO25 = Math.min(0.95, Math.max(0.03, targetO25 + so * 0.35));
@@ -3186,7 +3148,7 @@ export class ApexEngine {
           // Joint 2D coordinate refinement of (mktLambda, mktMu) inside the exact over-dispersed Dixon-Coles matrix
           const jointTargets = {
             h: targetH,
-            d: mktDrawProb,
+            d: targetD,
             a: targetA,
             o15: mktOver15Prob,
             o25: targetO25,
@@ -3221,8 +3183,19 @@ export class ApexEngine {
             if (!improved) step *= 0.55;
           }
 
-          homeLambda = (1 - marketOddsWeight) * homeLambda + marketOddsWeight * mktLambda;
-          awayMu = (1 - marketOddsWeight) * awayMu + marketOddsWeight * mktMu;
+          // Store market-fitted parameters for log-linear matrix pooling & geometric rate blend
+          const statsLam = Math.max(0.20, Math.min(4.5, homeLambda));
+          const statsMu = Math.max(0.20, Math.min(4.5, awayMu));
+          const blendedMktLam = Math.max(0.20, Math.min(4.5, mktLambda));
+          const blendedMktMu = Math.max(0.20, Math.min(4.5, mktMu));
+
+          // Geometric (log-rate) expectation blend preserves multiplicative attack/defense ratios
+          homeLambda = Math.exp((1 - marketOddsWeight) * Math.log(statsLam) + marketOddsWeight * Math.log(blendedMktLam));
+          awayMu = Math.exp((1 - marketOddsWeight) * Math.log(statsMu) + marketOddsWeight * Math.log(blendedMktMu));
+          (marketOdds as any).__statsLam = statsLam;
+          (marketOdds as any).__statsMu = statsMu;
+          (marketOdds as any).__mktLam = blendedMktLam;
+          (marketOdds as any).__mktMu = blendedMktMu;
         }
       }
     }
@@ -3232,8 +3205,45 @@ export class ApexEngine {
     awayMu = Math.max(0.20, Math.min(4.5, awayMu));
 
     // 6. Dynamic Over-Dispersed Bivariate Dixon-Coles Score Matrix (expands to 12x12 for high-lambda matches to eliminate tail clipping)
-    const MAX_GOALS = Math.max(homeLambda, awayMu) > 2.2 || sigmaDisp > 0.22 ? 11 : 9;
-    const matrix = buildOverdispersedDCMatrix(homeLambda, awayMu, MAX_GOALS);
+    const statsLamForMat = (marketOdds as any)?.__statsLam as number | undefined;
+    const statsMuForMat = (marketOdds as any)?.__statsMu as number | undefined;
+    const mktLamForMat = (marketOdds as any)?.__mktLam as number | undefined;
+    const mktMuForMat = (marketOdds as any)?.__mktMu as number | undefined;
+    if (marketOdds && statsLamForMat !== undefined) {
+      delete (marketOdds as any).__statsLam;
+      delete (marketOdds as any).__statsMu;
+      delete (marketOdds as any).__mktLam;
+      delete (marketOdds as any).__mktMu;
+    }
+
+    const maxRateForGrid = Math.max(homeLambda, awayMu, mktLamForMat ?? 0, mktMuForMat ?? 0);
+    const MAX_GOALS = maxRateForGrid > 2.2 || sigmaDisp > 0.22 ? 11 : 9;
+    let matrix: number[][];
+    if (
+      marketOddsWeight > 0 &&
+      statsLamForMat !== undefined &&
+      statsMuForMat !== undefined &&
+      mktLamForMat !== undefined &&
+      mktMuForMat !== undefined
+    ) {
+      // Log-linear (logit-space) pooling of the stats-model and market-fitted score distributions
+      const statsMat = buildOverdispersedDCMatrix(statsLamForMat, statsMuForMat, MAX_GOALS);
+      const mktMat = buildOverdispersedDCMatrix(mktLamForMat, mktMuForMat, MAX_GOALS);
+      matrix = new Array(MAX_GOALS + 1);
+      const wMkt = marketOddsWeight;
+      const wStats = 1 - wMkt;
+      for (let h = 0; h <= MAX_GOALS; h++) {
+        const row = new Array<number>(MAX_GOALS + 1);
+        matrix[h] = row;
+        for (let a = 0; a <= MAX_GOALS; a++) {
+          const pS = Math.max(1e-12, statsMat[h][a]);
+          const pM = Math.max(1e-12, mktMat[h][a]);
+          row[a] = Math.pow(pS, wStats) * Math.pow(pM, wMkt);
+        }
+      }
+    } else {
+      matrix = buildOverdispersedDCMatrix(homeLambda, awayMu, MAX_GOALS);
+    }
 
     let sumTotalProb = 0;
     for (let h = 0; h <= MAX_GOALS; h++) {
@@ -3337,11 +3347,14 @@ export class ApexEngine {
     awayStats.opponentAdjustedXG = awayXGProfile.adjustedXG;
     awayStats.opponentAdjustedXGA = awayXGProfile.adjustedXGA;
 
-    // Apply out-of-sample Platt/logit calibration before IPF harmonization so marginals & combos remain 100% coherent
-    const resolvedCalProfile =
-      options?.calibrationProfile === undefined
-        ? getActiveCalibrationProfile()
-        : options.calibrationProfile;
+    // Apply out-of-sample Platt/logit calibration strictly matching the prediction's regime
+    // (never warp Melbet-anchored predictions with STATS_ONLY Platt distortions).
+    const predictionRegime: 'ODDS_ANCHORED' | 'STATS_ONLY' =
+      marketOddsWeight > 0 ? 'ODDS_ANCHORED' : 'STATS_ONLY';
+    const resolvedCalProfile = getCalibrationProfileForRegime(
+      options?.calibrationProfile,
+      predictionRegime
+    );
     let calibrationApplied = false;
 
     if (resolvedCalProfile) {
@@ -3357,8 +3370,8 @@ export class ApexEngine {
       calibrationApplied = true;
     }
 
-    // Market odds are NOT re-blended here because (λ_mkt, μ_mkt) already fitted 1X2 + O/U + BTTS + Clean Sheets
-    // simultaneously inside the exact over-dispersed Dixon-Coles matrix.
+    // Market odds are NOT re-blended here because log-linear pooling already combined
+    // stats and market score distributions coherently across 1X2 + O/U + BTTS + Clean Sheets.
     let calibratedOver15 = over15ProbRaw;
     let calibratedOver25 = over25ProbRaw;
     let calibratedOver35 = over35ProbRaw;
@@ -3378,15 +3391,16 @@ export class ApexEngine {
     calibratedOver35 = Math.max(0.01, Math.min(calibratedOver25, calibratedOver35));
 
     // Convergent Damped Iterative Proportional Fitting (IPF) Score Matrix Harmonization:
-    // Only run when empirical calibration actually shifted marginals away from the raw bivariate matrix.
+    // Tighter step bounds [0.65, 1.55] + fractional exponent 0.75 minimize KL divergence and
+    // prevent arbitrary skew on unconstrained team-goal and clean-sheet cells.
     const needsHarmonization =
-      calibrationApplied ||
-      Math.abs(finalHomeWin - homeWinProbRaw) > 1e-4 ||
-      Math.abs(finalDraw - drawProbRaw) > 1e-4 ||
-      Math.abs(calibratedOver15 - over15ProbRaw) > 1e-4 ||
-      Math.abs(calibratedOver25 - over25ProbRaw) > 1e-4 ||
-      Math.abs(calibratedOver35 - over35ProbRaw) > 1e-4 ||
-      Math.abs(calibratedBtts - bttsProbRaw) > 1e-4;
+      calibrationApplied &&
+      (Math.abs(finalHomeWin - homeWinProbRaw) > 5e-4 ||
+        Math.abs(finalDraw - drawProbRaw) > 5e-4 ||
+        Math.abs(calibratedOver15 - over15ProbRaw) > 5e-4 ||
+        Math.abs(calibratedOver25 - over25ProbRaw) > 5e-4 ||
+        Math.abs(calibratedOver35 - over35ProbRaw) > 5e-4 ||
+        Math.abs(calibratedBtts - bttsProbRaw) > 5e-4);
 
     if (needsHarmonization) {
       const bandTargets = [
@@ -3397,7 +3411,7 @@ export class ApexEngine {
       ];
       const bttsTargetYes = calibratedBtts;
       const bttsTargetNo = Math.max(1e-4, 1 - calibratedBtts);
-      const damp = (ratio: number) => Math.max(0.15, Math.min(6.0, ratio));
+      const damp = (ratio: number) => Math.pow(Math.max(0.65, Math.min(1.55, ratio)), 0.75);
 
       for (let iter = 0; iter < 32; iter++) {
         // Pass A: Harmonize 1X2 partitions

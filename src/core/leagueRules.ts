@@ -476,12 +476,12 @@ export function learnLeagueRules(
       ? empWeight * rawAwayRate + (1 - empWeight) * (1 - prior.baselineHomeWinRate - prior.baselineDrawRate)
       : 1 - prior.baselineHomeWinRate - prior.baselineDrawRate;
 
-    // Goal scale anchors projected Poisson lambdas cleanly toward the league's actual scoring regime
-    // Dampening the historical ~3.1-3.4 xG inflation observed when raw averages drift high
-    const empiricalGoalRatio = clamp(shrunkAvgGoals / Math.max(1.8, prior.baselineAvgGoals), 0.80, 1.12);
+    // Goal scale provides only a small-sample tier prior adjustment that converges smoothly to 1.0
+    // as empirical league matches accumulate (since ApexEngine already computes clean empirical league averages).
     const goalScale = Number(
-      clamp(prior.goalScale * (empiricalEligible ? empiricalGoalRatio : 1.0), 0.78, 1.14).toFixed(4)
+      clamp(prior.goalScale * (1 - empWeight) + 1.0 * empWeight, 0.88, 1.06).toFixed(4)
     );
+    void shrunkAvgGoals;
 
     // Home advantage scale blends prior with empirical (homeWinRate - awayWinRate) shrunk by empWeight
     const compHaCap = getCompetitionHomeAdvantageScale(leagueId, leagueName);

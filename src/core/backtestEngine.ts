@@ -18,7 +18,7 @@ import {
   MarketKey,
 } from './types.js';
 import { evaluateMarketOutcome, getHistoryMarketCategory, isDisallowedMarketKey } from './marketEvaluator.js';
-import { normalizeDateStr } from './dateUtils.js';
+import { normalizeDateStr, parseDateMsNoon } from './dateUtils.js';
 import { getTeamHistoricalMatches } from './feedParser.js';
 import { cleanStr, getCompetitionHomeAdvantageScale, isSimulationLeague } from './leagueMapper.js';
 import {
@@ -727,7 +727,10 @@ export function runRealModelWalkForwardBacktest(
   // [calStart .. warmupCount - 1] with ZERO overlap into [warmupCount .. nTotal - 1].
   const calStart = Math.min(350, Math.floor(warmupCount * 0.25));
   const priorMatches: HistoricalMatch[] = validSorted.slice(0, calStart);
-  let causalEloMap = ApexEngine.computeAugmentedEloRatings(priorMatches, volFn);
+  const initialEloRefMs = priorMatches.length > 0
+    ? parseDateMsNoon(priorMatches[priorMatches.length - 1].matchDate)
+    : undefined;
+  let causalEloMap = ApexEngine.computeAugmentedEloRatings(priorMatches, volFn, initialEloRefMs);
   let causalRuleLookup: LeagueRuleLookup | null = useLeagueRules
     ? buildLeagueRuleLookup(learnLeagueRules(priorMatches, { volatilityRecords }))
     : null;
@@ -791,8 +794,9 @@ export function runRealModelWalkForwardBacktest(
 
     if (hasCalInBatch) {
       const priorSnapshot = priorMatches.slice();
+      const calRefMs = parseDateMsNoon(batchDate);
       if (priorSnapshot.length - lastEloRefreshCount >= 45) {
-        causalEloMap = ApexEngine.computeAugmentedEloRatings(priorSnapshot, volFn);
+        causalEloMap = ApexEngine.computeAugmentedEloRatings(priorSnapshot, volFn, Number.isFinite(calRefMs) ? calRefMs : undefined);
         if (useLeagueRules) {
           causalRuleLookup = buildLeagueRuleLookup(learnLeagueRules(priorSnapshot, { volatilityRecords }));
         }
@@ -882,7 +886,10 @@ export function runRealModelWalkForwardBacktest(
       ? fitCalibrationProfileFromSamples(calOneX2Samples, calBinaryMap, `${modelVersion}_platt_v2`, 'STATS_ONLY')
       : null;
 
-  causalEloMap = ApexEngine.computeAugmentedEloRatings(priorMatches, volFn);
+  const evalInitRefMs = priorMatches.length > 0
+    ? parseDateMsNoon(priorMatches[priorMatches.length - 1].matchDate)
+    : undefined;
+  causalEloMap = ApexEngine.computeAugmentedEloRatings(priorMatches, volFn, evalInitRefMs);
   if (useLeagueRules) {
     causalRuleLookup = buildLeagueRuleLookup(learnLeagueRules(priorMatches, { volatilityRecords }));
   }
@@ -939,8 +946,9 @@ export function runRealModelWalkForwardBacktest(
 
     if (hasEvalInBatch) {
       const priorSnapshot = priorMatches.slice();
+      const evalRefMs = parseDateMsNoon(batchDate);
       if (priorSnapshot.length - lastEloRefreshCount >= 45) {
-        causalEloMap = ApexEngine.computeAugmentedEloRatings(priorSnapshot, volFn);
+        causalEloMap = ApexEngine.computeAugmentedEloRatings(priorSnapshot, volFn, Number.isFinite(evalRefMs) ? evalRefMs : undefined);
         if (useLeagueRules) {
           causalRuleLookup = buildLeagueRuleLookup(learnLeagueRules(priorSnapshot, { volatilityRecords }));
         }
@@ -1172,46 +1180,6 @@ export function runRealModelWalkForwardBacktest(
   return report;
 }
 
-export function compareLeagueRulesWalkForward(
-  matchesOverride?: HistoricalMatch[],
-  options?: { maxEvalMatches?: number; warmupFraction?: number }
-): {
-  baseline: WalkForwardRealModelReport;
-  withRules: WalkForwardRealModelReport;
-  impact: NonNullable<WalkForwardRealModelReport['leagueRulesImpact']>;
-} {
-  const baseline = runRealModelWalkForwardBacktest(matchesOverride, {
-    maxEvalMatches: options?.maxEvalMatches ?? 300,
-    warmupFraction: options?.warmupFraction ?? 0.45,
-    modelVersion: 'wf_neutral_baseline',
-    persist: false,
-    useLeagueRules: false,
-    includeBaselineComparison: false,
-  });
-  const withRules = runRealModelWalkForwardBacktest(matchesOverride, {
-    maxEvalMatches: options?.maxEvalMatches ?? 300,
-    warmupFraction: options?.warmupFraction ?? 0.45,
-    modelVersion: 'wf_league_rules',
-    persist: false,
-    useLeagueRules: true,
-    includeBaselineComparison: false,
-  });
-  const impact = {
-    baselineTipHitRate: baseline.tipPerformance.overallHitRate,
-    ruleTipHitRate: withRules.tipPerformance.overallHitRate,
-    tipHitDeltaPct: Number(((withRules.tipPerformance.overallHitRate - baseline.tipPerformance.overallHitRate) * 100).toFixed(2)),
-    baselineActionableCount: baseline.tipPerformance.gatedTipPerformance.actionableCount,
-    ruleActionableCount: withRules.tipPerformance.gatedTipPerformance.actionableCount,
-    baselineActionableHitRate: baseline.tipPerformance.gatedTipPerformance.actionableHitRate,
-    ruleActionableHitRate: withRules.tipPerformance.gatedTipPerformance.actionableHitRate,
-    baselineOneX2LogLoss: baseline.oneX2.logLoss,
-    ruleOneX2LogLoss: withRules.oneX2.logLoss,
-    baselineEce: baseline.oneX2.ece,
-    ruleEce: withRules.oneX2.ece,
-  };
-  withRules.leagueRulesImpact = impact;
-  return { baseline, withRules, impact };
-}
 
 /**
  * Fits a fresh out-of-sample CalibrationProfile from recent chronological history
@@ -1231,15 +1199,4 @@ export function recalibrateAndSaveLiveProfile(matchesOverride?: HistoricalMatch[
   return profile || null;
 }
 
-export function auditSingleFixturePredictionCoherence(f: Fixture): {
-  coherent: boolean;
-  oneX2Sum: number;
-} {
-  const p = f.prediction;
-  if (!p) return { coherent: true, oneX2Sum: 0 };
-  const s = (p.homeWinProb || 0) + (p.drawProb || 0) + (p.awayWinProb || 0);
-  return {
-    coherent: Math.abs(s - 1.0) <= 0.02,
-    oneX2Sum: Number(s.toFixed(4)),
-  };
-}
+

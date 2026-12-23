@@ -18,6 +18,9 @@ import {
 import { teamMatchScore } from './feedParser.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
 import { ApexEngine } from './poisson.js';
+import { inferEffectiveMinDepthFromPrediction } from './poissonMarkets.js';
+import { resolveTierRuleFallback } from './leagueRules.js';
+import { db } from './db.js';
 import { leaguePerformanceDb } from './leaguePerformanceDb.js';
 
 export function getPersistedEngineSettings(): EngineSettings {
@@ -423,7 +426,17 @@ export function evaluateImportedPredictionsPayload(
                 getPersistedEngineSettings(),
                 homeTeam || parsedDbFix.homeTeam,
                 awayTeam || parsedDbFix.awayTeam,
-                resolvedMarketOdds
+                resolvedMarketOdds,
+                {
+                  effectiveMinDepth: inferEffectiveMinDepthFromPrediction(
+                    parsedDbFix.prediction,
+                    parsedDbFix.mostLikelyOutcome
+                  ),
+                  leagueRule:
+                    parsedDbFix.prediction.leagueRuleContext ||
+                    (isSqliteEnabled() ? db.getLeagueRule(parsedDbFix.league, parsedDbFix.leagueName) : null) ||
+                    resolveTierRuleFallback(parsedDbFix.league, parsedDbFix.leagueName, parsedDbFix.stage),
+                }
               ).markets.map((m) => ({
                 key: m.key,
                 name: m.name,

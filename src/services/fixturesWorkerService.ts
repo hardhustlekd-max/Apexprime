@@ -41,6 +41,8 @@ import {
   passesFeaturedDataQualityGate,
 } from '../core/featuredCalibration.js';
 import { ApexEngine } from '../core/poisson.js';
+import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js';
+import { resolveTierRuleFallback } from '../core/leagueRules.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getFixtureUtcDate, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
 import { cleanStr, getLeagueAliases, isExcludedLeague, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
@@ -2207,7 +2209,14 @@ class FixturesWorkerService {
                 activeSettings,
                 m.homeTeam,
                 m.awayTeam,
-                resolvedMelbetOdds
+                resolvedMelbetOdds,
+                {
+                  effectiveMinDepth: inferEffectiveMinDepthFromPrediction(m.prediction, m.mostLikelyOutcome),
+                  leagueRule:
+                    m.prediction.leagueRuleContext ||
+                    (isSqliteEnabled() ? db.getLeagueRule(m.league, m.leagueName) : null) ||
+                    resolveTierRuleFallback(m.league, m.leagueName, m.stage),
+                }
               ).markets;
         const rawMarkets = (rawMarketsSource || []).filter((mk) => !isDisallowedMarketKey(mk.key) && mk.key !== 'DOUBLE_CHANCE_12');
         const hasTrustedMelbetSource =

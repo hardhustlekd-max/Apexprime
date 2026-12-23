@@ -431,10 +431,7 @@ export class EngineService {
   }
 
   public static async getFeaturedTips(
-    forceRefresh = false,
-    _probRange?: string,
-    _minOdds?: string,
-    _dayRange?: string
+    forceRefresh = false
   ): Promise<FeaturedTipsResponse> {
     if (this.isClientLoadDataBlocked()) {
       return { success: true, count: 0, totalOdds: 1.0, tips: [], accumulators: [], sqliteBlocked: true };
@@ -1050,14 +1047,6 @@ export class EngineService {
       success: false,
       error: serverData?.error || `Failed to switch Load Data ${enabled ? 'ON' : 'OFF'}.`,
     };
-  }
-
-  public static async toggleSqliteDb(enabled: boolean) {
-    return this.toggleLoadData(enabled);
-  }
-
-  public static async toggleScraping(enabled: boolean) {
-    return this.toggleLoadData(enabled);
   }
 
   public static async getScraperStatus(): Promise<{

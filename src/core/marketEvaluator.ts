@@ -582,11 +582,18 @@ export function getFixtureMarketsForEvaluation(f: Fixture): MarketOption[] {
   }
   if (f.prediction) {
     try {
+      const oddsRef = f.marketOdds || f.prediction.marketOdds;
       const calc = ApexEngine.calculateMarkets(
         f.prediction,
         DEFAULT_ENGINE_SETTINGS,
         f.homeTeam,
-        f.awayTeam
+        f.awayTeam,
+        oddsRef,
+        {
+          effectiveMinDepth:
+            f.mostLikelyOutcome?.effectiveMinDepth ?? f.prediction.mostLikelyOutcome?.effectiveMinDepth,
+          leagueRule: f.prediction.leagueRuleContext,
+        }
       );
       return (calc.markets || []).filter(
         (m) => !isDisallowedMarketKey(m.key) && normalizeMarketKey(m.key) !== 'DOUBLE_CHANCE_12'

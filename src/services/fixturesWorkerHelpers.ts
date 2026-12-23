@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { db } from '../core/db.js';
+import { isSqliteEnabled } from '../core/sqliteClient.js';
 import {
   DEFAULT_ENGINE_SETTINGS,
   FavoriteLeagueEntry,
@@ -9,6 +10,8 @@ import {
   ScrapedMarketOdds,
 } from '../core/types.js';
 import { ApexEngine } from '../core/poisson.js';
+import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js';
+import { resolveTierRuleFallback } from '../core/leagueRules.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import {
   CompetitionContext,
@@ -306,12 +309,21 @@ export function computePrecomputedFields(
     resolvedMarkets = f.markets.filter((m) => !isDisallowedMarketKey(m.key) && m.key !== 'DOUBLE_CHANCE_12');
   } else {
     const resolvedSettings = activeSettings || db.getSettings() || DEFAULT_ENGINE_SETTINGS;
+    const resolvedLeagueRule =
+      pred.leagueRuleContext ||
+      (isSqliteEnabled() ? db.getLeagueRule(f.league, f.leagueName) : null) ||
+      resolveTierRuleFallback(f.league, f.leagueName, f.stage);
+    const effectiveMinDepth = inferEffectiveMinDepthFromPrediction(pred, calcMostLikely);
     const calc = ApexEngine.calculateMarkets(
       pred,
       resolvedSettings,
       f.homeTeam,
       f.awayTeam,
-      oddsRef
+      oddsRef,
+      {
+        effectiveMinDepth,
+        leagueRule: resolvedLeagueRule,
+      }
     );
     resolvedMarkets = (calc.markets || []).filter((m) => !isDisallowedMarketKey(m.key) && m.key !== 'DOUBLE_CHANCE_12');
     calcMostLikely = calc.mostLikelyOutcome;
