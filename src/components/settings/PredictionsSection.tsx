@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { LeagueVolatilityRecord } from '../../core/types.js';
 import { KNOWN_VOLATILE_LEAGUES } from '../../core/volatileLeagues.js';
-import { Button, Input, SegmentedTabs, Select } from '../ui/index.js';
+import { Button, ConfirmModal, Input, SegmentedTabs, Select } from '../ui/index.js';
 import {
   SettingsRow,
   SettingsSection,
@@ -121,79 +121,20 @@ export const PredictionsSection: React.FC<PredictionsSectionProps> = ({
             description={
               !isLoadDataActive
                 ? 'Enable Load Data in Data & Storage to run calculations.'
-                : resetCalcData
-                ? 'Clears stored predictions before recalculating from scratch.'
-                : 'Updates probabilities for upcoming fixtures while preserving settled history.'
+                : 'Updates probabilities for upcoming fixtures across active leagues.'
             }
             control={
-              !isConfirmingCalc ? (
-                <Button
-                  id="update-upcoming-predictions-btn"
-                  variant="primary"
-                  size="sm"
-                  onClick={() => setIsConfirmingCalc(true)}
-                  disabled={!isLoadDataActive || isOperating}
-                >
-                  {resetCalcData ? 'Reset & Calculate' : 'Calculate'}
-                </Button>
-              ) : undefined
+              <Button
+                id="update-upcoming-predictions-btn"
+                variant="primary"
+                size="sm"
+                onClick={() => setIsConfirmingCalc(true)}
+                disabled={!isLoadDataActive || isOperating}
+              >
+                Calculate
+              </Button>
             }
-          >
-            <label
-              htmlFor="calc-predictions-reset-data-checkbox"
-              className={`flex items-start gap-2.5 text-xs select-none ${
-                !isSqliteActive || isOperating ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
-              }`}
-            >
-              <input
-                id="calc-predictions-reset-data-checkbox"
-                type="checkbox"
-                checked={resetCalcData}
-                onChange={(e) => setResetCalcData(e.target.checked)}
-                disabled={!isSqliteActive || isOperating}
-                className="mt-0.5 h-4 w-4 rounded-sm border-theme accent-[var(--status-warning)] focus-visible:ring-2 focus-visible:ring-theme-accent shrink-0 cursor-pointer"
-              />
-              <span className="leading-relaxed">
-                <span className="font-medium text-theme-main">Reset existing prediction data</span>
-                {resetCalcData && (
-                  <span className="text-theme-warning ml-1.5 inline-flex items-center gap-1">
-                    <AlertTriangle className="w-3 h-3 shrink-0" />
-                    Clears stored predictions first
-                  </span>
-                )}
-              </span>
-            </label>
-
-            {isConfirmingCalc && (
-              <div className="mt-3 pt-3 border-t border-theme-subdued flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <p className="text-xs font-medium text-theme-main flex items-center gap-1.5">
-                  {resetCalcData ? (
-                    <AlertTriangle className="w-3.5 h-3.5 text-theme-warning shrink-0" />
-                  ) : (
-                    <TrendingUp className="w-3.5 h-3.5 text-theme-primary shrink-0" />
-                  )}
-                  <span>
-                    {resetCalcData
-                      ? 'Confirm clearing stored predictions and recalculating?'
-                      : 'Start calculating upcoming predictions?'}
-                  </span>
-                </p>
-                <div className="flex items-center gap-2 shrink-0">
-                  <Button variant="secondary" size="xs" onClick={() => setIsConfirmingCalc(false)}>
-                    Cancel
-                  </Button>
-                  <Button
-                    variant={resetCalcData ? 'danger' : 'primary'}
-                    size="xs"
-                    onClick={onCalculatePredictions}
-                    disabled={!isLoadDataActive || isOperating}
-                  >
-                    {resetCalcData ? 'Reset & Calculate' : 'Confirm'}
-                  </Button>
-                </div>
-              </div>
-            )}
-          </SettingsRow>
+          />
         )}
 
         <SettingsRow
@@ -446,6 +387,89 @@ export const PredictionsSection: React.FC<PredictionsSectionProps> = ({
           </div>
         )}
       </SettingsSection>
+
+      <ConfirmModal
+        isOpen={isConfirmingCalc}
+        onClose={() => setIsConfirmingCalc(false)}
+        onConfirm={onCalculatePredictions}
+        title={resetCalcData ? 'Reset & Recalculate Predictions' : 'Calculate Upcoming Predictions'}
+        subtitle={resetCalcData ? 'Clears stored predictions first' : undefined}
+        variant={resetCalcData ? 'danger' : 'primary'}
+        icon={
+          resetCalcData ? (
+            <AlertTriangle className="w-4 h-4 text-theme-danger" />
+          ) : (
+            <TrendingUp className="w-4 h-4 text-theme-primary" />
+          )
+        }
+        confirmIcon={<TrendingUp className="w-3.5 h-3.5 shrink-0" />}
+        confirmLabel={resetCalcData ? 'Reset & Calculate' : 'Calculate Predictions'}
+        confirmDisabled={!isLoadDataActive || isOperating}
+        message="Choose how prediction calculation should handle existing stored predictions:"
+      >
+        <fieldset className="space-y-2">
+          <legend className="sr-only">Calculate Predictions mode</legend>
+
+          <label
+            htmlFor="calc-mode-update"
+            className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
+              !resetCalcData
+                ? 'border-theme-primary bg-theme-primary-subtle'
+                : 'border-theme-subdued bg-theme-subtle/50 hover:bg-theme-subtle'
+            }`}
+          >
+            <input
+              id="calc-mode-update"
+              type="radio"
+              name="calc-predictions-mode"
+              checked={!resetCalcData}
+              onChange={() => setResetCalcData(false)}
+              disabled={isOperating}
+              className="mt-0.5 h-4 w-4 accent-[var(--accent-default)] shrink-0 cursor-pointer"
+            />
+            <span className="leading-relaxed">
+              <span className="font-semibold text-theme-main block">
+                Update upcoming &amp; keep history
+              </span>
+              <span className="text-theme-sub block mt-0.5">
+                Recalculates probabilities for upcoming fixtures while preserving settled historical records.
+              </span>
+            </span>
+          </label>
+
+          <label
+            htmlFor="calc-mode-reset"
+            className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs transition-colors ${
+              !isSqliteActive || isOperating
+                ? 'opacity-50 pointer-events-none'
+                : 'cursor-pointer'
+            } ${
+              resetCalcData
+                ? 'border-theme-danger bg-rose-500/10'
+                : 'border-theme-subdued bg-theme-subtle/50 hover:bg-theme-subtle'
+            }`}
+          >
+            <input
+              id="calc-mode-reset"
+              type="radio"
+              name="calc-predictions-mode"
+              checked={resetCalcData}
+              onChange={() => setResetCalcData(true)}
+              disabled={!isSqliteActive || isOperating}
+              className="mt-0.5 h-4 w-4 accent-[var(--status-danger)] shrink-0 cursor-pointer"
+            />
+            <span className="leading-relaxed">
+              <span className="font-semibold text-theme-main inline-flex items-center gap-1.5">
+                <span>Reset existing prediction data</span>
+                <AlertTriangle className="w-3 h-3 text-theme-danger shrink-0" />
+              </span>
+              <span className="text-theme-sub block mt-0.5">
+                Clears stored predictions and browser caches first, then recalculates from scratch.
+              </span>
+            </span>
+          </label>
+        </fieldset>
+      </ConfirmModal>
     </div>
   );
 };

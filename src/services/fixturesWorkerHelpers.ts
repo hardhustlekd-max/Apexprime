@@ -529,6 +529,9 @@ export function buildSlimFixture(
     probs: computed.probs,
     ...(slimMarketOdds ? { marketOdds: slimMarketOdds } : {}),
     ...(computed.formTrend ? { formTrend: computed.formTrend } : {}),
+    ...(typeof source.completenessScore === 'number' && Number.isFinite(source.completenessScore)
+      ? { completenessScore: source.completenessScore }
+      : {}),
     popularityScore: computed.popularityScore,
   };
 

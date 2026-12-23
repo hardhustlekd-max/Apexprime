@@ -1235,6 +1235,10 @@ export class ServerEngine {
                 enriched.prediction.marketOdds = cachedOdds;
               }
             }
+            if (typeof availability.score === 'number' && Number.isFinite(availability.score)) {
+              enriched.completenessScore = availability.score;
+              enriched.missingPillars = availability.missingFields;
+            }
             predictedChunk.push(enriched);
             if (collectFixtures) allEnriched.push(enriched);
             predictedCount++;

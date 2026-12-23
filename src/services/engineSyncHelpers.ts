@@ -31,6 +31,14 @@ export function buildBlockedFeaturedTipsEvaluation(): FeaturedTipsEvaluationResp
       slipWinRate: 0,
       slipFlatRoiPct: 0,
       byTier: {
+        ODDS_4_8: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+        ODDS_8_20: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+        ODDS_20_50: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+        ODDS_50_100: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+        ODDS_100_300: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+        ODDS_300_600: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+        ODDS_600_1200: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+        ODDS_1200_PLUS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         SAFE_TREBLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         FOLD_5: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         FOLD_10: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
@@ -47,6 +55,7 @@ export function buildBlockedFeaturedTipsEvaluation(): FeaturedTipsEvaluationResp
         MEGA_800_2000: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
       },
       byRegime: {
+        TOTAL_ODDS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         VALUE_PRECISION: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         PRECISION_90: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         LEGACY: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },

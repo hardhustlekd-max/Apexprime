@@ -79,6 +79,7 @@ import {
   Badge,
   Button,
   Card,
+  ConfirmModal,
   EmptyState,
   FavoriteStarButton,
   Input,
@@ -285,6 +286,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   );
   const [isRecomputingWinLoss, setIsRecomputingWinLoss] = useState<boolean>(false);
   const [isClearingImportedWinLoss, setIsClearingImportedWinLoss] = useState<boolean>(false);
+  const [isConfirmingClearImportedWinLoss, setIsConfirmingClearImportedWinLoss] =
+    useState<boolean>(false);
   const [showAllPersistedRankings, setShowAllPersistedRankings] = useState<boolean>(false);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const deferredLeagueRuleSearch = useDeferredValue(leagueRuleSearch);
@@ -570,6 +573,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       }
     } finally {
       setIsClearingImportedWinLoss(false);
+      setIsConfirmingClearImportedWinLoss(false);
     }
   };
 
@@ -2739,7 +2743,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <Button
                           size="xs"
                           variant="subtle"
-                          onClick={() => void handleClearImportedWinLossOutcomes()}
+                          onClick={() => setIsConfirmingClearImportedWinLoss(true)}
                           disabled={isClearingImportedWinLoss || isRecomputingWinLoss}
                           title="Remove imported file outcomes and keep database-settled league rankings only"
                         >
@@ -3009,6 +3013,20 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       )}
         </>
       )}
+
+      <ConfirmModal
+        isOpen={isConfirmingClearImportedWinLoss}
+        onClose={() => {
+          if (!isClearingImportedWinLoss) setIsConfirmingClearImportedWinLoss(false);
+        }}
+        onConfirm={handleClearImportedWinLossOutcomes}
+        title="Clear Imported League Outcomes"
+        variant="danger"
+        confirmLabel="Clear Imported"
+        confirmingLabel="Clearing..."
+        isConfirming={isClearingImportedWinLoss}
+        message="Remove imported file Win/Loss league outcomes and retain only database-settled league performance rankings?"
+      />
     </div>
   );
 });

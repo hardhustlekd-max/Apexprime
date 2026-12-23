@@ -23,7 +23,7 @@ import {
 } from '../core/workspacePersistence.js';
 import { PUBLIC_ACCESS_MODE } from '../core/accessConfig.js';
 import { PWAInstallButton } from './PWAInstallButton.js';
-import { Button, SegmentedTabs } from './ui/index.js';
+import { Button, SegmentedTabs, hasActiveModalDialog } from './ui/index.js';
 import { DataSyncSection } from './settings/DataSyncSection.js';
 import { PredictionsSection } from './settings/PredictionsSection.js';
 import { AppearanceSection } from './settings/AppearanceSection.js';
@@ -292,8 +292,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     }
   };
 
-  const handleUploadDbFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const handleUploadDbFile = async (file: File) => {
     if (!file) return;
     setIsUploadingDb(true);
     try {
@@ -311,7 +310,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       }
     } finally {
       setIsUploadingDb(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -461,13 +459,19 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isConfirmingWipeAll) {
+      if (
+        e.key === 'Escape' &&
+        !isConfirmingWipeAll &&
+        !isConfirmingReset &&
+        !isConfirmingCalc &&
+        !hasActiveModalDialog()
+      ) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isConfirmingWipeAll, onClose, setResetCalcData, setResetFullSyncData]);
+  }, [isOpen, isConfirmingWipeAll, isConfirmingReset, isConfirmingCalc, onClose, setResetCalcData, setResetFullSyncData]);
 
   useEffect(() => {
     if (isResettingAndSyncing || isSyncingData) {
@@ -683,7 +687,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   fileInputRef={fileInputRef}
                   isUploadingDb={isUploadingDb}
                   onDownloadDbFile={() => void handleDownloadDbFile()}
-                  onUploadDbFile={(e) => void handleUploadDbFile(e)}
+                  onUploadDbFile={(file) => void handleUploadDbFile(file)}
                   isTogglingAutoOpt={isTogglingAutoOpt}
                   onToggleAutoOptimize={() => void handleToggleAutoOptimize()}
                   isOptimizingDb={isOptimizingDb}

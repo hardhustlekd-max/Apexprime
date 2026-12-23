@@ -61,6 +61,14 @@ export function createEmptyFeaturedEvaluationSummary(): FeaturedTipsEvaluationSu
     slipWinRate: 0,
     slipFlatRoiPct: 0,
     byTier: {
+      ODDS_4_8: createEmptyTierStats(),
+      ODDS_8_20: createEmptyTierStats(),
+      ODDS_20_50: createEmptyTierStats(),
+      ODDS_50_100: createEmptyTierStats(),
+      ODDS_100_300: createEmptyTierStats(),
+      ODDS_300_600: createEmptyTierStats(),
+      ODDS_600_1200: createEmptyTierStats(),
+      ODDS_1200_PLUS: createEmptyTierStats(),
       SAFE_TREBLE: createEmptyTierStats(),
       FOLD_5: createEmptyTierStats(),
       FOLD_10: createEmptyTierStats(),
@@ -77,6 +85,7 @@ export function createEmptyFeaturedEvaluationSummary(): FeaturedTipsEvaluationSu
       MEGA_800_2000: createEmptyTierStats(),
     },
     byRegime: {
+      TOTAL_ODDS: createEmptyTierStats(),
       VALUE_PRECISION: createEmptyTierStats(),
       PRECISION_90: createEmptyTierStats(),
       LEGACY: createEmptyTierStats(),
@@ -189,7 +198,10 @@ class FeaturedTipsDatabase {
           ? Number(row.overround)
           : undefined,
       regime:
-        row.regime === 'VALUE_PRECISION' || row.regime === 'PRECISION_90' || row.regime === 'LEGACY'
+        row.regime === 'TOTAL_ODDS' ||
+        row.regime === 'VALUE_PRECISION' ||
+        row.regime === 'PRECISION_90' ||
+        row.regime === 'LEGACY'
           ? (row.regime as AccumulatorRegime)
           : undefined,
       tiers: Array.isArray(tiers) ? tiers : [],
@@ -209,7 +221,10 @@ class FeaturedTipsDatabase {
     const tier = String(row.tier).toUpperCase() as AccumulatorTier;
     const rawRegime = row.regime ? String(row.regime).toUpperCase() : '';
     const regime: AccumulatorRegime =
-      rawRegime === 'VALUE_PRECISION' || rawRegime === 'PRECISION_90' || rawRegime === 'LEGACY'
+      rawRegime === 'TOTAL_ODDS' ||
+      rawRegime === 'VALUE_PRECISION' ||
+      rawRegime === 'PRECISION_90' ||
+      rawRegime === 'LEGACY'
         ? (rawRegime as AccumulatorRegime)
         : getTierRegime(tier);
     return {
@@ -926,6 +941,14 @@ class FeaturedTipsDatabase {
       summary.totalSlips = accumulators.length;
       let totalSlipProfitUnits = 0;
       const tierProfitUnits: Record<AccumulatorTier, number> = {
+        ODDS_4_8: 0,
+        ODDS_8_20: 0,
+        ODDS_20_50: 0,
+        ODDS_50_100: 0,
+        ODDS_100_300: 0,
+        ODDS_300_600: 0,
+        ODDS_600_1200: 0,
+        ODDS_1200_PLUS: 0,
         SAFE_TREBLE: 0,
         FOLD_5: 0,
         FOLD_10: 0,
@@ -942,6 +965,14 @@ class FeaturedTipsDatabase {
         MEGA_800_2000: 0,
       };
       const tierOddsSum: Record<AccumulatorTier, number> = {
+        ODDS_4_8: 0,
+        ODDS_8_20: 0,
+        ODDS_20_50: 0,
+        ODDS_50_100: 0,
+        ODDS_100_300: 0,
+        ODDS_300_600: 0,
+        ODDS_600_1200: 0,
+        ODDS_1200_PLUS: 0,
         SAFE_TREBLE: 0,
         FOLD_5: 0,
         FOLD_10: 0,
@@ -958,11 +989,13 @@ class FeaturedTipsDatabase {
         MEGA_800_2000: 0,
       };
       const regimeProfitUnits: Record<AccumulatorRegime, number> = {
+        TOTAL_ODDS: 0,
         VALUE_PRECISION: 0,
         PRECISION_90: 0,
         LEGACY: 0,
       };
       const regimeOddsSum: Record<AccumulatorRegime, number> = {
+        TOTAL_ODDS: 0,
         VALUE_PRECISION: 0,
         PRECISION_90: 0,
         LEGACY: 0,
@@ -1030,7 +1063,7 @@ class FeaturedTipsDatabase {
           bucket.total > 0 ? Number((tierOddsSum[tier] / bucket.total).toFixed(2)) : 0;
       }
 
-      for (const regime of ['VALUE_PRECISION', 'PRECISION_90', 'LEGACY'] as AccumulatorRegime[]) {
+      for (const regime of ['TOTAL_ODDS', 'VALUE_PRECISION', 'PRECISION_90', 'LEGACY'] as AccumulatorRegime[]) {
         const bucket = summary.byRegime![regime];
         bucket.settled = bucket.won + bucket.lost;
         bucket.winRate =

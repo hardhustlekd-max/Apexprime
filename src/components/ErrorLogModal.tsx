@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { AlertCircle, Copy, Check, RefreshCw, Database } from 'lucide-react';
 import { TerminalLogEntry } from '../services/loggerService.js';
-import { Badge, Button, Card, Modal } from './ui/index.js';
+import { Badge, Button, Card, ConfirmModal, Modal } from './ui/index.js';
 
 interface ErrorLogModalProps {
   isOpen: boolean;
@@ -64,6 +64,8 @@ export const ErrorLogModal: React.FC<ErrorLogModalProps> = React.memo(({
   onOpenTerminal,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [isConfirmingClear, setIsConfirmingClear] = useState(false);
+  const [isClearing, setIsClearing] = useState(false);
 
   const hasDatabaseError = useMemo(
     () =>
@@ -144,7 +146,7 @@ export const ErrorLogModal: React.FC<ErrorLogModalProps> = React.memo(({
               </Button>
             )}
             {onClearErrors && errors.length > 0 && (
-              <Button variant="subtle" size="sm" onClick={onClearErrors}>
+              <Button variant="subtle" size="sm" onClick={() => setIsConfirmingClear(true)}>
                 <span>Clear Logs</span>
               </Button>
             )}
@@ -175,6 +177,29 @@ export const ErrorLogModal: React.FC<ErrorLogModalProps> = React.memo(({
           ))}
         </Card>
       )}
+
+      <ConfirmModal
+        isOpen={isConfirmingClear}
+        onClose={() => {
+          if (!isClearing) setIsConfirmingClear(false);
+        }}
+        onConfirm={async () => {
+          if (!onClearErrors) return;
+          setIsClearing(true);
+          try {
+            await onClearErrors();
+            setIsConfirmingClear(false);
+          } finally {
+            setIsClearing(false);
+          }
+        }}
+        title="Clear Error Logs"
+        variant="danger"
+        confirmLabel="Clear Logs"
+        confirmingLabel="Clearing..."
+        isConfirming={isClearing}
+        message={`Clear all ${errors.length} recorded error ${errors.length === 1 ? 'entry' : 'entries'} from the error log?`}
+      />
     </Modal>
   );
 });

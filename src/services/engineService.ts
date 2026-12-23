@@ -425,42 +425,33 @@ export class EngineService {
 
   public static getCachedFeaturedTipsSnapshotSync(): FeaturedTipsResponse | null {
     if (this.isClientLoadDataBlocked()) return null;
-    return ClientCache.getCachedFeaturedTipsSync()?.data || null;
+    const cached = ClientCache.getCachedFeaturedTipsSync()?.data;
+    if (!cached || cached.regime !== 'TOTAL_ODDS') return null;
+    return cached;
   }
 
   public static async getFeaturedTips(
     forceRefresh = false,
-    probRange?: string,
-    minOdds?: string,
-    dayRange?: string
+    _probRange?: string,
+    _minOdds?: string,
+    _dayRange?: string
   ): Promise<FeaturedTipsResponse> {
     if (this.isClientLoadDataBlocked()) {
       return { success: true, count: 0, totalOdds: 1.0, tips: [], accumulators: [], sqliteBlocked: true };
     }
 
-    const normalizedRange = (probRange || 'VALUE_PRECISION_70_80').trim().toUpperCase();
-    const normalizedMinOdds = (minOdds || 'OVER_1_20').trim().toUpperCase();
-    const normalizedDayRange = (dayRange || 'TODAY').trim().toUpperCase();
-    const isDefaultRange = normalizedRange === 'VALUE_PRECISION_70_80' || normalizedRange === '';
-    const isDefaultMinOdds = normalizedMinOdds === 'OVER_1_20' || normalizedMinOdds === '';
-    const isDefaultDayRange = normalizedDayRange === 'TODAY' || normalizedDayRange === '';
-    const isDefaultQuery = isDefaultRange && isDefaultMinOdds && isDefaultDayRange;
-
-    if (isDefaultQuery && !forceRefresh && this.inFlightFeaturedTipsPromise) {
+    if (!forceRefresh && this.inFlightFeaturedTipsPromise) {
       return this.inFlightFeaturedTipsPromise;
     }
 
     const requestPromise = (async () => {
-      const cached = isDefaultQuery ? await ClientCache.getCachedFeaturedTips() : null;
-      const params = new URLSearchParams();
-      if (forceRefresh) params.set('force', '1');
-      if (!isDefaultRange) params.set('probRange', normalizedRange);
-      if (!isDefaultMinOdds) params.set('minOdds', normalizedMinOdds);
-      if (!isDefaultDayRange) params.set('dayRange', normalizedDayRange);
-      const qs = params.toString();
-      const url = qs ? `/api/fixtures/featured-tips?${qs}` : '/api/fixtures/featured-tips';
+      const rawCached = await ClientCache.getCachedFeaturedTips();
+      const cached = rawCached?.data?.regime === 'TOTAL_ODDS' ? rawCached : null;
+      const url = forceRefresh
+        ? '/api/fixtures/featured-tips?force=1'
+        : '/api/fixtures/featured-tips';
       const headers: Record<string, string> = { Accept: 'application/json' };
-      if (isDefaultQuery && !forceRefresh && cached?.etag) {
+      if (!forceRefresh && cached?.etag) {
         headers['If-None-Match'] = cached.etag;
       }
 
@@ -469,7 +460,7 @@ export class EngineService {
           method: 'GET',
           credentials: 'include',
           headers: buildClientAuthHeaders(headers),
-          cache: forceRefresh || !isDefaultQuery ? 'no-store' : 'no-cache',
+          cache: forceRefresh ? 'no-store' : 'no-cache',
         });
         if (res.status === 304 && cached?.data) {
           return cached.data;
@@ -481,10 +472,8 @@ export class EngineService {
             return data;
           }
           if (data && data.success && Array.isArray(data.tips)) {
-            if (isDefaultQuery) {
-              const etag = res.headers.get('ETag') || undefined;
-              void ClientCache.setCachedFeaturedTips(data, etag);
-            }
+            const etag = res.headers.get('ETag') || undefined;
+            void ClientCache.setCachedFeaturedTips(data, etag);
             return data;
           }
         }
@@ -495,7 +484,7 @@ export class EngineService {
       return cached?.data || { success: false, count: 0, totalOdds: 1.0, tips: [], accumulators: [] };
     })();
 
-    if (isDefaultQuery && !forceRefresh) {
+    if (!forceRefresh) {
       this.inFlightFeaturedTipsPromise = requestPromise.finally(() => {
         if (this.inFlightFeaturedTipsPromise === requestPromise) {
           this.inFlightFeaturedTipsPromise = null;
@@ -579,6 +568,14 @@ export class EngineService {
         slipWinRate: 0,
         slipFlatRoiPct: 0,
         byTier: {
+          ODDS_4_8: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          ODDS_8_20: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          ODDS_20_50: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          ODDS_50_100: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          ODDS_100_300: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          ODDS_300_600: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          ODDS_600_1200: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          ODDS_1200_PLUS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           SAFE_TREBLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           FOLD_5: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           FOLD_10: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
@@ -595,6 +592,7 @@ export class EngineService {
           MEGA_800_2000: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
         },
         byRegime: {
+          TOTAL_ODDS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           VALUE_PRECISION: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           PRECISION_90: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
           LEGACY: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },

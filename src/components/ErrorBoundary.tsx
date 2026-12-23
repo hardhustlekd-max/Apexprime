@@ -1,6 +1,6 @@
 import React, { ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle } from 'lucide-react';
-import { Button, Card } from './ui/index.js';
+import { Button, Card, ConfirmModal } from './ui/index.js';
 import { clearWorkspacePersistence } from '../core/workspacePersistence.js';
 
 interface Props {
@@ -11,6 +11,7 @@ interface State {
   hasError: boolean;
   error: Error | null;
   errorInfo: ErrorInfo | null;
+  isConfirmingResetCache: boolean;
 }
 
 export class ErrorBoundary extends React.Component<Props, State> {
@@ -18,9 +19,10 @@ export class ErrorBoundary extends React.Component<Props, State> {
     hasError: false,
     error: null,
     errorInfo: null,
+    isConfirmingResetCache: false,
   };
 
-  public static getDerivedStateFromError(error: Error): State {
+  public static getDerivedStateFromError(error: Error): Partial<State> {
     return { hasError: true, error, errorInfo: null };
   }
 
@@ -76,12 +78,27 @@ export class ErrorBoundary extends React.Component<Props, State> {
                   <span>Reload Application</span>
                 </Button>
 
-                <Button variant="secondary" size="md" fullWidth onClick={this.handleResetCache}>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  fullWidth
+                  onClick={() => this.setState({ isConfirmingResetCache: true })}
+                >
                   <span>Clear Cache &amp; Reset Application State</span>
                 </Button>
               </div>
             </div>
           </Card>
+
+          <ConfirmModal
+            isOpen={this.state.isConfirmingResetCache}
+            onClose={() => this.setState({ isConfirmingResetCache: false })}
+            onConfirm={this.handleResetCache}
+            title="Clear Cache & Reset State"
+            variant="danger"
+            confirmLabel="Clear & Reload"
+            message="This will clear local browser caches and saved UI preferences, then reload the application."
+          />
         </div>
       );
     }

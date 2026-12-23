@@ -752,11 +752,19 @@ export interface FeaturedTipComboOptionDTO {
   kellyStakeFraction?: number;
 }
 
-export type AccumulatorRegime = 'VALUE_PRECISION' | 'PRECISION_90' | 'LEGACY';
+export type AccumulatorRegime = 'TOTAL_ODDS' | 'VALUE_PRECISION' | 'PRECISION_90' | 'LEGACY';
 
 export type FeaturedMarketTier = 'A' | 'B';
 
 export type AccumulatorTier =
+  | 'ODDS_4_8'
+  | 'ODDS_8_20'
+  | 'ODDS_20_50'
+  | 'ODDS_50_100'
+  | 'ODDS_100_300'
+  | 'ODDS_300_600'
+  | 'ODDS_600_1200'
+  | 'ODDS_1200_PLUS'
   | 'SAFE_TREBLE'
   | 'FOLD_5'
   | 'FOLD_10'
@@ -771,6 +779,17 @@ export type AccumulatorTier =
   | 'MEGA_200_400'
   | 'MEGA_400_800'
   | 'MEGA_800_2000';
+
+export const TOTAL_ODDS_ACCUMULATOR_TIERS: AccumulatorTier[] = [
+  'ODDS_4_8',
+  'ODDS_8_20',
+  'ODDS_20_50',
+  'ODDS_50_100',
+  'ODDS_100_300',
+  'ODDS_300_600',
+  'ODDS_600_1200',
+  'ODDS_1200_PLUS',
+];
 
 export const PRECISION_ACCUMULATOR_TIERS: AccumulatorTier[] = [
   'SAFE_TREBLE',
@@ -793,6 +812,7 @@ export const LEGACY_ACCUMULATOR_TIERS: AccumulatorTier[] = [
 ];
 
 export const ALL_ACCUMULATOR_TIERS: AccumulatorTier[] = [
+  ...TOTAL_ODDS_ACCUMULATOR_TIERS,
   ...PRECISION_ACCUMULATOR_TIERS,
   ...LEGACY_ACCUMULATOR_TIERS,
 ];
@@ -811,6 +831,10 @@ export interface FeaturedGateFunnel {
   rejectedAdverseSteam?: number;
   rejectedCorrelationReuse?: number;
   passedCount: number;
+  todayUpcomingCount?: number;
+  over90DataCount?: number;
+  over70ProbCount?: number;
+  qualifiedPickCount?: number;
 }
 
 export interface FeaturedTipDTO {

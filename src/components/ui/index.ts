@@ -7,8 +7,11 @@ export type { CardProps, CardSurface, CardPadding, CardRadius } from './Card.js'
 export { Badge } from './Badge.js';
 export type { BadgeProps, BadgeVariant } from './Badge.js';
 
-export { Modal } from './Modal.js';
+export { Modal, hasActiveModalDialog } from './Modal.js';
 export type { ModalProps } from './Modal.js';
+
+export { ConfirmModal } from './ConfirmModal.js';
+export type { ConfirmModalProps, ConfirmModalVariant } from './ConfirmModal.js';
 
 export { SegmentedTabs } from './SegmentedTabs.js';
 export type { SegmentedTabsProps, SegmentedTabItem } from './SegmentedTabs.js';

@@ -3,7 +3,7 @@ import { BetSelection, Fixture, SlipBet } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import { formatBirr } from '../core/formatters.js';
-import { AppLogo, Button, TeamName } from './ui/index.js';
+import { AppLogo, Button, ConfirmModal, TeamName } from './ui/index.js';
 import { Ticket, Trash2, ChevronUp, ChevronDown } from 'lucide-react';
 import { toPng } from 'html-to-image';
 
@@ -27,6 +27,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
   const [isExpanded, setIsExpanded] = usePersistedState<boolean>('betslip.isExpanded', true);
   const [stake, setStake] = usePersistedState<string>('betslip.stake', '100');
   const [isPlacing, setIsPlacing] = useState<boolean>(false);
+  const [isConfirmingClearAll, setIsConfirmingClearAll] = useState<boolean>(false);
   const [isGeneratingPoster, setIsGeneratingPoster] = useState<boolean>(false);
   const [isPosterMounted, setIsPosterMounted] = useState<boolean>(false);
   const posterRef = useRef<HTMLDivElement>(null);
@@ -296,7 +297,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onClearSelections();
+                  setIsConfirmingClearAll(true);
                 }}
                 disabled={isPlacing || selections.length === 0}
                 className="inline-flex items-center gap-1 text-xs font-medium text-theme-danger hover:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer"
@@ -449,7 +450,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                   <Button
                     variant="subtle"
                     size="sm"
-                    onClick={onClearSelections}
+                    onClick={() => setIsConfirmingClearAll(true)}
                     disabled={isPlacing || isGeneratingPoster || selections.length === 0}
                     className="flex-1"
                   >
@@ -1182,6 +1183,19 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
         </div>
       </div>
       )}
+
+      <ConfirmModal
+        isOpen={isConfirmingClearAll}
+        onClose={() => setIsConfirmingClearAll(false)}
+        onConfirm={() => {
+          setIsConfirmingClearAll(false);
+          onClearSelections();
+        }}
+        title="Clear Bet Slip"
+        variant="danger"
+        confirmLabel="Clear All"
+        message={`Remove all ${selections.length} selected ${selections.length === 1 ? 'match' : 'matches'} from your current bet builder?`}
+      />
     </>
   );
 });

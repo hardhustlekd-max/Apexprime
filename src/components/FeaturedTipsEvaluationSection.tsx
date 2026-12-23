@@ -25,6 +25,7 @@ import {
   Fixture,
   LEGACY_ACCUMULATOR_TIERS,
   PRECISION_ACCUMULATOR_TIERS,
+  TOTAL_ODDS_ACCUMULATOR_TIERS,
 } from '../core/types.js';
 import { getTierRegime } from '../core/featuredAccumulatorBuilder.js';
 import { EngineService } from '../services/engineService.js';
@@ -52,9 +53,17 @@ interface FeaturedTipsEvaluationSectionProps {
 }
 
 type EvalSubView = 'SLIPS' | 'LEGS';
-type RegimeFilter = 'VALUE_PRECISION' | 'PRECISION_90' | 'LEGACY' | 'ALL';
+type RegimeFilter = 'TOTAL_ODDS' | 'VALUE_PRECISION' | 'PRECISION_90' | 'LEGACY' | 'ALL';
 
 const TIER_META: Record<AccumulatorTier, { title: string; band: string }> = {
+  ODDS_4_8: { title: '4 – 8x Odds', band: '4–8x' },
+  ODDS_8_20: { title: '8 – 20x Odds', band: '8–20x' },
+  ODDS_20_50: { title: '20 – 50x Odds', band: '20–50x' },
+  ODDS_50_100: { title: '50 – 100x Odds', band: '50–100x' },
+  ODDS_100_300: { title: '100 – 300x Odds', band: '100–300x' },
+  ODDS_300_600: { title: '300 – 600x Odds', band: '300–600x' },
+  ODDS_600_1200: { title: '600 – 1200x Odds', band: '600–1200x' },
+  ODDS_1200_PLUS: { title: '1200x+ Odds', band: '>1200x' },
   SAFE_TREBLE: { title: 'Value Treble', band: '3 legs' },
   FOLD_5: { title: '5-Fold Acca', band: '5 legs' },
   FOLD_10: { title: '10-Fold Acca', band: '10 legs' },
@@ -71,6 +80,7 @@ const TIER_META: Record<AccumulatorTier, { title: string; band: string }> = {
   MEGA_800_2000: { title: 'Mega 800–2000x', band: 'Legacy' },
 };
 
+const TOTAL_ODDS_TIERS: AccumulatorTier[] = TOTAL_ODDS_ACCUMULATOR_TIERS;
 const PRECISION_TIERS: AccumulatorTier[] = PRECISION_ACCUMULATOR_TIERS;
 const LEGACY_TIERS: AccumulatorTier[] = LEGACY_ACCUMULATOR_TIERS;
 
@@ -168,7 +178,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   );
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [subView, setSubView] = useState<EvalSubView>('SLIPS');
-  const [regimeFilter, setRegimeFilter] = useState<RegimeFilter>('VALUE_PRECISION');
+  const [regimeFilter, setRegimeFilter] = useState<RegimeFilter>('TOTAL_ODDS');
   const [tierFilter, setTierFilter] = useState<'ALL' | AccumulatorTier>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | FeaturedTipStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -243,6 +253,10 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   const allSlips = report?.accumulators || [];
   const allLegs = report?.legs || [];
 
+  const totalOddsSlipsCount = useMemo(
+    () => allSlips.filter((s) => (s.regime ?? getTierRegime(s.tier)) === 'TOTAL_ODDS').length,
+    [allSlips]
+  );
   const valuePrecisionSlipsCount = useMemo(
     () => allSlips.filter((s) => (s.regime ?? getTierRegime(s.tier)) === 'VALUE_PRECISION').length,
     [allSlips]
@@ -257,9 +271,15 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
   );
 
   const legRegime = (leg: FeaturedTipLegRecord): AccumulatorRegime => {
-    if (leg.regime === 'VALUE_PRECISION' || leg.regime === 'PRECISION_90' || leg.regime === 'LEGACY') {
+    if (
+      leg.regime === 'TOTAL_ODDS' ||
+      leg.regime === 'VALUE_PRECISION' ||
+      leg.regime === 'PRECISION_90' ||
+      leg.regime === 'LEGACY'
+    ) {
       return leg.regime;
     }
+    if ((leg.tiers || []).some((t) => getTierRegime(t) === 'TOTAL_ODDS')) return 'TOTAL_ODDS';
     if (leg.marketTier === 'A' || leg.marketTier === 'B') return 'VALUE_PRECISION';
     if ((leg.tiers || []).some((t) => getTierRegime(t) === 'VALUE_PRECISION')) return 'VALUE_PRECISION';
     return 'LEGACY';
@@ -333,13 +353,15 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
             size="md"
           />
           <span className="text-xs text-theme-sub">
-            {regimeFilter === 'VALUE_PRECISION'
-              ? '70–80%+ EV slips · Power-devigged · Pre-kickoff snapshots'
+            {regimeFilter === 'TOTAL_ODDS'
+              ? '>90% data · >70% engine % · ≥1.20 Melbet odds across 8 total-odds categories'
+              : regimeFilter === 'VALUE_PRECISION'
+              ? '70–80%+ EV slips · Pre-kickoff snapshots'
               : regimeFilter === 'PRECISION_90'
-              ? '90%+ precision slips · Pre-kickoff snapshots · Separate from legacy archive'
+              ? '90%+ precision slips · Pre-kickoff snapshots'
               : regimeFilter === 'LEGACY'
               ? 'Historical legacy archive (read-only baseline)'
-              : 'Combined EV, precision, and legacy snapshot history'}
+              : 'Combined accumulator snapshot history'}
           </span>
         </div>
 
@@ -358,10 +380,11 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       <div
         role="group"
         aria-label="Filter evaluation by accumulator regime"
-        className="grid grid-cols-2 lg:grid-cols-4 gap-2"
+        className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2"
       >
         {(
           [
+            { id: 'TOTAL_ODDS' as const, label: 'Total Odds Bands', count: totalOddsSlipsCount },
             { id: 'VALUE_PRECISION' as const, label: '70–80%+ EV', count: valuePrecisionSlipsCount },
             { id: 'PRECISION_90' as const, label: '90%+ Precision', count: precisionSlipsCount },
             { id: 'LEGACY' as const, label: 'Legacy', count: legacySlipsCount },
@@ -400,7 +423,9 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
       {/* 4-Column KPI Strip (scoped to active regime) */}
       {summary && (() => {
         const activeRegimeStats =
-          regimeFilter === 'VALUE_PRECISION'
+          regimeFilter === 'TOTAL_ODDS'
+            ? summary.byRegime?.TOTAL_ODDS
+            : regimeFilter === 'VALUE_PRECISION'
             ? summary.byRegime?.VALUE_PRECISION
             : regimeFilter === 'PRECISION_90'
             ? summary.byRegime?.PRECISION_90
@@ -582,6 +607,11 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
 
         return (
           <div className="space-y-2.5">
+            {(regimeFilter === 'TOTAL_ODDS' || regimeFilter === 'ALL') && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {TOTAL_ODDS_TIERS.map(renderTierCard)}
+              </div>
+            )}
             {(regimeFilter === 'VALUE_PRECISION' || regimeFilter === 'PRECISION_90' || regimeFilter === 'ALL') && (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {PRECISION_TIERS.map(renderTierCard)}

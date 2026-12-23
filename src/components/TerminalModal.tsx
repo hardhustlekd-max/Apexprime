@@ -7,7 +7,7 @@ import {
   useRestoredContainerScroll,
   useVisibilityPausedInterval,
 } from '../core/workspacePersistence.js';
-import { Badge, Button, Input, Modal, Select } from './ui/index.js';
+import { Badge, Button, ConfirmModal, Input, Modal, Select } from './ui/index.js';
 
 interface StackFrame {
   raw: string;
@@ -183,10 +183,19 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
     }
   }, [isOpen, logs, autoScroll]);
 
+  const [isConfirmingClear, setIsConfirmingClear] = useState(false);
+  const [isClearingLogs, setIsClearingLogs] = useState(false);
+
   const handleClear = useCallback(async () => {
-    await EngineService.clearTerminalLogs();
-    logsSigRef.current = '';
-    await fetchLogs(false);
+    setIsClearingLogs(true);
+    try {
+      await EngineService.clearTerminalLogs();
+      logsSigRef.current = '';
+      await fetchLogs(false);
+      setIsConfirmingClear(false);
+    } finally {
+      setIsClearingLogs(false);
+    }
   }, [fetchLogs]);
 
   const filteredLogs = useMemo(() => {
@@ -248,8 +257,9 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
           </button>
           <button
             type="button"
-            onClick={handleClear}
-            className="w-[1.875rem] h-[1.875rem] rounded-xl hover:bg-rose-500/15 hover:text-theme-danger text-theme-sub transition-colors duration-150 cursor-pointer flex items-center justify-center active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+            onClick={() => setIsConfirmingClear(true)}
+            disabled={logs.length === 0 || isClearingLogs}
+            className="w-[1.875rem] h-[1.875rem] rounded-xl hover:bg-rose-500/15 hover:text-theme-danger text-theme-sub transition-colors duration-150 cursor-pointer flex items-center justify-center active:scale-95 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
             title="Clear Terminal"
             aria-label="Clear terminal logs"
           >
@@ -375,6 +385,20 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
           filteredLogs.map((log) => <TerminalLogRow key={log.id} log={log} />)
         )}
       </div>
+
+      <ConfirmModal
+        isOpen={isConfirmingClear}
+        onClose={() => {
+          if (!isClearingLogs) setIsConfirmingClear(false);
+        }}
+        onConfirm={handleClear}
+        title="Clear Terminal Logs"
+        variant="danger"
+        confirmLabel="Clear Logs"
+        confirmingLabel="Clearing..."
+        isConfirming={isClearingLogs}
+        message={`Clear all ${logs.length} recorded diagnostic terminal log ${logs.length === 1 ? 'entry' : 'entries'}?`}
+      />
     </Modal>
   );
 });

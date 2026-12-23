@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { Fixture, SlipBet } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { formatBirr } from '../core/formatters.js';
-import { Badge, Button, TeamName } from './ui/index.js';
+import { Badge, Button, ConfirmModal, TeamName } from './ui/index.js';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -77,6 +77,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
 }) => {
   const [legFilter, setLegFilter] = useState<LegStatusFilter>('ALL');
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const betId = bet?.id ?? null;
 
@@ -84,6 +85,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
   useEffect(() => {
     setLegFilter('ALL');
     setIsDeleting(false);
+    setIsConfirmingDelete(false);
   }, [betId]);
 
   // Lock root scroll and handle Escape without interfering with a higher-priority MatchDetailDrawer
@@ -235,6 +237,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
     setIsDeleting(true);
     try {
       await onDelete(bet.id);
+      setIsConfirmingDelete(false);
     } finally {
       setIsDeleting(false);
     }
@@ -287,7 +290,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
             {renderSlipStatusBadge(bet.status, 'sm')}
             <button
               type="button"
-              onClick={() => void handleDelete()}
+              onClick={() => setIsConfirmingDelete(true)}
               disabled={isDeleting}
               className="w-8 h-8 rounded-lg text-theme-dim hover:text-theme-danger hover:bg-theme-subtle flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
               title="Delete bet slip"
@@ -632,6 +635,30 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
           </Button>
         </div>
       </footer>
+
+      <ConfirmModal
+        isOpen={isConfirmingDelete}
+        onClose={() => {
+          if (!isDeleting) setIsConfirmingDelete(false);
+        }}
+        onConfirm={handleDelete}
+        title="Delete Bet Slip"
+        variant="danger"
+        confirmLabel="Delete Slip"
+        confirmingLabel="Deleting..."
+        isConfirming={isDeleting}
+        zIndexClass="z-[95]"
+        message="Permanently remove this placed bet slip from your history?"
+        details={
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono font-semibold text-theme-main">Slip #{slipCode}</span>
+            <span className="text-theme-sub">
+              {legStats.total} {legStats.total === 1 ? 'leg' : 'legs'} ·{' '}
+              {formatBirr(bet.stake, { suffix: bet.currency })}
+            </span>
+          </div>
+        }
+      />
     </div>
   );
 

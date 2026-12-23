@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { SqliteGateState } from '../../core/types.js';
 import { ACCOUNT_MANAGEMENT_ENABLED } from '../../core/accessConfig.js';
-import { Button, Modal } from '../ui/index.js';
+import { Button, ConfirmModal } from '../ui/index.js';
 import {
   SettingsMetricStrip,
   SettingsRow,
@@ -63,7 +63,7 @@ export interface DataSyncSectionProps {
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   isUploadingDb: boolean;
   onDownloadDbFile: () => void;
-  onUploadDbFile: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onUploadDbFile: (file: File) => void | Promise<void>;
   isTogglingAutoOpt: boolean;
   onToggleAutoOptimize: () => void;
   isOptimizingDb: boolean;
@@ -114,6 +114,7 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
   onConfirmFactoryReset,
 }) => {
   const [showMirrors, setShowMirrors] = useState(false);
+  const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
 
   const formatCount = (value: number | string | undefined) => {
     if (value === undefined || value === null || value === '—') return '—';
@@ -266,98 +267,24 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
           <SettingsRow
             icon={<RefreshCw className="w-4 h-4" />}
             label="Full Data Sync"
-            meta={
-              <span
-                className={`text-xs font-medium ${
-                  resetFullSyncData ? 'text-theme-warning' : 'text-theme-dim'
-                }`}
-              >
-                {resetFullSyncData ? 'Reset & sync' : 'Merge & retain'}
-              </span>
-            }
             description={
               !isLoadDataActive
                 ? 'Enable Load Data above before running a sync.'
                 : 'Fetches schedules, odds, and results across active leagues.'
             }
             control={
-              !isConfirmingReset ? (
-                <Button
-                  id="full-data-sync-btn"
-                  variant={resetFullSyncData ? 'danger' : 'primary'}
-                  size="sm"
-                  onClick={() => setIsConfirmingReset(true)}
-                  disabled={!isLoadDataActive || isOperating}
-                >
-                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                  <span>{resetFullSyncData ? 'Reset & Sync' : 'Full Data Sync'}</span>
-                </Button>
-              ) : undefined
-            }
-          >
-            <label
-              htmlFor="full-sync-reset-data-checkbox"
-              className={`flex items-start gap-2.5 text-xs select-none ${
-                !isLoadDataActive || isOperating ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
-              }`}
-            >
-              <input
-                id="full-sync-reset-data-checkbox"
-                type="checkbox"
-                checked={resetFullSyncData}
-                onChange={(e) => setResetFullSyncData(e.target.checked)}
+              <Button
+                id="full-data-sync-btn"
+                variant="primary"
+                size="sm"
+                onClick={() => setIsConfirmingReset(true)}
                 disabled={!isLoadDataActive || isOperating}
-                className="mt-0.5 h-4 w-4 rounded-sm border-theme accent-[var(--status-warning)] focus-visible:ring-2 focus-visible:ring-theme-accent shrink-0 cursor-pointer"
-              />
-              <span className="leading-relaxed">
-                <span className="font-medium text-theme-main">Reset existing data before sync</span>
-                {resetFullSyncData ? (
-                  <span className="text-theme-warning ml-1.5 inline-flex items-center gap-1">
-                    <AlertTriangle className="w-3 h-3 shrink-0" />
-                    Wipes database and local cache first
-                  </span>
-                ) : (
-                  <span className="text-theme-sub ml-1.5">
-                    — Merges new records with existing history.
-                  </span>
-                )}
-              </span>
-            </label>
-
-            {isConfirmingReset && (
-              <div className="mt-3 pt-3 border-t border-theme-subdued flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <p className="text-xs font-medium text-theme-main flex items-center gap-1.5">
-                  {resetFullSyncData ? (
-                    <AlertTriangle className="w-3.5 h-3.5 text-theme-warning shrink-0" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5 text-theme-primary shrink-0" />
-                  )}
-                  <span>
-                    {resetFullSyncData
-                      ? 'Confirm resetting existing data and running a full sync?'
-                      : 'Start a full data sync now?'}
-                  </span>
-                </p>
-                <div className="flex items-center gap-2 shrink-0">
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={() => setIsConfirmingReset(false)}
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    variant={resetFullSyncData ? 'danger' : 'primary'}
-                    size="xs"
-                    onClick={onExecuteResetAndSync}
-                    disabled={isOperating}
-                  >
-                    {resetFullSyncData ? 'Reset & Start Sync' : 'Confirm Sync'}
-                  </Button>
-                </div>
-              </div>
-            )}
-          </SettingsRow>
+              >
+                <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                <span>Full Data Sync</span>
+              </Button>
+            }
+          />
         )}
       </SettingsSection>
 
@@ -398,7 +325,13 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
                 type="file"
                 accept=".db,.sqlite,.sqlite3"
                 className="hidden"
-                onChange={onUploadDbFile}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    setPendingUploadFile(file);
+                  }
+                  if (fileInputRef.current) fileInputRef.current.value = '';
+                }}
                 disabled={isUploadingDb}
               />
               <Button
@@ -517,43 +450,130 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
         </SettingsSection>
       )}
 
-      <Modal
-        isOpen={isConfirmingWipeAll}
+      <ConfirmModal
+        isOpen={isConfirmingReset}
+        onClose={() => setIsConfirmingReset(false)}
+        onConfirm={onExecuteResetAndSync}
+        title={resetFullSyncData ? 'Reset & Run Full Data Sync' : 'Start Full Data Sync'}
+        subtitle={resetFullSyncData ? 'Existing database and local caches will be wiped' : undefined}
+        variant={resetFullSyncData ? 'danger' : 'primary'}
+        icon={
+          resetFullSyncData ? (
+            <AlertTriangle className="w-4 h-4 text-theme-danger" />
+          ) : (
+            <RefreshCw className="w-4 h-4 text-theme-primary" />
+          )
+        }
+        confirmIcon={<RefreshCw className="w-3.5 h-3.5 shrink-0" />}
+        confirmLabel={resetFullSyncData ? 'Reset & Start Sync' : 'Start Full Sync'}
+        confirmDisabled={isOperating}
+        message="Choose how this full data sync handles existing stored matches and predictions:"
+      >
+        <fieldset className="space-y-2">
+          <legend className="sr-only">Full Data Sync mode</legend>
+
+          <label
+            htmlFor="full-sync-mode-merge"
+            className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
+              !resetFullSyncData
+                ? 'border-theme-primary bg-theme-primary-subtle'
+                : 'border-theme-subdued bg-theme-subtle/50 hover:bg-theme-subtle'
+            }`}
+          >
+            <input
+              id="full-sync-mode-merge"
+              type="radio"
+              name="full-sync-mode"
+              checked={!resetFullSyncData}
+              onChange={() => setResetFullSyncData(false)}
+              disabled={isOperating}
+              className="mt-0.5 h-4 w-4 accent-[var(--accent-default)] shrink-0 cursor-pointer"
+            />
+            <span className="leading-relaxed">
+              <span className="font-semibold text-theme-main block">
+                Merge &amp; retain existing data
+              </span>
+              <span className="text-theme-sub block mt-0.5">
+                Fetches schedules, odds, and results across active leagues while keeping settled history.
+              </span>
+            </span>
+          </label>
+
+          <label
+            htmlFor="full-sync-mode-reset"
+            className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
+              resetFullSyncData
+                ? 'border-theme-danger bg-rose-500/10'
+                : 'border-theme-subdued bg-theme-subtle/50 hover:bg-theme-subtle'
+            }`}
+          >
+            <input
+              id="full-sync-mode-reset"
+              type="radio"
+              name="full-sync-mode"
+              checked={resetFullSyncData}
+              onChange={() => setResetFullSyncData(true)}
+              disabled={isOperating}
+              className="mt-0.5 h-4 w-4 accent-[var(--status-danger)] shrink-0 cursor-pointer"
+            />
+            <span className="leading-relaxed">
+              <span className="font-semibold text-theme-main inline-flex items-center gap-1.5">
+                <span>Reset existing data before sync</span>
+                <AlertTriangle className="w-3 h-3 text-theme-danger shrink-0" />
+              </span>
+              <span className="text-theme-sub block mt-0.5">
+                Permanently erases stored SQLite tables and local caches first, then runs a clean sync.
+              </span>
+            </span>
+          </label>
+        </fieldset>
+      </ConfirmModal>
+
+      <ConfirmModal
+        isOpen={Boolean(pendingUploadFile)}
         onClose={() => {
-          if (!isWipingAll) setIsConfirmingWipeAll(false);
+          if (!isUploadingDb) setPendingUploadFile(null);
         }}
+        onConfirm={async () => {
+          if (!pendingUploadFile) return;
+          const file = pendingUploadFile;
+          await onUploadDbFile(file);
+          setPendingUploadFile(null);
+        }}
+        title="Restore SQLite Database"
+        subtitle="Replaces current server database"
+        variant="warning"
+        confirmIcon={<Upload className="w-3.5 h-3.5 shrink-0" />}
+        confirmLabel="Restore Database"
+        confirmingLabel="Restoring..."
+        isConfirming={isUploadingDb}
+        message="Importing this backup will overwrite the active SQLite database on the server."
+        details={
+          pendingUploadFile ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium truncate">{pendingUploadFile.name}</span>
+              <span className="text-theme-sub shrink-0">
+                {(pendingUploadFile.size / (1024 * 1024)).toFixed(2)} MB
+              </span>
+            </div>
+          ) : undefined
+        }
+      />
+
+      <ConfirmModal
+        isOpen={isConfirmingWipeAll}
+        onClose={() => setIsConfirmingWipeAll(false)}
+        onConfirm={onConfirmFactoryReset}
         title="Confirm Factory Reset"
         subtitle="This action cannot be undone"
+        variant="danger"
         icon={<AlertTriangle className="w-4 h-4 text-theme-danger" />}
-        maxWidth="max-w-md"
-        mobileSheet
-        footer={
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setIsConfirmingWipeAll(false)}
-              disabled={isWipingAll}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={onConfirmFactoryReset}
-              disabled={isOperating || isWipingAll}
-            >
-              <Trash2 className="w-3.5 h-3.5 shrink-0" />
-              <span>{isWipingAll ? 'Resetting...' : 'Confirm Factory Reset'}</span>
-            </Button>
-          </div>
-        }
-      >
-        <p className="text-sm text-theme-sub leading-relaxed">
-          All server SQLite tables, historical matches, predictions, IndexedDB backups, and local
-          browser caches will be permanently erased and reset to factory defaults.
-        </p>
-      </Modal>
+        confirmLabel="Confirm Factory Reset"
+        confirmingLabel="Resetting..."
+        isConfirming={isWipingAll}
+        confirmDisabled={isOperating}
+        message="All server SQLite tables, historical matches, predictions, IndexedDB backups, and local browser caches will be permanently erased and reset to factory defaults."
+      />
     </div>
   );
 };

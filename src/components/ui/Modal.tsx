@@ -4,6 +4,9 @@ import { X } from 'lucide-react';
 
 let openModalCount = 0;
 let prevHtmlOverflow = '';
+const activeModalStack: symbol[] = [];
+
+export const hasActiveModalDialog = (): boolean => activeModalStack.length > 0;
 
 export interface ModalProps {
   isOpen: boolean;
@@ -18,6 +21,9 @@ export interface ModalProps {
   mobileSheet?: boolean;
   bodyClassName?: string;
   closeLabel?: string;
+  zIndexClass?: string;
+  closeOnEscape?: boolean;
+  closeOnBackdropClick?: boolean;
 }
 
 export const Modal: React.FC<ModalProps> = React.memo(({
@@ -33,12 +39,18 @@ export const Modal: React.FC<ModalProps> = React.memo(({
   mobileSheet = false,
   bodyClassName = 'p-3 sm:p-3.5 overflow-y-auto overscroll-contain flex-1',
   closeLabel = 'Close modal',
+  zIndexClass = 'z-50',
+  closeOnEscape = true,
+  closeOnBackdropClick = true,
 }) => {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!isOpen) return;
+
+    const modalToken = Symbol('modal');
+    activeModalStack.push(modalToken);
 
     if (typeof document !== 'undefined') {
       if (openModalCount === 0) {
@@ -49,12 +61,18 @@ export const Modal: React.FC<ModalProps> = React.memo(({
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
+      if (e.key !== 'Escape' || !closeOnEscape) return;
+      if (activeModalStack[activeModalStack.length - 1] !== modalToken) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
     };
     document.addEventListener('keydown', handleKeyDown);
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
+      const idx = activeModalStack.lastIndexOf(modalToken);
+      if (idx !== -1) activeModalStack.splice(idx, 1);
       if (typeof document !== 'undefined') {
         openModalCount = Math.max(0, openModalCount - 1);
         if (openModalCount === 0) {
@@ -62,7 +80,7 @@ export const Modal: React.FC<ModalProps> = React.memo(({
         }
       }
     };
-  }, [isOpen]);
+  }, [isOpen, closeOnEscape]);
 
   if (!isOpen) return null;
 
@@ -70,13 +88,13 @@ export const Modal: React.FC<ModalProps> = React.memo(({
     <div
       role="dialog"
       aria-modal="true"
-      className={`fixed inset-0 z-50 flex justify-center bg-theme-overlay popup-backdrop-enter font-sans ${
+      className={`fixed inset-0 ${zIndexClass} flex justify-center bg-theme-overlay popup-backdrop-enter font-sans ${
         mobileSheet ? 'items-end sm:items-center p-0 sm:p-3' : 'items-center p-2.5 sm:p-3.5'
       }`}
     >
       <div
-        className="absolute inset-0 cursor-pointer"
-        onClick={onClose}
+        className={`absolute inset-0 ${closeOnBackdropClick ? 'cursor-pointer' : 'cursor-default'}`}
+        onClick={closeOnBackdropClick ? onClose : undefined}
         aria-hidden="true"
       />
       <div

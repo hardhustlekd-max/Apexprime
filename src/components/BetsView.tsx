@@ -3,7 +3,7 @@ import { Fixture, SlipBet } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import { formatBirr } from '../core/formatters.js';
 import { usePersistedState, useVisibilityPausedInterval } from '../core/workspacePersistence.js';
-import { Card, SectionHeader, EmptyState, LoadingState, Badge, Button } from './ui/index.js';
+import { Card, SectionHeader, EmptyState, LoadingState, Badge, Button, ConfirmModal } from './ui/index.js';
 import { PlacedBetSlipDrawer } from './PlacedBetSlipDrawer.js';
 import {
   Ticket,
@@ -45,6 +45,8 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     'ALL'
   );
   const [selectedBetId, setSelectedBetId] = useState<string | null>(null);
+  const [pendingDeleteBet, setPendingDeleteBet] = useState<SlipBet | null>(null);
+  const [isDeletingPendingBet, setIsDeletingPendingBet] = useState<boolean>(false);
   const hasLoadedOnceRef = useRef<boolean>(Boolean(initialBets !== null));
   const isFetchingRef = useRef<boolean>(false);
 
@@ -419,7 +421,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void handleDeleteBet(bet.id);
+                        setPendingDeleteBet(bet);
                       }}
                       className="w-[1.75rem] h-[1.75rem] rounded-lg text-theme-dim hover:text-theme-danger hover:bg-theme-subtle flex items-center justify-center transition-colors cursor-pointer"
                       title="Delete bet slip"
@@ -441,6 +443,43 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
         onClose={() => setSelectedBetId(null)}
         onDelete={handleDeleteBet}
         onSelectDetail={onSelectDetail}
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(pendingDeleteBet)}
+        onClose={() => {
+          if (!isDeletingPendingBet) setPendingDeleteBet(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingDeleteBet) return;
+          setIsDeletingPendingBet(true);
+          try {
+            await handleDeleteBet(pendingDeleteBet.id);
+            setPendingDeleteBet(null);
+          } finally {
+            setIsDeletingPendingBet(false);
+          }
+        }}
+        title="Delete Bet Slip"
+        variant="danger"
+        confirmLabel="Delete Slip"
+        confirmingLabel="Deleting..."
+        isConfirming={isDeletingPendingBet}
+        message="Permanently remove this placed bet slip from your history?"
+        details={
+          pendingDeleteBet ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono font-semibold text-theme-main">
+                Slip #{pendingDeleteBet.id.slice(-6).toUpperCase()}
+              </span>
+              <span className="text-theme-sub">
+                {pendingDeleteBet.selections.length}{' '}
+                {pendingDeleteBet.selections.length === 1 ? 'leg' : 'legs'} ·{' '}
+                {formatBirr(pendingDeleteBet.stake, { suffix: pendingDeleteBet.currency })}
+              </span>
+            </div>
+          ) : undefined
+        }
       />
     </div>
   );

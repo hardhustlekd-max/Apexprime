@@ -13,7 +13,7 @@ import {
   AlertCircle,
   RefreshCw,
 } from 'lucide-react';
-import { Badge, Button, Card, Input, Modal, SegmentedTabs, Select } from './ui/index.js';
+import { Badge, Button, Card, ConfirmModal, Input, Modal, SegmentedTabs, Select } from './ui/index.js';
 import { authClient, listActiveSessions, revokeOtherActiveSessions, signOutCleanly } from '../lib/authClient.js';
 
 export interface AccountModalUser {
@@ -158,9 +158,13 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
   const [newUserRole, setNewUserRole] = useState<'user' | 'admin'>('user');
   const [isCreatingUser, setIsCreatingUser] = useState<boolean>(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
-  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
-  const [banningUserId, setBanningUserId] = useState<string | null>(null);
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState<AdminUserItem | null>(null);
+  const [banningUser, setBanningUser] = useState<AdminUserItem | null>(null);
   const [banReasonInput, setBanReasonInput] = useState<string>('');
+  const [confirmRevokeUser, setConfirmRevokeUser] = useState<AdminUserItem | null>(null);
+  const [confirmRevokeSession, setConfirmRevokeSession] = useState<SessionItem | null>(null);
+  const [isConfirmingRevokeOthers, setIsConfirmingRevokeOthers] = useState<boolean>(false);
+  const [isConfirmingDeleteAccount, setIsConfirmingDeleteAccount] = useState<boolean>(false);
 
   useEffect(() => {
     setDisplayName(user.name || '');
@@ -172,8 +176,13 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
       setPasswordMessage(null);
       setDeleteError(null);
       setAdminError(null);
-      setConfirmDeleteUserId(null);
-      setBanningUserId(null);
+      setConfirmDeleteUser(null);
+      setBanningUser(null);
+      setBanReasonInput('');
+      setConfirmRevokeUser(null);
+      setConfirmRevokeSession(null);
+      setIsConfirmingRevokeOthers(false);
+      setIsConfirmingDeleteAccount(false);
       return;
     }
     if (!isAdmin && activeTab === 'ADMIN') {
@@ -352,7 +361,7 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
     }
   };
 
-  const handleDeleteAccount = async (e: React.FormEvent) => {
+  const handleDeleteAccountSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setDeleteError(null);
     if (deleteConfirmPhrase.trim().toUpperCase() !== 'DELETE') {
@@ -363,18 +372,25 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
       setDeleteError('Enter your current password to verify deletion.');
       return;
     }
+    setIsConfirmingDeleteAccount(true);
+  };
 
+  const executeDeleteAccount = async () => {
+    setDeleteError(null);
     setIsDeletingAccount(true);
     try {
       const res = await authClient.deleteUser({ password: deletePassword });
       if (res.error) {
         setDeleteError(res.error.message || 'Unable to delete account. Verify your password.');
+        setIsConfirmingDeleteAccount(false);
         return;
       }
+      setIsConfirmingDeleteAccount(false);
       onShowToast?.('Account permanently deleted.', 'info');
       await onAccountDeleted();
     } catch (err: unknown) {
       setDeleteError(err instanceof Error ? err.message : 'Unable to delete account.');
+      setIsConfirmingDeleteAccount(false);
     } finally {
       setIsDeletingAccount(false);
     }
@@ -452,7 +468,7 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
         setAdminError(res.error.message || 'Failed to suspend user.');
         return;
       }
-      setBanningUserId(null);
+      setBanningUser(null);
       setBanReasonInput('');
       await loadAdminUsers();
       onShowToast?.(`${target.name} suspended.`, 'info');
@@ -501,7 +517,7 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
         setAdminError(res.error.message || 'Failed to delete user.');
         return;
       }
-      setConfirmDeleteUserId(null);
+      setConfirmDeleteUser(null);
       await loadAdminUsers();
       onShowToast?.(`Deleted ${target.email}.`, 'info');
     } finally {
@@ -710,7 +726,7 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
                   <Button
                     variant="secondary"
                     size="xs"
-                    onClick={() => void handleRevokeOtherSessions()}
+                    onClick={() => setIsConfirmingRevokeOthers(true)}
                     disabled={isRevokingAllOthers}
                   >
                     <span>{isRevokingAllOthers ? 'Signing out...' : 'Sign Out Others'}</span>
@@ -759,7 +775,7 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
                           variant={isCurrent ? 'subtle' : 'secondary'}
                           size="xs"
                           disabled={revokingToken === s.token}
-                          onClick={() => void handleRevokeSession(s.token, isCurrent)}
+                          onClick={() => setConfirmRevokeSession(s)}
                         >
                           <span>
                             {revokingToken === s.token
@@ -931,7 +947,7 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
                                 size="xs"
                                 disabled={isSelf || isBusy}
                                 onClick={() => {
-                                  setBanningUserId(banningUserId === u.id ? null : u.id);
+                                  setBanningUser(u);
                                   setBanReasonInput('');
                                 }}
                               >
@@ -944,61 +960,23 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
                               variant="subtle"
                               size="xs"
                               disabled={isBusy}
-                              onClick={() => void handleRevokeUserSessions(u)}
+                              onClick={() => setConfirmRevokeUser(u)}
                               title="Revoke all active sessions for this user"
                             >
                               <span>Revoke Sessions</span>
                             </Button>
 
-                            {confirmDeleteUserId === u.id ? (
-                              <Button
-                                variant="danger"
-                                size="xs"
-                                disabled={isSelf || isBusy}
-                                onClick={() => void handleRemoveAdminUser(u)}
-                              >
-                                <span>Confirm Delete</span>
-                              </Button>
-                            ) : (
-                              <Button
-                                variant="subtle"
-                                size="xs"
-                                disabled={isSelf || isBusy}
-                                onClick={() => setConfirmDeleteUserId(u.id)}
-                                title={isSelf ? 'Use Delete Account tab to delete your own account' : 'Delete user'}
-                              >
-                                <Trash2 className="w-3 h-3 text-theme-danger" />
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-
-                        {banningUserId === u.id && (
-                          <div className="flex items-center gap-2 pt-1">
-                            <Input
-                              placeholder="Optional suspension reason..."
-                              value={banReasonInput}
-                              onChange={(e) => setBanReasonInput(e.target.value)}
-                              inputSize="sm"
-                              containerClassName="flex-1"
-                            />
-                            <Button
-                              variant="danger"
-                              size="xs"
-                              disabled={isBusy}
-                              onClick={() => void handleBanUser(u)}
-                            >
-                              <span>Confirm Ban</span>
-                            </Button>
                             <Button
                               variant="subtle"
                               size="xs"
-                              onClick={() => setBanningUserId(null)}
+                              disabled={isSelf || isBusy}
+                              onClick={() => setConfirmDeleteUser(u)}
+                              title={isSelf ? 'Use Delete Account tab to delete your own account' : 'Delete user'}
                             >
-                              <span>Cancel</span>
+                              <Trash2 className="w-3 h-3 text-theme-danger" />
                             </Button>
                           </div>
-                        )}
+                        </div>
                       </div>
                     );
                   })}
@@ -1026,7 +1004,7 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
               </div>
             )}
 
-            <form onSubmit={handleDeleteAccount} className="space-y-2.5">
+            <form onSubmit={handleDeleteAccountSubmit} className="space-y-2.5">
               <div className="space-y-1">
                 <label htmlFor="delete-confirm-phrase" className="text-xs text-theme-sub font-medium block">
                   Type DELETE to confirm
@@ -1075,6 +1053,165 @@ export const AccountManagementModal: React.FC<AccountManagementModalProps> = ({
           </Card>
         )}
       </div>
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeleteUser)}
+        onClose={() => setConfirmDeleteUser(null)}
+        onConfirm={async () => {
+          if (confirmDeleteUser) await handleRemoveAdminUser(confirmDeleteUser);
+        }}
+        title="Delete User Account"
+        subtitle="This action cannot be undone"
+        variant="danger"
+        confirmLabel="Delete User"
+        confirmingLabel="Deleting..."
+        isConfirming={Boolean(confirmDeleteUser && busyUserId === confirmDeleteUser.id)}
+        message="Permanently delete this user account, active sessions, and personal records?"
+        details={
+          confirmDeleteUser ? (
+            <div className="flex flex-col gap-0.5">
+              <span className="font-semibold text-theme-main">{confirmDeleteUser.name}</span>
+              <span className="text-theme-sub">{confirmDeleteUser.email}</span>
+            </div>
+          ) : undefined
+        }
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(banningUser)}
+        onClose={() => {
+          setBanningUser(null);
+          setBanReasonInput('');
+        }}
+        onConfirm={async () => {
+          if (banningUser) await handleBanUser(banningUser);
+        }}
+        title="Suspend User Account"
+        variant="danger"
+        icon={<Ban className="w-4 h-4 text-theme-danger" />}
+        confirmIcon={<Ban className="w-3.5 h-3.5 shrink-0" />}
+        confirmLabel="Suspend User"
+        confirmingLabel="Suspending..."
+        isConfirming={Boolean(banningUser && busyUserId === banningUser.id)}
+        message={
+          banningUser
+            ? `Block ${banningUser.name} (${banningUser.email}) from signing in until reactivated?`
+            : ''
+        }
+      >
+        <div className="space-y-1">
+          <label htmlFor="modal-ban-reason-input" className="text-xs font-medium text-theme-sub block">
+            Suspension reason (optional)
+          </label>
+          <Input
+            id="modal-ban-reason-input"
+            placeholder="Optional suspension reason..."
+            value={banReasonInput}
+            onChange={(e) => setBanReasonInput(e.target.value)}
+            inputSize="sm"
+            disabled={Boolean(banningUser && busyUserId === banningUser.id)}
+          />
+        </div>
+      </ConfirmModal>
+
+      <ConfirmModal
+        isOpen={Boolean(confirmRevokeUser)}
+        onClose={() => setConfirmRevokeUser(null)}
+        onConfirm={async () => {
+          if (!confirmRevokeUser) return;
+          await handleRevokeUserSessions(confirmRevokeUser);
+          setConfirmRevokeUser(null);
+        }}
+        title="Revoke User Sessions"
+        variant="warning"
+        confirmLabel="Revoke All Sessions"
+        confirmingLabel="Revoking..."
+        isConfirming={Boolean(confirmRevokeUser && busyUserId === confirmRevokeUser.id)}
+        message={
+          confirmRevokeUser
+            ? `Sign ${confirmRevokeUser.name} (${confirmRevokeUser.email}) out of all active browsers and devices?`
+            : ''
+        }
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(confirmRevokeSession)}
+        onClose={() => setConfirmRevokeSession(null)}
+        onConfirm={async () => {
+          if (!confirmRevokeSession) return;
+          const isCurrent = Boolean(currentSessionId && confirmRevokeSession.id === currentSessionId);
+          await handleRevokeSession(confirmRevokeSession.token, isCurrent);
+          setConfirmRevokeSession(null);
+        }}
+        title={
+          confirmRevokeSession && currentSessionId && confirmRevokeSession.id === currentSessionId
+            ? 'Sign Out Current Session'
+            : 'Revoke Device Session'
+        }
+        variant={
+          confirmRevokeSession && currentSessionId && confirmRevokeSession.id === currentSessionId
+            ? 'danger'
+            : 'warning'
+        }
+        confirmLabel={
+          confirmRevokeSession && currentSessionId && confirmRevokeSession.id === currentSessionId
+            ? 'Sign Out'
+            : 'Revoke Session'
+        }
+        confirmingLabel="Revoking..."
+        isConfirming={Boolean(confirmRevokeSession && revokingToken === confirmRevokeSession.token)}
+        message={
+          confirmRevokeSession && currentSessionId && confirmRevokeSession.id === currentSessionId
+            ? 'Sign out from your current device session?'
+            : 'Immediately sign out this browser or device?'
+        }
+        details={
+          confirmRevokeSession ? (
+            <div className="flex flex-col gap-0.5">
+              <span className="font-medium text-theme-main">
+                {parseUserAgent(confirmRevokeSession.userAgent)}
+              </span>
+              <span className="text-theme-sub">
+                {confirmRevokeSession.ipAddress || 'IP unavailable'}
+              </span>
+            </div>
+          ) : undefined
+        }
+      />
+
+      <ConfirmModal
+        isOpen={isConfirmingRevokeOthers}
+        onClose={() => setIsConfirmingRevokeOthers(false)}
+        onConfirm={async () => {
+          await handleRevokeOtherSessions();
+          setIsConfirmingRevokeOthers(false);
+        }}
+        title="Sign Out Other Devices"
+        variant="warning"
+        confirmLabel="Sign Out Others"
+        confirmingLabel="Signing out..."
+        isConfirming={isRevokingAllOthers}
+        message="Revoke all other active sessions while keeping this current device signed in?"
+      />
+
+      <ConfirmModal
+        isOpen={isConfirmingDeleteAccount}
+        onClose={() => setIsConfirmingDeleteAccount(false)}
+        onConfirm={executeDeleteAccount}
+        title="Permanently Delete Account"
+        subtitle="This action cannot be undone"
+        variant="danger"
+        confirmLabel="Delete Permanently"
+        confirmingLabel="Deleting..."
+        isConfirming={isDeletingAccount}
+        message="Confirm permanent deletion of your profile, active sessions, saved preferences, and personal bet slips."
+        details={
+          <div className="flex flex-col gap-0.5">
+            <span className="font-semibold text-theme-main">{user.name}</span>
+            <span className="text-theme-sub">{user.email}</span>
+          </div>
+        }
+      />
     </Modal>
   );
 };
