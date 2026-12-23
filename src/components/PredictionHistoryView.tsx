@@ -34,6 +34,7 @@ import {
   Database,
   Ban,
   Trash2,
+  TrendingUp,
 } from 'lucide-react';
 import {
   normalizeDateStr,
@@ -84,7 +85,6 @@ import {
   LoadingState,
   PaginationBar,
   SectionHeader,
-  SegmentedTabs,
   Select,
   StatTile,
   TeamName,
@@ -1372,7 +1372,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     () =>
       HISTORY_MARKET_CATEGORIES.map((cat) => ({
         id: cat.id,
-        label: cat.label,
+        label: COMPACT_CATEGORY_LABELS[cat.id] || cat.label,
         count: categoryCounts[cat.id] ?? 0,
       })),
     [categoryCounts]
@@ -1623,33 +1623,135 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         </div>
       </div>
 
-      {/* Top-Level Evaluation Section Switcher */}
+      {/* Top-Level Evaluation Section Selector (Non-Tab Responsive Grid) */}
       {importedEvaluation ? (
-        <SegmentedTabs<'ALL_MATCHES' | 'MARKET_CALIBRATION'>
-          items={[
-            { id: 'ALL_MATCHES', label: 'Imported Matches', count: importedEvaluation.evaluated.length },
-            { id: 'MARKET_CALIBRATION', label: 'Market Accuracy by % Range' },
-          ]}
-          value={evalSection === 'MARKET_CALIBRATION' ? 'MARKET_CALIBRATION' : 'ALL_MATCHES'}
-          onChange={(val) => setEvalSection(val)}
-          variant="card"
-          size="md"
-          ariaLabel="Switch Imported Prediction Evaluation section"
-        />
+        <div
+          role="group"
+          aria-label="Switch Imported Prediction Evaluation section"
+          className="grid grid-cols-2 gap-2"
+        >
+          {(
+            [
+              {
+                id: 'ALL_MATCHES' as const,
+                label: 'Imported',
+                detail: `${importedEvaluation.evaluated.length.toLocaleString()} matches`,
+                icon: FileSpreadsheet,
+              },
+              {
+                id: 'MARKET_CALIBRATION' as const,
+                label: 'Accuracy Bands',
+                detail: 'Hit rate by %',
+                icon: Target,
+              },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const isActive =
+              (evalSection === 'MARKET_CALIBRATION' ? 'MARKET_CALIBRATION' : 'ALL_MATCHES') ===
+              item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => setEvalSection(item.id)}
+                className={`px-3 py-2.5 rounded-xl border text-left transition-colors duration-150 cursor-pointer flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                  isActive
+                    ? 'border-theme-primary bg-theme-primary-subtle/50 text-theme-main'
+                    : 'border-theme-subdued bg-theme-card hover:bg-theme-card-elevated text-theme-sub'
+                }`}
+              >
+                <span
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                    isActive
+                      ? 'bg-theme-primary text-theme-primary-text'
+                      : 'bg-theme-subtle text-theme-sub'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs sm:text-sm font-semibold text-theme-main truncate">
+                    {item.label}
+                  </span>
+                  <span className="block text-2xs text-theme-dim tabular-nums truncate">
+                    {item.detail}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
       ) : (
-        <SegmentedTabs<'ALL_MATCHES' | 'MARKET_CALIBRATION' | 'FEATURED_TIPS' | 'VALUE_BETS'>
-          items={[
-            { id: 'ALL_MATCHES', label: 'All Match Predictions', count: history.length },
-            { id: 'MARKET_CALIBRATION', label: 'Market Accuracy by % Range' },
-            { id: 'FEATURED_TIPS', label: 'Featured Tips & Accumulators' },
-            { id: 'VALUE_BETS', label: 'Melbet Value Edge' },
-          ]}
-          value={evalSection}
-          onChange={setEvalSection}
-          variant="card"
-          size="md"
-          ariaLabel="Switch Prediction Evaluation section"
-        />
+        <div
+          role="group"
+          aria-label="Switch Prediction Evaluation section"
+          className="grid grid-cols-2 lg:grid-cols-4 gap-2"
+        >
+          {(
+            [
+              {
+                id: 'ALL_MATCHES' as const,
+                label: 'All Matches',
+                detail: `${history.length.toLocaleString()} settled`,
+                icon: BarChart3,
+              },
+              {
+                id: 'MARKET_CALIBRATION' as const,
+                label: 'Accuracy Bands',
+                detail: 'Hit rate by %',
+                icon: Target,
+              },
+              {
+                id: 'FEATURED_TIPS' as const,
+                label: 'Featured Slips',
+                detail: 'Accumulators',
+                icon: Layers,
+              },
+              {
+                id: 'VALUE_BETS' as const,
+                label: 'Value Edge',
+                detail: 'Odds vs model',
+                icon: TrendingUp,
+              },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const isActive = evalSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => setEvalSection(item.id)}
+                className={`px-3 py-2.5 rounded-xl border text-left transition-colors duration-150 cursor-pointer flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                  isActive
+                    ? 'border-theme-primary bg-theme-primary-subtle/50 text-theme-main'
+                    : 'border-theme-subdued bg-theme-card hover:bg-theme-card-elevated text-theme-sub'
+                }`}
+              >
+                <span
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                    isActive
+                      ? 'bg-theme-primary text-theme-primary-text'
+                      : 'bg-theme-subtle text-theme-sub'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs sm:text-sm font-semibold text-theme-main truncate">
+                    {item.label}
+                  </span>
+                  <span className="block text-2xs text-theme-dim tabular-nums truncate">
+                    {item.detail}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
       )}
 
       {evalSection === 'MARKET_CALIBRATION' ? (
@@ -1812,19 +1914,41 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         >
           <div className="accordion-inner">
             <div className="p-3 sm:p-3.5 space-y-2.5">
-                {/* Market Scope Tabs covering All Markets, Combos, 1X2, Over/Under, Double Chance, BTTS, Team Goals, Specials */}
-                <SegmentedTabs
-                  items={marketTabItems}
-                  value={marketCategory}
-                  onChange={(cat) => {
-                    setMarketCategory(cat);
-                    setSpecificMarket('AUTO');
-                  }}
-                  variant="subtle"
-                  size="xs"
-                  className="w-full"
-                  ariaLabel="Filter historical evaluation by market category"
-                />
+                {/* Wrapping Market Scope Selector covering All, Combos, 1X2, Over/Under, DC/DNB, BTTS, Team, Specials */}
+                <div
+                  role="group"
+                  aria-label="Filter historical evaluation by market category"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {marketTabItems.map((item) => {
+                    const isActive = marketCategory === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() => {
+                          setMarketCategory(item.id);
+                          setSpecificMarket('AUTO');
+                        }}
+                        className={`h-7 px-2.5 rounded-lg border text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                          isActive
+                            ? 'border-theme-primary bg-theme-primary-subtle text-theme-primary font-semibold'
+                            : 'border-theme-subdued bg-theme-subtle/70 text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
+                        }`}
+                      >
+                        <span className="whitespace-nowrap">{item.label}</span>
+                        <span
+                          className={`text-2xs tabular-nums ${
+                            isActive ? 'text-theme-primary' : 'text-theme-dim'
+                          }`}
+                        >
+                          {item.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
 
                 {/* Responsive 7-Control Filter Matrix (2 balanced rows on desktop) */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -2637,30 +2761,49 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap">
-                    <SegmentedTabs<'TOP_WINNING' | 'MOST_LOSING' | 'ALL'>
-                      items={[
-                        {
-                          id: 'TOP_WINNING',
-                          label: 'Top Winning',
-                          count: persistedRankings?.topWinningCount ?? 0,
-                        },
-                        {
-                          id: 'MOST_LOSING',
-                          label: 'Most Losing',
-                          count: persistedRankings?.mostLosingCount ?? 0,
-                        },
-                        {
-                          id: 'ALL',
-                          label: 'All Tracked',
-                          count: persistedRankings?.totalLeagues ?? 0,
-                        },
-                      ]}
-                      value={winLossPanelTab}
-                      onChange={setWinLossPanelTab}
-                      variant="subtle"
-                      size="xs"
-                      ariaLabel="Switch league performance ranking tier"
-                    />
+                    <div
+                      role="group"
+                      aria-label="Switch league performance ranking tier"
+                      className="flex flex-wrap items-center gap-1.5"
+                    >
+                      {(
+                        [
+                          {
+                            id: 'TOP_WINNING' as const,
+                            label: 'Top Winning',
+                            count: persistedRankings?.topWinningCount ?? 0,
+                          },
+                          {
+                            id: 'MOST_LOSING' as const,
+                            label: 'Most Losing',
+                            count: persistedRankings?.mostLosingCount ?? 0,
+                          },
+                          {
+                            id: 'ALL' as const,
+                            label: 'All Tracked',
+                            count: persistedRankings?.totalLeagues ?? 0,
+                          },
+                        ] as const
+                      ).map((item) => {
+                        const isActive = winLossPanelTab === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            aria-pressed={isActive}
+                            onClick={() => setWinLossPanelTab(item.id)}
+                            className={`h-7 px-2.5 rounded-lg border text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                              isActive
+                                ? 'border-theme-primary bg-theme-primary-subtle text-theme-primary font-semibold'
+                                : 'border-theme-subdued bg-theme-card text-theme-sub hover:text-theme-main font-medium'
+                            }`}
+                          >
+                            <span className="whitespace-nowrap">{item.label}</span>
+                            <span className="text-2xs tabular-nums opacity-80">{item.count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                     <Input
                       inputSize="sm"
                       surface="card"

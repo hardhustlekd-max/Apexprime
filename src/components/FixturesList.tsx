@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
-import { Ban, Calendar, ChevronDown, Clock, Flame, Star, Trophy } from 'lucide-react';
+import { Calendar, ChevronDown, SlidersHorizontal } from 'lucide-react';
 import { BetSelection, cleanFixtureId, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import {
@@ -22,7 +22,6 @@ import { EngineService } from '../services/engineService.js';
 import { usePersistedState, useVisibilityPausedInterval } from '../core/workspacePersistence.js';
 import {
   UPCOMING_MARKET_CATEGORIES,
-  parseUpcomingMarketFilter,
   getFixtureProbabilityForFilter,
   matchesProbabilityRange,
 } from '../core/marketEvaluator.js';
@@ -54,7 +53,6 @@ import {
   LoadingState,
   PaginationBar,
   SegmentedTabs,
-  Select,
 } from './ui/index.js';
 
 interface FixturesListProps {
@@ -132,13 +130,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 }) => {
   const [internalScope, setInternalScope] = useState<'UPCOMING' | 'LIVE' | 'HISTORY'>('UPCOMING');
   const activeScope = propActiveScope ?? internalScope;
-  const setActiveScope = (next: 'UPCOMING' | 'LIVE' | 'HISTORY' | 'FILTERS') => {
-    if (next === 'FILTERS') {
-      setIsFilterOpen(true);
-      return;
-    }
-    if (onSelectScope) onSelectScope(next as 'UPCOMING' | 'LIVE' | 'HISTORY');
-    else setInternalScope(next as 'UPCOMING' | 'LIVE' | 'HISTORY');
+  const setActiveScope = (next: 'UPCOMING' | 'LIVE' | 'HISTORY') => {
+    if (onSelectScope) onSelectScope(next);
+    else setInternalScope(next);
   };
 
   const [popularMarkets, setPopularMarkets] = useState<PopularMarketEntry[]>(() => getTopPopularMarkets(3));
@@ -257,31 +251,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const dateOptions = useMemo(() => getDateFilterOptions(), []);
 
   const marketOptions = UPCOMING_MARKET_CATEGORIES;
-
-  const compactMarketTabs = useMemo(
-    () => [
-      { key: 'MOST_LIKELY', label: 'All' },
-      { key: 'POPULAR', label: 'Popular' },
-      { key: '1X2', label: '1X2' },
-      { key: 'OVER_UNDER', label: 'O/U' },
-      { key: 'DOUBLE_CHANCE', label: 'DC / DNB' },
-      { key: 'BTTS', label: 'BTTS' },
-      { key: 'COMBOS', label: 'Combos' },
-      { key: 'TEAM_GOALS', label: 'Team' },
-      { key: 'SPECIALS', label: 'Specials' },
-    ],
-    []
-  );
-
-  const parsedMarketFilter = useMemo(
-    () => parseUpcomingMarketFilter(marketChoiceFilter),
-    [marketChoiceFilter]
-  );
-
-  const activeMarketTabKey =
-    parsedMarketFilter.category === 'ALL'
-      ? 'MOST_LIKELY'
-      : parsedMarketFilter.category;
 
   const popularMarketsKey =
     marketChoiceFilter === 'POPULAR' ? popularMarkets.map((p) => p.key).join(',') : '';
@@ -841,14 +810,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         label: 'History',
         buttonId: 'subtab-history-btn',
       },
-      {
-        id: 'FILTERS' as const,
-        label: activeFilterCount > 0 ? `Filters (${activeFilterCount})` : 'Filters',
-        buttonId: 'subtab-filters-btn',
-        count: activeFilterCount > 0 ? activeFilterCount : undefined,
-      },
     ],
-    [liveScores, activeFilterCount]
+    [liveScores]
   );
 
   const activeKickoffOption = KICKOFF_WINDOW_OPTIONS.find((opt) => opt.key === normalizedKickoffWindow);
@@ -864,9 +827,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       : 'No historical predictions found';
 
   return (
-    <div className="space-y-3.5 font-sans flex-1 flex flex-col pb-28 sm:pb-32">
-      {/* 7-Day Selector Bar */}
-      <div className="grid grid-cols-7 gap-1 items-center justify-items-center w-full">
+    <div className="space-y-3 font-sans flex-1 flex flex-col pb-28 sm:pb-32">
+      {/* 7-Day Date Strip */}
+      <div className="grid grid-cols-7 gap-1 items-center w-full p-1 rounded-2xl bg-theme-card border border-theme-subdued">
         {calendarDays.map((cd) => {
           const isSelected =
             resolvedDateFilter.kind === 'SINGLE' && resolvedDateFilter.dayIndex === cd.index;
@@ -882,22 +845,24 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
               onClick={() => handleSelectDateFilter(cd.filterKey)}
               aria-pressed={isSelected || isInRange}
               title={cd.fullLabel}
-              className={`w-full max-w-[2.5rem] h-[2.375rem] flex flex-col items-center justify-center transition-[background-color,color,transform] duration-150 cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent rounded-xl bg-transparent hover:bg-theme-subtle`}
+              className={`h-10 rounded-xl flex flex-col items-center justify-center transition-colors duration-150 cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent border ${
+                isSelected
+                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary'
+                  : isInRange
+                  ? 'bg-theme-subtle border-transparent text-theme-main'
+                  : 'bg-transparent border-transparent hover:bg-theme-subtle/70 text-theme-sub hover:text-theme-main'
+              }`}
             >
               <span
-                className={`text-base font-semibold tabular-nums leading-none tracking-[-0.01em] ${
-                  isSelected || isInRange
-                    ? 'text-theme-primary font-bold'
-                    : 'text-theme-main'
+                className={`text-sm tabular-nums leading-none tracking-[-0.01em] ${
+                  isSelected ? 'font-bold text-theme-primary' : 'font-semibold text-theme-main'
                 }`}
               >
                 {cd.dayNum}
               </span>
               <span
-                className={`text-2xs font-medium leading-none mt-1 ${
-                  isSelected || isInRange
-                    ? 'text-theme-primary font-semibold'
-                    : 'text-theme-sub'
+                className={`text-2xs leading-none mt-1 ${
+                  isSelected ? 'font-semibold text-theme-primary' : 'font-medium text-theme-dim'
                 }`}
               >
                 {cd.dayTwoLetter}
@@ -907,17 +872,37 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         })}
       </div>
 
-      {/* Scope Sub-Tabs & Filters Bar */}
-      <div>
+      {/* Scope Switcher + Filter Trigger */}
+      <div className="flex items-center gap-2">
         <SegmentedTabs
           items={scopeTabs}
           value={activeScope}
           onChange={(val) => setActiveScope(val)}
           variant="card"
           size="sm"
-          className="min-w-0 w-full"
-          ariaLabel="Match scope and filters"
+          className="flex-1 min-w-0"
+          ariaLabel="Match scope"
         />
+
+        <button
+          id="subtab-filters-btn"
+          type="button"
+          onClick={() => setIsFilterOpen(true)}
+          className={`h-[2.2rem] px-3 rounded-xl border text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            activeFilterCount > 0
+              ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+              : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-subtle font-medium'
+          }`}
+          aria-label="Open match filters"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+          <span>Filters</span>
+          {activeFilterCount > 0 && (
+            <span className="h-[1.125rem] min-w-[1.125rem] px-1 rounded-md bg-theme-primary text-theme-primary-text text-2xs font-bold tabular-nums inline-flex items-center justify-center leading-none">
+              {activeFilterCount}
+            </span>
+          )}
+        </button>
 
         {/* Filter Modal */}
         <FixturesFilterModal
@@ -947,192 +932,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           topWinningCount={topWinningLeagues.length}
           mostLosingCount={mostLosingLeagues.length}
         />
-      </div>
-
-      {/* League Quick Toggles + Market Filter Tabs Strip */}
-      <div className="space-y-2">
-        {(topWinningLeagues.length > 0 ||
-          mostLosingLeagues.length > 0 ||
-          favorites.length > 0 ||
-          selectedLeague === 'TOP_WINNING' ||
-          selectedLeague === 'EXCLUDE_LOSING' ||
-          selectedLeague === 'FAVORITES') && (
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            {(topWinningLeagues.length > 0 || selectedLeague === 'TOP_WINNING') && (
-              <button
-                type="button"
-                onClick={() =>
-                  onSelectLeague(selectedLeague === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING')
-                }
-                aria-pressed={selectedLeague === 'TOP_WINNING'}
-                title={
-                  selectedLeague === 'TOP_WINNING'
-                    ? 'Show all leagues'
-                    : 'Filter by Top Winning Leagues from Prediction History'
-                }
-                className={`h-[1.95rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  selectedLeague === 'TOP_WINNING'
-                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                    : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
-                }`}
-              >
-                <Trophy
-                  strokeWidth={2}
-                  className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'TOP_WINNING' ? 'text-theme-primary' : 'text-theme-success'
-                  }`}
-                />
-                <span>Top Winning</span>
-                <span className="tabular-nums opacity-75">({topWinningLeagues.length})</span>
-              </button>
-            )}
-            {(mostLosingLeagues.length > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
-              <button
-                type="button"
-                onClick={() =>
-                  onSelectLeague(selectedLeague === 'EXCLUDE_LOSING' ? 'ALL' : 'EXCLUDE_LOSING')
-                }
-                aria-pressed={selectedLeague === 'EXCLUDE_LOSING'}
-                title={
-                  selectedLeague === 'EXCLUDE_LOSING'
-                    ? 'Show all leagues'
-                    : 'Exclude Most Losing Leagues from Prediction History'
-                }
-                className={`h-[1.95rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  selectedLeague === 'EXCLUDE_LOSING'
-                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                    : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
-                }`}
-              >
-                <Ban
-                  strokeWidth={2}
-                  className={`w-3 h-3 shrink-0 ${
-                    selectedLeague === 'EXCLUDE_LOSING' ? 'text-theme-primary' : 'text-theme-danger'
-                  }`}
-                />
-                <span>Exclude Losing</span>
-                <span className="tabular-nums opacity-75">({mostLosingLeagues.length})</span>
-              </button>
-            )}
-            {(favorites.length > 0 || selectedLeague === 'FAVORITES') && (
-              <button
-                type="button"
-                onClick={() =>
-                  onSelectLeague(selectedLeague === 'FAVORITES' ? 'ALL' : 'FAVORITES')
-                }
-                aria-pressed={selectedLeague === 'FAVORITES'}
-                title={
-                  selectedLeague === 'FAVORITES'
-                    ? 'Show all leagues'
-                    : 'Filter by favorite leagues'
-                }
-                className={`h-[1.95rem] px-3 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 inline-flex items-center gap-1.5 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  selectedLeague === 'FAVORITES'
-                    ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                    : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
-                }`}
-              >
-                <Star
-                  strokeWidth={1.9}
-                  className="w-3 h-3 shrink-0 fill-current text-theme-primary"
-                />
-                <span>Favorites</span>
-                <span className="tabular-nums opacity-75">({favorites.length})</span>
-              </button>
-            )}
-          </div>
-        )}
-        <div
-          role="tablist"
-          aria-label="Market filter categories"
-          className="w-full min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar p-[0.1875rem] bg-theme-subtle border border-theme-subdued rounded-xl"
-        >
-            {compactMarketTabs.map((tab) => {
-              const isTabActive = activeMarketTabKey === tab.key;
-              const isPopularTab = tab.key === 'POPULAR';
-              return (
-                <button
-                  key={tab.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={isTabActive}
-                  onClick={() => setMarketChoiceFilter(tab.key)}
-                  title={
-                    isPopularTab
-                      ? `Prioritize top 3 markets: ${popularMarkets.map((p) => p.shortLabel).join(', ')}`
-                      : undefined
-                  }
-                  className={`h-[1.75rem] px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-[background-color,color,box-shadow] duration-150 inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isTabActive
-                      ? 'bg-theme-card text-theme-main border border-theme-subdued shadow-theme-sm font-semibold'
-                      : 'border border-transparent text-theme-dim hover:text-theme-main font-medium'
-                  }`}
-                >
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-        </div>
-
-        {activeScope === 'UPCOMING' && canonicalDateFilter === 'TODAY' && (
-          <div className="flex items-center justify-between gap-2 flex-wrap px-3 py-1.5 rounded-xl bg-theme-card border border-theme-subdued">
-            <label
-              htmlFor="upcoming-today-kickoff-window"
-              className="text-xs font-medium text-theme-sub inline-flex items-center gap-1.5 shrink-0"
-            >
-              <Clock className="w-3.5 h-3.5 text-theme-primary shrink-0" />
-              <span>Today&apos;s kickoff</span>
-            </label>
-            <div className="flex items-center gap-2 min-w-0 flex-1 sm:flex-initial justify-end">
-              <Select
-                id="upcoming-today-kickoff-window"
-                selectSize="xs"
-                surface="subtle"
-                value={normalizedKickoffWindow}
-                onChange={(e) => setKickoffWindow(normalizeKickoffWindowFilter(e.target.value))}
-                aria-label="Filter today's upcoming matches by kickoff window"
-                containerClassName="min-w-[9.75rem] max-w-full"
-                options={KICKOFF_WINDOW_OPTIONS.map((opt) => ({
-                  value: opt.key,
-                  label: opt.label,
-                }))}
-              />
-              {normalizedKickoffWindow !== 'ALL' && (
-                <button
-                  type="button"
-                  onClick={() => setKickoffWindow('ALL')}
-                  className="text-xs font-medium text-theme-danger hover:underline cursor-pointer shrink-0 px-1 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-                >
-                  Reset
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {activeMarketTabKey === 'POPULAR' && popularMarkets.length > 0 && (
-          <div className="flex items-center gap-1.5 flex-wrap px-3 py-2 rounded-xl bg-theme-card border border-theme-subdued text-xs">
-            <span className="text-xs font-medium text-theme-dim inline-flex items-center gap-1 shrink-0">
-              <Flame className="w-3.5 h-3.5 text-theme-warning" />
-              <span>Top 3 active</span>
-            </span>
-            {popularMarkets.map((pm, idx) => (
-              <button
-                key={pm.key}
-                type="button"
-                onClick={() => setMarketChoiceFilter(pm.key)}
-                title={`Filter strictly by #${idx + 1} ${pm.label}`}
-                className="h-[1.5rem] px-2.5 rounded-lg bg-theme-subtle hover:bg-theme-card-elevated text-theme-main text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-              >
-                <span className="text-theme-primary font-semibold">#{idx + 1}</span>
-                <span>{pm.shortLabel}</span>
-                {pm.count > 0 && (
-                  <span className="text-xs text-theme-dim font-normal">({pm.count})</span>
-                )}
-              </button>
-            ))}
-          </div>
-        )}
       </div>
 
       {/* Match List Display */}

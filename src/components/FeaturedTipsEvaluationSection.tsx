@@ -38,7 +38,6 @@ import {
   LoadingState,
   PaginationBar,
   SectionHeader,
-  SegmentedTabs,
   Select,
   StatTile,
   TeamName,
@@ -355,24 +354,47 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
         </Button>
       </div>
 
-      {/* Regime Switcher */}
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <SegmentedTabs<RegimeFilter>
-          items={[
-            { id: 'VALUE_PRECISION', label: '70–80%+ EV Slips', count: valuePrecisionSlipsCount },
-            { id: 'PRECISION_90', label: '90%+ Precision', count: precisionSlipsCount },
-            { id: 'LEGACY', label: 'Legacy Archive', count: legacySlipsCount },
-            { id: 'ALL', label: 'All History', count: allSlips.length },
-          ]}
-          value={regimeFilter}
-          onChange={(next) => {
-            setRegimeFilter(next);
-            setTierFilter('ALL');
-          }}
-          variant="card"
-          size="md"
-          ariaLabel="Filter evaluation by accumulator regime"
-        />
+      {/* Regime Selector Grid */}
+      <div
+        role="group"
+        aria-label="Filter evaluation by accumulator regime"
+        className="grid grid-cols-2 lg:grid-cols-4 gap-2"
+      >
+        {(
+          [
+            { id: 'VALUE_PRECISION' as const, label: '70–80%+ EV', count: valuePrecisionSlipsCount },
+            { id: 'PRECISION_90' as const, label: '90%+ Precision', count: precisionSlipsCount },
+            { id: 'LEGACY' as const, label: 'Legacy', count: legacySlipsCount },
+            { id: 'ALL' as const, label: 'All History', count: allSlips.length },
+          ] as const
+        ).map((item) => {
+          const isActive = regimeFilter === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-pressed={isActive}
+              onClick={() => {
+                setRegimeFilter(item.id);
+                setTierFilter('ALL');
+              }}
+              className={`px-3 py-2 rounded-xl border text-left transition-colors cursor-pointer flex items-center justify-between gap-2 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                isActive
+                  ? 'border-theme-primary bg-theme-primary-subtle/50 text-theme-main'
+                  : 'border-theme-subdued bg-theme-card hover:bg-theme-card-elevated text-theme-sub'
+              }`}
+            >
+              <span className="text-xs font-semibold truncate">{item.label}</span>
+              <span
+                className={`text-xs font-semibold tabular-nums shrink-0 ${
+                  isActive ? 'text-theme-primary' : 'text-theme-dim'
+                }`}
+              >
+                {item.count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       {/* 4-Column KPI Strip (scoped to active regime) */}
@@ -576,17 +598,36 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
 
       {/* Sub-View Switcher & Filters */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
-        <SegmentedTabs<EvalSubView>
-          items={[
-            { id: 'SLIPS', label: 'Accumulator Slips', count: filteredSlips.length },
-            { id: 'LEGS', label: 'Individual Featured Legs', count: filteredLegs.length },
-          ]}
-          value={subView}
-          onChange={setSubView}
-          variant="card"
-          size="md"
-          ariaLabel="Switch between accumulator slips and individual legs"
-        />
+        <div
+          role="group"
+          aria-label="Switch between accumulator slips and individual legs"
+          className="grid grid-cols-2 sm:inline-grid sm:grid-cols-2 gap-1.5 shrink-0"
+        >
+          {(
+            [
+              { id: 'SLIPS' as const, label: 'Slips', count: filteredSlips.length },
+              { id: 'LEGS' as const, label: 'Featured Legs', count: filteredLegs.length },
+            ] as const
+          ).map((item) => {
+            const isActive = subView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => setSubView(item.id)}
+                className={`h-8 px-3 rounded-xl border text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                  isActive
+                    ? 'border-theme-primary bg-theme-primary-subtle text-theme-primary font-semibold'
+                    : 'border-theme-subdued bg-theme-card text-theme-sub hover:text-theme-main font-medium'
+                }`}
+              >
+                <span>{item.label}</span>
+                <span className="text-2xs tabular-nums opacity-80">{item.count}</span>
+              </button>
+            );
+          })}
+        </div>
 
         <div className="flex items-center gap-2 flex-wrap flex-1 md:justify-end">
           <Input
