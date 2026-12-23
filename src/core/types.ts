@@ -1668,3 +1668,20 @@ export interface DataCompletenessReport {
   };
 }
 
+export interface SyncJobStepAction {
+  id: string;
+  text: string;
+  status: 'running' | 'done' | 'skipped' | 'warn';
+  timestamp: number;
+}
+
+export interface SyncJobStepRecord {
+  stepIndex: number;
+  title: string;
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'failed';
+  startedAt?: number;
+  completedAt?: number;
+  actions: SyncJobStepAction[];
+}
+
+

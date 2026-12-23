@@ -4349,6 +4349,7 @@ export class FootballDB {
     error?: string;
     options?: Record<string, any>;
     stats?: any;
+    steps?: any[];
     startTime: number;
     lastUpdatedAt: number;
     endTime?: number;
@@ -4358,14 +4359,15 @@ export class FootballDB {
     try {
       const optionsJson = job.options !== undefined ? JSON.stringify(job.options) : null;
       const statsJson = job.stats !== undefined ? JSON.stringify(job.stats) : null;
+      const stepsJson = job.steps !== undefined ? JSON.stringify(job.steps) : null;
       sqliteDb
         .prepare(
           `INSERT INTO sync_jobs (
             id, job_type, status, progress, current_step, step_index, total_steps,
             matches_count, skipped_count, upcoming_count, predictions_count,
             historical_predictions_count, live_predictions_count,
-            message, error, options_json, stats_json, start_time, last_updated_at, end_time, timed_out
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            message, error, options_json, stats_json, steps_json, start_time, last_updated_at, end_time, timed_out
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             job_type = excluded.job_type,
             status = excluded.status,
@@ -4383,6 +4385,7 @@ export class FootballDB {
             error = excluded.error,
             options_json = COALESCE(excluded.options_json, sync_jobs.options_json),
             stats_json = COALESCE(excluded.stats_json, sync_jobs.stats_json),
+            steps_json = COALESCE(excluded.steps_json, sync_jobs.steps_json),
             last_updated_at = excluded.last_updated_at,
             end_time = excluded.end_time,
             timed_out = excluded.timed_out`
@@ -4405,6 +4408,7 @@ export class FootballDB {
           job.error || null,
           optionsJson,
           statsJson,
+          stepsJson,
           Number(job.startTime || Date.now()),
           Number(job.lastUpdatedAt || Date.now()),
           job.endTime !== undefined ? Number(job.endTime) : null,

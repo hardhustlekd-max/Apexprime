@@ -715,6 +715,27 @@
     animation: popupBackdropIn 130ms var(--ease-out-expo) both;
   }
 
+  @keyframes progressSheen {
+    0% {
+      transform: translate3d(-100%, 0, 0);
+    }
+    100% {
+      transform: translate3d(220%, 0, 0);
+    }
+  }
+
+  .sync-progress-sheen {
+    animation: progressSheen 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    will-change: transform;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sync-progress-sheen {
+      animation: none;
+      display: none;
+    }
+  }
+
   /* Accents & Status Fills */
   .bg-theme-primary { background-color: var(--accent-default); }
   .bg-theme-primary-hover:hover { background-color: var(--accent-hover); }

@@ -4,6 +4,7 @@ import {
   LeagueRuleTier,
   LeagueStandingTable,
   ScrapedMarketOdds,
+  SyncJobStepRecord,
 } from './types.js';
 import { foldLatinAccents } from './feedParser.js';
 import { resolveDisplayCompetitionName } from './leagueMapper.js';
@@ -170,6 +171,7 @@ export function mapSyncJobRow(r: any): {
   error?: string;
   options?: Record<string, any>;
   stats?: any;
+  steps?: SyncJobStepRecord[];
   startTime: number;
   lastUpdatedAt: number;
   endTime?: number;
@@ -193,6 +195,7 @@ export function mapSyncJobRow(r: any): {
     error: r.error ? String(r.error) : undefined,
     options: r.options_json ? safeJsonParse<Record<string, any> | undefined>(r.options_json, undefined) : undefined,
     stats: r.stats_json ? safeJsonParse<any>(r.stats_json, undefined) : undefined,
+    steps: r.steps_json ? safeJsonParse<SyncJobStepRecord[] | undefined>(r.steps_json, undefined) : undefined,
     startTime: Number(r.start_time || 0),
     lastUpdatedAt: Number(r.last_updated_at || 0),
     endTime: r.end_time !== null && r.end_time !== undefined ? Number(r.end_time) : undefined,

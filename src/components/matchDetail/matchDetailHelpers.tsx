@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Clock } from 'lucide-react';
 import {
   cleanFixtureId,
   Fixture,
@@ -453,22 +452,20 @@ export const MatchStartCountdown: React.FC<{
     status !== 'CANCELLED';
 
   return (
-    <div className="flex flex-col items-center mt-1 gap-1">
+    <div className="flex flex-col items-center mt-1 gap-0.5">
       <span className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] tabular-nums">
         {formatted.timeStr}
       </span>
       {countdownLabel ? (
         <span
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs font-semibold bg-theme-primary-subtle text-theme-primary border border-theme-accent tabular-nums whitespace-nowrap"
+          className="text-2xs font-semibold text-theme-primary tabular-nums whitespace-nowrap"
           title="Time until kickoff"
         >
-          <Clock className="w-3 h-3 shrink-0" />
-          <span>Starts in {countdownLabel}</span>
+          Starts in {countdownLabel}
         </span>
       ) : isScheduledAtKickoff ? (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs font-semibold bg-amber-500/12 text-theme-warning border border-amber-500/30 tabular-nums whitespace-nowrap">
-          <Clock className="w-3 h-3 shrink-0" />
-          <span>Kickoff</span>
+        <span className="text-2xs font-semibold text-theme-warning tabular-nums whitespace-nowrap">
+          Kickoff
         </span>
       ) : null}
     </div>

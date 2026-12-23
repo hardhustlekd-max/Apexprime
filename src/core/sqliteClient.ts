@@ -1414,6 +1414,7 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       error TEXT,
       options_json TEXT,
       stats_json TEXT,
+      steps_json TEXT,
       start_time INTEGER NOT NULL,
       last_updated_at INTEGER NOT NULL,
       end_time INTEGER,
@@ -1428,6 +1429,12 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
   `);
 
   ensureUpcomingFixturesColumns(targetDb);
+  try {
+    const syncJobCols = targetDb.prepare("PRAGMA table_info(sync_jobs)").all() as any[];
+    if (syncJobCols.length > 0 && !syncJobCols.some((c) => c.name === 'steps_json')) {
+      targetDb.exec('ALTER TABLE sync_jobs ADD COLUMN steps_json TEXT');
+    }
+  } catch {}
   ensurePerformanceIndexes(targetDb);
 }
 
