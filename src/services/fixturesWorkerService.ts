@@ -51,6 +51,7 @@ import {
 } from '../core/featuredAccumulatorBuilder.js';
 import {
   applyMarketCalibration,
+  classifyFeaturedLeagueTier,
   evaluateFeaturedLeagueEligibility,
   getEmpiricalMarketCalibration,
   passesFeaturedDataQualityGate,
@@ -1711,6 +1712,9 @@ class FixturesWorkerService {
       if (marketKey === 'UNDER_35') {
         return so !== undefined ? Number((-so).toFixed(4)) : undefined;
       }
+      if (marketKey === 'OVER_15') {
+        return so;
+      }
       return undefined;
     };
 
@@ -1792,27 +1796,44 @@ class FixturesWorkerService {
         const isMostLosingLeague = Boolean(perfStat?.isMostLosing);
         const isVolatileLeague =
           isKnownVolatileLeague(f.leagueName) || isKnownVolatileLeague(f.league);
-        const isProvenLeague =
-          isValuePrecision || isStrict90
-            ? evaluateFeaturedLeagueEligibility({
-                isSimulation: isSim,
-                isMostLosing: isMostLosingLeague || isVolatileLeague,
-                perfSettled: perfStat?.settledCount,
-                perfWinRate: perfStat?.winRate,
-                perfIsTopWinning: perfStat?.isTopWinning,
-                accSettled: accStat?.settled,
-                accRate: accStat?.accuracy,
-              })
-            : !isSim && !isMostLosingLeague && !isVolatileLeague;
+        const leagueTier = isValuePrecision
+          ? classifyFeaturedLeagueTier({
+              isSimulation: isSim,
+              isVolatile: isVolatileLeague,
+              isMostLosing: isMostLosingLeague,
+              perfSettled: perfStat?.settledCount,
+              perfWinRate: perfStat?.winRate,
+              perfIsTopWinning: perfStat?.isTopWinning,
+              accSettled: accStat?.settled,
+              accRate: accStat?.accuracy,
+            })
+          : isStrict90
+          ? evaluateFeaturedLeagueEligibility({
+              isSimulation: isSim,
+              isMostLosing: isMostLosingLeague || isVolatileLeague,
+              perfSettled: perfStat?.settledCount,
+              perfWinRate: perfStat?.winRate,
+              perfIsTopWinning: perfStat?.isTopWinning,
+              accSettled: accStat?.settled,
+              accRate: accStat?.accuracy,
+            })
+            ? 'PROVEN'
+            : 'REJECTED'
+          : !isSim && !isMostLosingLeague && !isVolatileLeague
+          ? 'PROVEN'
+          : 'REJECTED';
 
-        if (!isProvenLeague) {
+        if (leagueTier === 'REJECTED') {
           gateFunnel.rejectedUnprovenLeague++;
           continue;
         }
+        const isProvenLeague = leagueTier === 'PROVEN';
+        const isCleanUnproven = leagueTier === 'CLEAN_UNPROVEN';
 
         const vL = Math.max(0.75, Math.min(1.15, rawVL));
+        const unprovenEvBuffer = isCleanUnproven ? 0.005 : 0;
         const minEvRequired = isValuePrecision
-          ? Number(Math.max(VALUE_PRECISION_DEFAULT_MIN_EV, minEvBase * vL * 0.5).toFixed(4))
+          ? Number((Math.max(VALUE_PRECISION_DEFAULT_MIN_EV, minEvBase * vL * 0.25) + unprovenEvBuffer).toFixed(4))
           : isStrict90
           ? Number(Math.max(0, minEvBase * vL * 0.5).toFixed(4))
           : 0;
@@ -1844,6 +1865,7 @@ class FixturesWorkerService {
 
         const fixtureQualifiedPicks: QualifiedMarketPick[] = [];
         let sawTierMarket = false;
+        let sawCalibratedProbPass = false;
         let sawOddsAvailable = false;
         let sawConsensusPass = false;
         let sawSteamPass = false;
@@ -1851,12 +1873,13 @@ class FixturesWorkerService {
         let sawEvPass = false;
 
         for (const market of rec.fullMarkets!) {
-          // Stage 3: Unified Tier A / B safe market allowlist (HOME_UNDER_15/AWAY_UNDER_15/OVER_05 quarantined)
+          // Stage 3: Unified Tier A / B safe market allowlist (HOME_UNDER_15/AWAY_UNDER_15/OVER_25+ quarantined)
           if (isDisallowedMarketKey(market.key)) continue;
           const marketTier = classifyFeaturedMarketTier(market.key);
           if (!marketTier) continue;
-          // Extra conservative goal ceiling guard on UNDER_35 in VALUE_PRECISION
+          // Extra conservative goal guards on UNDER_35 and OVER_15 in VALUE_PRECISION
           if (isValuePrecision && market.key === 'UNDER_35' && predTotalXG > 2.35) continue;
+          if (isValuePrecision && market.key === 'OVER_15' && predTotalXG < 2.15) continue;
           sawTierMarket = true;
 
           const rawModelProb = Number(market.probability ?? 0);
@@ -1866,6 +1889,7 @@ class FixturesWorkerService {
           const calibratedProb = applyMarketCalibration(rawModelProb, market.key, calibrationSnapshot);
           const minTierProb = marketTier === 'A' ? MIN_TIER_A_PROB : MIN_TIER_B_PROB;
           if (calibratedProb < minTierProb) continue;
+          sawCalibratedProbPass = true;
 
           const melbetOdd = extractMelbetOddsServer(market.key, rec.marketOdds);
           if (
@@ -1889,11 +1913,24 @@ class FixturesWorkerService {
           if (steamDelta !== undefined && steamDelta < ADVERSE_STEAM_REJECT_THRESHOLD) continue;
           sawSteamPass = true;
 
-          // Stage 6: Conservative effective probability blending calibrated model with vig-free market
+          // Stage 6: Vig-aware conservative effective probability blending calibrated model with vig-free market.
+          // Scales weight modestly with market tier, data completeness, and proven league status so genuine
+          // edges against 8-10% bookmaker overrounds remain honestly detectable without blindly trusting the model.
+          let blendWeight = 0.55;
+          if (isValuePrecision) {
+            blendWeight = marketTier === 'A' ? 0.72 : 0.68;
+            if ((f.completenessScore ?? 0) >= 0.90 && isProvenLeague) {
+              blendWeight += 0.03;
+            }
+            if (isCleanUnproven) {
+              blendWeight -= 0.05;
+            }
+            blendWeight = Math.max(0.60, Math.min(0.75, blendWeight));
+          }
           const effectiveProb = computeConservativeEffectiveProb({
             calibratedProb,
             impliedProb,
-            modelWeight: 0.55,
+            modelWeight: blendWeight,
           });
           if (effectiveProb < minTierProb) continue;
           if (!isDefaultPrecision && !isStrict90 && preset.maxProb !== undefined && effectiveProb > MAX_TIER_PROB) continue;
@@ -1911,8 +1948,9 @@ class FixturesWorkerService {
           const kellyStakeFraction = evEdge > 0 ? Number(Math.min(0.15, fullKelly * kellyScale).toFixed(4)) : 0;
           const fairOdds = Number(Math.max(1.01, Math.min(100, 1 / effectiveProb)).toFixed(2));
 
-          // Risk-adjusted composite score prioritizing EV, calibration stability, and low volatility
+          // Risk-adjusted composite score prioritizing proven leagues, EV, calibration stability, and low volatility
           const tierBonus = marketTier === 'A' ? 10 : 0;
+          const provenBonus = isProvenLeague ? 6 : -4;
           const calBonus =
             leagueAccuracy !== undefined && (leagueSettledMatches ?? 0) >= 10
               ? (leagueAccuracy - 65) * 0.35
@@ -1925,6 +1963,7 @@ class FixturesWorkerService {
               40 * (effectiveProb - 0.65) +
               180 * clampedEv +
               tierBonus +
+              provenBonus +
               calBonus +
               steamBonus -
               30 * Math.abs(consensusGap) -
@@ -1964,6 +2003,8 @@ class FixturesWorkerService {
         if (fixtureQualifiedPicks.length === 0) {
           if (!sawTierMarket) {
             gateFunnel.rejectedMarketTier++;
+          } else if (!sawCalibratedProbPass) {
+            gateFunnel.rejectedProbFloor++;
           } else if (!sawOddsAvailable) {
             gateFunnel.rejectedOddsUnavailable++;
           } else if (!sawConsensusPass) {
@@ -2020,7 +2061,7 @@ class FixturesWorkerService {
           leagueAccuracy,
           leagueSettledMatches,
           leagueWonMatches,
-          isTopWinningLeague: true,
+          isTopWinningLeague: isProvenLeague,
           topWinningRank,
           isMostLosingLeague: false,
           mostLosingRank,
@@ -2080,7 +2121,7 @@ class FixturesWorkerService {
       leagueAccuracy: entry.leagueAccuracy,
       leagueSettledMatches: entry.leagueSettledMatches,
       leagueWonMatches: entry.leagueWonMatches,
-      isTopWinningLeague: true,
+      isTopWinningLeague: entry.isTopWinningLeague,
       topWinningRank: entry.topWinningRank,
       isMostLosingLeague: false,
       mostLosingRank: entry.mostLosingRank,

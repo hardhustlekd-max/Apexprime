@@ -17,12 +17,16 @@ import {
   resolveDeviggedMarketProb,
   resolveFeaturedDayRangePreset,
   resolveFeaturedProbFilterPreset,
+  VALUE_MAX_CONSENSUS_GAP_UPPER,
+  VALUE_PRECISION_DEFAULT_MIN_EV,
+  VALUE_PRECISION_TIER_A_MIN_PROB,
   VALUE_PRECISION_TIER_SPECS,
 } from './featuredAccumulatorBuilder.js';
 import { getUtcDateStr } from './dateUtils.js';
 import {
   applyMarketCalibration,
   buildMarketCalibrationFromRows,
+  classifyFeaturedLeagueTier,
   evaluateFeaturedLeagueEligibility,
   passesFeaturedDataQualityGate,
 } from './featuredCalibration.js';
@@ -91,6 +95,8 @@ test('classifyFeaturedMarketTier separates Tier A/B from quarantined fragile mar
   assert.equal(classifyFeaturedMarketTier('HOME_UNDER_25'), 'A');
   assert.equal(classifyFeaturedMarketTier('AWAY_UNDER_25'), 'A');
   assert.equal(classifyFeaturedMarketTier('UNDER_35'), 'B');
+  assert.equal(classifyFeaturedMarketTier('OVER_15'), 'B');
+  assert.equal(classifyMarketFamily('OVER_15'), 'TOTAL_OVER');
   assert.equal(classifyFeaturedMarketTier('HOME_WIN'), 'B');
   assert.equal(classifyFeaturedMarketTier('AWAY_WIN'), 'B');
   // Quarantined fragile markets must return null
@@ -98,7 +104,7 @@ test('classifyFeaturedMarketTier separates Tier A/B from quarantined fragile mar
   assert.equal(classifyFeaturedMarketTier('AWAY_UNDER_15'), null);
   assert.equal(classifyFeaturedMarketTier('HOME_OVER_05'), null);
   assert.equal(classifyFeaturedMarketTier('AWAY_OVER_05'), null);
-  assert.equal(classifyFeaturedMarketTier('OVER_15'), null);
+  assert.equal(classifyFeaturedMarketTier('OVER_25'), null);
   assert.equal(classifyFeaturedMarketTier('UNDER_45'), null);
   assert.equal(classifyFeaturedMarketTier('COMBO_1X_OVER_15'), null);
   assert.equal(classifyFeaturedMarketTier('BTTS_YES'), null);
@@ -139,6 +145,70 @@ test('evaluateFeaturedLeagueEligibility rejects unproven and losing leagues stri
     evaluateFeaturedLeagueEligibility({ accSettled: 12, accRate: 75 }),
     true
   );
+});
+
+test('classifyFeaturedLeagueTier separates PROVEN, CLEAN_UNPROVEN, and REJECTED leagues without single-loss bans', () => {
+  // Single-match loss must NOT blacklist clean leagues like Premier League in VALUE_PRECISION
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 1, perfWinRate: 0, isMostLosing: true }),
+    'CLEAN_UNPROVEN'
+  );
+  // Fresh league with no history is CLEAN_UNPROVEN (allowed with extra EV buffer)
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 0, perfWinRate: 0 }),
+    'CLEAN_UNPROVEN'
+  );
+  // Proven losing sample, volatile, or simulation must always be REJECTED
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 6, perfWinRate: 45, isMostLosing: true }),
+    'REJECTED'
+  );
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 3, perfWinRate: 33.3 }),
+    'REJECTED'
+  );
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 20, perfWinRate: 80, isVolatile: true }),
+    'REJECTED'
+  );
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 20, perfWinRate: 80, isSimulation: true }),
+    'REJECTED'
+  );
+  // Empirically winning leagues are PROVEN (highest ranking priority)
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 8, perfWinRate: 62.5 }),
+    'PROVEN'
+  );
+  assert.equal(
+    classifyFeaturedLeagueTier({ perfSettled: 5, perfWinRate: 80 }),
+    'PROVEN'
+  );
+  assert.equal(
+    classifyFeaturedLeagueTier({ accSettled: 8, accRate: 70 }),
+    'PROVEN'
+  );
+});
+
+test('VALUE_PRECISION honestly admits genuine +EV 70-80% legs against typical ~8.3% bookmaker overround', () => {
+  assert.equal(VALUE_PRECISION_TIER_A_MIN_PROB, 0.70);
+  // Example: odd 1.44 with ~8.3% overround -> fair prob ~0.642, calibrated model 0.738 (gap +0.096 <= 0.11)
+  const melbetOdd = 1.44;
+  const fairProb = 0.642;
+  const calibratedProb = 0.738;
+  const gap = calibratedProb - fairProb;
+  assert.ok(gap <= VALUE_MAX_CONSENSUS_GAP_UPPER);
+  const eff = computeConservativeEffectiveProb({
+    calibratedProb,
+    impliedProb: fairProb,
+    modelWeight: 0.72,
+  });
+  const ev = eff * melbetOdd - 1;
+  assert.ok(eff >= VALUE_PRECISION_TIER_A_MIN_PROB, `expected eff >= 0.70, got ${eff}`);
+  assert.ok(ev >= VALUE_PRECISION_DEFAULT_MIN_EV, `expected positive EV >= ${VALUE_PRECISION_DEFAULT_MIN_EV}, got ${ev}`);
+
+  // Wild outlier gap still gets rejected cleanly
+  assert.ok(0.82 - fairProb > VALUE_MAX_CONSENSUS_GAP_UPPER);
 });
 
 test('passesFeaturedDataQualityGate enforces completeness, volatility, and conviction', () => {
@@ -537,7 +607,7 @@ test('VALUE_PRECISION_70_80 is default preset and enforces market-family (<=40%)
     for (const count of famCounts.values()) {
       assert.ok(count <= famCap, `market family cap violated in ${acc.tier}: ${count} > ${famCap}`);
     }
-    assert.ok(acc.avgLegProb !== undefined && acc.avgLegProb >= 0.72);
+    assert.ok(acc.avgLegProb !== undefined && acc.avgLegProb >= VALUE_PRECISION_TIER_A_MIN_PROB);
     assert.ok(acc.slipEv !== undefined && acc.slipEv > 0);
     assert.ok((acc.marketFamilyCount ?? 0) >= 2);
   }

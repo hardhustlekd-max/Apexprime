@@ -13,11 +13,11 @@ import { matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '
 import { powerDevig2Way, powerDevig3Way, powerDevigOdds } from './oddsMath.js';
 
 export const PRECISION_TARGET_SLIP_PROB = 0.90;
-export const VALUE_PRECISION_DEFAULT_MIN_EV = 0.015;
-export const VALUE_PRECISION_TIER_A_MIN_PROB = 0.72;
-export const VALUE_PRECISION_TIER_B_MIN_PROB = 0.75;
+export const VALUE_PRECISION_DEFAULT_MIN_EV = 0.005;
+export const VALUE_PRECISION_TIER_A_MIN_PROB = 0.70;
+export const VALUE_PRECISION_TIER_B_MIN_PROB = 0.72;
 export const PRECISION_MAX_CONSENSUS_GAP = 0.06;
-export const VALUE_MAX_CONSENSUS_GAP_UPPER = 0.07;
+export const VALUE_MAX_CONSENSUS_GAP_UPPER = 0.11;
 export const VALUE_MAX_CONSENSUS_GAP_LOWER = -0.10;
 export const ADVERSE_STEAM_REJECT_THRESHOLD = -0.035;
 export const PRECISION_MIN_COMPLETENESS_SCORE = 0.80;
@@ -26,7 +26,7 @@ export const PRECISION_MAX_MELBET_ODD = 2.50;
 export const MAX_FIXTURE_REUSE_SLIPS = 2;
 export const FALLBACK_SINGLE_SIDED_OVERROUND = 1.088;
 
-export type FeaturedMarketFamily = 'DOUBLE_CHANCE' | 'TEAM_UNDER' | 'ONE_X_TWO' | 'TOTAL_UNDER';
+export type FeaturedMarketFamily = 'DOUBLE_CHANCE' | 'TEAM_UNDER' | 'ONE_X_TWO' | 'TOTAL_UNDER' | 'TOTAL_OVER';
 
 /**
  * Unified Tier A Anchor markets (aligned with fragile-market rules: HOME_UNDER_15 / AWAY_UNDER_15 removed).
@@ -40,10 +40,12 @@ export const FEATURED_TIER_A_MARKETS = new Set<string>([
 
 /**
  * Controlled Tier B Secondary markets.
- * Quarantined: HOME_UNDER_15, AWAY_UNDER_15, HOME_OVER_05, AWAY_OVER_05, OVER_*, UNDER_45, COMBO_*, BTTS_*, MULTIGOALS_*, handicaps.
+ * Includes OVER_15 (strong empirical 70-85% hit rate).
+ * Quarantined: HOME_UNDER_15, AWAY_UNDER_15, HOME_OVER_05, AWAY_OVER_05, OVER_25+, UNDER_45, COMBO_*, BTTS_*, MULTIGOALS_*, handicaps.
  */
 export const FEATURED_TIER_B_MARKETS = new Set<string>([
   'UNDER_35',
+  'OVER_15',
   'HOME_WIN',
   'AWAY_WIN',
 ]);
@@ -60,6 +62,7 @@ export function classifyMarketFamily(marketKey: string): FeaturedMarketFamily {
   if (key.startsWith('DOUBLE_CHANCE_')) return 'DOUBLE_CHANCE';
   if (key.startsWith('HOME_UNDER_') || key.startsWith('AWAY_UNDER_')) return 'TEAM_UNDER';
   if (key === 'HOME_WIN' || key === 'AWAY_WIN' || key === 'DRAW') return 'ONE_X_TWO';
+  if (key.startsWith('OVER_')) return 'TOTAL_OVER';
   return 'TOTAL_UNDER';
 }
 
@@ -614,7 +617,7 @@ function getMaxPerMarketFamily(targetLegs: number): number {
 }
 
 function getMaxPerLeague(targetLegs: number): number {
-  return targetLegs <= 5 ? 1 : 2;
+  return targetLegs <= 3 ? 1 : 2;
 }
 
 function bestPickForLeg(

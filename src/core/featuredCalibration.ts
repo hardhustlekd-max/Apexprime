@@ -274,8 +274,52 @@ export interface FeaturedLeagueEligibilityInput {
   accRate?: number;
 }
 
+export type FeaturedLeagueTier = 'PROVEN' | 'CLEAN_UNPROVEN' | 'REJECTED';
+
 /**
- * Strict proven-league gate for default Value Precision / 90%+ Featured Accumulators.
+ * 3-tier Bayesian league eligibility classifier:
+ * - REJECTED: Volatile, simulation, or proven-poor leagues (settled >= 5 with win rate < 55%).
+ * - PROVEN: Empirically validated winning leagues (highest priority in ranking).
+ * - CLEAN_UNPROVEN: Clean leagues lacking enough settled history (< 8 matches) — eligible in
+ *   VALUE_PRECISION with an extra EV buffer so fresh/large slates aren't emptied by small-sample noise.
+ * Single-match `isMostLosing` flags (settled < 5) are ignored so top leagues aren't banned off 1 loss.
+ */
+export function classifyFeaturedLeagueTier(input: FeaturedLeagueEligibilityInput): FeaturedLeagueTier {
+  if (input.isVolatile || input.isSimulation) {
+    return 'REJECTED';
+  }
+
+  const perfSettled = Number(input.perfSettled ?? 0);
+  const perfWinRate = Number(input.perfWinRate ?? 0);
+  const accSettled = Number(input.accSettled ?? 0);
+  const accRate = Number(input.accRate ?? 0);
+
+  if (input.isMostLosing && (perfSettled >= 5 || perfSettled === 0)) {
+    return 'REJECTED';
+  }
+  if (perfSettled >= 5 && perfWinRate < 55) return 'REJECTED';
+  if (accSettled >= 5 && accRate < 55) return 'REJECTED';
+
+  const provenByPerf =
+    (perfSettled >= 8 && perfWinRate >= 62) ||
+    (perfSettled >= 5 && perfWinRate >= 68);
+  const provenByAcc =
+    (accSettled >= 8 && accRate >= 68) ||
+    (accSettled >= 5 && accRate >= 72);
+
+  if (provenByPerf || provenByAcc) {
+    return 'PROVEN';
+  }
+
+  // Reject early downward drift once at least 3 settled games exist
+  if (perfSettled >= 3 && perfWinRate < 50) return 'REJECTED';
+  if (accSettled >= 3 && accRate < 50) return 'REJECTED';
+
+  return 'CLEAN_UNPROVEN';
+}
+
+/**
+ * Strict proven-league gate for ultra-strict 90%+ Precision Featured Accumulators.
  */
 export function evaluateFeaturedLeagueEligibility(input: FeaturedLeagueEligibilityInput): boolean {
   if (input.isVolatile || input.isSimulation || input.isMostLosing) {
