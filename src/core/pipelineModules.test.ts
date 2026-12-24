@@ -207,3 +207,132 @@ test('learnLeagueRules & resolveLeagueRule produce empirical profiles and tier-p
   assert.equal(ctx.tier, 'INTERNATIONAL_FRIENDLY');
   assert.ok(ctx.minActionableProb >= 0.64 && ctx.straight1X2MinProb >= 0.58);
 });
+
+test('2-season H2H BTTS analysis deduplicates, enforces 730d & causality, and applies shrunk bounded adjustments', () => {
+  const refMs = Date.UTC(2026, 11, 20);
+  const scraped = [
+    { date: '2026-09-10', homeTeam: 'Alpha FC', awayTeam: 'Beta United', score: '2-2', winner: 'DRAW' as const, competition: 'Premier League' },
+    // Duplicate of historical match below (same date & score from Alpha perspective when reversed)
+    { date: '2026-02-15', homeTeam: 'Beta United', awayTeam: 'Alpha FC', score: '1-3', winner: 'AWAY' as const, competition: 'Premier League' },
+    // Future leakage relative to beforeDate 2026-12-01 (must be excluded)
+    { date: '2026-12-05', homeTeam: 'Alpha FC', awayTeam: 'Beta United', score: '3-3', winner: 'DRAW' as const, competition: 'Premier League' },
+    // Older than 2 seasons (730 days before 2026-12-20) — must be excluded
+    { date: '2024-08-01', homeTeam: 'Alpha FC', awayTeam: 'Beta United', score: '0-0', winner: 'DRAW' as const, competition: 'Premier League' },
+  ];
+  const historical: HistoricalMatch[] = [
+    {
+      id: 'h_dup',
+      div: 'E0',
+      leagueName: 'Premier League',
+      season: '2025/2026',
+      matchDate: '2026-02-15',
+      homeTeam: 'Beta United',
+      awayTeam: 'Alpha FC',
+      fthg: 1,
+      ftag: 3,
+      ftr: 'A',
+    },
+    {
+      id: 'h_nobtts',
+      div: 'E0',
+      leagueName: 'Premier League',
+      season: '2025/2026',
+      matchDate: '2025-11-01',
+      homeTeam: 'Alpha FC',
+      awayTeam: 'Beta United',
+      fthg: 2,
+      ftag: 0,
+      ftr: 'H',
+    },
+    // U21 cohort match — must NOT pollute senior H2H
+    {
+      id: 'h_u21',
+      div: 'E0_U21',
+      leagueName: 'Premier League 2 U21',
+      season: '2025/2026',
+      matchDate: '2026-05-01',
+      homeTeam: 'Alpha FC U21',
+      awayTeam: 'Beta United U21',
+      fthg: 4,
+      ftag: 4,
+      ftr: 'D',
+    },
+  ];
+
+  const analysis = ApexEngine.computeH2HBttsAnalysis('Alpha FC', 'Beta United', scraped, historical, {
+    referenceMs: refMs,
+    beforeDate: '2026-12-01',
+    competitionContext: { div: 'E0', leagueName: 'Premier League' },
+  });
+
+  // Qualifying matches: 2026-09-10 (2-2, BTTS), 2026-02-15 (1-3, BTTS, deduped), 2025-11-01 (2-0, NO)
+  assert.equal(analysis.bttsTotal, 3);
+  assert.equal(analysis.bttsCount, 2);
+  assert.equal(analysis.bttsRate, Number((2 / 3).toFixed(3)));
+  assert.ok(analysis.weightedTotal > 0 && analysis.weightedTotal <= 3);
+
+  // Shrinkage, damping & max shift cap (±0.045)
+  const noOp = ApexEngine.applyShrunkH2HBttsAdjustment(0.52, { bttsTotal: 0, weightedBttsRate: 0, weightedTotal: 0 }, 0);
+  assert.equal(noOp.delta, 0);
+  assert.equal(noOp.adjustedProb, 0.52);
+
+  const extremeUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 6, weightedBttsRate: 1.0, weightedTotal: 6 }, 0);
+  assert.equal(extremeUp.delta, 0.045);
+
+  const moderateUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 4, weightedBttsRate: 0.55, weightedTotal: 4 }, 0);
+  const dampedUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 4, weightedBttsRate: 0.55, weightedTotal: 4 }, 0.8);
+  assert.ok(dampedUp.delta > 0 && dampedUp.delta < moderateUp.delta);
+
+  const extremeDown = ApexEngine.applyShrunkH2HBttsAdjustment(0.65, { bttsTotal: 6, weightedBttsRate: 0.0, weightedTotal: 6 }, 0);
+  assert.equal(extremeDown.delta, -0.045);
+
+  // End-to-end predictMatch coherence: matrix BTTS matches prediction.bttsProb
+  const baseHistory = createSampleHistory('E0', 'Premier League', 48);
+  const { prediction } = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    baseHistory,
+    DEFAULT_ENGINE_SETTINGS,
+    {
+      matchesCount: 4,
+      homeWins: 1,
+      draws: 2,
+      awayWins: 1,
+      homeGoalsAvg: 2.0,
+      awayGoalsAvg: 2.0,
+      h2hMultiplierHome: 1.0,
+      h2hMultiplierAway: 1.0,
+      recentH2H: [
+        { date: '2026-10-10', homeTeam: 'Alpha FC', awayTeam: 'Beta United', score: '2-2', winner: 'DRAW' },
+        { date: '2026-08-10', homeTeam: 'Beta United', awayTeam: 'Alpha FC', score: '3-2', winner: 'HOME' },
+        { date: '2026-03-10', homeTeam: 'Alpha FC', awayTeam: 'Beta United', score: '1-1', winner: 'DRAW' },
+        { date: '2025-12-10', homeTeam: 'Beta United', awayTeam: 'Alpha FC', score: '2-1', winner: 'HOME' },
+      ],
+    },
+    baseHistory,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { beforeDate: '2026-12-20' }
+  );
+
+  const h2hOut = prediction.measurements?.h2h;
+  assert.ok(h2hOut);
+  assert.ok((h2hOut!.h2hBttsTotal ?? 0) >= 4);
+  assert.ok((h2hOut!.h2hBttsCount ?? 0) >= 4);
+  assert.ok(typeof h2hOut!.h2hBttsAdjustment === 'number');
+
+  // Verify matrix BTTS sums match headline bttsProb within rounding tolerance
+  let matBtts = 0;
+  const mat = prediction.probabilityMatrix;
+  for (let h = 1; h < mat.length; h++) {
+    for (let a = 1; a < mat[h].length; a++) {
+      matBtts += mat[h][a];
+    }
+  }
+  assert.ok(Math.abs(matBtts - prediction.bttsProb) <= 0.005, `matrix BTTS ${matBtts} vs headline ${prediction.bttsProb}`);
+});
+

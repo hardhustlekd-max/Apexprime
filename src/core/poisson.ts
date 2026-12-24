@@ -2614,16 +2614,17 @@ export class ApexEngine {
         (causalH2H.awayRecentMatches && causalH2H.awayRecentMatches.length > 0) ||
         (causalH2H.recentH2H && causalH2H.recentH2H.length > 0))
     );
+    const h2hSourceMatches = historicalUniverse.length > 0 ? historicalUniverse : causalLeagueMatches;
     let h2h = hasRealScrapedH2H
       ? causalH2H!
-      : this.computeHeadToHead(homeTeam, awayTeam, historicalUniverse.length > 0 ? historicalUniverse : causalLeagueMatches);
+      : this.computeHeadToHead(homeTeam, awayTeam, h2hSourceMatches, matchCompCtx);
 
+    const refNowMs = beforeMs > 0 ? beforeMs : Date.now();
     // Compute recency-weighted H2H multipliers with Bayesian sample shrinkage capped at [0.96, 1.04]
     // so direct H2H never double-counts form already captured in Elo and rolling xG
     let h2hMultiplierHome = Math.max(0.96, Math.min(1.04, h2h.h2hMultiplierHome ?? 1.0));
     let h2hMultiplierAway = Math.max(0.96, Math.min(1.04, h2h.h2hMultiplierAway ?? 1.0));
     if (h2h.recentH2H && h2h.recentH2H.length > 0) {
-      const refNowMs = beforeMs > 0 ? beforeMs : Date.now();
       let wDiff = 0;
       let wGoals = 0;
       let wTot = 0;
@@ -2654,6 +2655,25 @@ export class ApexEngine {
         }
       }
     }
+
+    // 2-season (730d) deduplicated H2H BTTS analysis (merged from scraped recentH2H + historical DB)
+    const h2hBttsAnalysis = this.computeH2HBttsAnalysis(
+      homeTeam,
+      awayTeam,
+      h2h.recentH2H,
+      h2hSourceMatches,
+      {
+        referenceMs: refNowMs,
+        beforeDate: beforeDateStr || undefined,
+        competitionContext: matchCompCtx,
+      }
+    );
+    h2h = {
+      ...h2h,
+      h2hBttsCount: h2hBttsAnalysis.bttsCount,
+      h2hBttsTotal: h2hBttsAnalysis.bttsTotal,
+      h2hBttsRate: h2hBttsAnalysis.bttsRate,
+    };
 
     const measurements: PredictionEngineMeasurements = {
       h2h,
@@ -3385,6 +3405,20 @@ export class ApexEngine {
       calibrationApplied = true;
     }
 
+    // Apply heavily shrunk 2-season H2H BTTS posterior shift (capped at ±4.5%, damped when odds-anchored)
+    const h2hBttsAdj = this.applyShrunkH2HBttsAdjustment(
+      calibratedBtts,
+      h2hBttsAnalysis,
+      marketOddsWeight
+    );
+    calibratedBtts = h2hBttsAdj.adjustedProb;
+    if (measurements.h2h) {
+      measurements.h2h = {
+        ...measurements.h2h,
+        h2hBttsAdjustment: h2hBttsAdj.delta,
+      };
+    }
+
     // Enforce monotonic threshold invariant: Over 1.5 >= Over 2.5 >= Over 3.5
     calibratedOver15 = Math.max(0.01, Math.min(0.99, calibratedOver15));
     calibratedOver25 = Math.max(0.01, Math.min(calibratedOver15, calibratedOver25));
@@ -3394,13 +3428,13 @@ export class ApexEngine {
     // Tighter step bounds [0.65, 1.55] + fractional exponent 0.75 minimize KL divergence and
     // prevent arbitrary skew on unconstrained team-goal and clean-sheet cells.
     const needsHarmonization =
-      calibrationApplied &&
-      (Math.abs(finalHomeWin - homeWinProbRaw) > 5e-4 ||
-        Math.abs(finalDraw - drawProbRaw) > 5e-4 ||
-        Math.abs(calibratedOver15 - over15ProbRaw) > 5e-4 ||
-        Math.abs(calibratedOver25 - over25ProbRaw) > 5e-4 ||
-        Math.abs(calibratedOver35 - over35ProbRaw) > 5e-4 ||
-        Math.abs(calibratedBtts - bttsProbRaw) > 5e-4);
+      (calibrationApplied &&
+        (Math.abs(finalHomeWin - homeWinProbRaw) > 5e-4 ||
+          Math.abs(finalDraw - drawProbRaw) > 5e-4 ||
+          Math.abs(calibratedOver15 - over15ProbRaw) > 5e-4 ||
+          Math.abs(calibratedOver25 - over25ProbRaw) > 5e-4 ||
+          Math.abs(calibratedOver35 - over35ProbRaw) > 5e-4)) ||
+      Math.abs(calibratedBtts - bttsProbRaw) > 5e-4;
 
     if (needsHarmonization) {
       const bandTargets = [
@@ -3761,6 +3795,7 @@ export class ApexEngine {
     let awayWins = 0;
     let homeGoalsTotal = 0;
     let awayGoalsTotal = 0;
+    let bttsCount = 0;
     let weightedWinDiff = 0;
     let weightedGoalDiff = 0;
     let weightTotal = 0;
@@ -3773,6 +3808,7 @@ export class ApexEngine {
       const aGoals = isHomeFixture ? m.ftag : m.fthg;
       homeGoalsTotal += hGoals;
       awayGoalsTotal += aGoals;
+      if (hGoals > 0 && aGoals > 0) bttsCount++;
 
       if (hGoals > aGoals) homeWins++;
       else if (aGoals > hGoals) awayWins++;
@@ -3800,6 +3836,7 @@ export class ApexEngine {
     const matchesCount = h2hMatches.length;
     const homeGoalsAvg = matchesCount > 0 ? Number((homeGoalsTotal / matchesCount).toFixed(2)) : 0;
     const awayGoalsAvg = matchesCount > 0 ? Number((awayGoalsTotal / matchesCount).toFixed(2)) : 0;
+    const bttsRate = matchesCount > 0 ? Number((bttsCount / matchesCount).toFixed(3)) : 0;
 
     let h2hMultiplierHome = 1.0;
     let h2hMultiplierAway = 1.0;
@@ -3819,7 +3856,153 @@ export class ApexEngine {
       awayGoalsAvg,
       h2hMultiplierHome,
       h2hMultiplierAway,
+      h2hBttsCount: bttsCount,
+      h2hBttsTotal: matchesCount,
+      h2hBttsRate: bttsRate,
       recentH2H,
+    };
+  }
+
+  /**
+   * Analyses direct H2H matches from the last 2 seasons (730 days) across both
+   * scraped recentH2H records and historical matches (deduplicated, cohort-isolated,
+   * and strictly causal when beforeDate is provided) to measure whether both teams scored.
+   */
+  public static computeH2HBttsAnalysis(
+    homeTeam: string,
+    awayTeam: string,
+    scrapedRecentH2H: HeadToHeadMatchRecord[] | undefined,
+    historicalMatches: HistoricalMatch[],
+    options?: {
+      referenceMs?: number;
+      beforeDate?: string;
+      competitionContext?: CompetitionContext | string | null;
+    }
+  ): {
+    bttsCount: number;
+    bttsTotal: number;
+    bttsRate: number;
+    weightedBttsRate: number;
+    weightedTotal: number;
+  } {
+    const refNowMs = options?.referenceMs && options.referenceMs > 0 ? options.referenceMs : Date.now();
+    const twoYearsAgoMs = refNowMs - 730 * 24 * 60 * 60 * 1000;
+    const beforeDateStr = options?.beforeDate ? normalizeDateStr(options.beforeDate) : '';
+    const compCtx = options?.competitionContext;
+    const homeCohort = resolveTeamCohort(homeTeam, compCtx);
+    const awayCohort = resolveTeamCohort(awayTeam, compCtx);
+
+    const seen = new Set<string>();
+    let bttsCount = 0;
+    let bttsTotal = 0;
+    let weightedBtts = 0;
+    let weightedTotal = 0;
+
+    const recordMatch = (
+      dateRaw: string | undefined,
+      matchHome: string,
+      matchAway: string,
+      homeGoals: number,
+      awayGoals: number,
+      mComp?: CompetitionContext | string | null
+    ) => {
+      if (!Number.isFinite(homeGoals) || !Number.isFinite(awayGoals)) return;
+      if (homeGoals < 0 || awayGoals < 0) return;
+
+      const dStr = dateRaw ? normalizeDateStr(dateRaw) : '';
+      if (beforeDateStr && dStr && dStr >= beforeDateStr) return;
+
+      const dMs = dStr ? this.getDateMs(dStr) : 0;
+      if (dMs > 0) {
+        if (dMs < twoYearsAgoMs) return;
+        if (dMs > refNowMs + 86400000) return;
+      }
+
+      const alignment = resolveFixtureAlignment(homeTeam, awayTeam, matchHome, matchAway);
+      if (!alignment.matched) return;
+
+      if (mComp) {
+        const alignedHome = alignment.isHomeFixture ? matchHome : matchAway;
+        const alignedAway = alignment.isHomeFixture ? matchAway : matchHome;
+        if (
+          resolveTeamCohort(alignedHome, mComp) !== homeCohort ||
+          resolveTeamCohort(alignedAway, mComp) !== awayCohort
+        ) {
+          return;
+        }
+      }
+
+      const hg = alignment.isHomeFixture ? homeGoals : awayGoals;
+      const ag = alignment.isHomeFixture ? awayGoals : homeGoals;
+      const dedupeKey = `${dStr || 'nodate'}|${hg}-${ag}`;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+
+      const ageYears = dMs > 0 ? Math.max(0, (refNowMs - dMs) / (365 * 86400000)) : 1.0;
+      const wt = Math.exp(-ageYears * 0.45);
+      const isBtts = hg > 0 && ag > 0 ? 1 : 0;
+
+      bttsCount += isBtts;
+      bttsTotal += 1;
+      weightedBtts += isBtts * wt;
+      weightedTotal += wt;
+    };
+
+    if (Array.isArray(scrapedRecentH2H)) {
+      for (const r of scrapedRecentH2H) {
+        const parts = (r.score || '').split('-');
+        if (parts.length !== 2) continue;
+        const g1 = parseInt(parts[0], 10);
+        const g2 = parseInt(parts[1], 10);
+        if (isNaN(g1) || isNaN(g2)) continue;
+        const mComp = r.competition ? { leagueName: r.competition } : undefined;
+        recordMatch(r.date, r.homeTeam, r.awayTeam, g1, g2, mComp);
+      }
+    }
+
+    if (historicalMatches.length > 0) {
+      const candidateMatches = getTeamHistoricalMatches(homeTeam, historicalMatches, compCtx);
+      for (const m of candidateMatches) {
+        recordMatch(m.matchDate, m.homeTeam, m.awayTeam, m.fthg, m.ftag, {
+          div: m.div,
+          leagueName: m.leagueName,
+        });
+      }
+    }
+
+    return {
+      bttsCount,
+      bttsTotal,
+      bttsRate: bttsTotal > 0 ? Number((bttsCount / bttsTotal).toFixed(3)) : 0,
+      weightedBttsRate: weightedTotal > 0 ? weightedBtts / weightedTotal : 0,
+      weightedTotal,
+    };
+  }
+
+  /**
+   * Applies a heavily shrunk Beta-Bernoulli posterior shift from 2-season H2H BTTS
+   * history onto the baseline model BTTS probability. Capped tightly at ±4.5% and
+   * damped when market odds are already anchored to prevent double-counting.
+   */
+  public static applyShrunkH2HBttsAdjustment(
+    baseBttsProb: number,
+    analysis: { bttsTotal: number; weightedBttsRate: number; weightedTotal: number },
+    marketOddsWeight = 0
+  ): { adjustedProb: number; delta: number } {
+    const safeBase = Math.max(0.01, Math.min(0.99, baseBttsProb));
+    if (analysis.bttsTotal <= 0 || analysis.weightedTotal <= 0) {
+      return { adjustedProb: safeBase, delta: 0 };
+    }
+    const PRIOR_STRENGTH = 8.0;
+    const MAX_SHIFT = 0.045;
+    const shrink = analysis.weightedTotal / (analysis.weightedTotal + PRIOR_STRENGTH);
+    const regimeScale = 1 - Math.max(0, Math.min(1, marketOddsWeight)) * 0.5;
+    const rawDelta = (analysis.weightedBttsRate - safeBase) * shrink * regimeScale;
+    const clampedDelta = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, rawDelta));
+    const adjustedProb = Math.max(0.01, Math.min(0.99, safeBase + clampedDelta));
+    return {
+      adjustedProb,
+      delta: Number((adjustedProb - safeBase).toFixed(4)),
     };
   }
 }

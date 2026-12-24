@@ -187,6 +187,10 @@ export interface HeadToHeadMeasurement {
   awayGoalsAvg: number;
   h2hMultiplierHome: number;
   h2hMultiplierAway: number;
+  h2hBttsCount?: number;
+  h2hBttsTotal?: number;
+  h2hBttsRate?: number;
+  h2hBttsAdjustment?: number;
   recentH2H: HeadToHeadMatchRecord[];
   homeClub?: string;
   awayClub?: string;
