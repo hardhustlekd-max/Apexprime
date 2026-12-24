@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useMemo, useDeferredValue, useCallback } from 'react';
 import { Ban, Globe, Search, Star, Trophy } from 'lucide-react';
-import { LeagueOptionDTO } from '../core/types.js';
+import { LeagueOptionDTO, LeaguePerformanceRankingsResponse } from '../core/types.js';
 import { EngineService } from '../services/engineService.js';
 import {
+  isFavoriteLeagueMatch,
   isLeagueFavorited,
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
+import { syncCatalogWithPersistedRankings } from '../core/topWinningLeagues.js';
 import { Badge, FavoriteStarButton, Input, Modal, SegmentedTabs } from './ui/index.js';
 
 interface LeagueSelectorModalProps {
@@ -15,6 +17,9 @@ interface LeagueSelectorModalProps {
   selectedLeague: string;
   onSelectLeague: (code: string) => void;
   leagues?: LeagueOptionDTO[];
+  leagueRankings?: LeaguePerformanceRankingsResponse | null;
+  canonicalTopWinningCount?: number;
+  canonicalMostLosingCount?: number;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
 }
@@ -126,6 +131,9 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
   selectedLeague,
   onSelectLeague,
   leagues: providedLeagues,
+  leagueRankings,
+  canonicalTopWinningCount,
+  canonicalMostLosingCount,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
 }) => {
@@ -161,7 +169,10 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
     };
   }, [isLoadDataEnabled, isLoadDataBlocked, isOpen, providedLeagues]);
 
-  const effectiveLeagues = providedLeagues && providedLeagues.length > 0 ? providedLeagues : loadedLeagues;
+  const effectiveLeagues = useMemo(() => {
+    const base = providedLeagues && providedLeagues.length > 0 ? providedLeagues : loadedLeagues;
+    return leagueRankings ? syncCatalogWithPersistedRankings(base, leagueRankings) : base;
+  }, [providedLeagues, loadedLeagues, leagueRankings]);
 
   const mergedLeagues = useMemo(() => {
     if (!isOpen) return [];
@@ -233,10 +244,18 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
 
     const favItems: { league: LeagueOptionDTO; isFav: boolean }[] = [];
     const otherItems: { league: LeagueOptionDTO; isFav: boolean }[] = [];
+    const seenFavIndices = activeFilterTab === 'FAVORITES' ? new Set<number>() : null;
 
     for (const l of sourceList) {
-      const isFav = isLeagueFavorited(l.code, l.name, favorites, l.country);
-      if (activeFilterTab === 'FAVORITES' && !isFav) continue;
+      const matchedFavIdx = favorites.findIndex((fav) =>
+        isFavoriteLeagueMatch(fav, l.code, l.name, l.country)
+      );
+      const isFav = matchedFavIdx >= 0;
+      if (activeFilterTab === 'FAVORITES') {
+        if (!isFav) continue;
+        if (seenFavIndices!.has(matchedFavIdx)) continue;
+        seenFavIndices!.add(matchedFavIdx);
+      }
       if (
         q &&
         !l.name.toLowerCase().includes(q) &&
@@ -262,6 +281,9 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
           : [...favItems, ...otherItems],
     };
   }, [isOpen, deferredSearch, mergedLeagues, topWinningLeagues, mostLosingLeagues, favorites, activeFilterTab]);
+
+  const displayTopWinningCount = canonicalTopWinningCount ?? topWinningAggregate.count;
+  const displayMostLosingCount = canonicalMostLosingCount ?? mostLosingAggregate.count;
 
   const handleSelectAndClose = useCallback(
     (code: string) => {
@@ -301,8 +323,8 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
         <SegmentedTabs<LeagueModalTab>
           items={[
             { id: 'ALL', label: 'All', count: mergedLeagues.length },
-            { id: 'TOP_WINNING', label: 'Top Winning', count: topWinningLeagues.length },
-            { id: 'MOST_LOSING', label: 'Most Losing', count: mostLosingLeagues.length },
+            { id: 'TOP_WINNING', label: 'Top Winning', count: displayTopWinningCount },
+            { id: 'MOST_LOSING', label: 'Most Losing', count: displayMostLosingCount },
             { id: 'FAVORITES', label: 'Favorites', count: favorites.length },
           ]}
           value={activeFilterTab}
@@ -335,7 +357,7 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
           )}
 
           {(activeFilterTab === 'ALL' || activeFilterTab === 'TOP_WINNING') &&
-            topWinningAggregate.count > 0 && (
+            (displayTopWinningCount > 0 || selectedLeague === 'TOP_WINNING') && (
               <button
                 type="button"
                 onClick={() => handleSelectAndClose('TOP_WINNING')}
@@ -356,14 +378,14 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
                     </Badge>
                   )}
                   <span className="text-xs tabular-nums text-theme-sub">
-                    {topWinningAggregate.count}
+                    {displayTopWinningCount}
                   </span>
                 </div>
               </button>
             )}
 
           {(activeFilterTab === 'ALL' || activeFilterTab === 'MOST_LOSING') &&
-            (mostLosingAggregate.count > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
+            (displayMostLosingCount > 0 || selectedLeague === 'EXCLUDE_LOSING') && (
               <button
                 type="button"
                 onClick={() => handleSelectAndClose('EXCLUDE_LOSING')}
@@ -378,10 +400,14 @@ export const LeagueSelectorModal: React.FC<LeagueSelectorModalProps> = React.mem
                   <span className="text-base truncate">Exclude Most Losing Leagues</span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {mostLosingAggregate.settled > 0 && (
+                  {mostLosingAggregate.settled > 0 ? (
                     <Badge variant="danger" size="xs">
-                      {mostLosingAggregate.lossRate}% loss · {mostLosingAggregate.count} excl
+                      {mostLosingAggregate.lossRate}% loss · {displayMostLosingCount} excl
                     </Badge>
+                  ) : (
+                    <span className="text-xs tabular-nums text-theme-sub">
+                      {displayMostLosingCount}
+                    </span>
                   )}
                 </div>
               </button>

@@ -33,7 +33,13 @@ import {
   TeamSuggestionDTO,
   cleanFixtureId,
 } from './core/types.js';
-import { syncCatalogWithPersistedRankings } from './core/topWinningLeagues.js';
+import {
+  countFilteredLiveScores,
+  getCanonicalLeagueRankingsSummary,
+  matchesMostLosingLeagueRefs,
+  matchesTopWinningLeagueRefs,
+  syncCatalogWithPersistedRankings,
+} from './core/topWinningLeagues.js';
 import { getUtcDateStr, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
 import { resolveFixtureAlignment } from './core/feedParser.js';
 import { LiveScore } from './providers/types.js';
@@ -57,7 +63,6 @@ import {
   subscribeMarketActivity,
 } from './core/marketActivity.js';
 import {
-  isFavoriteLeagueMatch,
   isLeagueFavorited,
   syncFavoriteLeaguesFromSettings,
   useFavoriteLeagues,
@@ -238,6 +243,7 @@ export default function App() {
   const [liveGroups, setLiveGroups] = useState<LeagueGroupDTO[]>(
     () => initialLiveSnapshot?.groups || []
   );
+  const [reportedLiveCount, setReportedLiveCount] = useState<number | null>(null);
   const [isLoadingLivePredictions, setIsLoadingLivePredictions] = useState<boolean>(false);
 
   // Modals & Detail (restored synchronously from persisted snapshot)
@@ -596,6 +602,7 @@ export default function App() {
     setLiveScores([]);
     setLiveFixtures([]);
     setLiveGroups([]);
+    setReportedLiveCount(null);
     setSelectedDetailFixture(null);
     setIsMobileDetailOpen(false);
     setBetSelections([]);
@@ -1868,6 +1875,7 @@ export default function App() {
         setLiveFixtures([]);
         setLiveGroups([]);
         setLiveScores([]);
+        setReportedLiveCount(null);
         setLeaguesCatalog([]);
         setLeagueRankings(null);
         setTotalDatabaseCount(0);
@@ -1893,15 +1901,36 @@ export default function App() {
     [leaguesCatalog, leagueRankings]
   );
 
-  const topWinningLeagues = useMemo(
-    () => effectiveLeaguesCatalog.filter((l) => l.isTopWinning),
-    [effectiveLeaguesCatalog]
+  const canonicalRankings = useMemo(
+    () => getCanonicalLeagueRankingsSummary(effectiveLeaguesCatalog, leagueRankings),
+    [effectiveLeaguesCatalog, leagueRankings]
   );
 
-  const mostLosingLeagues = useMemo(
-    () => effectiveLeaguesCatalog.filter((l) => l.isMostLosing),
-    [effectiveLeaguesCatalog]
+  const fallbackLiveMatchesCount = useMemo(
+    () =>
+      countFilteredLiveScores(liveScores, {
+        selectedLeague,
+        searchQuery,
+        excludeVolatile: settings?.excludeVolatileLeagues !== false,
+        topWinningRefs: canonicalRankings.topWinningRefs,
+        mostLosingRefs: canonicalRankings.mostLosingRefs,
+        favorites,
+      }),
+    [
+      liveScores,
+      selectedLeague,
+      searchQuery,
+      settings?.excludeVolatileLeagues,
+      canonicalRankings.topWinningRefs,
+      canonicalRankings.mostLosingRefs,
+      favorites,
+    ]
   );
+
+  const sidebarLiveMatchesCount =
+    activeTab === 'FIXTURES' && reportedLiveCount !== null
+      ? reportedLiveCount
+      : fallbackLiveMatchesCount;
 
   const handleSelectTeamSuggestion = useCallback(
     (team: TeamSuggestionDTO) => {
@@ -1915,23 +1944,19 @@ export default function App() {
           setSelectedLeague('ALL');
         }
       } else if (selectedLeague === 'TOP_WINNING') {
-        const inTopWinning = topWinningLeagues.some((l) =>
-          isFavoriteLeagueMatch(
-            { code: l.code, name: l.name, country: l.country },
-            team.leagueCode,
-            team.leagueName
-          )
+        const inTopWinning = matchesTopWinningLeagueRefs(
+          team.leagueCode,
+          team.leagueName,
+          canonicalRankings.topWinningRefs
         );
         if (!inTopWinning) {
           setSelectedLeague('ALL');
         }
       } else if (selectedLeague === 'EXCLUDE_LOSING') {
-        const inMostLosing = mostLosingLeagues.some((l) =>
-          isFavoriteLeagueMatch(
-            { code: l.code, name: l.name, country: l.country },
-            team.leagueCode,
-            team.leagueName
-          )
+        const inMostLosing = matchesMostLosingLeagueRefs(
+          team.leagueCode,
+          team.leagueName,
+          canonicalRankings.mostLosingRefs
         );
         if (inMostLosing) {
           setSelectedLeague('ALL');
@@ -1972,7 +1997,7 @@ export default function App() {
         setActiveScope('HISTORY');
       }
     },
-    [selectedLeague, dateFilter, favorites, topWinningLeagues, mostLosingLeagues]
+    [selectedLeague, dateFilter, favorites, canonicalRankings.topWinningRefs, canonicalRankings.mostLosingRefs]
   );
 
   const handleDismissToast = useCallback(() => {
@@ -2102,9 +2127,9 @@ export default function App() {
           theme={theme}
           onToggleTheme={toggleTheme}
           totalMatchesCount={totalDatabaseCount || stats?.upcomingCount || fixtures.length}
-          liveMatchesCount={liveScores.length}
-          topWinningCount={topWinningLeagues.length}
-          mostLosingCount={mostLosingLeagues.length}
+          liveMatchesCount={sidebarLiveMatchesCount}
+          topWinningCount={canonicalRankings.topWinningCount}
+          mostLosingCount={canonicalRankings.mostLosingCount}
         />
 
         {/* Content Viewport */}
@@ -2195,6 +2220,9 @@ export default function App() {
                       liveFixtures={liveFixtures}
                       liveGroups={liveGroups}
                       leaguesCatalog={effectiveLeaguesCatalog}
+                      leagueRankings={leagueRankings}
+                      excludeVolatileLeagues={settings?.excludeVolatileLeagues !== false}
+                      onLiveCountChange={setReportedLiveCount}
                       activeScope={activeScope}
                       onSelectScope={setActiveScope}
                       isLoading={isLoadingFixtures}

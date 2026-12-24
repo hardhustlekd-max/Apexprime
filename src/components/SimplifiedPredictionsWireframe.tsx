@@ -984,19 +984,22 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         </div>
       ) : (
         <div className="space-y-2">
-          {groupedByLeague.length > 1 && (
+          {groupedByLeague.length > 0 && (
             <div className="flex items-center justify-between px-1 py-0.5 text-xs text-theme-sub">
               <span className="font-normal tabular-nums">
-                {groupedByLeague.length} competitions · {orderedFixtures.length} {orderedFixtures.length === 1 ? 'match' : 'matches'}
+                {groupedByLeague.length} {groupedByLeague.length === 1 ? 'competition' : 'competitions'} ·{' '}
+                {orderedFixtures.length} {orderedFixtures.length === 1 ? 'match' : 'matches'}
                 {totalLeaguePages > 1 ? ` · Page ${safeLeagueListPage}/${totalLeaguePages}` : ''}
               </span>
-              <button
-                type="button"
-                onClick={handleToggleAllLeagues}
-                className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-              >
-                <span>{areAllLeaguesExpanded ? 'Collapse all' : 'Expand all'}</span>
-              </button>
+              {groupedByLeague.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleToggleAllLeagues}
+                  className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                >
+                  <span>{areAllLeaguesExpanded ? 'Collapse all' : 'Expand all'}</span>
+                </button>
+              )}
             </div>
           )}
 

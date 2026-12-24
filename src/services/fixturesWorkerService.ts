@@ -2549,8 +2549,7 @@ class FixturesWorkerService {
       const existingMatches = findCatalogMatches(hist.code, hist.name, hist.country);
       if (existingMatches.length === 0) {
         const allowAppend = isRankedTier
-          ? !isSimulationLeague(hist.code, hist.name, hist.country) &&
-            !isExcludedLeague(hist.code, hist.name, hist.country)
+          ? !isSimulationLeague(hist.code, hist.name, hist.country)
           : isAllowedOnLeagueList(hist.code, hist.name, hist.country);
         if (allowAppend) {
           const newEntry: LeagueOptionDTO = {
@@ -2567,21 +2566,10 @@ class FixturesWorkerService {
     // Attach prediction history win/loss results and assign each topWinningRank & mostLosingRank at most once
     const assignedWinRanks = new Set<number>();
     const assignedLossRanks = new Set<number>();
-    for (const hist of rankedHistory) {
-      const matchingEntries = findCatalogMatches(hist.code, hist.name, hist.country);
-      if (matchingEntries.length === 0) continue;
+    const assignedRankedHistory = new Set<typeof rankedHistory[number]>();
 
-      // Prefer exact code match not already assigned a rank from another persisted league
-      const unassignedMatches = matchingEntries.filter(
-        (entry) => !entry.isTopWinning && !entry.isMostLosing
-      );
-      const candidatePool = unassignedMatches.length > 0 ? unassignedMatches : matchingEntries;
-      const primaryEntry =
-        candidatePool.find(
-          (entry) => entry.code.toLowerCase() === (hist.code || '').toLowerCase()
-        ) || candidatePool[0];
-
-      for (const entry of matchingEntries) {
+    const applyStatsToEntries = (entries: LeagueOptionDTO[], hist: typeof rankedHistory[number]) => {
+      for (const entry of entries) {
         entry.historyWon = hist.won;
         entry.historyLost = hist.lost;
         entry.historyVoid = hist.voidCount;
@@ -2589,25 +2577,90 @@ class FixturesWorkerService {
         entry.historyWinRate = hist.winRate;
         entry.historyLossRate = hist.lossRate;
       }
+    };
 
+    const assignRankToEntry = (target: LeagueOptionDTO, hist: typeof rankedHistory[number]) => {
       if (
         hist.isTopWinning &&
         hist.topWinningRank !== undefined &&
         !assignedWinRanks.has(hist.topWinningRank)
       ) {
         assignedWinRanks.add(hist.topWinningRank);
-        primaryEntry.isTopWinning = true;
-        primaryEntry.topWinningRank = hist.topWinningRank;
+        target.isTopWinning = true;
+        target.topWinningRank = hist.topWinningRank;
       }
 
       if (
         hist.isMostLosing &&
         hist.mostLosingRank !== undefined &&
-        !assignedLossRanks.has(hist.mostLosingRank)
+        !assignedLossRanks.has(hist.mostLosingRank) &&
+        !target.isTopWinning
       ) {
         assignedLossRanks.add(hist.mostLosingRank);
-        primaryEntry.isMostLosing = true;
-        primaryEntry.mostLosingRank = hist.mostLosingRank;
+        target.isMostLosing = true;
+        target.mostLosingRank = hist.mostLosingRank;
+      }
+    };
+
+    // Pass 1: Claim exact code matches first so canonical league codes never lose their rank to aliases
+    for (const hist of rankedHistory) {
+      const histCodeLower = String(hist.code || '').trim().toLowerCase();
+      if (!histCodeLower) continue;
+      const matchingEntries = findCatalogMatches(hist.code, hist.name, hist.country);
+      if (matchingEntries.length === 0) continue;
+
+      const exactUnassigned = matchingEntries.find(
+        (entry) =>
+          !entry.isTopWinning &&
+          !entry.isMostLosing &&
+          String(entry.code || '').trim().toLowerCase() === histCodeLower
+      );
+      if (exactUnassigned) {
+        applyStatsToEntries(matchingEntries, hist);
+        if (hist.isTopWinning || hist.isMostLosing) {
+          assignRankToEntry(exactUnassigned, hist);
+        }
+        assignedRankedHistory.add(hist);
+      }
+    }
+
+    // Pass 2: Assign remaining historical leagues & append a dedicated entry if all matches already hold another rank
+    for (const hist of rankedHistory) {
+      if (assignedRankedHistory.has(hist)) continue;
+      const matchingEntries = findCatalogMatches(hist.code, hist.name, hist.country);
+      if (matchingEntries.length === 0) continue;
+
+      applyStatsToEntries(matchingEntries, hist);
+      if (!hist.isTopWinning && !hist.isMostLosing) {
+        continue;
+      }
+
+      const unassignedMatches = matchingEntries.filter(
+        (entry) => !entry.isTopWinning && !entry.isMostLosing
+      );
+      let primaryEntry: LeagueOptionDTO | undefined =
+        unassignedMatches.find(
+          (entry) => entry.code.toLowerCase() === (hist.code || '').toLowerCase()
+        ) || unassignedMatches[0];
+
+      if (!primaryEntry && !isSimulationLeague(hist.code, hist.name, hist.country)) {
+        primaryEntry = {
+          code: hist.code || hist.name,
+          name: hist.name,
+          country: hist.country || 'Global',
+          historyWon: hist.won,
+          historyLost: hist.lost,
+          historyVoid: hist.voidCount,
+          historySettled: hist.settled,
+          historyWinRate: hist.winRate,
+          historyLossRate: hist.lossRate,
+        };
+        catalogList.push(primaryEntry);
+        addCatalogToBuckets(primaryEntry);
+      }
+
+      if (primaryEntry) {
+        assignRankToEntry(primaryEntry, hist);
       }
     }
 

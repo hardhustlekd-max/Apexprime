@@ -30,6 +30,8 @@ import {
 } from './calibration.js';
 import {
   applyManualLeagueRankingOverrides,
+  countFilteredLiveScores,
+  getCanonicalLeagueRankingsSummary,
   isLeagueRefMatch,
   matchesManualLeagueOverride,
   rankTopWinningLeagues,
@@ -1465,3 +1467,219 @@ test('syncCatalogWithPersistedRankings strips removed flags, keeps country safet
   assert.equal(bra.topWinningRank, 1);
   assert.equal(bra.country, 'Brazil');
 });
+
+test('syncCatalogWithPersistedRankings and getCanonicalLeagueRankingsSummary preserve strict 1:1 rank counts even with catalog aliases', () => {
+  const baseCatalog = [
+    // Alias appearing BEFORE canonical code E0
+    { code: 'england_premier_league', name: 'Premier League', country: 'England' },
+    { code: 'E0', name: 'Premier League', country: 'England' },
+    { code: 'europe_champions_league_league_phase', name: 'Champions League - League Phase', country: 'Europe' },
+    { code: 'UCL', name: 'Champions League', country: 'Europe' },
+    { code: 'F1', name: 'Ligue 1', country: 'France' },
+    { code: 'france_ligue_1', name: 'Ligue 1', country: 'France' },
+  ];
+
+  const persistedRankings = {
+    success: true,
+    sqliteBlocked: false,
+    totalLeagues: 3,
+    topWinningCount: 2,
+    mostLosingCount: 1,
+    importedLeaguesCount: 0,
+    manualOverridesCount: 0,
+    rankings: [
+      {
+        leagueKey: 'england::premier league',
+        leagueCode: 'E0',
+        leagueName: 'Premier League',
+        country: 'England',
+        dbWon: 20,
+        dbLost: 4,
+        dbVoid: 0,
+        importedWon: 0,
+        importedLost: 0,
+        importedVoid: 0,
+        totalWon: 20,
+        totalLost: 4,
+        totalVoid: 0,
+        settledCount: 24,
+        winRate: 83.3,
+        lossRate: 16.7,
+        wilsonScore: 0.71,
+        lossWilsonScore: 0.1,
+        isTopWinning: true,
+        topWinningRank: 1,
+        isMostLosing: false,
+        updatedAt: '2026-12-24T00:00:00Z',
+      },
+      {
+        leagueKey: 'europe::champions league',
+        leagueCode: 'UCL',
+        leagueName: 'Champions League',
+        country: 'Europe',
+        dbWon: 14,
+        dbLost: 4,
+        dbVoid: 0,
+        importedWon: 0,
+        importedLost: 0,
+        importedVoid: 0,
+        totalWon: 14,
+        totalLost: 4,
+        totalVoid: 0,
+        settledCount: 18,
+        winRate: 77.8,
+        lossRate: 22.2,
+        wilsonScore: 0.63,
+        lossWilsonScore: 0.14,
+        isTopWinning: true,
+        topWinningRank: 2,
+        isMostLosing: false,
+        updatedAt: '2026-12-24T00:00:00Z',
+      },
+      {
+        leagueKey: 'france::ligue 1',
+        leagueCode: 'F1',
+        leagueName: 'Ligue 1',
+        country: 'France',
+        dbWon: 3,
+        dbLost: 15,
+        dbVoid: 0,
+        importedWon: 0,
+        importedLost: 0,
+        importedVoid: 0,
+        totalWon: 3,
+        totalLost: 15,
+        totalVoid: 0,
+        settledCount: 18,
+        winRate: 16.7,
+        lossRate: 83.3,
+        wilsonScore: 0.1,
+        lossWilsonScore: 0.69,
+        isTopWinning: false,
+        isMostLosing: true,
+        mostLosingRank: 1,
+        updatedAt: '2026-12-24T00:00:00Z',
+      },
+    ],
+  };
+
+  const synced = syncCatalogWithPersistedRankings(baseCatalog, persistedRankings);
+  const flaggedWinners = synced.filter((l) => l.isTopWinning);
+  const flaggedLosers = synced.filter((l) => l.isMostLosing);
+
+  assert.equal(flaggedWinners.length, 2, 'Expected exactly 2 Top Winning entries in synced catalog');
+  assert.equal(flaggedLosers.length, 1, 'Expected exactly 1 Most Losing entry in synced catalog');
+  assert.deepEqual(
+    flaggedWinners.map((w) => w.code).sort(),
+    ['E0', 'UCL'],
+    'Canonical codes must claim Top Winning ranks before aliases'
+  );
+  assert.deepEqual(flaggedLosers.map((l) => l.code), ['F1']);
+
+  const canonicalSummary = getCanonicalLeagueRankingsSummary(synced, persistedRankings);
+  assert.equal(canonicalSummary.topWinningCount, 2);
+  assert.equal(canonicalSummary.mostLosingCount, 1);
+  assert.equal(canonicalSummary.topWinningRefs.length, 2);
+  assert.equal(canonicalSummary.mostLosingRefs.length, 1);
+
+  // Fallback when persistedRankings is blocked uses deduplicated synced catalog cleanly
+  const blockedSummary = getCanonicalLeagueRankingsSummary(synced, {
+    ...persistedRankings,
+    sqliteBlocked: true,
+  });
+  assert.equal(blockedSummary.topWinningCount, 2);
+  assert.equal(blockedSummary.mostLosingCount, 1);
+});
+
+test('countFilteredLiveScores mirrors server live filters across league scopes, volatile exclusion, and search', () => {
+  const sampleLiveScores = [
+    {
+      fixtureId: 'fs_1',
+      league: 'E0',
+      leagueName: 'England: Premier League',
+      homeTeam: 'Arsenal',
+      awayTeam: 'Chelsea',
+      homeScore: 1,
+      awayScore: 0,
+      minute: 42,
+      status: 'FIRST_HALF' as const,
+    },
+    {
+      fixtureId: 'fs_2',
+      league: 'E1',
+      leagueName: 'England: Championship',
+      homeTeam: 'Leeds',
+      awayTeam: 'Burnley',
+      homeScore: 0,
+      awayScore: 0,
+      minute: 21,
+      status: 'FIRST_HALF' as const,
+    },
+    {
+      fixtureId: 'fs_3',
+      league: 'F1',
+      leagueName: 'France: Ligue 1',
+      homeTeam: 'Lyon',
+      awayTeam: 'Nice',
+      homeScore: 2,
+      awayScore: 1,
+      minute: 67,
+      status: 'SECOND_HALF' as const,
+    },
+    {
+      fixtureId: 'fs_4',
+      league: 'SIM_VFL',
+      leagueName: 'Virtual Football League',
+      homeTeam: 'Virt A',
+      awayTeam: 'Virt B',
+      homeScore: 1,
+      awayScore: 1,
+      minute: 30,
+      status: 'FIRST_HALF' as const,
+    },
+  ];
+
+  const topWinningRefs = [
+    { code: 'E0', name: 'Premier League', country: 'England', won: 10, lost: 2, settled: 12, winRate: 83.3, topWinningRank: 1 },
+  ];
+  const mostLosingRefs = [
+    { code: 'F1', name: 'Ligue 1', country: 'France', won: 2, lost: 10, settled: 12, lossRate: 83.3, mostLosingRank: 1 },
+  ];
+  const favorites = [{ code: 'F1', name: 'Ligue 1', country: 'France', addedAt: 1 }];
+
+  // ALL with excludeVolatile=true drops E1 (volatile) and SIM_VFL (simulation) -> 2 matches
+  assert.equal(
+    countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'ALL', excludeVolatile: true }),
+    2
+  );
+  // ALL with excludeVolatile=false includes E1 -> 3 matches (SIM_VFL still excluded)
+  assert.equal(
+    countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'ALL', excludeVolatile: false }),
+    3
+  );
+  assert.equal(
+    countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'TOP_WINNING', topWinningRefs }),
+    1
+  );
+  assert.equal(
+    countFilteredLiveScores(sampleLiveScores, {
+      selectedLeague: 'EXCLUDE_LOSING',
+      excludeVolatile: true,
+      mostLosingRefs,
+    }),
+    1
+  );
+  assert.equal(
+    countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'FAVORITES', favorites }),
+    1
+  );
+  assert.equal(
+    countFilteredLiveScores(sampleLiveScores, {
+      selectedLeague: 'ALL',
+      excludeVolatile: true,
+      searchQuery: 'arsenal',
+    }),
+    1
+  );
+});
+

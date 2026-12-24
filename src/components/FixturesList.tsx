@@ -1,6 +1,13 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import { Calendar, ChevronDown, SlidersHorizontal } from 'lucide-react';
-import { BetSelection, cleanFixtureId, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/types.js';
+import {
+  BetSelection,
+  cleanFixtureId,
+  Fixture,
+  LeagueGroupDTO,
+  LeagueOptionDTO,
+  LeaguePerformanceRankingsResponse,
+} from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import {
   KICKOFF_WINDOW_OPTIONS,
@@ -34,13 +41,18 @@ import {
   formatFavoriteLeagueDisplayName,
   isLeagueFavorited,
   matchesAnyFavoriteLeague,
+  parseLeagueCountryAndName,
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
+import { cleanStr } from '../core/leagueMapper.js';
 import {
+  countFilteredLiveScores,
+  getCanonicalLeagueRankingsSummary,
   isLeagueRefMatch,
   matchesMostLosingLeagueRefs,
   matchesTopWinningLeagueRefs,
+  syncCatalogWithPersistedRankings,
 } from '../core/topWinningLeagues.js';
 import {
   formatLeagueRuleBadge,
@@ -64,6 +76,9 @@ interface FixturesListProps {
   liveFixtures?: Fixture[];
   liveGroups?: LeagueGroupDTO[];
   leaguesCatalog?: LeagueOptionDTO[];
+  leagueRankings?: LeaguePerformanceRankingsResponse | null;
+  excludeVolatileLeagues?: boolean;
+  onLiveCountChange?: (count: number) => void;
   activeScope?: 'UPCOMING' | 'LIVE' | 'HISTORY';
   onSelectScope?: (scope: 'UPCOMING' | 'LIVE' | 'HISTORY') => void;
   isLoading: boolean;
@@ -102,6 +117,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   liveFixtures: propLiveFixtures = [],
   liveGroups = [],
   leaguesCatalog: propLeaguesCatalog,
+  leagueRankings,
+  excludeVolatileLeagues = true,
+  onLiveCountChange,
   activeScope: propActiveScope,
   onSelectScope,
   isLoading,
@@ -266,41 +284,62 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   ];
 
   const resolvedLeaguesCatalog = useMemo(() => {
-    const base =
+    const rawBase =
       propLeaguesCatalog && propLeaguesCatalog.length > 0
         ? propLeaguesCatalog
         : fetchedLeaguesCatalog;
+    const base = leagueRankings ? syncCatalogWithPersistedRankings(rawBase, leagueRankings) : rawBase;
     const byCode = new Map<string, LeagueOptionDTO>();
+    const byCleanName = new Map<string, LeagueOptionDTO[]>();
+    const addIndex = (entry: LeagueOptionDTO) => {
+      if (entry.code) {
+        byCode.set(entry.code.toLowerCase(), entry);
+      }
+      const cleanName = cleanStr(entry.name || '');
+      if (cleanName) {
+        const bucket = byCleanName.get(cleanName) || [];
+        bucket.push(entry);
+        byCleanName.set(cleanName, bucket);
+      }
+    };
     for (const l of base) {
-      if (l?.code) {
-        byCode.set(l.code.toLowerCase(), l);
+      if (l?.code && !byCode.has(l.code.toLowerCase())) {
+        addIndex(l);
       }
     }
     const addFromFixture = (f: Fixture) => {
       if (!f?.league || !f?.leagueName) return;
       const code = String(f.league).trim();
       const key = code.toLowerCase();
-      if (!byCode.has(key)) {
-        const raw = String(f.leagueName).trim();
-        const colonIdx = raw.indexOf(':');
-        const name = colonIdx > 0 ? raw.slice(colonIdx + 1).trim() || raw : raw;
-        const country = colonIdx > 0 ? raw.slice(0, colonIdx).trim() : (f.stage || 'Global');
-        byCode.set(key, { code, name, country });
-      }
+      if (byCode.has(key)) return;
+      const parsed = parseLeagueCountryAndName(f.leagueName, undefined, code);
+      const cleanName = cleanStr(parsed.name);
+      const candidates = cleanName ? byCleanName.get(cleanName) || [] : [];
+      const alreadyMatched = candidates.some((existing) =>
+        isLeagueRefMatch(
+          { code: existing.code, name: existing.name, country: existing.country },
+          code,
+          f.leagueName,
+          parsed.country
+        )
+      );
+      if (alreadyMatched) return;
+
+      const added: LeagueOptionDTO = {
+        code,
+        name: parsed.name || String(f.leagueName).trim(),
+        country: parsed.country || f.stage || 'Global',
+      };
+      addIndex(added);
     };
     for (const f of fixtures) addFromFixture(f);
     for (const f of propLiveFixtures) addFromFixture(f);
     return Array.from(byCode.values());
-  }, [propLeaguesCatalog, fetchedLeaguesCatalog, fixtures, propLiveFixtures]);
+  }, [propLeaguesCatalog, fetchedLeaguesCatalog, leagueRankings, fixtures, propLiveFixtures]);
 
-  const topWinningLeagues = useMemo(
-    () => resolvedLeaguesCatalog.filter((l) => l.isTopWinning),
-    [resolvedLeaguesCatalog]
-  );
-
-  const mostLosingLeagues = useMemo(
-    () => resolvedLeaguesCatalog.filter((l) => l.isMostLosing),
-    [resolvedLeaguesCatalog]
+  const canonicalRankings = useMemo(
+    () => getCanonicalLeagueRankingsSummary(resolvedLeaguesCatalog, leagueRankings),
+    [resolvedLeaguesCatalog, leagueRankings]
   );
 
   const rankedLeaguesPool = useMemo(
@@ -571,10 +610,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       });
     }
 
-    if (selectedLeague === 'EXCLUDE_LOSING' && mostLosingLeagues.length > 0) {
-      list = list.filter((f) => !matchesMostLosingLeagueRefs(f.league, f.leagueName, mostLosingLeagues));
-    } else if (selectedLeague === 'TOP_WINNING' && resolvedLeaguesCatalog.length > 0) {
-      list = list.filter((f) => matchesTopWinningLeagueRefs(f.league, f.leagueName, topWinningLeagues));
+    if (selectedLeague === 'EXCLUDE_LOSING' && canonicalRankings.mostLosingRefs.length > 0) {
+      list = list.filter((f) => !matchesMostLosingLeagueRefs(f.league, f.leagueName, canonicalRankings.mostLosingRefs));
+    } else if (selectedLeague === 'TOP_WINNING' && (canonicalRankings.topWinningRefs.length > 0 || resolvedLeaguesCatalog.length > 0)) {
+      list = list.filter((f) => matchesTopWinningLeagueRefs(f.league, f.leagueName, canonicalRankings.topWinningRefs));
     } else if (selectedLeague === 'FAVORITES' && favorites.length > 0) {
       list = list.filter((f) => matchesAnyFavoriteLeague(f.league, f.leagueName, favorites));
     }
@@ -598,8 +637,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     normalizedKickoffWindow,
     selectedLeague,
     resolvedLeaguesCatalog.length,
-    mostLosingLeagues,
-    topWinningLeagues,
+    canonicalRankings.mostLosingRefs,
+    canonicalRankings.topWinningRefs,
     favorites,
     probabilityRange,
     marketChoiceFilter,
@@ -787,14 +826,25 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const activeFilterCount = useMemo(() => {
     let count = 0;
     if (selectedLeague !== 'ALL') count++;
-    if (canonicalDateFilter !== 'TODAY') count++;
-    if (canonicalDateFilter === 'TODAY' && normalizedKickoffWindow !== 'ALL') count++;
+    if (activeScope === 'UPCOMING') {
+      if (canonicalDateFilter !== 'TODAY') count++;
+      if (canonicalDateFilter === 'TODAY' && normalizedKickoffWindow !== 'ALL') count++;
+    }
     if (searchQuery.trim().length > 0) count++;
     if (marketChoiceFilter !== 'MOST_LIKELY') count++;
     if (sortBy && sortBy !== 'DEFAULT') count++;
-    if (probabilityRange !== 'ALL') count++;
+    if (activeScope !== 'HISTORY' && probabilityRange !== 'ALL') count++;
     return count;
-  }, [selectedLeague, canonicalDateFilter, normalizedKickoffWindow, searchQuery, marketChoiceFilter, sortBy, probabilityRange]);
+  }, [
+    activeScope,
+    selectedLeague,
+    canonicalDateFilter,
+    normalizedKickoffWindow,
+    searchQuery,
+    marketChoiceFilter,
+    sortBy,
+    probabilityRange,
+  ]);
 
   const handleResetAllFilters = () => {
     onSelectLeague('ALL');
@@ -808,6 +858,36 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 
   const calendarDays = useMemo(() => getCalendarStripDays(7), [utcToday]);
 
+  const filteredLiveScoresCount = useMemo(
+    () =>
+      countFilteredLiveScores(liveScores, {
+        selectedLeague,
+        searchQuery,
+        excludeVolatile: excludeVolatileLeagues,
+        topWinningRefs: canonicalRankings.topWinningRefs,
+        mostLosingRefs: canonicalRankings.mostLosingRefs,
+        favorites,
+      }),
+    [
+      liveScores,
+      selectedLeague,
+      searchQuery,
+      excludeVolatileLeagues,
+      canonicalRankings.topWinningRefs,
+      canonicalRankings.mostLosingRefs,
+      favorites,
+    ]
+  );
+
+  const effectiveLiveCount =
+    activeScope === 'LIVE' && (!isLoadingLive || propLiveFixtures.length > 0)
+      ? displayedFixtures.length
+      : filteredLiveScoresCount;
+
+  useEffect(() => {
+    onLiveCountChange?.(effectiveLiveCount);
+  }, [effectiveLiveCount, onLiveCountChange]);
+
   const scopeTabs = useMemo(
     () => [
       {
@@ -819,7 +899,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         id: 'LIVE' as const,
         label: 'Live',
         buttonId: 'subtab-live-btn',
-        count: liveScores && liveScores.length > 0 ? liveScores.length : undefined,
+        count: effectiveLiveCount > 0 ? effectiveLiveCount : undefined,
       },
       {
         id: 'HISTORY' as const,
@@ -827,7 +907,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         buttonId: 'subtab-history-btn',
       },
     ],
-    [liveScores]
+    [effectiveLiveCount]
   );
 
   const activeKickoffOption = KICKOFF_WINDOW_OPTIONS.find((opt) => opt.key === normalizedKickoffWindow);
@@ -945,8 +1025,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           marketOptions={marketOptions}
           popularMarkets={popularMarkets}
           sortOptions={sortOptions}
-          topWinningCount={topWinningLeagues.length}
-          mostLosingCount={mostLosingLeagues.length}
+          topWinningCount={canonicalRankings.topWinningCount}
+          mostLosingCount={canonicalRankings.mostLosingCount}
         />
       </div>
 
@@ -994,36 +1074,38 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         />
       ) : viewMode === 'CARDS' ? (
         <div ref={cardsListTopRef} className="space-y-2.5">
-          {groupedByLeague.length > 1 && (
+          {groupedByLeague.length > 0 && (
             <div className="flex items-center justify-between px-1 py-0.5 text-xs text-theme-sub">
               <span className="font-normal tabular-nums">
-                {groupedByLeague.length} competitions · {displayedFixtures.length}{' '}
+                {groupedByLeague.length} {groupedByLeague.length === 1 ? 'competition' : 'competitions'} · {displayedFixtures.length}{' '}
                 {displayedFixtures.length === 1 ? 'match' : 'matches'}
                 {totalCardsLeaguePages > 1 ? ` · Page ${safeCardsLeaguesPage}/${totalCardsLeaguePages}` : ''}
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const allOpen =
-                    paginatedCardsLeagues.length > 0 &&
-                    paginatedCardsLeagues.every((g) => expandedLeagues[g.headerKey] ?? true);
-                  setExpandedLeagues((prev) => {
-                    const next = { ...prev };
-                    for (const g of paginatedCardsLeagues) {
-                      next[g.headerKey] = !allOpen;
-                    }
-                    return next;
-                  });
-                }}
-                className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
-              >
-                <span>
-                  {paginatedCardsLeagues.length > 0 &&
-                  paginatedCardsLeagues.every((g) => expandedLeagues[g.headerKey] ?? true)
-                    ? 'Collapse all'
-                    : 'Expand all'}
-                </span>
-              </button>
+              {groupedByLeague.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allOpen =
+                      paginatedCardsLeagues.length > 0 &&
+                      paginatedCardsLeagues.every((g) => expandedLeagues[g.headerKey] ?? true);
+                    setExpandedLeagues((prev) => {
+                      const next = { ...prev };
+                      for (const g of paginatedCardsLeagues) {
+                        next[g.headerKey] = !allOpen;
+                      }
+                      return next;
+                    });
+                  }}
+                  className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                >
+                  <span>
+                    {paginatedCardsLeagues.length > 0 &&
+                    paginatedCardsLeagues.every((g) => expandedLeagues[g.headerKey] ?? true)
+                      ? 'Collapse all'
+                      : 'Expand all'}
+                  </span>
+                </button>
+              )}
             </div>
           )}
           {paginatedCardsLeagues.map((group) => {
@@ -1226,6 +1308,9 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         selectedLeague={selectedLeague}
         onSelectLeague={onSelectLeague}
         leagues={resolvedLeaguesCatalog}
+        leagueRankings={leagueRankings}
+        canonicalTopWinningCount={canonicalRankings.topWinningCount}
+        canonicalMostLosingCount={canonicalRankings.mostLosingCount}
         isLoadDataEnabled={isLoadDataEnabled}
         isLoadDataBlocked={isLoadDataBlocked}
       />

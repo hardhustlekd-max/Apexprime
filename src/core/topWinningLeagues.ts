@@ -1,10 +1,18 @@
 import {
   formatFavoriteLeagueDisplayName,
   isFavoriteLeagueMatch,
+  matchesAnyFavoriteLeague,
   parseLeagueCountryAndName,
 } from './favoriteLeagues.js';
-import { cleanStr, matchesLeague } from './leagueMapper.js';
-import type { LeagueOptionDTO, LeaguePerformanceRankingsResponse } from './types.js';
+import { cleanStr, isSimulationLeague, matchesLeague } from './leagueMapper.js';
+import { isKnownVolatileLeague } from './volatileLeagues.js';
+import type { LiveScore } from '../providers/types.js';
+import type {
+  FavoriteLeagueEntry,
+  LeagueOptionDTO,
+  LeaguePerformanceRankingsResponse,
+  PersistedLeaguePerformanceRecord,
+} from './types.js';
 
 export interface TopWinningLeagueInput {
   code?: string;
@@ -490,19 +498,52 @@ export function syncCatalogWithPersistedRankings(
   }
 
   const persisted = Array.isArray(rankingsData.rankings) ? rankingsData.rankings : [];
-  const consumedKeys = new Set<string>();
+  const claimedRankKeys = new Set<string>();
+  const matchedByCatalogIdx = new Map<
+    number,
+    { record: PersistedLeaguePerformanceRecord; primary: boolean }
+  >();
 
-  const findPersistedMatch = (entry: LeagueOptionDTO) => {
+  const areCountriesCompatible = (
+    r: PersistedLeaguePerformanceRecord,
+    entry: LeagueOptionDTO
+  ): boolean => {
+    const cR = cleanNonGenericCountry(r.country);
+    const cE = cleanNonGenericCountry(entry.country);
+    return !cR || !cE || cR === cE;
+  };
+
+  // Pass 1: Assign exact case-insensitive code matches first (country-safe), claiming each persisted leagueKey at most once.
+  for (let i = 0; i < catalog.length; i++) {
+    const entry = catalog[i];
     const entryCodeLower = String(entry.code || '').trim().toLowerCase();
-    // 1. Prefer exact code match
-    if (entryCodeLower) {
-      const byExactCode = persisted.find(
-        (r) => String(r.leagueCode || '').trim().toLowerCase() === entryCodeLower
-      );
-      if (byExactCode) return byExactCode;
-    }
+    if (!entryCodeLower) continue;
 
-    // 2. Country-safe structural match (prefer ranked rows over neutral rows if both match)
+    const exactCandidates = persisted.filter(
+      (r) =>
+        String(r.leagueCode || '').trim().toLowerCase() === entryCodeLower &&
+        areCountriesCompatible(r, entry)
+    );
+    if (exactCandidates.length === 0) continue;
+
+    const unclaimed =
+      exactCandidates.find(
+        (c) => !claimedRankKeys.has(c.leagueKey) && (c.isTopWinning || c.isMostLosing)
+      ) || exactCandidates.find((c) => !claimedRankKeys.has(c.leagueKey));
+
+    if (unclaimed) {
+      claimedRankKeys.add(unclaimed.leagueKey);
+      matchedByCatalogIdx.set(i, { record: unclaimed, primary: true });
+    } else {
+      // Telemetry only: another catalog entry already claimed the persisted leagueKey
+      matchedByCatalogIdx.set(i, { record: exactCandidates[0], primary: false });
+    }
+  }
+
+  // Pass 2a: Assign remaining unclaimed persisted leagues via structural country-safe match (never reusing claimed keys).
+  for (let i = 0; i < catalog.length; i++) {
+    if (matchedByCatalogIdx.has(i)) continue;
+    const entry = catalog[i];
     const candidates = persisted.filter((r) =>
       isLeagueRefMatch(
         { code: r.leagueCode, name: r.leagueName, country: r.country },
@@ -511,17 +552,25 @@ export function syncCatalogWithPersistedRankings(
         entry.country
       )
     );
-    if (candidates.length === 0) return undefined;
-    return (
-      candidates.find((c) => !consumedKeys.has(c.leagueKey) && (c.isTopWinning || c.isMostLosing)) ||
-      candidates.find((c) => !consumedKeys.has(c.leagueKey)) ||
-      candidates[0]
-    );
-  };
+    if (candidates.length === 0) continue;
 
-  const synced: LeagueOptionDTO[] = catalog.map((entry) => {
-    const matched = findPersistedMatch(entry);
-    if (!matched) {
+    const unclaimed =
+      candidates.find(
+        (c) => !claimedRankKeys.has(c.leagueKey) && (c.isTopWinning || c.isMostLosing)
+      ) || candidates.find((c) => !claimedRankKeys.has(c.leagueKey));
+
+    if (unclaimed) {
+      claimedRankKeys.add(unclaimed.leagueKey);
+      matchedByCatalogIdx.set(i, { record: unclaimed, primary: true });
+    } else {
+      // Pass 2b: Telemetry only (do NOT duplicate isTopWinning / isMostLosing flags across aliases)
+      matchedByCatalogIdx.set(i, { record: candidates[0], primary: false });
+    }
+  }
+
+  const synced: LeagueOptionDTO[] = catalog.map((entry, idx) => {
+    const matchInfo = matchedByCatalogIdx.get(idx);
+    if (!matchInfo) {
       return {
         ...entry,
         isTopWinning: false,
@@ -531,16 +580,18 @@ export function syncCatalogWithPersistedRankings(
       };
     }
 
-    consumedKeys.add(matched.leagueKey);
-    const claimRank = matched.isTopWinning || matched.isMostLosing;
+    const { record: matched, primary } = matchInfo;
+    const applyTopWinning = primary && Boolean(matched.isTopWinning);
+    const applyMostLosing = primary && Boolean(matched.isMostLosing) && !applyTopWinning;
+    const hasStats = applyTopWinning || applyMostLosing || matched.settledCount > 0;
 
     return {
       ...entry,
-      isTopWinning: Boolean(matched.isTopWinning),
-      topWinningRank: matched.isTopWinning ? matched.topWinningRank : undefined,
-      isMostLosing: Boolean(matched.isMostLosing),
-      mostLosingRank: matched.isMostLosing ? matched.mostLosingRank : undefined,
-      ...(claimRank || matched.settledCount > 0
+      isTopWinning: applyTopWinning,
+      topWinningRank: applyTopWinning ? matched.topWinningRank : undefined,
+      isMostLosing: applyMostLosing,
+      mostLosingRank: applyMostLosing ? matched.mostLosingRank : undefined,
+      ...(hasStats
         ? {
             historyWon: matched.totalWon,
             historyLost: matched.totalLost,
@@ -552,41 +603,224 @@ export function syncCatalogWithPersistedRankings(
     };
   });
 
-  // Append ranked leagues (e.g. manual additions or custom leagues) not in the base catalog
+  // Pass 3: Ensure every ranked persisted league (including manual additions & custom leagues) appears exactly once
   for (const r of persisted) {
     if (!r.isTopWinning && !r.isMostLosing) continue;
-    if (consumedKeys.has(r.leagueKey)) continue;
-    const alreadyInCatalog = synced.some((entry) =>
-      isLeagueRefMatch(
-        { code: r.leagueCode, name: r.leagueName, country: r.country },
-        entry.code,
-        entry.name,
-        entry.country
-      )
+    if (claimedRankKeys.has(r.leagueKey)) continue;
+
+    // Only upgrade an existing catalog entry if it isn't already holding a rank from another persisted league
+    const unrankedIdx = synced.findIndex(
+      (entry) =>
+        !entry.isTopWinning &&
+        !entry.isMostLosing &&
+        isLeagueRefMatch(
+          { code: r.leagueCode, name: r.leagueName, country: r.country },
+          entry.code,
+          entry.name,
+          entry.country
+        )
     );
-    if (alreadyInCatalog) {
-      consumedKeys.add(r.leagueKey);
+    if (unrankedIdx >= 0) {
+      const target = synced[unrankedIdx];
+      synced[unrankedIdx] = {
+        ...target,
+        isTopWinning: Boolean(r.isTopWinning),
+        topWinningRank: r.isTopWinning ? r.topWinningRank : undefined,
+        isMostLosing: Boolean(r.isMostLosing) && !r.isTopWinning,
+        mostLosingRank: r.isMostLosing && !r.isTopWinning ? r.mostLosingRank : undefined,
+        historyWon: r.totalWon,
+        historyLost: r.totalLost,
+        historySettled: r.settledCount,
+        historyWinRate: r.winRate,
+        historyLossRate: r.lossRate,
+      };
+      claimedRankKeys.add(r.leagueKey);
       continue;
     }
 
     const parsed = parseLeagueCountryAndName(r.leagueName, r.country, r.leagueCode);
     synced.push({
-      code: r.leagueCode || formatFavoriteLeagueDisplayName({ code: r.leagueCode, name: parsed.name, country: parsed.country }) || r.leagueName,
+      code:
+        r.leagueCode ||
+        formatFavoriteLeagueDisplayName({
+          code: r.leagueCode,
+          name: parsed.name,
+          country: parsed.country,
+        }) ||
+        r.leagueName,
       name: parsed.name || r.leagueName,
       country: parsed.country || r.country || 'International',
       isTopWinning: Boolean(r.isTopWinning),
       topWinningRank: r.isTopWinning ? r.topWinningRank : undefined,
-      isMostLosing: Boolean(r.isMostLosing),
-      mostLosingRank: r.isMostLosing ? r.mostLosingRank : undefined,
+      isMostLosing: Boolean(r.isMostLosing) && !r.isTopWinning,
+      mostLosingRank: r.isMostLosing && !r.isTopWinning ? r.mostLosingRank : undefined,
       historyWon: r.totalWon,
       historyLost: r.totalLost,
       historySettled: r.settledCount,
       historyWinRate: r.winRate,
       historyLossRate: r.lossRate,
     });
-    consumedKeys.add(r.leagueKey);
+    claimedRankKeys.add(r.leagueKey);
   }
 
   return synced;
 }
 
+export interface CanonicalLeagueRankingsSummary {
+  topWinningCount: number;
+  mostLosingCount: number;
+  topWinningRefs: TopWinningLeagueRef[];
+  mostLosingRefs: MostLosingLeagueRef[];
+}
+
+/**
+ * Resolves single-source-of-truth Top Winning & Most Losing counts and matching refs,
+ * preferring persisted `leagueRankings` (matching Settings & Prediction History) and
+ * falling back to catalog flags only when persisted rankings are unavailable.
+ */
+export function getCanonicalLeagueRankingsSummary(
+  catalog: LeagueOptionDTO[] | undefined | null,
+  rankingsData?: LeaguePerformanceRankingsResponse | null
+): CanonicalLeagueRankingsSummary {
+  if (rankingsData && rankingsData.success && !rankingsData.sqliteBlocked) {
+    const rows = Array.isArray(rankingsData.rankings) ? rankingsData.rankings : [];
+    const topWinningRefs: TopWinningLeagueRef[] = rows
+      .filter((r) => r.isTopWinning)
+      .slice()
+      .sort((a, b) => (a.topWinningRank ?? 999) - (b.topWinningRank ?? 999))
+      .map((r, idx) => ({
+        code: r.leagueCode,
+        name: r.leagueName,
+        country: r.country,
+        won: r.totalWon,
+        lost: r.totalLost,
+        settled: r.settledCount,
+        winRate: r.winRate,
+        topWinningRank: r.topWinningRank ?? idx + 1,
+      }));
+    const mostLosingRefs: MostLosingLeagueRef[] = rows
+      .filter((r) => r.isMostLosing && !r.isTopWinning)
+      .slice()
+      .sort((a, b) => (a.mostLosingRank ?? 999) - (b.mostLosingRank ?? 999))
+      .map((r, idx) => ({
+        code: r.leagueCode,
+        name: r.leagueName,
+        country: r.country,
+        won: r.totalWon,
+        lost: r.totalLost,
+        settled: r.settledCount,
+        lossRate: r.lossRate,
+        mostLosingRank: r.mostLosingRank ?? idx + 1,
+      }));
+
+    return {
+      topWinningCount:
+        typeof rankingsData.topWinningCount === 'number'
+          ? rankingsData.topWinningCount
+          : topWinningRefs.length,
+      mostLosingCount:
+        typeof rankingsData.mostLosingCount === 'number'
+          ? rankingsData.mostLosingCount
+          : mostLosingRefs.length,
+      topWinningRefs,
+      mostLosingRefs,
+    };
+  }
+
+  const list = Array.isArray(catalog) ? catalog : [];
+  const topWinningRefs: TopWinningLeagueRef[] = list
+    .filter((l) => l.isTopWinning)
+    .slice()
+    .sort((a, b) => (a.topWinningRank ?? 999) - (b.topWinningRank ?? 999))
+    .map((l, idx) => ({
+      code: l.code,
+      name: l.name,
+      country: l.country,
+      won: l.historyWon ?? 0,
+      lost: l.historyLost ?? 0,
+      settled: l.historySettled ?? 0,
+      winRate: l.historyWinRate ?? 0,
+      topWinningRank: l.topWinningRank ?? idx + 1,
+    }));
+  const mostLosingRefs: MostLosingLeagueRef[] = list
+    .filter((l) => l.isMostLosing && !l.isTopWinning)
+    .slice()
+    .sort((a, b) => (a.mostLosingRank ?? 999) - (b.mostLosingRank ?? 999))
+    .map((l, idx) => ({
+      code: l.code,
+      name: l.name,
+      country: l.country,
+      won: l.historyWon ?? 0,
+      lost: l.historyLost ?? 0,
+      settled: l.historySettled ?? 0,
+      lossRate: l.historyLossRate ?? 0,
+      mostLosingRank: l.mostLosingRank ?? idx + 1,
+    }));
+
+  return {
+    topWinningCount: topWinningRefs.length,
+    mostLosingCount: mostLosingRefs.length,
+    topWinningRefs,
+    mostLosingRefs,
+  };
+}
+
+/**
+ * Counts live matches eligible under the active Home filters (league, search, volatile exclusion),
+ * mirroring backend `queryLiveFixtures` filtering so Live tab & DesktopSidebar counts match the list.
+ */
+export function countFilteredLiveScores(
+  liveScores: LiveScore[] | undefined | null,
+  options: {
+    selectedLeague: string;
+    searchQuery?: string;
+    excludeVolatile?: boolean;
+    topWinningRefs?: Array<Pick<TopWinningLeagueRef, 'code' | 'name' | 'country'>>;
+    mostLosingRefs?: Array<Pick<MostLosingLeagueRef, 'code' | 'name' | 'country'>>;
+    favorites?: Array<string | Pick<FavoriteLeagueEntry, 'code' | 'name' | 'country'>>;
+  }
+): number {
+  if (!liveScores || liveScores.length === 0) return 0;
+
+  const selectedLeague = options.selectedLeague || 'ALL';
+  const upperLeague = selectedLeague.toUpperCase();
+  const excludeVolatile = options.excludeVolatile !== false;
+  const search = (options.searchQuery || '').trim().toLowerCase();
+  const favorites = options.favorites || [];
+  const topWinningRefs = options.topWinningRefs || [];
+  const mostLosingRefs = options.mostLosingRefs || [];
+
+  let count = 0;
+  for (const ls of liveScores) {
+    if (isSimulationLeague(ls.league, ls.leagueName, undefined, undefined, undefined, ls.homeTeam, ls.awayTeam)) {
+      continue;
+    }
+
+    if (upperLeague === 'FAVORITES') {
+      if (!matchesAnyFavoriteLeague(ls.league, ls.leagueName, favorites)) continue;
+    } else if (upperLeague === 'TOP_WINNING') {
+      if (!matchesTopWinningLeagueRefs(ls.league, ls.leagueName, topWinningRefs)) continue;
+    } else if (upperLeague === 'EXCLUDE_LOSING') {
+      if (matchesMostLosingLeagueRefs(ls.league, ls.leagueName, mostLosingRefs)) continue;
+    } else if (selectedLeague !== 'ALL') {
+      if (!matchesLeague(ls.league, ls.leagueName, selectedLeague)) continue;
+    }
+
+    if (
+      (selectedLeague === 'ALL' || upperLeague === 'EXCLUDE_LOSING') &&
+      excludeVolatile &&
+      (isKnownVolatileLeague(ls.league) || isKnownVolatileLeague(ls.leagueName))
+    ) {
+      continue;
+    }
+
+    if (search.length > 0) {
+      const blob = `${ls.homeTeam || ''} ${ls.awayTeam || ''} ${ls.leagueName || ''}`.toLowerCase();
+      if (!blob.includes(search)) continue;
+    }
+
+    count++;
+  }
+
+  return count;
+}
