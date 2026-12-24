@@ -55,7 +55,7 @@ export function estimateEmpiricalDixonColesRho(
   let bestRho = priorRho;
   let bestLL = -Infinity;
 
-  for (let step = -14; step <= 2; step++) {
+  for (let step = -18; step <= 6; step++) {
     const rho = Number((step * 0.01).toFixed(2));
     const tau00 = 1 - lam * mu * rho;
     const tau10 = 1 + mu * rho;
@@ -85,7 +85,7 @@ export function estimateEmpiricalDixonColesRho(
   }
 
   const shrunk = (n * bestRho + 120 * priorRho) / (n + 120);
-  return Number(Math.max(-0.14, Math.min(0.02, shrunk)).toFixed(4));
+  return Number(Math.max(-0.18, Math.min(0.06, shrunk)).toFixed(4));
 }
 
 export interface TierRulePrior {

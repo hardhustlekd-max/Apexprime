@@ -165,7 +165,7 @@ test('leagueVolatility calibrates V_L & empirical Dixon-Coles rho with safe fall
 
   const richMatches = createSampleHistory('E0', 'Premier League', 60);
   const rho = estimateEmpiricalDixonColesRho(richMatches, DEFAULT_DIXON_COLES_RHO);
-  assert.ok(rho >= -0.14 && rho <= 0.02, `expected rho in [-0.14, 0.02], got ${rho}`);
+  assert.ok(rho >= -0.18 && rho <= 0.06, `expected rho in [-0.18, 0.06], got ${rho}`);
 
   const combined = [...richMatches, ...createSampleHistory('SMALL_CUP', 'Tiny Cup', 8)];
   const { records, globalLogLoss } = computeLeagueVolatilities(combined, { minMatchesForCalibration: 30 });
@@ -437,5 +437,56 @@ test('runBacktestComparison re-runs latest engine causally and compares old expo
   assert.equal(bad.success, false);
   assert.ok(bad.error);
 });
+
+test('computeTeamScoringConsistencyAdjustment distinguishes steady vs streaky teams sharing the same goal mean', () => {
+  const mkMatch = (idx: number, gf: number, ga: number, isHome: boolean) => ({
+    date: `2026-10-${String(Math.max(1, 28 - idx)).padStart(2, '0')}`,
+    opponent: `Opp ${idx}`,
+    isHome,
+    goalsFor: gf,
+    goalsAgainst: ga,
+    result: gf > ga ? ('W' as const) : gf < ga ? ('L' as const) : ('D' as const),
+  });
+
+  // Thin sample (< 6 matches) -> inactive no-op
+  const thin = ApexEngine.computeTeamScoringConsistencyAdjustment(
+    [mkMatch(0, 1, 1, true), mkMatch(1, 1, 1, false)],
+    [mkMatch(0, 1, 1, false)],
+    0.72,
+    0.68,
+    0
+  );
+  assert.equal(thin.active, false);
+  assert.equal(thin.bttsDelta, 0);
+
+  // Steady teams: 1.0 GF & 1.0 GA every single game (100% BTTS vs Poisson ~63.2%)
+  const steadyHome = Array.from({ length: 12 }, (_, i) => mkMatch(i, 1, 1, i % 2 === 0));
+  const steadyAway = Array.from({ length: 12 }, (_, i) => mkMatch(i, 1, 1, i % 2 === 1));
+  const steadyAdj = ApexEngine.computeTeamScoringConsistencyAdjustment(steadyHome, steadyAway, 0.63, 0.63, 0);
+  assert.equal(steadyAdj.active, true);
+  assert.ok(steadyAdj.bttsDelta > 0 && steadyAdj.bttsDelta <= 0.045);
+
+  // Streaky teams: same 1.0 GF & 1.0 GA mean, but mostly blanks (4-0, 0-4, 0-0, 0-0)
+  const pattern = [
+    [4, 0],
+    [0, 4],
+    [0, 0],
+    [0, 0],
+  ];
+  const streakyHome = Array.from({ length: 12 }, (_, i) => mkMatch(i, pattern[i % 4][0], pattern[i % 4][1], i % 2 === 0));
+  const streakyAway = Array.from({ length: 12 }, (_, i) => mkMatch(i, pattern[i % 4][0], pattern[i % 4][1], i % 2 === 1));
+  const streakyAdj = ApexEngine.computeTeamScoringConsistencyAdjustment(streakyHome, streakyAway, 0.63, 0.63, 0);
+  assert.equal(streakyAdj.active, true);
+  assert.ok(streakyAdj.bttsDelta < 0 && streakyAdj.bttsDelta >= -0.045);
+
+  // Odds-anchored regime damps the residual magnitude in the uncapped interior (7/10 scored, 11 goals)
+  const mildGoals = [2, 1, 0, 2, 1, 0, 2, 1, 0, 2];
+  const mildHome = mildGoals.map((g, i) => mkMatch(i, g, g, i % 2 === 0));
+  const mildAway = mildGoals.map((g, i) => mkMatch(i, g, g, i % 2 === 1));
+  const mildAdj = ApexEngine.computeTeamScoringConsistencyAdjustment(mildHome, mildAway, 0.67, 0.67, 0);
+  const dampedMild = ApexEngine.computeTeamScoringConsistencyAdjustment(mildHome, mildAway, 0.67, 0.67, 0.54);
+  assert.ok(dampedMild.bttsDelta > 0 && dampedMild.bttsDelta < mildAdj.bttsDelta);
+});
+
 
 

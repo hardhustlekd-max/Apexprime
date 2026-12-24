@@ -2926,14 +2926,14 @@ export class ApexEngine {
     // fits (lambda_mkt, mu_mkt) using the EXACT same bivariate model as prediction output.
     const baseRho =
       volatilityConfig?.dixonColesRho !== undefined && Number.isFinite(volatilityConfig.dixonColesRho)
-        ? Math.max(-0.14, Math.min(0.02, volatilityConfig.dixonColesRho))
+        ? Math.max(-0.18, Math.min(0.06, volatilityConfig.dixonColesRho))
         : Number.isFinite(activeLeagueRule.dixonColesRho)
-        ? Math.max(-0.14, Math.min(0.02, activeLeagueRule.dixonColesRho))
+        ? Math.max(-0.18, Math.min(0.06, activeLeagueRule.dixonColesRho))
         : DEFAULT_DIXON_COLES_RHO;
     const isStakesTense = motivation.homeMult > 1.02 || motivation.awayMult > 1.02 || (motivation.notes && motivation.notes.length > 0);
     const stakesRhoShift = isStakesTense ? -0.02 : 0;
-    const tempoRhoShift = Math.max(-0.025, Math.min(0.035, (leagueTeamAvg - 1.30) * 0.04));
-    const RHO = Math.max(-0.16, Math.min(-0.03, baseRho + stakesRhoShift + tempoRhoShift));
+    const tempoRhoShift = Math.max(-0.025, Math.min(0.04, (leagueTeamAvg - 1.30) * 0.045));
+    const RHO = Math.max(-0.18, Math.min(0.06, baseRho + stakesRhoShift + tempoRhoShift));
     const sigmaDisp = Math.max(0.14, Math.min(0.28, 0.20 * vL));
     const GH_NODES = [-2.02018287, -0.95857246, 0.0, 0.95857246, 2.02018287];
     const GH_WEIGHTS = [0.01125741, 0.22207592, 0.53333333, 0.22207592, 0.01125741];
@@ -3059,6 +3059,7 @@ export class ApexEngine {
     let mktOver25Prob: number | undefined;
     let mktOver35Prob: number | undefined;
     let mktBttsYesProb: number | undefined;
+    let hasPairedBtts = false;
 
     if (marketOdds) {
       const byKey = marketOdds.marketOddsByKey;
@@ -3107,6 +3108,7 @@ export class ApexEngine {
       const [pO35] = powerDevig2Way(byKey?.OVER_35 ?? marketOdds.over35Odds, byKey?.UNDER_35 ?? marketOdds.under35Odds);
       const [pO45] = powerDevig2Way(byKey?.OVER_45 ?? marketOdds.over45Odds, byKey?.UNDER_45 ?? marketOdds.under45Odds);
       const [pBtts] = powerDevig2Way(byKey?.BTTS_YES ?? marketOdds.bttsYesOdds, byKey?.BTTS_NO ?? marketOdds.bttsNoOdds);
+      hasPairedBtts = pBtts !== undefined && pBtts > 0.01 && pBtts < 0.99;
 
       mktOver15Prob = pO15 ?? (marketOdds.over15ImpliedProb ? marketOdds.over15ImpliedProb / 1.085 : undefined);
       mktOver25Prob = pO25 ?? (marketOdds.over25ImpliedProb ? marketOdds.over25ImpliedProb / 1.085 : undefined);
@@ -3427,6 +3429,38 @@ export class ApexEngine {
     let calibratedOver25 = over25ProbRaw;
     let calibratedOver35 = over35ProbRaw;
     let calibratedBtts = Math.max(0.01, Math.min(0.99, bttsProbRaw));
+
+    // Phase 3: Direct logit-space reconciliation against sharp paired devigged BTTS odds
+    // recovers pace/lineup signal that can be diluted during the 2D (lambda, mu) joint fit.
+    if (marketOddsWeight > 0 && hasPairedBtts && mktBttsYesProb !== undefined) {
+      const clampB = (p: number) => Math.max(0.01, Math.min(0.99, p));
+      const pMod = clampB(calibratedBtts);
+      const pMkt = clampB(mktBttsYesProb);
+      const zMod = Math.log(pMod / (1 - pMod));
+      const zMkt = Math.log(pMkt / (1 - pMkt));
+      const wBtts = Math.min(0.42, marketOddsWeight * 0.72);
+      const zBlend = (1 - wBtts) * zMod + wBtts * zMkt;
+      calibratedBtts = clampB(1 / (1 + Math.exp(-zBlend)));
+    }
+
+    // Phase 2: Team-level venue-aware scoring/clean-sheet consistency residual
+    // captures blanking vs. steady-scoring teams with identical Poisson goal means.
+    let pHomeScoresRaw = 0;
+    let pAwayScoresRaw = 0;
+    for (let h = 0; h <= MAX_GOALS; h++) {
+      for (let a = 0; a <= MAX_GOALS; a++) {
+        if (h > 0) pHomeScoresRaw += matrix[h][a];
+        if (a > 0) pAwayScoresRaw += matrix[h][a];
+      }
+    }
+    const consistencyAdj = this.computeTeamScoringConsistencyAdjustment(
+      homeSeasonRecent,
+      awaySeasonRecent,
+      pHomeScoresRaw,
+      pAwayScoresRaw,
+      marketOddsWeight
+    );
+    calibratedBtts = Math.max(0.01, Math.min(0.99, calibratedBtts + consistencyAdj.bttsDelta));
 
     if (resolvedCalProfile) {
       calibratedOver15 = applyPlattCalibration(calibratedOver15, 'OVER_15', resolvedCalProfile);
@@ -4039,6 +4073,100 @@ export class ApexEngine {
     return {
       adjustedProb,
       delta: Number((adjustedProb - safeBase).toFixed(4)),
+    };
+  }
+
+  /**
+   * Computes a heavily shrunk team-level scoring & conceding consistency BTTS residual.
+   * Distinguishes steady-scoring teams (high P(GF>0)) from streaky/blank-prone teams
+   * sharing the exact same Poisson goal mean, using venue-aware recency-weighted form.
+   */
+  public static computeTeamScoringConsistencyAdjustment(
+    homeRecent: TeamFormMatch[] | undefined,
+    awayRecent: TeamFormMatch[] | undefined,
+    pHomeScoresBase: number,
+    pAwayScoresBase: number,
+    marketOddsWeight = 0
+  ): {
+    bttsDelta: number;
+    homeScoresDelta: number;
+    awayScoresDelta: number;
+    active: boolean;
+  } {
+    const summarizeTeam = (matches: TeamFormMatch[] | undefined, targetIsHome: boolean) => {
+      if (!Array.isArray(matches) || matches.length < 6) {
+        return { n: 0, wTot: 0, scoringResidual: 0, concedingResidual: 0 };
+      }
+      let n = 0;
+      let wTot = 0;
+      let wGf = 0;
+      let wGa = 0;
+      let wScored = 0;
+      let wConceded = 0;
+
+      const limit = Math.min(matches.length, 24);
+      for (let i = 0; i < limit; i++) {
+        const m = matches[i];
+        if (!m || !Number.isFinite(m.goalsFor) || !Number.isFinite(m.goalsAgainst)) continue;
+        const venueMult = m.isHome === targetIsHome ? 1.35 : 0.9;
+        const wt = Math.exp(-i * 0.06) * venueMult;
+        n++;
+        wTot += wt;
+        wGf += m.goalsFor * wt;
+        wGa += m.goalsAgainst * wt;
+        wScored += (m.goalsFor > 0 ? 1 : 0) * wt;
+        wConceded += (m.goalsAgainst > 0 ? 1 : 0) * wt;
+      }
+
+      if (n < 6 || wTot <= 0) {
+        return { n, wTot, scoringResidual: 0, concedingResidual: 0 };
+      }
+      const meanGf = Math.max(0.05, wGf / wTot);
+      const meanGa = Math.max(0.05, wGa / wTot);
+      const empScored = wScored / wTot;
+      const empConceded = wConceded / wTot;
+      const poisScored = 1 - Math.exp(-meanGf);
+      const poisConceded = 1 - Math.exp(-meanGa);
+      return {
+        n,
+        wTot,
+        scoringResidual: empScored - poisScored,
+        concedingResidual: empConceded - poisConceded,
+      };
+    };
+
+    const hSum = summarizeTeam(homeRecent, true);
+    const aSum = summarizeTeam(awayRecent, false);
+    if (hSum.n < 6 || aSum.n < 6) {
+      return { bttsDelta: 0, homeScoresDelta: 0, awayScoresDelta: 0, active: false };
+    }
+
+    const PRIOR_N = 14.0;
+    const MAX_TEAM_DELTA = 0.03;
+    const hShrink = hSum.wTot / (hSum.wTot + PRIOR_N);
+    const aShrink = aSum.wTot / (aSum.wTot + PRIOR_N);
+    const regimeScale = 1 - Math.max(0, Math.min(1, marketOddsWeight)) * 0.55;
+
+    const rawHomeDelta =
+      (0.55 * hSum.scoringResidual * hShrink + 0.45 * aSum.concedingResidual * aShrink) *
+      regimeScale;
+    const rawAwayDelta =
+      (0.55 * aSum.scoringResidual * aShrink + 0.45 * hSum.concedingResidual * hShrink) *
+      regimeScale;
+
+    const homeScoresDelta = Math.max(-MAX_TEAM_DELTA, Math.min(MAX_TEAM_DELTA, rawHomeDelta));
+    const awayScoresDelta = Math.max(-MAX_TEAM_DELTA, Math.min(MAX_TEAM_DELTA, rawAwayDelta));
+
+    const safeH = Math.max(0.05, Math.min(0.99, pHomeScoresBase));
+    const safeA = Math.max(0.05, Math.min(0.99, pAwayScoresBase));
+    const rawBttsDelta = homeScoresDelta * safeA + awayScoresDelta * safeH;
+    const bttsDelta = Math.max(-0.045, Math.min(0.045, rawBttsDelta));
+
+    return {
+      bttsDelta: Number(bttsDelta.toFixed(4)),
+      homeScoresDelta: Number(homeScoresDelta.toFixed(4)),
+      awayScoresDelta: Number(awayScoresDelta.toFixed(4)),
+      active: Math.abs(bttsDelta) > 1e-4,
     };
   }
 }
