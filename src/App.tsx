@@ -67,6 +67,10 @@ import {
   syncFavoriteLeaguesFromSettings,
   useFavoriteLeagues,
 } from './core/favoriteLeagues.js';
+import {
+  getSharedBackNavigationCoordinator,
+  NavViewSnapshot,
+} from './core/mobileBackNavigation.js';
 
 export default function App() {
   const { data: sessionData, isPending: rawIsAuthPending, refetch: refetchSession } = useAuthSession();
@@ -92,14 +96,54 @@ export default function App() {
   activeTabRef.current = activeTab;
   const [historyOpenEpoch] = useState<number>(1);
 
+  const [activeScope, setActiveScope] = useState<'UPCOMING' | 'LIVE' | 'HISTORY'>(() =>
+    getRootWorkspaceState('activeScope', 'UPCOMING')
+  );
+  const activeScopeRef = useRef(activeScope);
+  activeScopeRef.current = activeScope;
+
   const handleSelectTab = useCallback(
     (tab: 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS') => {
+      if (tab === activeTabRef.current) return;
+      getSharedBackNavigationCoordinator().pushViewHistory({
+        activeTab: activeTabRef.current,
+        activeScope: activeScopeRef.current,
+      });
+      activeTabRef.current = tab;
       startTransition(() => {
         setActiveTab(tab);
       });
     },
     []
   );
+
+  const handleSelectScope = useCallback(
+    (scope: 'UPCOMING' | 'LIVE' | 'HISTORY') => {
+      if (scope === activeScopeRef.current) return;
+      getSharedBackNavigationCoordinator().pushViewHistory({
+        activeTab: activeTabRef.current,
+        activeScope: activeScopeRef.current,
+      });
+      activeScopeRef.current = scope;
+      setActiveScope(scope);
+    },
+    []
+  );
+
+  useEffect(() => {
+    const coordinator = getSharedBackNavigationCoordinator();
+    coordinator.setRestoreViewHandler((snapshot: NavViewSnapshot) => {
+      activeTabRef.current = snapshot.activeTab;
+      activeScopeRef.current = snapshot.activeScope;
+      startTransition(() => {
+        setActiveTab(snapshot.activeTab);
+        setActiveScope(snapshot.activeScope);
+      });
+    });
+    return () => {
+      coordinator.setRestoreViewHandler(null);
+    };
+  }, []);
 
   const [betSelections, setBetSelections] = useState<BetSelection[]>(() =>
     getRootWorkspaceState('betSelections', [])
@@ -142,9 +186,6 @@ export default function App() {
     setBetSelections([]);
   }, []);
 
-  const [activeScope, setActiveScope] = useState<'UPCOMING' | 'LIVE' | 'HISTORY'>(() =>
-    getRootWorkspaceState('activeScope', 'UPCOMING')
-  );
   const [selectedLeague, setSelectedLeague] = useState<string>(() =>
     getRootWorkspaceState('selectedLeague', 'ALL')
   );
@@ -1937,6 +1978,24 @@ export default function App() {
       const cleanName = team.name.trim();
       setSearchQuery(cleanName);
       setDebouncedSearchQuery(cleanName);
+
+      let targetScope: 'UPCOMING' | 'LIVE' | 'HISTORY' = activeScopeRef.current;
+      if (team.liveCount && team.liveCount > 0 && (!team.upcomingCount || team.upcomingCount === 0)) {
+        targetScope = 'LIVE';
+      } else if (team.nextMatch) {
+        targetScope = team.nextMatch.status === 'LIVE' ? 'LIVE' : 'UPCOMING';
+      } else if (team.historyCount && team.historyCount > 0 && !team.upcomingCount && !team.liveCount) {
+        targetScope = 'HISTORY';
+      }
+
+      if (activeTabRef.current !== 'FIXTURES' || targetScope !== activeScopeRef.current) {
+        getSharedBackNavigationCoordinator().pushViewHistory({
+          activeTab: activeTabRef.current,
+          activeScope: activeScopeRef.current,
+        });
+      }
+
+      activeTabRef.current = 'FIXTURES';
       setActiveTab('FIXTURES');
 
       if (selectedLeague === 'FAVORITES') {
@@ -1970,15 +2029,18 @@ export default function App() {
       }
 
       if (team.liveCount && team.liveCount > 0 && (!team.upcomingCount || team.upcomingCount === 0)) {
+        activeScopeRef.current = 'LIVE';
         setActiveScope('LIVE');
         return;
       }
 
       if (team.nextMatch) {
         if (team.nextMatch.status === 'LIVE') {
+          activeScopeRef.current = 'LIVE';
           setActiveScope('LIVE');
           return;
         }
+        activeScopeRef.current = 'UPCOMING';
         setActiveScope('UPCOMING');
         if (dateFilter !== 'ALL' && team.nextMatch.matchDate) {
           const resolved = resolveDateFilter(dateFilter);
@@ -1994,6 +2056,7 @@ export default function App() {
       }
 
       if (team.historyCount && team.historyCount > 0 && !team.upcomingCount && !team.liveCount) {
+        activeScopeRef.current = 'HISTORY';
         setActiveScope('HISTORY');
       }
     },
@@ -2032,6 +2095,7 @@ export default function App() {
     setIsSettingsOpen(false);
     setIsTerminalOpen(false);
     setIsErrorLogModalOpen(false);
+    getSharedBackNavigationCoordinator().resetViewHistory();
     clearInMemoryAuthToken();
     clearAllUiData();
     setHasResolvedLoadDataGate(false);
@@ -2224,7 +2288,7 @@ export default function App() {
                       excludeVolatileLeagues={settings?.excludeVolatileLeagues !== false}
                       onLiveCountChange={setReportedLiveCount}
                       activeScope={activeScope}
-                      onSelectScope={setActiveScope}
+                      onSelectScope={handleSelectScope}
                       isLoading={isLoadingFixtures}
                       isLoadingLive={isLoadingLivePredictions}
                       onSelectDetail={handleSelectFixture}

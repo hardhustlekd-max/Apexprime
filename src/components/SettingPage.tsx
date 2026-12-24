@@ -26,6 +26,7 @@ import {
 import { PUBLIC_ACCESS_MODE } from '../core/accessConfig.js';
 import { PWAInstallButton } from './PWAInstallButton.js';
 import { Button, SegmentedTabs, hasActiveModalDialog } from './ui/index.js';
+import { BACK_LAYER_PRIORITY, useBackNavigationLayer } from '../core/mobileBackNavigation.js';
 import { DataSyncSection } from './settings/DataSyncSection.js';
 import { PredictionsSection } from './settings/PredictionsSection.js';
 import {
@@ -584,6 +585,21 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       ? loadDataEnabled
       : Boolean(isSqliteActive && isScrapingActive);
   const isOperating = Boolean(isResettingAndSyncing || isSyncingData || isLoadDataTogglingNow);
+
+  useBackNavigationLayer({
+    isOpen: Boolean(isOpen && settings),
+    priority: BACK_LAYER_PRIORITY.PAGE,
+    onBack: () => {
+      if (
+        !isConfirmingWipeAll &&
+        !isConfirmingReset &&
+        !isConfirmingCalc &&
+        !hasActiveModalDialog()
+      ) {
+        onClose();
+      }
+    },
+  });
 
   useEffect(() => {
     if (!isOpen) {

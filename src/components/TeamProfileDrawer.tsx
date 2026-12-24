@@ -32,6 +32,7 @@ import {
 } from './teamProfile/TeamProfileWidgets.js';
 import { EngineService } from '../services/engineService.js';
 import { useTeamProfile } from '../core/teamProfileContext.js';
+import { BACK_LAYER_PRIORITY, useBackNavigationLayer } from '../core/mobileBackNavigation.js';
 import {
   Badge,
   Button,
@@ -70,10 +71,27 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
   const {
     isOpen,
     activeTarget,
+    stackDepth,
     canGoBack,
     goBackTeamProfile,
     closeTeamProfile,
   } = useTeamProfile();
+
+  useBackNavigationLayer({
+    isOpen,
+    priority: isTopLayer
+      ? BACK_LAYER_PRIORITY.DRAWER_DETAIL_TOP
+      : BACK_LAYER_PRIORITY.DRAWER_DETAIL,
+    steps: Math.max(1, stackDepth),
+    isTopLayer,
+    onBack: () => {
+      if (canGoBack) {
+        goBackTeamProfile();
+      } else {
+        closeTeamProfile();
+      }
+    },
+  });
 
   const [activeTab, setActiveTab] = useState<ProfileTab>('OVERVIEW');
   const [profile, setProfile] = useState<TeamProfileDTO | null>(null);

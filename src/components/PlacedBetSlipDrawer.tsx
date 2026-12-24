@@ -4,6 +4,7 @@ import { Fixture, SlipBet } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { formatBirr } from '../core/formatters.js';
 import { Badge, Button, ConfirmModal, TeamName } from './ui/index.js';
+import { BACK_LAYER_PRIORITY, useBackNavigationLayer } from '../core/mobileBackNavigation.js';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -80,6 +81,12 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const betId = bet?.id ?? null;
+
+  useBackNavigationLayer({
+    isOpen: Boolean(betId),
+    priority: BACK_LAYER_PRIORITY.DRAWER_BASE,
+    onBack: onClose,
+  });
 
   // Reset leg filter whenever a different bet slip is opened
   useEffect(() => {

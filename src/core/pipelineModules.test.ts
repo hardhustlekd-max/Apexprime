@@ -37,6 +37,12 @@ import {
   rankTopWinningLeagues,
   syncCatalogWithPersistedRankings,
 } from './topWinningLeagues.js';
+import {
+  BACK_LAYER_PRIORITY,
+  BackNavigationCoordinator,
+  HistoryAdapter,
+  NavViewSnapshot,
+} from './mobileBackNavigation.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
   const teams = ['Alpha FC', 'Beta United', 'Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Athletic'];
@@ -1682,4 +1688,202 @@ test('countFilteredLiveScores mirrors server live filters across league scopes, 
     1
   );
 });
+
+function createMockHistoryAdapter() {
+  const stack: any[] = [null];
+  let index = 0;
+  let listener: ((event: { state?: any }) => void) | null = null;
+  let pushCalls = 0;
+  let backCalls = 0;
+  const goDeltas: number[] = [];
+
+  const adapter: HistoryAdapter = {
+    getState: () => stack[index] ?? null,
+    pushState: (state) => {
+      pushCalls += 1;
+      stack.splice(index + 1);
+      stack.push(state);
+      index = stack.length - 1;
+    },
+    back: () => {
+      backCalls += 1;
+      if (index > 0) {
+        index -= 1;
+        listener?.({ state: stack[index] });
+      }
+    },
+    go: (delta: number) => {
+      goDeltas.push(delta);
+      const next = Math.max(0, Math.min(stack.length - 1, index + delta));
+      if (next !== index) {
+        index = next;
+        listener?.({ state: stack[index] });
+      }
+    },
+    addPopStateListener: (fn) => {
+      listener = fn;
+      return () => {
+        if (listener === fn) listener = null;
+      };
+    },
+  };
+
+  return {
+    adapter,
+    simulateHardwareBack: () => {
+      if (index > 0) {
+        index -= 1;
+        listener?.({ state: stack[index] });
+        return true;
+      }
+      return false;
+    },
+    getIndex: () => index,
+    getStackLength: () => stack.length,
+    getCounts: () => ({ pushCalls, backCalls, goDeltas: [...goDeltas] }),
+  };
+}
+
+test('BackNavigationCoordinator unwinds modals, stacked drawers, and tab/scope history top-to-bottom without closing root', () => {
+  const mock = createMockHistoryAdapter();
+  const coordinator = new BackNavigationCoordinator(mock.adapter, 'test_sess');
+  const events: string[] = [];
+
+  let currentView: NavViewSnapshot = { activeTab: 'FIXTURES', activeScope: 'UPCOMING' };
+  coordinator.setRestoreViewHandler((snap) => {
+    currentView = snap;
+    events.push(`restore:${snap.activeTab}:${snap.activeScope}`);
+  });
+
+  // Switch UPCOMING -> LIVE, then FIXTURES -> HISTORY
+  coordinator.pushViewHistory({ activeTab: 'FIXTURES', activeScope: 'UPCOMING' });
+  currentView = { activeTab: 'FIXTURES', activeScope: 'LIVE' };
+  coordinator.pushViewHistory({ activeTab: 'FIXTURES', activeScope: 'LIVE' });
+  currentView = { activeTab: 'HISTORY', activeScope: 'LIVE' };
+
+  // Open MatchDetailDrawer, then TeamProfileDrawer on top with 2 teams, then a Modal above all
+  coordinator.registerOrUpdateLayer({
+    id: 'match-detail',
+    priority: BACK_LAYER_PRIORITY.DRAWER_DETAIL,
+    onBack: () => {
+      events.push('close:match-detail');
+      coordinator.unregisterLayer('match-detail');
+    },
+  });
+  coordinator.registerOrUpdateLayer({
+    id: 'team-profile',
+    priority: BACK_LAYER_PRIORITY.DRAWER_DETAIL_TOP,
+    steps: 2,
+    touch: true,
+    onBack: () => {
+      events.push('back:team-profile');
+    },
+  });
+  coordinator.registerOrUpdateLayer({
+    id: 'confirm-modal',
+    priority: BACK_LAYER_PRIORITY.MODAL,
+    onBack: () => {
+      events.push('close:confirm-modal');
+      coordinator.unregisterLayer('confirm-modal');
+    },
+  });
+  coordinator.flushReconcile();
+
+  assert.equal(mock.getIndex(), 6);
+
+  // 1. Hardware Back closes ConfirmModal first
+  assert.equal(mock.simulateHardwareBack(), true);
+  coordinator.flushReconcile();
+  assert.deepEqual(events.slice(-1), ['close:confirm-modal']);
+
+  // 2. Hardware Back steps TeamProfileDrawer stack 2 -> 1
+  assert.equal(mock.simulateHardwareBack(), true);
+  coordinator.registerOrUpdateLayer({
+    id: 'team-profile',
+    priority: BACK_LAYER_PRIORITY.DRAWER_DETAIL_TOP,
+    steps: 1,
+    onBack: () => {
+      events.push('close:team-profile');
+      coordinator.unregisterLayer('team-profile');
+    },
+  });
+  coordinator.flushReconcile();
+  assert.deepEqual(events.slice(-1), ['back:team-profile']);
+
+  // 3. Hardware Back closes TeamProfileDrawer (1 -> 0)
+  assert.equal(mock.simulateHardwareBack(), true);
+  coordinator.flushReconcile();
+  assert.deepEqual(events.slice(-1), ['close:team-profile']);
+
+  // 4. Hardware Back closes MatchDetailDrawer
+  assert.equal(mock.simulateHardwareBack(), true);
+  coordinator.flushReconcile();
+  assert.deepEqual(events.slice(-1), ['close:match-detail']);
+
+  // 5. Hardware Back restores FIXTURES:LIVE
+  assert.equal(mock.simulateHardwareBack(), true);
+  coordinator.flushReconcile();
+  assert.deepEqual(currentView, { activeTab: 'FIXTURES', activeScope: 'LIVE' });
+
+  // 6. Hardware Back restores FIXTURES:UPCOMING back to index 0 cleanly
+  assert.equal(mock.simulateHardwareBack(), true);
+  coordinator.flushReconcile();
+  assert.deepEqual(currentView, { activeTab: 'FIXTURES', activeScope: 'UPCOMING' });
+  assert.equal(mock.getIndex(), 0);
+
+  coordinator.destroy();
+});
+
+test('BackNavigationCoordinator preserves history depth on synchronous modal swap and rewinds cleanly on programmatic multi-step close', () => {
+  const mock = createMockHistoryAdapter();
+  const coordinator = new BackNavigationCoordinator(mock.adapter, 'swap_sess');
+
+  coordinator.registerOrUpdateLayer({
+    id: 'filter-modal',
+    priority: BACK_LAYER_PRIORITY.MODAL,
+    onBack: () => coordinator.unregisterLayer('filter-modal'),
+  });
+  coordinator.flushReconcile();
+  const countsAfterOpen = mock.getCounts();
+  assert.equal(countsAfterOpen.pushCalls, 1);
+  assert.equal(mock.getIndex(), 1);
+
+  // Swap FilterModal -> LeagueSelectorModal without flushing in between
+  coordinator.unregisterLayer('filter-modal');
+  coordinator.registerOrUpdateLayer({
+    id: 'league-modal',
+    priority: BACK_LAYER_PRIORITY.MODAL,
+    onBack: () => coordinator.unregisterLayer('league-modal'),
+  });
+  coordinator.flushReconcile();
+
+  const countsAfterSwap = mock.getCounts();
+  assert.equal(countsAfterSwap.pushCalls, 1, 'Swapping modals must not push duplicate history entries');
+  assert.equal(countsAfterSwap.backCalls, 0, 'Swapping modals must not trigger history.back()');
+  assert.equal(mock.getIndex(), 1);
+
+  // Programmatically close LeagueModal via UI X button and open 3-step TeamProfileDrawer
+  coordinator.unregisterLayer('league-modal');
+  coordinator.flushReconcile();
+  assert.equal(mock.getIndex(), 0);
+
+  coordinator.registerOrUpdateLayer({
+    id: 'team-profile',
+    priority: BACK_LAYER_PRIORITY.DRAWER_DETAIL_TOP,
+    steps: 3,
+    onBack: () => {},
+  });
+  coordinator.flushReconcile();
+  assert.equal(mock.getIndex(), 3);
+
+  // Closing the 3-step drawer via UI X rewinds cleanly in one go(-3)
+  coordinator.unregisterLayer('team-profile');
+  coordinator.flushReconcile();
+  assert.equal(mock.getIndex(), 0);
+  assert.deepEqual(mock.getCounts().goDeltas, [-3]);
+  assert.equal(coordinator.getSnapshotDebugState().pendingProgrammaticBacks, 0);
+
+  coordinator.destroy();
+});
+
 

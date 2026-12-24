@@ -40,6 +40,7 @@ import {
 } from '../core/leagueRules.js';
 import { EloTrendChartCard } from './EloTrendChartCard.js';
 import { computeTeamEloTrend } from '../core/eloTrend.js';
+import { BACK_LAYER_PRIORITY, useBackNavigationLayer } from '../core/mobileBackNavigation.js';
 
 export interface MatchDetailViewProps {
   fixture: Fixture | null;
@@ -137,6 +138,15 @@ export const MatchDetailDrawer: React.FC<{
   useEffect(() => {
     if (fixture) lastFixtureRef.current = fixture;
   }, [fixture]);
+
+  useBackNavigationLayer({
+    isOpen: Boolean(fixture),
+    priority: isTopLayer
+      ? BACK_LAYER_PRIORITY.DRAWER_DETAIL_TOP
+      : BACK_LAYER_PRIORITY.DRAWER_DETAIL,
+    isTopLayer,
+    onBack: onClose,
+  });
 
   useEffect(() => {
     if (!fixture) return;

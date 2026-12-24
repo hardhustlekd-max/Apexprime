@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+import { BACK_LAYER_PRIORITY, useBackNavigationLayer } from '../../core/mobileBackNavigation.js';
 
 let openModalCount = 0;
 let prevHtmlOverflow = '';
@@ -45,6 +46,12 @@ export const Modal: React.FC<ModalProps> = React.memo(({
 }) => {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  useBackNavigationLayer({
+    isOpen,
+    priority: BACK_LAYER_PRIORITY.MODAL,
+    onBack: () => onCloseRef.current(),
+  });
 
   useEffect(() => {
     if (!isOpen) return;
