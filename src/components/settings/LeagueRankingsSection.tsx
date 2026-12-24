@@ -23,6 +23,8 @@ export interface LeagueCandidateOption {
   code: string;
   name: string;
   country?: string;
+  won?: number;
+  lost?: number;
   settledCount?: number;
   winRate?: number;
   lossRate?: number;
@@ -102,7 +104,171 @@ const RankingsTable: React.FC<RankingsTableProps> = ({
 
   return (
     <>
-      <div className="overflow-x-auto max-h-[26rem]">
+      {/* Mobile stacked rows: prevents long league names from pushing W-L counts off-screen */}
+      <div className="sm:hidden divide-y divide-[var(--border-subdued)] max-h-[26rem] overflow-y-auto">
+        {visibleRows.map((row) => {
+          const isLosing = row.isMostLosing && !row.isTopWinning;
+          const displayRate = isLosing ? row.lossRate : row.winRate;
+          const rankText = row.isTopWinning
+            ? `#${row.topWinningRank ?? '—'} Win`
+            : row.isMostLosing
+            ? `#${row.mostLosingRank ?? '—'} Loss`
+            : '—';
+          const isBusyRow =
+            mutatingLeagueKey === row.leagueKey || mutatingLeagueKey === row.leagueName;
+          const isManualPinned =
+            row.manualOverride === 'TOP_WINNING' || row.manualOverride === 'MOST_LOSING';
+          const isManualRemoved = row.manualOverride === 'NEUTRAL';
+
+          return (
+            <div
+              key={`m-${row.leagueKey}`}
+              className="px-4 py-3 space-y-1.5 hover:bg-theme-subtle/50 transition-colors"
+            >
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="min-w-0 flex-1 flex items-baseline gap-2">
+                  <span
+                    className={`text-xs font-semibold shrink-0 tabular-nums ${
+                      row.isTopWinning
+                        ? 'text-theme-success'
+                        : row.isMostLosing
+                        ? 'text-theme-danger'
+                        : 'text-theme-dim font-normal'
+                    }`}
+                  >
+                    {rankText}
+                  </span>
+                  <span className="text-xs font-medium text-theme-main leading-snug break-words min-w-0">
+                    {row.leagueName}
+                  </span>
+                </div>
+
+                {isAdmin && (
+                  <div className="shrink-0 flex items-center gap-1.5">
+                    {tone === 'winning' || tone === 'losing' ? (
+                      <button
+                        type="button"
+                        disabled={disabled || isBusyRow}
+                        onClick={() =>
+                          void onSetOverride({
+                            leagueCode: row.leagueCode,
+                            leagueName: row.leagueName,
+                            country: row.country,
+                            tier: isManualPinned ? 'AUTO' : 'NEUTRAL',
+                          })
+                        }
+                        title={
+                          isManualPinned
+                            ? 'Remove manual addition and return to algorithm ranking'
+                            : `Remove ${row.leagueName} from ${tone === 'winning' ? 'Top Winning' : 'Most Losing'}`
+                        }
+                        className="inline-flex items-center gap-1 text-xs font-medium text-theme-dim hover:text-theme-danger transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent rounded px-1.5 py-0.5"
+                      >
+                        <X className="w-3.5 h-3.5 shrink-0" />
+                        <span>Remove</span>
+                      </button>
+                    ) : (
+                      <div className="inline-flex items-center gap-1.5">
+                        {!row.isTopWinning && (
+                          <button
+                            type="button"
+                            disabled={disabled || isBusyRow}
+                            onClick={() =>
+                              void onSetOverride({
+                                leagueCode: row.leagueCode,
+                                leagueName: row.leagueName,
+                                country: row.country,
+                                tier: 'TOP_WINNING',
+                              })
+                            }
+                            className="text-xs font-medium text-theme-success hover:underline cursor-pointer disabled:opacity-40 px-1 py-0.5"
+                          >
+                            + Top
+                          </button>
+                        )}
+                        {!row.isMostLosing && (
+                          <button
+                            type="button"
+                            disabled={disabled || isBusyRow}
+                            onClick={() =>
+                              void onSetOverride({
+                                leagueCode: row.leagueCode,
+                                leagueName: row.leagueName,
+                                country: row.country,
+                                tier: 'MOST_LOSING',
+                              })
+                            }
+                            className="text-xs font-medium text-theme-danger hover:underline cursor-pointer disabled:opacity-40 px-1 py-0.5"
+                          >
+                            + Losing
+                          </button>
+                        )}
+                        {row.manualOverride && (
+                          <button
+                            type="button"
+                            disabled={disabled || isBusyRow}
+                            onClick={() =>
+                              void onSetOverride({
+                                leagueCode: row.leagueCode,
+                                leagueName: row.leagueName,
+                                country: row.country,
+                                tier: 'AUTO',
+                              })
+                            }
+                            title="Reset to automatic Wilson ranking"
+                            className="inline-flex items-center gap-0.5 text-xs font-medium text-theme-dim hover:text-theme-main cursor-pointer disabled:opacity-40 px-1 py-0.5"
+                          >
+                            <RotateCcw className="w-3 h-3 shrink-0" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-2xs tabular-nums">
+                <div className="text-theme-dim truncate min-w-0 flex-1">
+                  {row.leagueCode}
+                  {row.country ? ` · ${row.country}` : ''}
+                  {isManualPinned && (
+                    <span className="text-theme-primary font-medium"> · Manual</span>
+                  )}
+                  {isManualRemoved && (
+                    <span className="text-theme-warning font-medium"> · Excluded</span>
+                  )}
+                </div>
+                <div className="shrink-0 flex items-center gap-1.5 whitespace-nowrap font-medium">
+                  {row.settledCount > 0 ? (
+                    <>
+                      <span className="text-theme-main">
+                        {row.totalWon}W–{row.totalLost}L
+                      </span>
+                      <span className="text-theme-dim" aria-hidden="true">·</span>
+                      <span
+                        className={
+                          row.isTopWinning
+                            ? 'text-theme-success font-semibold'
+                            : row.isMostLosing
+                            ? 'text-theme-danger font-semibold'
+                            : 'text-theme-sub font-semibold'
+                        }
+                      >
+                        {displayRate.toFixed(1)}% {isLosing ? 'loss' : 'win'}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-theme-dim font-normal">0W–0L</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Desktop / Tablet table */}
+      <div className="hidden sm:block overflow-x-auto max-h-[26rem]">
         <table className="w-full text-left border-collapse text-xs tabular-nums">
           <thead className="sticky top-0 z-10 bg-theme-card border-b border-theme-subdued text-2xs font-medium text-theme-dim">
             <tr>
@@ -419,6 +585,8 @@ export const LeagueRankingsSection: React.FC<LeagueRankingsSectionProps> = ({
         code: r.leagueCode,
         name: r.leagueName,
         country: r.country,
+        won: r.totalWon,
+        lost: r.totalLost,
         settledCount: r.settledCount,
         winRate: r.winRate,
         lossRate: r.lossRate,
@@ -808,33 +976,54 @@ export const LeagueRankingsSection: React.FC<LeagueRankingsSectionProps> = ({
                   No matching leagues found. Enter a custom league name below.
                 </div>
               ) : (
-                candidateOptions.slice(0, 60).map((opt) => (
-                  <button
-                    key={`${opt.country || ''}::${opt.code}::${opt.name}`}
-                    type="button"
-                    disabled={hasBusyAction}
-                    onClick={() => void handleSelectCandidate(opt)}
-                    className="w-full px-3 py-2 flex items-center justify-between gap-3 text-left text-xs hover:bg-theme-subtle transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="font-medium text-theme-main truncate">{opt.name}</div>
-                      <div className="text-2xs text-theme-dim truncate tabular-nums">
-                        {opt.code}
-                        {opt.country ? ` · ${opt.country}` : ''}
-                        {opt.settledCount && opt.settledCount > 0
-                          ? ` · ${opt.settledCount} settled (${(addModalTier === 'MOST_LOSING' ? opt.lossRate ?? 0 : opt.winRate ?? 0).toFixed(1)}% ${addModalTier === 'MOST_LOSING' ? 'loss' : 'win'})`
-                          : ''}
-                      </div>
-                    </div>
-                    <span
-                      className={`text-xs font-medium shrink-0 ${
-                        addModalTier === 'MOST_LOSING' ? 'text-theme-danger' : 'text-theme-success'
-                      }`}
+                candidateOptions.slice(0, 60).map((opt) => {
+                  const hasSettled = typeof opt.settledCount === 'number' && opt.settledCount > 0;
+                  const isLosingPick = addModalTier === 'MOST_LOSING';
+                  const rate = isLosingPick ? opt.lossRate ?? 0 : opt.winRate ?? 0;
+                  return (
+                    <button
+                      key={`${opt.country || ''}::${opt.code}::${opt.name}`}
+                      type="button"
+                      disabled={hasBusyAction}
+                      onClick={() => void handleSelectCandidate(opt)}
+                      className="w-full px-3 py-2.5 flex items-center justify-between gap-2.5 text-left text-xs hover:bg-theme-subtle transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:bg-theme-subtle"
                     >
-                      + Add
-                    </span>
-                  </button>
-                ))
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-theme-main leading-snug line-clamp-2 break-words">
+                          {opt.name}
+                        </div>
+                        <div className="text-2xs text-theme-dim truncate mt-0.5">
+                          {opt.country ? `${opt.country} · ` : ''}
+                          {opt.code}
+                        </div>
+                      </div>
+
+                      <div className="shrink-0 flex items-center gap-2.5 tabular-nums">
+                        {hasSettled && (
+                          <div className="text-right leading-tight">
+                            <div className="text-xs font-semibold text-theme-main whitespace-nowrap">
+                              {opt.won ?? 0}W–{opt.lost ?? 0}L
+                            </div>
+                            <div
+                              className={`text-2xs whitespace-nowrap ${
+                                isLosingPick ? 'text-theme-danger' : 'text-theme-success'
+                              }`}
+                            >
+                              {rate.toFixed(1)}% {isLosingPick ? 'loss' : 'win'}
+                            </div>
+                          </div>
+                        )}
+                        <span
+                          className={`text-xs font-semibold shrink-0 whitespace-nowrap ${
+                            isLosingPick ? 'text-theme-danger' : 'text-theme-success'
+                          }`}
+                        >
+                          + Add
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })
               )}
             </div>
           </div>

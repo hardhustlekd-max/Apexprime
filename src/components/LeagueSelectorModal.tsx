@@ -74,9 +74,9 @@ const LeagueModalRow = React.memo<LeagueModalRowProps>(({
               }`}
             />
           )}
-          <div className="min-w-0 flex items-baseline gap-1.5 truncate">
-            <span className="text-base truncate">{league.name}</span>
-            <span className="text-xs font-normal text-theme-sub truncate shrink-0">
+          <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-baseline sm:gap-1.5">
+            <span className="text-sm sm:text-base truncate leading-snug">{league.name}</span>
+            <span className="text-2xs sm:text-xs font-normal text-theme-sub truncate">
               {league.country || 'International'}
             </span>
           </div>
