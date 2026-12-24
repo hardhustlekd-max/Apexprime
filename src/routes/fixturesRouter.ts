@@ -4,9 +4,10 @@ import { requireAuth } from '../core/auth.js';
 import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
-import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
+import { getSqliteGateState, isSqliteEnabled, sqliteDb } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanFixtureId, HeadToHeadMeasurement } from '../core/types.js';
+import { runBacktestComparison } from '../core/backtestComparison.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { loggerService } from '../services/loggerService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
@@ -484,6 +485,108 @@ fixturesRouter.post('/predictions/evaluate-imported', largeJsonParser, async (re
   } catch (err: any) {
     console.error('Error evaluating imported predictions:', err);
     res.status(500).json({ success: false, error: 'Failed to evaluate imported predictions' });
+  }
+});
+
+fixturesRouter.post('/predictions/backtest-compare', largeJsonParser, async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        sqliteGate: getSqliteGateState(),
+        error: 'SQLite database is switched off. Enable SQLite DB manually before running backtest comparison.',
+      });
+    }
+    await db.init();
+    await predictionsDb.init();
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const maxMatchesRaw = Number(body.maxMatches ?? 250);
+    const maxMatches = Number.isFinite(maxMatchesRaw)
+      ? Math.max(10, Math.min(500, Math.floor(maxMatchesRaw)))
+      : 250;
+    const useMelbetOdds = body.useMelbetOdds !== false;
+    const useCalibration = body.useCalibration !== false;
+    const sourceLabel =
+      typeof body.sourceLabel === 'string' && body.sourceLabel.trim()
+        ? body.sourceLabel.trim().slice(0, 140)
+        : undefined;
+
+    let payloadToCompare: any = body.payload !== undefined ? body.payload : body;
+    let effectiveLabel = sourceLabel || 'Uploaded Prediction Export';
+
+    if (body.useSavedHistory === true) {
+      effectiveLabel = 'Saved Prediction History (DB)';
+      const rows = sqliteDb
+        .prepare(`
+          SELECT fixture_id, league, league_name, match_date, kick_off_time,
+                 home_team, away_team, status, home_score, away_score,
+                 home_xg, away_xg, home_win_prob, draw_prob, away_win_prob,
+                 over15_prob, over25_prob, over35_prob, btts_prob,
+                 tip_key, tip_name, tip_prob, full_fixture_json
+          FROM predictions
+          WHERE UPPER(status) = 'FINISHED'
+            AND home_score IS NOT NULL
+            AND away_score IS NOT NULL
+          ORDER BY match_date DESC, kick_off_time DESC
+          LIMIT ?
+        `)
+        .all(maxMatches) as any[];
+
+      payloadToCompare = {
+        exportedAt: new Date().toISOString(),
+        predictions: rows.map((r) => {
+          let fullFix: any = null;
+          if (r.full_fixture_json) {
+            try {
+              fullFix = JSON.parse(r.full_fixture_json);
+            } catch {}
+          }
+          return {
+            fixtureId: r.fixture_id,
+            league: r.league,
+            leagueName: r.league_name,
+            matchDate: r.match_date,
+            kickOffTime: r.kick_off_time,
+            homeTeam: r.home_team,
+            awayTeam: r.away_team,
+            status: r.status,
+            homeScore: r.home_score,
+            awayScore: r.away_score,
+            homeXG: r.home_xg,
+            awayXG: r.away_xg,
+            homeWinProb: r.home_win_prob,
+            drawProb: r.draw_prob,
+            awayWinProb: r.away_win_prob,
+            over15Prob: r.over15_prob,
+            over25Prob: r.over25_prob,
+            over35Prob: r.over35_prob,
+            bttsProb: r.btts_prob,
+            tipKey: r.tip_key,
+            tipName: r.tip_name,
+            tipProb: r.tip_prob,
+            marketOdds: fullFix?.marketOdds || fullFix?.prediction?.marketOdds,
+            measurements: fullFix?.measurements || fullFix?.prediction?.measurements,
+          };
+        }),
+      };
+    }
+
+    const report = runBacktestComparison(payloadToCompare, {
+      useMelbetOdds,
+      useCalibration,
+      maxMatches,
+      sourceLabel: effectiveLabel,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(report.success ? 200 : 400).json(report);
+  } catch (err: any) {
+    console.error('Error running backtest comparison:', err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to run backtest comparison.',
+    });
   }
 });
 

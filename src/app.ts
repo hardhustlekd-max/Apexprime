@@ -17,6 +17,7 @@ import { getRuntimeMemoryStats, recordInboundActivity, runtimeConstraints } from
 const LARGE_PAYLOAD_PATHS = new Set([
   '/api/fixtures/history/export',
   '/api/fixtures/predictions/evaluate-imported',
+  '/api/fixtures/predictions/backtest-compare',
   '/api/settings/browser-db-restore',
 ]);
 

@@ -1688,4 +1688,123 @@ export interface SyncJobStepRecord {
   actions: SyncJobStepAction[];
 }
 
+export type BacktestComparisonWinner = 'LATEST' | 'OLD' | 'TIE';
+
+export type BacktestMatchVerdict =
+  | 'LATEST_BETTER'
+  | 'OLD_BETTER'
+  | 'BOTH_WON'
+  | 'BOTH_LOST'
+  | 'VOID'
+  | 'PENDING';
+
+export interface BacktestMarketComparisonSummary {
+  key: 'PRIMARY_PICK' | '1X2' | 'BTTS' | 'OVER_15' | 'OVER_25' | 'OVER_35';
+  label: string;
+  settledCount: number;
+  oldAccuracyPct: number;
+  latestAccuracyPct: number;
+  accuracyDeltaPct: number;
+  oldBrier: number;
+  latestBrier: number;
+  brierDelta: number;
+  oldLogLoss: number;
+  latestLogLoss: number;
+  logLossDelta: number;
+  winner: BacktestComparisonWinner;
+}
+
+export interface BacktestMatchComparisonItem {
+  fixtureId: string;
+  league: string;
+  leagueName: string;
+  matchDate: string;
+  kickOffTime: string;
+  homeTeam: string;
+  awayTeam: string;
+  status: string;
+  actualHomeScore: number | null;
+  actualAwayScore: number | null;
+  actualOutcome: 'HOME_WIN' | 'DRAW' | 'AWAY_WIN' | null;
+  oldTipKey: string;
+  oldTipName: string;
+  oldTipProb: number;
+  oldOutcome: 'WON' | 'LOST' | 'VOID' | 'PENDING';
+  latestTipKey: string;
+  latestTipName: string;
+  latestTipProb: number;
+  latestOutcome: 'WON' | 'LOST' | 'VOID' | 'PENDING';
+  latestProbForOldPick: number | null;
+  probDeltaForOldPick: number | null;
+  pickChanged: boolean;
+  oldHomeWinProb: number;
+  oldDrawProb: number;
+  oldAwayWinProb: number;
+  latestHomeWinProb: number;
+  latestDrawProb: number;
+  latestAwayWinProb: number;
+  oldBttsProb: number | null;
+  latestBttsProb: number;
+  bttsDelta: number | null;
+  oldOver15Prob: number | null;
+  latestOver15Prob: number;
+  oldOver25Prob: number | null;
+  latestOver25Prob: number;
+  oldOver35Prob: number | null;
+  latestOver35Prob: number;
+  oldHomeXG: number | null;
+  oldAwayXG: number | null;
+  latestHomeXG: number;
+  latestAwayXG: number;
+  h2hBttsCount?: number;
+  h2hBttsTotal?: number;
+  h2hBttsRate?: number;
+  h2hBttsAdjustment?: number;
+  usedMelbetOdds: boolean;
+  usedHistoricalCount: number;
+  verdict: BacktestMatchVerdict;
+}
+
+export interface BacktestComparisonReport {
+  success: boolean;
+  error?: string;
+  ranAt: string;
+  sourceLabel: string;
+  sourceExportedAt?: string;
+  options: {
+    useMelbetOdds: boolean;
+    useCalibration: boolean;
+    maxMatches: number;
+  };
+  summary: {
+    totalInFile: number;
+    comparedCount: number;
+    truncatedCount: number;
+    settledCount: number;
+    pendingCount: number;
+    voidCount: number;
+    oldWonCount: number;
+    oldLostCount: number;
+    latestWonCount: number;
+    latestLostCount: number;
+    oldAccuracyPct: number;
+    latestAccuracyPct: number;
+    accuracyDeltaPct: number;
+    latestBetterCount: number;
+    oldBetterCount: number;
+    bothWonCount: number;
+    bothLostCount: number;
+    pickChangedCount: number;
+    samePickCount: number;
+    h2hBttsActiveCount: number;
+    overallWinner: BacktestComparisonWinner;
+    verdictReason: string;
+    calibrationVersion?: string;
+    elapsedMs: number;
+  };
+  markets: BacktestMarketComparisonSummary[];
+  comparisons: BacktestMatchComparisonItem[];
+}
+
+
 

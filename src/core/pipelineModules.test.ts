@@ -18,6 +18,7 @@ import {
   toLeagueRuleContext,
 } from './leagueRules.js';
 import { DEFAULT_ENGINE_SETTINGS, HistoricalMatch, ScrapedMarketOdds } from './types.js';
+import { runBacktestComparison } from './backtestComparison.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
   const teams = ['Alpha FC', 'Beta United', 'Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Athletic'];
@@ -335,4 +336,101 @@ test('2-season H2H BTTS analysis deduplicates, enforces 730d & causality, and ap
   }
   assert.ok(Math.abs(matBtts - prediction.bttsProb) <= 0.005, `matrix BTTS ${matBtts} vs headline ${prediction.bttsProb}`);
 });
+
+test('runBacktestComparison re-runs latest engine causally and compares old export vs actual results', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const oldExportPayload = {
+    format: 'APEX_FULL_HISTORY_EVALUATION',
+    exportedAt: '2026-10-01T00:00:00.000Z',
+    predictions: [
+      {
+        fixtureId: 'bt_1',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-08-10',
+        homeTeam: 'Alpha FC',
+        awayTeam: 'Beta United',
+        homeScore: 2,
+        awayScore: 1,
+        homeWinProb: 0.25,
+        drawProb: 0.25,
+        awayWinProb: 0.50,
+        bttsProb: 0.35,
+        over15Prob: 0.55,
+        over25Prob: 0.35,
+        over35Prob: 0.20,
+        tipKey: 'AWAY_WIN',
+        tipName: 'Beta United Win',
+        tipProb: 0.50,
+      },
+      {
+        fixtureId: 'bt_2',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-08-12',
+        homeTeam: 'Gamma Town',
+        awayTeam: 'Delta City',
+        homeScore: 1,
+        awayScore: 1,
+        homeWinProb: 0.45,
+        drawProb: 0.30,
+        awayWinProb: 0.25,
+        bttsProb: 0.58,
+        over15Prob: 0.72,
+        over25Prob: 0.44,
+        over35Prob: 0.24,
+        tipKey: 'BTTS_YES',
+        tipName: 'BTTS Yes',
+        tipProb: 0.58,
+      },
+      {
+        fixtureId: 'bt_pending',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-09-01',
+        homeTeam: 'Epsilon FC',
+        awayTeam: 'Zeta Athletic',
+        homeWinProb: 0.40,
+        drawProb: 0.30,
+        awayWinProb: 0.30,
+        bttsProb: 0.50,
+        tipKey: 'HOME_WIN',
+        tipName: 'Epsilon FC Win',
+        tipProb: 0.40,
+      },
+    ],
+  };
+
+  const report = runBacktestComparison(oldExportPayload, {
+    historicalMatchesOverride: history,
+    settingsOverride: DEFAULT_ENGINE_SETTINGS,
+    useCalibration: false,
+    useMelbetOdds: false,
+    sourceLabel: 'old_export_test.json',
+  });
+
+  assert.equal(report.success, true);
+  assert.equal(report.sourceLabel, 'old_export_test.json');
+  assert.equal(report.summary.comparedCount, 3);
+  assert.equal(report.summary.settledCount, 2);
+  assert.equal(report.summary.pendingCount, 1);
+  assert.ok(['LATEST', 'OLD', 'TIE'].includes(report.summary.overallWinner));
+  assert.ok(report.markets.some((m) => m.key === 'PRIMARY_PICK'));
+  assert.ok(report.markets.some((m) => m.key === '1X2' && m.settledCount === 2));
+  assert.ok(report.markets.some((m) => m.key === 'BTTS' && m.settledCount === 2));
+  assert.ok(report.markets.some((m) => m.key === 'OVER_25' && m.settledCount === 2));
+  assert.equal(
+    report.summary.latestBetterCount +
+      report.summary.oldBetterCount +
+      report.summary.bothWonCount +
+      report.summary.bothLostCount,
+    report.summary.settledCount
+  );
+
+  // Invalid payload rejected cleanly
+  const bad = runBacktestComparison({ invalid: true });
+  assert.equal(bad.success, false);
+  assert.ok(bad.error);
+});
+
 

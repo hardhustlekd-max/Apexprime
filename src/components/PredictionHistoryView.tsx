@@ -36,6 +36,7 @@ import {
   Ban,
   Trash2,
   TrendingUp,
+  GitCompare,
 } from 'lucide-react';
 import {
   normalizeDateStr,
@@ -92,6 +93,7 @@ import {
 import { FeaturedTipsEvaluationSection } from './FeaturedTipsEvaluationSection.js';
 import { ValueBetsEvaluationSection } from './ValueBetsEvaluationSection.js';
 import { MarketProbabilityCalibrationSection } from './MarketProbabilityCalibrationSection.js';
+import { BacktestComparisonSection } from './history/BacktestComparisonSection.js';
 import {
   CATEGORY_LABEL_MAP,
   COMPACT_CATEGORY_LABELS,
@@ -205,7 +207,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     () => ClientCache.getCachedImportedEvaluationSync<ImportedEvaluationData>()?.data || null
   );
   const [evalSection, setEvalSection] = usePersistedState<
-    'ALL_MATCHES' | 'MARKET_CALIBRATION' | 'FEATURED_TIPS' | 'VALUE_BETS'
+    'ALL_MATCHES' | 'MARKET_CALIBRATION' | 'FEATURED_TIPS' | 'VALUE_BETS' | 'BACKTEST_COMPARE'
   >(
     'history.evalSection',
     'ALL_MATCHES'
@@ -1629,7 +1631,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         <div
           role="group"
           aria-label="Switch Imported Prediction Evaluation section"
-          className="grid grid-cols-2 gap-2"
+          className="grid grid-cols-2 sm:grid-cols-3 gap-2"
         >
           {(
             [
@@ -1645,12 +1647,20 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 detail: 'Hit rate by %',
                 icon: Target,
               },
+              {
+                id: 'BACKTEST_COMPARE' as const,
+                label: 'Backtest Compare',
+                detail: 'Old vs latest',
+                icon: GitCompare,
+              },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
-            const isActive =
-              (evalSection === 'MARKET_CALIBRATION' ? 'MARKET_CALIBRATION' : 'ALL_MATCHES') ===
-              item.id;
+            const activeImportedSection =
+              evalSection === 'MARKET_CALIBRATION' || evalSection === 'BACKTEST_COMPARE'
+                ? evalSection
+                : 'ALL_MATCHES';
+            const isActive = activeImportedSection === item.id;
             return (
               <button
                 key={item.id}
@@ -1688,7 +1698,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         <div
           role="group"
           aria-label="Switch Prediction Evaluation section"
-          className="grid grid-cols-2 lg:grid-cols-4 gap-2"
+          className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2"
         >
           {(
             [
@@ -1715,6 +1725,12 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 label: 'Value Edge',
                 detail: 'Odds vs model',
                 icon: TrendingUp,
+              },
+              {
+                id: 'BACKTEST_COMPARE' as const,
+                label: 'Backtest Compare',
+                detail: 'Old vs latest',
+                icon: GitCompare,
               },
             ] as const
           ).map((item) => {
@@ -1755,7 +1771,13 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         </div>
       )}
 
-      {evalSection === 'MARKET_CALIBRATION' ? (
+      {evalSection === 'BACKTEST_COMPARE' ? (
+        <BacktestComparisonSection
+          isLoadDataEnabled={isLoadDataEnabled}
+          isLoadDataBlocked={isLoadDataBlocked}
+          onShowToast={onShowToast}
+        />
+      ) : evalSection === 'MARKET_CALIBRATION' ? (
         isLoading && history.length === 0 && !importedEvaluation ? (
           <LoadingState label="Loading historical predictions..." minHeight="min-h-[11.25rem]" />
         ) : (

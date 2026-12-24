@@ -24,6 +24,7 @@ import {
   PublicPerformanceSummary,
   FavoriteLeagueEntry,
   ValueEdgeEvaluationResponse,
+  BacktestComparisonReport,
 } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import { loggerService, TerminalLogEntry } from './loggerService.js';
@@ -1981,6 +1982,62 @@ export class EngineService {
     return {
       success: false,
       error: serverData?.error || 'Failed to evaluate imported predictions',
+    };
+  }
+
+  public static async runBacktestComparison(params: {
+    payload?: any;
+    useSavedHistory?: boolean;
+    sourceLabel?: string;
+    useMelbetOdds?: boolean;
+    useCalibration?: boolean;
+    maxMatches?: number;
+  }): Promise<BacktestComparisonReport> {
+    const serverData = await this.safeJsonFetch('/api/fixtures/predictions/backtest-compare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (serverData && serverData.success) {
+      return serverData as BacktestComparisonReport;
+    }
+    return {
+      success: false,
+      error: serverData?.error || 'Failed to run backtest comparison',
+      ranAt: new Date().toISOString(),
+      sourceLabel: params.sourceLabel || 'Prediction Export',
+      options: {
+        useMelbetOdds: params.useMelbetOdds !== false,
+        useCalibration: params.useCalibration !== false,
+        maxMatches: params.maxMatches ?? 250,
+      },
+      summary: {
+        totalInFile: 0,
+        comparedCount: 0,
+        truncatedCount: 0,
+        settledCount: 0,
+        pendingCount: 0,
+        voidCount: 0,
+        oldWonCount: 0,
+        oldLostCount: 0,
+        latestWonCount: 0,
+        latestLostCount: 0,
+        oldAccuracyPct: 0,
+        latestAccuracyPct: 0,
+        accuracyDeltaPct: 0,
+        latestBetterCount: 0,
+        oldBetterCount: 0,
+        bothWonCount: 0,
+        bothLostCount: 0,
+        pickChangedCount: 0,
+        samePickCount: 0,
+        h2hBttsActiveCount: 0,
+        overallWinner: 'TIE',
+        verdictReason: serverData?.error || 'Failed to run backtest comparison.',
+        elapsedMs: 0,
+      },
+      markets: [],
+      comparisons: [],
     };
   }
 
