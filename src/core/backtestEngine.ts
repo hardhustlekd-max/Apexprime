@@ -35,6 +35,7 @@ import {
   BinaryCalibrationSample,
   CalibrationProfile,
   fitCalibrationProfileFromSamples,
+  fitCalibrationProfileWithHoldout,
   OneX2CalibrationSample,
 } from './calibration.js';
 
@@ -1378,9 +1379,24 @@ export function recalibrateOddsAnchoredLiveProfile(
     const matchIdx = deduped.findIndex((ex) => {
       if (cand.cleanId && ex.cleanId && cand.cleanId === ex.cleanId) return true;
       if (ex.matchDate !== cand.matchDate) return false;
+      const crossSource = cand.isMbPrefix !== ex.isMbPrefix;
+      const homeScoreVal = teamMatchScore(ex.homeTeam, cand.homeTeam);
+      const awayScoreVal = teamMatchScore(ex.awayTeam, cand.awayTeam);
+      if (crossSource) {
+        if (homeScoreVal >= 82 && awayScoreVal >= 82) return true;
+        if (
+          ex.homeScore === cand.homeScore &&
+          ex.awayScore === cand.awayScore &&
+          homeScoreVal >= 72 &&
+          awayScoreVal >= 72
+        ) {
+          return true;
+        }
+        return false;
+      }
       const exLeague = cleanStr(ex.leagueName || ex.league);
       if (candLeague && exLeague && candLeague !== exLeague) return false;
-      return teamMatchScore(ex.homeTeam, cand.homeTeam) >= 82 && teamMatchScore(ex.awayTeam, cand.awayTeam) >= 82;
+      return homeScoreVal >= 82 && awayScoreVal >= 82;
     });
     if (matchIdx === -1) {
       deduped.push(cand);
@@ -1508,10 +1524,10 @@ export function recalibrateOddsAnchoredLiveProfile(
     pushBin('AWAY_WIN', prediction.awayWinProb, actual1X2 === 'A' ? 1 : 0);
   }
 
-  const profile = fitCalibrationProfileFromSamples(
+  const profile = fitCalibrationProfileWithHoldout(
     oneX2Samples,
     binarySamplesMap,
-    'live_platt_odds_anchored_v1',
+    'live_platt_odds_anchored_v2',
     'ODDS_ANCHORED'
   );
   db.saveOddsAnchoredCalibrationProfile(profile);

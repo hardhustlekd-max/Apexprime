@@ -63,11 +63,6 @@ import {
   simulateMatchMonteCarlo as runMatchMonteCarlo,
 } from './poissonMonteCarlo.js';
 import { calculatePredictionMarkets } from './poissonMarkets.js';
-import {
-  EngineProfileConfig,
-  EngineProfileId,
-  resolveEngineProfile,
-} from './engineProfiles.js';
 
 export interface StandingsStrengthEntry {
   teamName: string;
@@ -1651,8 +1646,11 @@ export class ApexEngine {
         gaSum += s === 'HOME' ? om.ftag : om.fthg;
       }
       const priorW = 5 * vL;
-      const attRatio = Math.max(0.55, Math.min(1.75, ((gfSum + priorW * leagueTeamAvgGoals) / (count + priorW)) / leagueTeamAvgGoals));
-      const defRatio = Math.max(0.55, Math.min(1.75, ((gaSum + priorW * leagueTeamAvgGoals) / (count + priorW)) / leagueTeamAvgGoals));
+      const rawAttRatio = ((gfSum + priorW * leagueTeamAvgGoals) / (count + priorW)) / leagueTeamAvgGoals;
+      const rawDefRatio = ((gaSum + priorW * leagueTeamAvgGoals) / (count + priorW)) / leagueTeamAvgGoals;
+      const maxLogRatio = Math.log(1.70);
+      const attRatio = Math.exp(Math.max(-maxLogRatio, Math.min(maxLogRatio, Math.log(Math.max(0.05, rawAttRatio)))));
+      const defRatio = Math.exp(Math.max(-maxLogRatio, Math.min(maxLogRatio, Math.log(Math.max(0.05, rawDefRatio)))));
       const res = { attRatio, defRatio, reliability: count / (count + priorW) };
       oppGoalProfileCache.set(ck, res);
       return res;
@@ -1672,9 +1670,9 @@ export class ApexEngine {
       let matchShotThreatConceded = 0;
       const rawGf = Math.max(0, Number(m.goalsFor) || 0);
       const rawGa = Math.max(0, Number(m.goalsAgainst) || 0);
-      // Mild cap only on extreme freak 6+ blowouts without compressing normal 3-5 goal games
-      const capGf = rawGf <= 4 ? rawGf : 4 + Math.log1p(rawGf - 4) * 1.15;
-      const capGa = rawGa <= 4 ? rawGa : 4 + Math.log1p(rawGa - 4) * 1.15;
+      // Gentle cap only on extreme 6+ goal blowouts so legitimate 4-5 goal matches retain tail signal
+      const capGf = rawGf <= 5 ? rawGf : 5 + Math.log1p(rawGf - 5) * 1.15;
+      const capGa = rawGa <= 5 ? rawGa : 5 + Math.log1p(rawGa - 5) * 1.15;
 
       const hasForShots = m.shotsOnTargetFor !== undefined && m.shotsFor !== undefined;
       const hasAgainstShots = m.shotsOnTargetAgainst !== undefined && m.shotsAgainst !== undefined;
@@ -1736,18 +1734,22 @@ export class ApexEngine {
       const marginResidual = Math.max(-1.5, Math.min(1.5, gd * 0.18 - expectedStrengthGap * 0.025));
       weightedResidualSum += Math.max(-2.5, Math.min(2.5, ptsResidual * 0.78 + marginResidual * 0.22)) * weight;
 
-      // Split opponent adjustment: defense strength scales goals created (xG), attack strength scales goals conceded (xGA)
-      const eloOppFactor = Math.max(0.82, Math.min(1.22, Math.pow(10, (oppEffectiveElo - baselineElo) / 900)));
+      // Split opponent adjustment in symmetric log-space (eliminates Jensen's E[1/X] > 1/E[X] upward xG bias)
+      const logEloOpp = Math.max(-0.20, Math.min(0.20, ((oppEffectiveElo - baselineElo) / 900) * Math.LN10));
       const oppGoalProfile = getOpponentAttackDefense(m.opponent);
-      const oppDefFactor = oppGoalProfile.reliability > 0
-        ? (1 - oppGoalProfile.reliability) * eloOppFactor + oppGoalProfile.reliability * (1 / oppGoalProfile.defRatio)
-        : eloOppFactor;
-      const oppAttFactor = oppGoalProfile.reliability > 0
-        ? (1 - oppGoalProfile.reliability) * (1 / eloOppFactor) + oppGoalProfile.reliability * (1 / oppGoalProfile.attRatio)
-        : 1 / eloOppFactor;
+      const maxLogAdj = Math.log(1.30);
+      const relOpp = oppGoalProfile.reliability;
+      const logDefAdj =
+        relOpp > 0
+          ? (1 - relOpp) * logEloOpp - relOpp * Math.log(oppGoalProfile.defRatio)
+          : logEloOpp;
+      const logAttAdj =
+        relOpp > 0
+          ? (1 - relOpp) * -logEloOpp - relOpp * Math.log(oppGoalProfile.attRatio)
+          : -logEloOpp;
 
-      const clampedDefAdj = Math.max(0.75, Math.min(1.32, oppDefFactor));
-      const clampedAttAdj = Math.max(0.75, Math.min(1.32, oppAttFactor));
+      const clampedDefAdj = Math.exp(Math.max(-maxLogAdj, Math.min(maxLogAdj, logDefAdj)));
+      const clampedAttAdj = Math.exp(Math.max(-maxLogAdj, Math.min(maxLogAdj, logAttAdj)));
 
       const matchAdjustedXG = matchXG * clampedDefAdj;
       const matchAdjustedXGA = matchXGA * clampedAttAdj;
@@ -2114,10 +2116,8 @@ export class ApexEngine {
       beforeDate?: string;
       excludeFixtureId?: string;
       leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
-      engineProfile?: EngineProfileId | EngineProfileConfig | null;
     }
   ): { prediction: PoissonPrediction; homeStats: TeamStatsSummary; awayStats: TeamStatsSummary } {
-    const activeEngineProfile = resolveEngineProfile(options?.engineProfile);
     const beforeDateStr = options?.beforeDate ? normalizeDateStr(options.beforeDate) : '';
     const beforeMs = beforeDateStr ? this.getDateMs(beforeDateStr) : 0;
     const excludeCleanId = options?.excludeFixtureId
@@ -2941,19 +2941,14 @@ export class ApexEngine {
     const stakesRhoShift = isStakesTense ? -0.02 : 0;
     const tempoRhoShift = Math.max(-0.025, Math.min(0.04, (leagueTeamAvg - 1.30) * 0.045));
     const RHO = Math.max(-0.18, Math.min(0.06, baseRho + stakesRhoShift + tempoRhoShift));
-    const sigmaDisp = Math.max(
-      activeEngineProfile.sigmaDispMin,
-      Math.min(activeEngineProfile.sigmaDispMax, 0.20 * vL * activeEngineProfile.sigmaDispScale)
-    );
+    const sigmaDisp = Math.max(0.16, Math.min(0.32, 0.22 * vL));
     const GH_NODES = [-2.02018287, -0.95857246, 0.0, 0.95857246, 2.02018287];
     const GH_WEIGHTS = [0.01125741, 0.22207592, 0.53333333, 0.22207592, 0.01125741];
     const GH_SQRT2_SIGMA = Math.SQRT2 * sigmaDisp;
     const meanShift = -0.5 * sigmaDisp * sigmaDisp;
 
+    // Overdispersion-aware total-goal inversion matching the shared-tempo Gauss-Hermite matrix
     const solveOverdispersedOverK = (targetOverProb: number, kThreshold: number): number | undefined => {
-      if (!activeEngineProfile.useOverdispersedTotalSeed) {
-        return solvePoissonOverK(targetOverProb, kThreshold);
-      }
       if (!Number.isFinite(targetOverProb) || targetOverProb <= 0.01 || targetOverProb >= 0.99) {
         return undefined;
       }
@@ -3086,9 +3081,7 @@ export class ApexEngine {
       if (targets.o25 !== undefined) loss += 1.8 * klBinary(targets.o25, o25);
       if (targets.o15 !== undefined) loss += 0.9 * klBinary(targets.o15, o15);
       if (targets.o35 !== undefined) loss += 0.9 * klBinary(targets.o35, o35);
-      if (targets.o45 !== undefined && activeEngineProfile.over45JointLossWeight > 0) {
-        loss += activeEngineProfile.over45JointLossWeight * klBinary(targets.o45, o45);
-      }
+      if (targets.o45 !== undefined) loss += 0.5 * klBinary(targets.o45, o45);
       if (targets.btts !== undefined) loss += 1.6 * klBinary(targets.btts, btts);
       if (targets.homeCs !== undefined) loss += 0.7 * klBinary(targets.homeCs, hCs);
       if (targets.awayCs !== undefined) loss += 0.7 * klBinary(targets.awayCs, aCs);
@@ -3160,9 +3153,17 @@ export class ApexEngine {
       hasPairedOver35 = pO35 !== undefined && pO35 > 0.01 && pO35 < 0.99;
       hasPairedBtts = pBtts !== undefined && pBtts > 0.01 && pBtts < 0.99;
 
-      mktOver15Prob = pO15 ?? (marketOdds.over15ImpliedProb ? marketOdds.over15ImpliedProb / 1.085 : undefined);
-      mktOver25Prob = pO25 ?? (marketOdds.over25ImpliedProb ? marketOdds.over25ImpliedProb / 1.085 : undefined);
-      mktOver35Prob = pO35 ?? (marketOdds.over35ImpliedProb ? marketOdds.over35ImpliedProb / 1.085 : undefined);
+      const estimateUnpairedFairProb = (rawImp?: number): number | undefined => {
+        if (rawImp === undefined || !Number.isFinite(rawImp) || rawImp <= 0.01 || rawImp >= 0.99) {
+          return undefined;
+        }
+        // Power-method single-line overround estimate removes proportionally more vig from longshots
+        return Math.max(0.02, Math.min(0.98, Math.pow(rawImp, 1.07)));
+      };
+
+      mktOver15Prob = pO15 ?? estimateUnpairedFairProb(marketOdds.over15ImpliedProb);
+      mktOver25Prob = pO25 ?? estimateUnpairedFairProb(marketOdds.over25ImpliedProb);
+      mktOver35Prob = pO35 ?? estimateUnpairedFairProb(marketOdds.over35ImpliedProb);
       const mktOver45Prob = pO45;
       mktBttsYesProb = pBtts ?? (marketOdds.bttsYesImpliedProb ? marketOdds.bttsYesImpliedProb / 1.085 : undefined);
 
@@ -3194,7 +3195,7 @@ export class ApexEngine {
           let totalGoalWeightedSum = 0;
           const addLineEstimate = (prob: number | undefined, k: number, w: number) => {
             if (prob === undefined) return;
-            const est = solveOverdispersedOverK(prob, k);
+            const est = solveOverdispersedOverK(prob, k) ?? solvePoissonOverK(prob, k);
             if (est !== undefined && Number.isFinite(est)) {
               totalGoalWeightedSum += est * w;
               totalWeightSum += w;
@@ -3234,7 +3235,9 @@ export class ApexEngine {
           let targetH = mktHomeProb;
           let targetD = mktDrawProb;
           let targetA = mktAwayProb;
+          let targetO15 = mktOver15Prob;
           let targetO25 = mktOver25Prob;
+          let targetO35 = mktOver35Prob;
           if (Math.abs(sh) >= 0.02) {
             targetH = Math.min(0.95, Math.max(0.02, mktHomeProb + sh * 0.35));
             targetA = Math.min(0.95, Math.max(0.02, mktAwayProb - sh * 0.35));
@@ -3245,7 +3248,20 @@ export class ApexEngine {
             targetA /= targetSum;
           }
           if (Math.abs(so) >= 0.02 && targetO25 !== undefined) {
-            targetO25 = Math.min(0.95, Math.max(0.03, targetO25 + so * 0.35));
+            // Propagate Totals steam coherently in logit space across O1.5, O2.5, and O3.5
+            const clampLogitP = (p: number) => Math.max(0.02, Math.min(0.98, p));
+            const baseO25 = clampLogitP(targetO25);
+            const shiftedO25 = clampLogitP(targetO25 + so * 0.35);
+            const dz =
+              Math.log(shiftedO25 / (1 - shiftedO25)) - Math.log(baseO25 / (1 - baseO25));
+            const applyDz = (p: number, scale: number) => {
+              const c = clampLogitP(p);
+              const z = Math.log(c / (1 - c)) + dz * scale;
+              return Math.max(0.02, Math.min(0.98, 1 / (1 + Math.exp(-z))));
+            };
+            targetO25 = shiftedO25;
+            if (targetO15 !== undefined) targetO15 = Math.max(targetO25, applyDz(targetO15, 0.75));
+            if (targetO35 !== undefined) targetO35 = Math.min(targetO25, applyDz(targetO35, 0.85));
           }
 
           // Joint 2D coordinate refinement of (mktLambda, mktMu) inside the exact over-dispersed Dixon-Coles matrix
@@ -3253,10 +3269,10 @@ export class ApexEngine {
             h: targetH,
             d: targetD,
             a: targetA,
-            o15: mktOver15Prob,
+            o15: targetO15,
             o25: targetO25,
-            o35: mktOver35Prob,
-            o45: activeEngineProfile.over45JointLossWeight > 0 ? mktOver45Prob : undefined,
+            o35: targetO35,
+            o45: mktOver45Prob,
             btts: mktBttsYesProb,
             homeCs: pHomeCS,
             awayCs: pAwayCS,
@@ -3494,24 +3510,15 @@ export class ApexEngine {
       };
 
       if (hasPairedOver15 && mktOver15Prob !== undefined) {
-        const wO15 = Math.min(
-          activeEngineProfile.over15LogitCap,
-          marketOddsWeight * activeEngineProfile.over15LogitFactor
-        );
+        const wO15 = Math.min(0.28, marketOddsWeight * 0.45);
         calibratedOver15 = blendLogit(calibratedOver15, mktOver15Prob, wO15);
       }
       if (hasPairedOver25 && mktOver25Prob !== undefined) {
-        const wO25 = Math.min(
-          activeEngineProfile.over25LogitCap,
-          marketOddsWeight * activeEngineProfile.over25LogitFactor
-        );
+        const wO25 = Math.min(0.42, marketOddsWeight * 0.72);
         calibratedOver25 = blendLogit(calibratedOver25, mktOver25Prob, wO25);
       }
       if (hasPairedOver35 && mktOver35Prob !== undefined) {
-        const wO35 = Math.min(
-          activeEngineProfile.over35LogitCap,
-          marketOddsWeight * activeEngineProfile.over35LogitFactor
-        );
+        const wO35 = Math.min(0.46, marketOddsWeight * 0.78);
         calibratedOver35 = blendLogit(calibratedOver35, mktOver35Prob, wO35);
       }
       if (hasPairedBtts && mktBttsYesProb !== undefined) {
@@ -3523,33 +3530,6 @@ export class ApexEngine {
       calibratedOver15 = clampP(calibratedOver15);
       calibratedOver25 = Math.max(0.01, Math.min(calibratedOver15, calibratedOver25));
       calibratedOver35 = Math.max(0.01, Math.min(calibratedOver25, calibratedOver35));
-    }
-
-    // Optional profile-scoped Totals-only logit calibration (BTTS is strictly excluded)
-    if (
-      !activeEngineProfile.isBaseline &&
-      (activeEngineProfile.over15LogitShift !== 0 ||
-        activeEngineProfile.over25LogitShift !== 0 ||
-        activeEngineProfile.over35LogitShift !== 0 ||
-        activeEngineProfile.over25DispersionSlope !== 1.0 ||
-        activeEngineProfile.over35DispersionSlope !== 1.0)
-    ) {
-      const adjustLogit = (p: number, slope: number, shift: number) => {
-        const c = Math.max(0.01, Math.min(0.99, p));
-        const z = slope * Math.log(c / (1 - c)) + shift;
-        return Math.max(0.01, Math.min(0.99, 1 / (1 + Math.exp(-z))));
-      };
-      calibratedOver15 = adjustLogit(calibratedOver15, 1.0, activeEngineProfile.over15LogitShift);
-      calibratedOver25 = adjustLogit(
-        calibratedOver25,
-        activeEngineProfile.over25DispersionSlope,
-        activeEngineProfile.over25LogitShift
-      );
-      calibratedOver35 = adjustLogit(
-        calibratedOver35,
-        activeEngineProfile.over35DispersionSlope,
-        activeEngineProfile.over35LogitShift
-      );
     }
 
     // Phase 2: Team-level venue-aware scoring/clean-sheet consistency residual
@@ -3680,15 +3660,18 @@ export class ApexEngine {
           }
         }
 
-        // Check simultaneous marginal convergence
-        let cH = 0, cD = 0, cO25 = 0, cB = 0, cTot = 0;
+        // Check simultaneous marginal convergence across 1X2, ALL Totals lines (O1.5/O2.5/O3.5), and BTTS
+        let cH = 0, cD = 0, cO15 = 0, cO25 = 0, cO35 = 0, cB = 0, cTot = 0;
         for (let h = 0; h <= MAX_GOALS; h++) {
           for (let a = 0; a <= MAX_GOALS; a++) {
             const p = matrix[h][a];
             cTot += p;
             if (h > a) cH += p;
             else if (h === a) cD += p;
-            if (h + a > 2) cO25 += p;
+            const tot = h + a;
+            if (tot > 1) cO15 += p;
+            if (tot > 2) cO25 += p;
+            if (tot > 3) cO35 += p;
             if (h > 0 && a > 0) cB += p;
           }
         }
@@ -3696,7 +3679,9 @@ export class ApexEngine {
         const maxErr = Math.max(
           Math.abs(cH * inv - finalHomeWin),
           Math.abs(cD * inv - finalDraw),
+          Math.abs(cO15 * inv - calibratedOver15),
           Math.abs(cO25 * inv - calibratedOver25),
+          Math.abs(cO35 * inv - calibratedOver35),
           Math.abs(cB * inv - bttsTargetYes)
         );
         if (maxErr < 1e-5) break;
@@ -3809,8 +3794,6 @@ export class ApexEngine {
     options?: {
       effectiveMinDepth?: number;
       leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
-      engineProfile?: EngineProfileId | EngineProfileConfig | null;
-      calibrationProfile?: CalibrationProfile | null;
     }
   ): {
     markets: MarketOption[];

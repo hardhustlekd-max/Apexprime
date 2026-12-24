@@ -1775,8 +1775,6 @@ export interface BacktestComparisonReport {
     useMelbetOdds: boolean;
     useCalibration: boolean;
     maxMatches: number;
-    engineProfileId?: 'baseline' | 'non_btts_v2';
-    engineProfileLabel?: string;
   };
   summary: {
     totalInFile: number;
@@ -1803,8 +1801,6 @@ export interface BacktestComparisonReport {
     overallWinner: BacktestComparisonWinner;
     verdictReason: string;
     calibrationVersion?: string;
-    engineProfileId?: 'baseline' | 'non_btts_v2';
-    engineProfileLabel?: string;
     elapsedMs: number;
   };
   markets: BacktestMarketComparisonSummary[];

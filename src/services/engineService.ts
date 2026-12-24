@@ -1992,7 +1992,6 @@ export class EngineService {
     useMelbetOdds?: boolean;
     useCalibration?: boolean;
     maxMatches?: number;
-    engineProfileId?: 'baseline' | 'non_btts_v2';
   }): Promise<BacktestComparisonReport> {
     const serverData = await this.safeJsonFetch('/api/fixtures/predictions/backtest-compare', {
       method: 'POST',
@@ -2011,7 +2010,6 @@ export class EngineService {
         useMelbetOdds: params.useMelbetOdds !== false,
         useCalibration: params.useCalibration !== false,
         maxMatches: params.maxMatches ?? 250,
-        engineProfileId: params.engineProfileId ?? 'baseline',
       },
       summary: {
         totalInFile: 0,

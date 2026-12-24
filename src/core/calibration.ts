@@ -358,6 +358,130 @@ export function fitCalibrationProfileFromSamples(
   };
 }
 
+function evalBinaryLogLoss(samples: BinaryCalibrationSample[], params?: BinaryPlattParams): number {
+  if (samples.length === 0) return 0;
+  let total = 0;
+  for (const s of samples) {
+    const raw = clampProb(s.prob);
+    const p =
+      params && (Math.abs(params.slope - 1) >= 1e-4 || Math.abs(params.intercept) >= 1e-4)
+        ? clampProb(sigmoid(params.slope * logit(raw) + params.intercept))
+        : raw;
+    total -= s.actual * Math.log(p) + (1 - s.actual) * Math.log(1 - p);
+  }
+  return total / samples.length;
+}
+
+function evalOneX2LogLoss(samples: OneX2CalibrationSample[], params?: OneX2CalibrationParams): number {
+  if (samples.length === 0) return 0;
+  let total = 0;
+  for (const s of samples) {
+    const sum = (s.pHome + s.pDraw + s.pAway) || 1;
+    let pH = clampProb(s.pHome / sum);
+    let pD = clampProb(s.pDraw / sum);
+    let pA = clampProb(s.pAway / sum);
+    if (
+      params &&
+      (Math.abs(params.invTemp - 1) >= 1e-4 ||
+        Math.abs(params.biasH) >= 1e-4 ||
+        Math.abs(params.biasD) >= 1e-4 ||
+        Math.abs(params.biasA) >= 1e-4)
+    ) {
+      const zH = params.invTemp * Math.log(pH) + params.biasH;
+      const zD = params.invTemp * Math.log(pD) + params.biasD;
+      const zA = params.invTemp * Math.log(pA) + params.biasA;
+      const maxZ = Math.max(zH, zD, zA);
+      const eH = Math.exp(zH - maxZ);
+      const eD = Math.exp(zD - maxZ);
+      const eA = Math.exp(zA - maxZ);
+      const denom = eH + eD + eA || 1;
+      pH = eH / denom;
+      pD = eD / denom;
+      pA = eA / denom;
+    }
+    const pTrue = s.actual === 'H' ? pH : s.actual === 'D' ? pD : pA;
+    total -= Math.log(Math.max(1e-6, pTrue));
+  }
+  return total / samples.length;
+}
+
+/**
+ * Fits calibration parameters on the oldest 75% of chronologically ordered samples
+ * and validates each market on the newest 25% holdout slice. Any market whose holdout
+ * Log-Loss fails to improve over identity cleanly reverts to identity.
+ */
+export function fitCalibrationProfileWithHoldout(
+  oneX2Samples: OneX2CalibrationSample[],
+  binarySamplesMap: Map<MarketKey, BinaryCalibrationSample[]>,
+  version = 'live_platt_odds_anchored_v2',
+  regime: 'ODDS_ANCHORED' | 'STATS_ONLY' = 'ODDS_ANCHORED',
+  holdoutFraction = 0.25
+): CalibrationProfile {
+  const nTotal = oneX2Samples.length;
+  if (nTotal < 80) {
+    return {
+      version,
+      fittedAt: new Date().toISOString(),
+      sampleCount: nTotal,
+      regime,
+      oneX2: { invTemp: 1.0, biasH: 0.0, biasD: 0.0, biasA: 0.0, n: nTotal },
+      binary: {},
+    };
+  }
+
+  const splitIdx = Math.max(60, Math.min(nTotal - 20, Math.floor(nTotal * (1 - holdoutFraction))));
+  const oneX2Train = oneX2Samples.slice(0, splitIdx);
+  const oneX2Val = oneX2Samples.slice(splitIdx);
+  const candOneX2 = fitOneX2Calibration(oneX2Train);
+  const baseOneX2Loss = evalOneX2LogLoss(oneX2Val);
+  const candOneX2Loss = evalOneX2LogLoss(oneX2Val, candOneX2);
+  const acceptedOneX2: OneX2CalibrationParams =
+    candOneX2Loss < baseOneX2Loss - 5e-4
+      ? { ...candOneX2, n: nTotal }
+      : { invTemp: 1.0, biasH: 0.0, biasD: 0.0, biasA: 0.0, n: nTotal };
+
+  const binary: Partial<Record<MarketKey, BinaryPlattParams>> = {};
+  const targetKeys: MarketKey[] = [
+    'OVER_15',
+    'OVER_25',
+    'OVER_35',
+    'BTTS_YES',
+    'DOUBLE_CHANCE_1X',
+    'DOUBLE_CHANCE_X2',
+    'HOME_UNDER_25',
+    'AWAY_UNDER_25',
+    'HOME_WIN',
+    'AWAY_WIN',
+  ];
+
+  for (const mk of targetKeys) {
+    const list = binarySamplesMap.get(mk) || [];
+    if (list.length < 80) {
+      binary[mk] = { slope: 1.0, intercept: 0.0, n: list.length };
+      continue;
+    }
+    const mkSplit = Math.max(60, Math.min(list.length - 20, Math.floor(list.length * (1 - holdoutFraction))));
+    const train = list.slice(0, mkSplit);
+    const val = list.slice(mkSplit);
+    const cand = fitBinaryPlatt(train);
+    const baseLoss = evalBinaryLogLoss(val);
+    const candLoss = evalBinaryLogLoss(val, cand);
+    binary[mk] =
+      candLoss < baseLoss - 5e-4
+        ? { ...cand, n: list.length }
+        : { slope: 1.0, intercept: 0.0, n: list.length };
+  }
+
+  return {
+    version,
+    fittedAt: new Date().toISOString(),
+    sampleCount: nTotal,
+    regime,
+    oneX2: acceptedOneX2,
+    binary,
+  };
+}
+
 export function applyCalibrationToOneX2(
   pHome: number,
   pDraw: number,

@@ -23,18 +23,12 @@ import { buildLeagueVolatilityLookup, resolveLeagueVolatility } from './leagueVo
 import { buildLeagueRuleLookup, resolveLeagueRule } from './leagueRules.js';
 import { getPersistedEngineSettings } from './predictionsImportEvaluator.js';
 import { recalibrateOddsAnchoredLiveProfile } from './backtestEngine.js';
-import {
-  EngineProfileId,
-  normalizeEngineProfileId,
-  resolveEngineProfile,
-} from './engineProfiles.js';
 
 export interface BacktestComparisonOptions {
   useMelbetOdds?: boolean;
   useCalibration?: boolean;
   maxMatches?: number;
   sourceLabel?: string;
-  engineProfileId?: EngineProfileId | string;
   historicalMatchesOverride?: HistoricalMatch[];
   settingsOverride?: EngineSettings;
 }
@@ -199,7 +193,6 @@ export function runBacktestComparison(
   const useCalibration = options?.useCalibration !== false;
   const maxMatches = Math.max(10, Math.min(500, Math.floor(options?.maxMatches ?? 250)));
   const sourceLabel = options?.sourceLabel || 'Uploaded Prediction Export';
-  const engineProfile = resolveEngineProfile(normalizeEngineProfileId(options?.engineProfileId));
 
   const extracted = extractRawListFromPayload(payload);
   if (!extracted || extracted.list.length === 0) {
@@ -208,13 +201,7 @@ export function runBacktestComparison(
       error: 'Invalid JSON format or empty file: expected an array or object containing "predictions", "fixtures", or "evaluated".',
       ranAt: new Date().toISOString(),
       sourceLabel,
-      options: {
-        useMelbetOdds,
-        useCalibration,
-        maxMatches,
-        engineProfileId: engineProfile.id,
-        engineProfileLabel: engineProfile.label,
-      },
+      options: { useMelbetOdds, useCalibration, maxMatches },
       summary: {
         totalInFile: 0,
         comparedCount: 0,
@@ -419,6 +406,8 @@ export function runBacktestComparison(
         : predictedAtRaw
         ? Date.parse(String(predictedAtRaw)) || 0
         : 0;
+    const homeScore = hasScore ? Number(hScoreRaw) : null;
+    const awayScore = hasScore ? Number(aScoreRaw) : null;
     return {
       ...entry,
       cleanId,
@@ -426,6 +415,8 @@ export function runBacktestComparison(
       awayTeam,
       league,
       hasScore,
+      homeScore,
+      awayScore,
       hasMelbetOdds,
       isMbPrefix,
       predictedAtMs,
@@ -445,8 +436,25 @@ export function runBacktestComparison(
     const dupIdx = dedupedItems.findIndex((ex) => {
       if (cand.cleanId && ex.cleanId && cand.cleanId === ex.cleanId) return true;
       if (ex.normDate !== cand.normDate) return false;
+      const crossSource = cand.isMbPrefix !== ex.isMbPrefix;
+      const homeMatch = teamMatchScore(ex.homeTeam, cand.homeTeam);
+      const awayMatch = teamMatchScore(ex.awayTeam, cand.awayTeam);
+      if (crossSource) {
+        if (homeMatch >= 82 && awayMatch >= 82) return true;
+        if (
+          cand.hasScore &&
+          ex.hasScore &&
+          ex.homeScore === cand.homeScore &&
+          ex.awayScore === cand.awayScore &&
+          homeMatch >= 72 &&
+          awayMatch >= 72
+        ) {
+          return true;
+        }
+        return false;
+      }
       if (cand.league && ex.league && cand.league !== ex.league) return false;
-      return teamMatchScore(ex.homeTeam, cand.homeTeam) >= 82 && teamMatchScore(ex.awayTeam, cand.awayTeam) >= 82;
+      return homeMatch >= 82 && awayMatch >= 82;
     });
     if (dupIdx === -1) {
       dedupedItems.push(cand);
@@ -713,7 +721,6 @@ export function runBacktestComparison(
         beforeDate: matchDate,
         excludeFixtureId: fixtureId || undefined,
         leagueRule: activeRule,
-        engineProfile,
       }
     );
 
@@ -723,11 +730,7 @@ export function runBacktestComparison(
       homeTeam,
       awayTeam,
       oddsForEngine,
-      {
-        leagueRule: activeRule,
-        engineProfile,
-        calibrationProfile: useCalibration ? (calibrationProfile ?? undefined) : null,
-      }
+      { leagueRule: activeRule }
     );
 
     const latestTipKey =
@@ -1020,13 +1023,7 @@ export function runBacktestComparison(
     ranAt: new Date().toISOString(),
     sourceLabel: extracted.fileLabel || sourceLabel,
     sourceExportedAt: extracted.exportedAt,
-    options: {
-      useMelbetOdds,
-      useCalibration,
-      maxMatches,
-      engineProfileId: engineProfile.id,
-      engineProfileLabel: engineProfile.label,
-    },
+    options: { useMelbetOdds, useCalibration, maxMatches },
     summary: {
       totalInFile,
       comparedCount: comparisons.length,
@@ -1052,8 +1049,6 @@ export function runBacktestComparison(
       overallWinner,
       verdictReason,
       calibrationVersion: activeCalibrationLabel,
-      engineProfileId: engineProfile.id,
-      engineProfileLabel: engineProfile.label,
       elapsedMs: Date.now() - startedAt,
     },
     markets,
