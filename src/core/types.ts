@@ -1780,6 +1780,7 @@ export interface BacktestComparisonReport {
     totalInFile: number;
     comparedCount: number;
     truncatedCount: number;
+    duplicatesRemovedCount?: number;
     settledCount: number;
     pendingCount: number;
     voidCount: number;

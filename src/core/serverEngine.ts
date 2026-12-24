@@ -43,7 +43,7 @@ import {
   resolveLeagueRule,
 } from './leagueRules.js';
 import { CalibrationProfile, getActiveCalibrationProfile, setActiveCalibrationProfile } from './calibration.js';
-import { recalibrateAndSaveLiveProfile } from './backtestEngine.js';
+import { recalibrateAndSaveLiveProfile, recalibrateOddsAnchoredLiveProfile } from './backtestEngine.js';
 
 interface StandingsLookupIndex {
   byUrl: Map<string, LeagueStandingTable>;
@@ -614,6 +614,34 @@ export class ServerEngine {
     if (activeProfile) {
       setActiveCalibrationProfile(activeProfile);
     }
+
+    let oddsCalProfile = isSqliteEnabled()
+      ? db.getOddsAnchoredCalibrationProfile() || getActiveCalibrationProfile('ODDS_ANCHORED')
+      : getActiveCalibrationProfile('ODDS_ANCHORED');
+    const oddsCalAgeMs = oddsCalProfile?.fittedAt ? Date.now() - Date.parse(oddsCalProfile.fittedAt) : Infinity;
+    const isOddsCalStale = !oddsCalProfile || !Number.isFinite(oddsCalAgeMs) || oddsCalAgeMs > 72 * 60 * 60 * 1000;
+
+    if (isSqliteEnabled() && (options?.force || isOddsCalStale)) {
+      try {
+        const recalibratedOdds = recalibrateOddsAnchoredLiveProfile(matchesOverride);
+        if (recalibratedOdds) {
+          oddsCalProfile = recalibratedOdds;
+          if (!options?.quiet) {
+            loggerService.addLog({
+              level: 'INFO',
+              category: 'PREDICTION',
+              source: 'ServerEngine',
+              message: `Refreshed ODDS_ANCHORED CalibrationProfile (${recalibratedOdds.sampleCount} settled Melbet matches)`,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    if (oddsCalProfile) {
+      setActiveCalibrationProfile(oddsCalProfile);
+    }
+
     return activeProfile ?? null;
   }
 

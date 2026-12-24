@@ -3438,7 +3438,7 @@ export class ApexEngine {
       const pMkt = clampB(mktBttsYesProb);
       const zMod = Math.log(pMod / (1 - pMod));
       const zMkt = Math.log(pMkt / (1 - pMkt));
-      const wBtts = Math.min(0.42, marketOddsWeight * 0.72);
+      const wBtts = Math.min(0.76, Math.max(0.55, marketOddsWeight * 1.38));
       const zBlend = (1 - wBtts) * zMod + wBtts * zMkt;
       calibratedBtts = clampB(1 / (1 + Math.exp(-zBlend)));
     }
@@ -3453,12 +3453,15 @@ export class ApexEngine {
         if (a > 0) pAwayScoresRaw += matrix[h][a];
       }
     }
+    const consistencyOddsWeight = hasPairedBtts
+      ? Math.min(1, marketOddsWeight * 1.35)
+      : marketOddsWeight;
     const consistencyAdj = this.computeTeamScoringConsistencyAdjustment(
       homeSeasonRecent,
       awaySeasonRecent,
       pHomeScoresRaw,
       pAwayScoresRaw,
-      marketOddsWeight
+      consistencyOddsWeight
     );
     calibratedBtts = Math.max(0.01, Math.min(0.99, calibratedBtts + consistencyAdj.bttsDelta));
 

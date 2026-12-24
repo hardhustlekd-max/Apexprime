@@ -12,13 +12,13 @@ import {
   ScrapedMarketOdds,
 } from './types.js';
 import { getRelativeDateStr, normalizeDateStr } from './dateUtils.js';
-import { isSimulationLeague } from './leagueMapper.js';
+import { cleanStr, isSimulationLeague } from './leagueMapper.js';
 import { teamMatchScore } from './feedParser.js';
 import { evaluateMarketOutcome, normalizeMarketKey } from './marketEvaluator.js';
 import { ApexEngine } from './poisson.js';
 import { sqliteDb, isSqliteEnabled } from './sqliteClient.js';
 import { db } from './db.js';
-import { getActiveCalibrationProfile } from './calibration.js';
+import { getActiveCalibrationProfile, setActiveCalibrationProfile } from './calibration.js';
 import { buildLeagueVolatilityLookup, resolveLeagueVolatility } from './leagueVolatility.js';
 import { buildLeagueRuleLookup, resolveLeagueRule } from './leagueRules.js';
 import { getPersistedEngineSettings } from './predictionsImportEvaluator.js';
@@ -189,6 +189,7 @@ export function runBacktestComparison(
         totalInFile: 0,
         comparedCount: 0,
         truncatedCount: 0,
+        duplicatesRemovedCount: 0,
         settledCount: 0,
         pendingCount: 0,
         voidCount: 0,
@@ -218,8 +219,23 @@ export function runBacktestComparison(
   const sqliteActive = isSqliteEnabled();
   const settings = options?.settingsOverride ?? getPersistedEngineSettings();
   const calibrationProfile = useCalibration
-    ? (sqliteActive ? db.getCalibrationProfile() : null) || getActiveCalibrationProfile()
+    ? (sqliteActive ? db.getCalibrationProfile() : null) || getActiveCalibrationProfile('STATS_ONLY')
     : null;
+  const oddsAnchoredProfile = useCalibration
+    ? (sqliteActive ? db.getOddsAnchoredCalibrationProfile() : null) || getActiveCalibrationProfile('ODDS_ANCHORED')
+    : null;
+  if (calibrationProfile) {
+    setActiveCalibrationProfile(calibrationProfile);
+  }
+  if (oddsAnchoredProfile) {
+    setActiveCalibrationProfile(oddsAnchoredProfile);
+  }
+  const activeCalibrationLabel =
+    useMelbetOdds && oddsAnchoredProfile
+      ? calibrationProfile
+        ? `${oddsAnchoredProfile.version} + ${calibrationProfile.version}`
+        : oddsAnchoredProfile.version
+      : calibrationProfile?.version;
 
   const volLookup = sqliteActive ? buildLeagueVolatilityLookup(db.getAllLeagueVolatilities()) : buildLeagueVolatilityLookup([]);
   const ruleLookup = sqliteActive ? buildLeagueRuleLookup(db.getAllLeagueRules()) : buildLeagueRuleLookup([]);
@@ -329,11 +345,82 @@ export function runBacktestComparison(
     candidateItems.push({ raw: item, normDate });
   }
 
+  // Deduplicate mirror fixtures (e.g. mb_ vs fs_ rows representing the same match),
+  // keeping the richer row (settled score > Melbet odds > mb_ prefix > newer timestamp).
+  const candidateMeta = candidateItems.map((entry) => {
+    const raw = entry.raw;
+    const fixtureId = String(raw.fixtureId || raw.id || '').trim();
+    const cleanId = cleanFixtureId(fixtureId);
+    const homeTeam = String(raw.homeTeam || raw.home_team || '').trim();
+    const awayTeam = String(raw.awayTeam || raw.away_team || '').trim();
+    const league = cleanStr(String(raw.leagueName || raw.league_name || raw.league || ''));
+    const hScoreRaw = raw.actualScore?.home ?? raw.homeScore ?? raw.home_score;
+    const aScoreRaw = raw.actualScore?.away ?? raw.awayScore ?? raw.away_score;
+    const hasScore =
+      hScoreRaw !== null &&
+      hScoreRaw !== undefined &&
+      hScoreRaw !== '' &&
+      aScoreRaw !== null &&
+      aScoreRaw !== undefined &&
+      aScoreRaw !== '' &&
+      Number.isFinite(Number(hScoreRaw)) &&
+      Number.isFinite(Number(aScoreRaw));
+    const hasMelbetOdds =
+      raw?.marketOdds?.provider === 'MELBET' ||
+      raw?.full_fixture_json?.marketOdds?.provider === 'MELBET' ||
+      raw?.fullFixture?.marketOdds?.provider === 'MELBET';
+    const isMbPrefix = fixtureId.startsWith('mb_');
+    const predictedAtRaw = raw.predictedAt || raw.predicted_at || raw.timestamp || '';
+    const predictedAtMs =
+      typeof predictedAtRaw === 'number'
+        ? predictedAtRaw
+        : predictedAtRaw
+        ? Date.parse(String(predictedAtRaw)) || 0
+        : 0;
+    return {
+      ...entry,
+      cleanId,
+      homeTeam,
+      awayTeam,
+      league,
+      hasScore,
+      hasMelbetOdds,
+      isMbPrefix,
+      predictedAtMs,
+    };
+  });
+
+  const isRicherRow = (existing: (typeof candidateMeta)[number], next: (typeof candidateMeta)[number]): boolean => {
+    if (next.hasScore !== existing.hasScore) return next.hasScore;
+    if (next.hasMelbetOdds !== existing.hasMelbetOdds) return next.hasMelbetOdds;
+    if (next.isMbPrefix !== existing.isMbPrefix) return next.isMbPrefix;
+    return next.predictedAtMs > existing.predictedAtMs;
+  };
+
+  const dedupedItems: typeof candidateMeta = [];
+  let duplicatesRemovedCount = 0;
+  for (const cand of candidateMeta) {
+    const dupIdx = dedupedItems.findIndex((ex) => {
+      if (cand.cleanId && ex.cleanId && cand.cleanId === ex.cleanId) return true;
+      if (ex.normDate !== cand.normDate) return false;
+      if (cand.league && ex.league && cand.league !== ex.league) return false;
+      return teamMatchScore(ex.homeTeam, cand.homeTeam) >= 82 && teamMatchScore(ex.awayTeam, cand.awayTeam) >= 82;
+    });
+    if (dupIdx === -1) {
+      dedupedItems.push(cand);
+    } else {
+      duplicatesRemovedCount++;
+      if (isRicherRow(dedupedItems[dupIdx], cand)) {
+        dedupedItems[dupIdx] = cand;
+      }
+    }
+  }
+
   const totalInFile = candidateItems.length;
   // Prioritize most recent matches when truncating, then sort chronologically ascending for causal Elo reuse
-  const sortedNewestFirst = candidateItems.sort((a, b) => b.normDate.localeCompare(a.normDate));
+  const sortedNewestFirst = dedupedItems.sort((a, b) => b.normDate.localeCompare(a.normDate));
   const selected = sortedNewestFirst.slice(0, maxMatches).sort((a, b) => a.normDate.localeCompare(b.normDate));
-  const truncatedCount = Math.max(0, totalInFile - selected.length);
+  const truncatedCount = Math.max(0, dedupedItems.length - selected.length);
 
   // Build monotonic causal prior history cursor + league index
   const priorMatches: HistoricalMatch[] = [];
@@ -579,7 +666,7 @@ export function runBacktestComparison(
       },
       null,
       {
-        calibrationProfile,
+        calibrationProfile: useCalibration ? (calibrationProfile ?? undefined) : null,
         beforeDate: matchDate,
         excludeFixtureId: fixtureId || undefined,
         leagueRule: activeRule,
@@ -876,6 +963,10 @@ export function runBacktestComparison(
     }
   }
 
+  if (duplicatesRemovedCount > 0) {
+    verdictReason = `${verdictReason} (${duplicatesRemovedCount} duplicate row${duplicatesRemovedCount === 1 ? '' : 's'} removed)`;
+  }
+
   return {
     success: true,
     ranAt: new Date().toISOString(),
@@ -886,6 +977,7 @@ export function runBacktestComparison(
       totalInFile,
       comparedCount: comparisons.length,
       truncatedCount,
+      duplicatesRemovedCount,
       settledCount,
       pendingCount,
       voidCount,
@@ -905,7 +997,7 @@ export function runBacktestComparison(
       h2hBttsActiveCount,
       overallWinner,
       verdictReason,
-      calibrationVersion: calibrationProfile?.version,
+      calibrationVersion: activeCalibrationLabel,
       elapsedMs: Date.now() - startedAt,
     },
     markets,

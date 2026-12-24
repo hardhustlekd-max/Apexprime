@@ -19,6 +19,11 @@ import {
 } from './leagueRules.js';
 import { DEFAULT_ENGINE_SETTINGS, HistoricalMatch, ScrapedMarketOdds } from './types.js';
 import { runBacktestComparison } from './backtestComparison.js';
+import {
+  CalibrationProfile,
+  getCalibrationProfileForRegime,
+  setActiveCalibrationProfile,
+} from './calibration.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
   const teams = ['Alpha FC', 'Beta United', 'Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Athletic'];
@@ -488,5 +493,181 @@ test('computeTeamScoringConsistencyAdjustment distinguishes steady vs streaky te
   assert.ok(dampedMild.bttsDelta > 0 && dampedMild.bttsDelta < mildAdj.bttsDelta);
 });
 
+test('paired devigged Melbet BTTS odds strongly anchor BTTS probability in logit space', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const statsRes = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    null,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  );
 
+  // Rich Melbet market with paired BTTS strongly favoring Yes (~0.72 devigged)
+  const richOdds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 2.1,
+    drawOdds: 3.4,
+    awayOdds: 3.3,
+    over15Odds: 1.18,
+    under15Odds: 4.5,
+    over25Odds: 1.62,
+    under25Odds: 2.25,
+    over35Odds: 2.55,
+    under35Odds: 1.5,
+    bttsYesOdds: 1.32,
+    bttsNoOdds: 3.4,
+  };
 
+  const anchoredRes = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    richOdds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  );
+
+  const pYesRaw = 1 / 1.32;
+  const pNoRaw = 1 / 3.4;
+  const pMktBtts = pYesRaw / (pYesRaw + pNoRaw);
+  const distStats = Math.abs(statsRes.prediction.bttsProb - pMktBtts);
+  const distAnchored = Math.abs(anchoredRes.prediction.bttsProb - pMktBtts);
+
+  // Combined effective weight (~0.88 for rich Melbet) should pull the prediction within 20% of the gap
+  assert.ok(distStats > 0.15, `Expected clear gap between stats BTTS and sharp market (${distStats})`);
+  assert.ok(
+    distAnchored < distStats * 0.25,
+    `Expected sharp paired BTTS odds to close >75% of the gap (statsDist=${distStats.toFixed(4)}, anchoredDist=${distAnchored.toFixed(4)})`
+  );
+});
+
+test('getCalibrationProfileForRegime keeps STATS_ONLY and ODDS_ANCHORED profiles isolated', () => {
+  const statsProfile: CalibrationProfile = {
+    version: 'stats_test_v1',
+    fittedAt: '2026-12-20T00:00:00Z',
+    sampleCount: 150,
+    regime: 'STATS_ONLY',
+    oneX2: { invTemp: 0.9, biasH: 0.02, biasD: -0.02, biasA: 0, n: 150 },
+    binary: { BTTS_YES: { slope: 0.95, intercept: 0.03, n: 150 } },
+  };
+  const oddsProfile: CalibrationProfile = {
+    version: 'odds_test_v1',
+    fittedAt: '2026-12-20T00:00:00Z',
+    sampleCount: 90,
+    regime: 'ODDS_ANCHORED',
+    oneX2: { invTemp: 1.0, biasH: 0, biasD: 0, biasA: 0, n: 90 },
+    binary: { BTTS_YES: { slope: 1.04, intercept: -0.02, n: 90 } },
+  };
+
+  setActiveCalibrationProfile(null);
+  try {
+    // Only STATS_ONLY loaded -> ODDS_ANCHORED must NOT receive STATS_ONLY profile
+    setActiveCalibrationProfile(statsProfile);
+    assert.equal(getCalibrationProfileForRegime(statsProfile, 'STATS_ONLY')?.version, 'stats_test_v1');
+    assert.equal(getCalibrationProfileForRegime(statsProfile, 'ODDS_ANCHORED'), null);
+
+    // Load ODDS_ANCHORED too -> each regime resolves strictly to its own profile
+    setActiveCalibrationProfile(oddsProfile);
+    assert.equal(getCalibrationProfileForRegime(statsProfile, 'ODDS_ANCHORED')?.version, 'odds_test_v1');
+    assert.equal(getCalibrationProfileForRegime(undefined, 'ODDS_ANCHORED')?.version, 'odds_test_v1');
+    assert.equal(getCalibrationProfileForRegime(oddsProfile, 'STATS_ONLY')?.version, 'stats_test_v1');
+    assert.equal(getCalibrationProfileForRegime(null, 'ODDS_ANCHORED'), null);
+  } finally {
+    setActiveCalibrationProfile(null);
+  }
+});
+
+test('runBacktestComparison deduplicates mirror mb_/fs_ rows and keeps the richer record', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const payload = {
+    exportedAt: '2026-07-02T00:00:00Z',
+    predictions: [
+      {
+        fixtureId: 'fs_abc123',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-07-01',
+        homeTeam: 'Alpha FC',
+        awayTeam: 'Beta United',
+        homeWinProb: 0.45,
+        drawProb: 0.28,
+        awayWinProb: 0.27,
+        bttsProb: 0.52,
+        over25Prob: 0.50,
+        tipKey: 'HOME_WIN',
+        status: 'PENDING',
+      },
+      {
+        fixtureId: 'mb_abc123',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-07-01',
+        homeTeam: 'Alpha FC',
+        awayTeam: 'Beta United',
+        homeWinProb: 0.48,
+        drawProb: 0.27,
+        awayWinProb: 0.25,
+        bttsProb: 0.55,
+        over25Prob: 0.53,
+        tipKey: 'HOME_WIN',
+        homeScore: 2,
+        awayScore: 1,
+        status: 'FINISHED',
+      },
+      {
+        fixtureId: 'mb_xyz999',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-07-01',
+        homeTeam: 'Gamma Town',
+        awayTeam: 'Delta City',
+        homeWinProb: 0.51,
+        drawProb: 0.25,
+        awayWinProb: 0.24,
+        bttsProb: 0.49,
+        over25Prob: 0.47,
+        tipKey: 'HOME_WIN',
+        homeScore: 1,
+        awayScore: 0,
+        status: 'FINISHED',
+      },
+    ],
+  };
+
+  const report = runBacktestComparison(payload, {
+    historicalMatchesOverride: history,
+    settingsOverride: DEFAULT_ENGINE_SETTINGS,
+    useCalibration: false,
+    useMelbetOdds: false,
+  });
+
+  assert.equal(report.success, true);
+  assert.equal(report.summary.totalInFile, 3);
+  assert.equal(report.summary.duplicatesRemovedCount, 1);
+  assert.equal(report.summary.comparedCount, 2);
+  assert.equal(report.summary.settledCount, 2);
+  assert.ok(report.summary.verdictReason.includes('1 duplicate row removed'));
+  // Richer mb_abc123 row kept over pending fs_abc123 row
+  const kept = report.comparisons.find((c) => c.homeTeam === 'Alpha FC');
+  assert.ok(kept);
+  assert.equal(kept.fixtureId, 'mb_abc123');
+  assert.equal(kept.actualHomeScore, 2);
+  assert.equal(kept.actualAwayScore, 1);
+});

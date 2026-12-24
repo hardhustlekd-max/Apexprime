@@ -76,6 +76,10 @@ export class FootballDB {
       if (calProfile) {
         setActiveCalibrationProfile(calProfile);
       }
+      const oddsCalProfile = this.getOddsAnchoredCalibrationProfile();
+      if (oddsCalProfile) {
+        setActiveCalibrationProfile(oddsCalProfile);
+      }
 
       // Run full-table legacy purges only once per DB hygiene version (write paths already enforce exclusions)
       const DB_HYGIENE_VERSION = 'v2_20261214';
@@ -1652,7 +1656,39 @@ export class FootballDB {
     }
   }
 
+  getOddsAnchoredCalibrationProfile(): CalibrationProfile | null {
+    if (!isSqliteEnabled()) return null;
+    try {
+      const row = sqliteDb
+        .prepare("SELECT value FROM app_settings WHERE key = 'calibration_profile_odds_anchored'")
+        .get() as { value?: string } | undefined;
+      if (!row?.value) return null;
+      const parsed = safeJsonParse<CalibrationProfile | null>(row.value, null);
+      if (!parsed) return null;
+      return { ...parsed, regime: 'ODDS_ANCHORED' };
+    } catch {
+      return null;
+    }
+  }
+
+  saveOddsAnchoredCalibrationProfile(profile: CalibrationProfile): void {
+    const normalized: CalibrationProfile = { ...profile, regime: 'ODDS_ANCHORED' };
+    setActiveCalibrationProfile(normalized);
+    if (!isSqliteEnabled()) return;
+    try {
+      sqliteDb
+        .prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('calibration_profile_odds_anchored', ?)")
+        .run(JSON.stringify(normalized));
+    } catch (err: any) {
+      console.warn('[FootballDB] Error saving odds-anchored calibration profile:', err?.message);
+    }
+  }
+
   saveCalibrationProfile(profile: CalibrationProfile): void {
+    if (profile.regime === 'ODDS_ANCHORED') {
+      this.saveOddsAnchoredCalibrationProfile(profile);
+      return;
+    }
     setActiveCalibrationProfile(profile);
     if (!isSqliteEnabled()) return;
     try {

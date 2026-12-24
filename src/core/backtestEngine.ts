@@ -10,16 +10,18 @@ import {
   VolatilityEvaluationSample,
 } from './leagueVolatility.js';
 import {
+  cleanFixtureId,
   ConvictionTier,
   DEFAULT_ENGINE_SETTINGS,
   Fixture,
   HistoricalMatch,
   LeagueRuleContext,
   MarketKey,
+  ScrapedMarketOdds,
 } from './types.js';
 import { evaluateMarketOutcome, getHistoryMarketCategory, isDisallowedMarketKey } from './marketEvaluator.js';
 import { normalizeDateStr, parseDateMsNoon } from './dateUtils.js';
-import { getTeamHistoricalMatches } from './feedParser.js';
+import { getTeamHistoricalMatches, teamMatchScore } from './feedParser.js';
 import { cleanStr, getCompetitionHomeAdvantageScale, isSimulationLeague } from './leagueMapper.js';
 import {
   buildLeagueRuleLookup,
@@ -28,7 +30,7 @@ import {
   LeagueRuleLookup,
   resolveLeagueRule,
 } from './leagueRules.js';
-import { isSqliteEnabled } from './sqliteClient.js';
+import { isSqliteEnabled, sqliteDb } from './sqliteClient.js';
 import {
   BinaryCalibrationSample,
   CalibrationProfile,
@@ -1198,5 +1200,254 @@ export function recalibrateAndSaveLiveProfile(matchesOverride?: HistoricalMatch[
   }
   return profile || null;
 }
+
+/**
+ * Fits a separate ODDS_ANCHORED CalibrationProfile causally over deduplicated
+ * settled predictions carrying Melbet odds. Requires >= 60 unique settled rows.
+ */
+export function recalibrateOddsAnchoredLiveProfile(
+  matchesOverride?: HistoricalMatch[]
+): CalibrationProfile | null {
+  if (!isSqliteEnabled()) return null;
+
+  let rows: Array<{
+    fixture_id: string;
+    league: string;
+    league_name: string;
+    match_date: string;
+    home_team: string;
+    away_team: string;
+    home_score: number;
+    away_score: number;
+    full_fixture_json: string | null;
+    predicted_at: string | null;
+  }> = [];
+
+  try {
+    rows = sqliteDb
+      .prepare(
+        `
+        SELECT fixture_id, league, league_name, match_date, home_team, away_team,
+               home_score, away_score, full_fixture_json, predicted_at
+        FROM predictions
+        WHERE home_score IS NOT NULL
+          AND away_score IS NOT NULL
+          AND full_fixture_json IS NOT NULL
+        ORDER BY match_date ASC
+      `
+      )
+      .all() as any[];
+  } catch {
+    return null;
+  }
+
+  interface DedupMelbetRow {
+    fixtureId: string;
+    cleanId: string;
+    league: string;
+    leagueName: string;
+    matchDate: string;
+    homeTeam: string;
+    awayTeam: string;
+    homeScore: number;
+    awayScore: number;
+    marketOdds: ScrapedMarketOdds;
+    h2h: any;
+    predictedAtMs: number;
+    isMbPrefix: boolean;
+  }
+
+  const parsedCandidates: DedupMelbetRow[] = [];
+  for (const r of rows) {
+    if (!Number.isFinite(r.home_score) || !Number.isFinite(r.away_score)) continue;
+    const homeTeam = String(r.home_team || '').trim();
+    const awayTeam = String(r.away_team || '').trim();
+    if (!homeTeam || !awayTeam) continue;
+    if (isSimulationLeague(r.league, r.league_name, undefined, undefined, undefined, homeTeam, awayTeam)) {
+      continue;
+    }
+
+    let fullObj: any = null;
+    try {
+      fullObj = r.full_fixture_json ? JSON.parse(r.full_fixture_json) : null;
+    } catch {
+      continue;
+    }
+    const mo = fullObj?.marketOdds as ScrapedMarketOdds | undefined;
+    if (!mo || mo.provider !== 'MELBET') continue;
+
+    const fixtureId = String(r.fixture_id || '').trim();
+    const normDate = normalizeDateStr(r.match_date);
+    const predictedAtMs = r.predicted_at ? Date.parse(r.predicted_at) || 0 : 0;
+
+    parsedCandidates.push({
+      fixtureId,
+      cleanId: cleanFixtureId(fixtureId),
+      league: String(r.league || 'ALL'),
+      leagueName: String(r.league_name || r.league || 'ALL'),
+      matchDate: normDate,
+      homeTeam,
+      awayTeam,
+      homeScore: Number(r.home_score),
+      awayScore: Number(r.away_score),
+      marketOdds: mo,
+      h2h: fullObj?.measurements?.h2h || fullObj?.h2h || null,
+      predictedAtMs,
+      isMbPrefix: fixtureId.startsWith('mb_'),
+    });
+  }
+
+  // Deduplicate mirror mb_/fs_ fixtures, preferring mb_ prefix then newer predicted_at
+  const deduped: DedupMelbetRow[] = [];
+  const shouldReplace = (existing: DedupMelbetRow, next: DedupMelbetRow): boolean => {
+    if (next.isMbPrefix !== existing.isMbPrefix) return next.isMbPrefix;
+    return next.predictedAtMs > existing.predictedAtMs;
+  };
+
+  for (const cand of parsedCandidates) {
+    const candLeague = cleanStr(cand.leagueName || cand.league);
+    const matchIdx = deduped.findIndex((ex) => {
+      if (cand.cleanId && ex.cleanId && cand.cleanId === ex.cleanId) return true;
+      if (ex.matchDate !== cand.matchDate) return false;
+      const exLeague = cleanStr(ex.leagueName || ex.league);
+      if (candLeague && exLeague && candLeague !== exLeague) return false;
+      return teamMatchScore(ex.homeTeam, cand.homeTeam) >= 82 && teamMatchScore(ex.awayTeam, cand.awayTeam) >= 82;
+    });
+    if (matchIdx === -1) {
+      deduped.push(cand);
+    } else if (shouldReplace(deduped[matchIdx], cand)) {
+      deduped[matchIdx] = cand;
+    }
+  }
+
+  if (deduped.length < 60) {
+    return null;
+  }
+
+  deduped.sort((a, b) => a.matchDate.localeCompare(b.matchDate));
+
+  const allMatches = matchesOverride ?? db.getAllHistoricalMatches();
+  const sortedHistory = allMatches
+    .filter((m) => m && m.matchDate && Number.isFinite(m.fthg) && Number.isFinite(m.ftag))
+    .map((m) => ({ match: m, normDate: normalizeDateStr(m.matchDate) }))
+    .sort((a, b) => a.normDate.localeCompare(b.normDate));
+
+  const settings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
+  const volLookup = buildLeagueVolatilityLookup(db.getAllLeagueVolatilities());
+  const ruleLookup = buildLeagueRuleLookup(db.getAllLeagueRules());
+  const volFn = (div?: string, leagueName?: string): number =>
+    resolveLeagueVolatility(volLookup, div, leagueName).volatilityCoefficient;
+
+  const priorMatches: HistoricalMatch[] = [];
+  const leaguePriorIndex = new Map<string, HistoricalMatch[]>();
+  let historyCursor = 0;
+  let lastEloDate = '';
+  let lastEloCount = -1;
+  let causalEloMap: Map<string, number> | undefined;
+
+  const oneX2Samples: OneX2CalibrationSample[] = [];
+  const binarySamplesMap = new Map<MarketKey, BinaryCalibrationSample[]>();
+  const pushBin = (mk: MarketKey, prob: number, actual: 0 | 1) => {
+    const arr = binarySamplesMap.get(mk) || [];
+    arr.push({ prob, actual });
+    binarySamplesMap.set(mk, arr);
+  };
+
+  for (const row of deduped) {
+    while (historyCursor < sortedHistory.length && sortedHistory[historyCursor].normDate < row.matchDate) {
+      const m = sortedHistory[historyCursor].match;
+      priorMatches.push(m);
+      const dKey = (m.div || '').trim().toLowerCase();
+      const lKey = (m.leagueName || m.div || '').trim().toLowerCase();
+      if (dKey) {
+        const arr = leaguePriorIndex.get(dKey) || [];
+        arr.push(m);
+        leaguePriorIndex.set(dKey, arr);
+      }
+      if (lKey && lKey !== dKey) {
+        const arr = leaguePriorIndex.get(lKey) || [];
+        arr.push(m);
+        leaguePriorIndex.set(lKey, arr);
+      }
+      historyCursor++;
+    }
+
+    if (priorMatches.length > 0 && (row.matchDate !== lastEloDate || priorMatches.length - lastEloCount >= 60)) {
+      const refMs = Date.parse(`${row.matchDate}T12:00:00Z`);
+      causalEloMap = ApexEngine.computeAugmentedEloRatings(
+        priorMatches,
+        volFn,
+        Number.isFinite(refMs) ? refMs : undefined
+      );
+      lastEloDate = row.matchDate;
+      lastEloCount = priorMatches.length;
+    }
+
+    const leagueHist =
+      leaguePriorIndex.get(row.league.trim().toLowerCase()) ||
+      leaguePriorIndex.get(row.leagueName.trim().toLowerCase()) ||
+      priorMatches;
+    const resolvedVol = resolveLeagueVolatility(volLookup, row.league, row.leagueName);
+    const activeRule = resolveLeagueRule(ruleLookup, row.league, row.leagueName);
+
+    const { prediction } = ApexEngine.predictMatch(
+      row.homeTeam,
+      row.awayTeam,
+      leagueHist,
+      settings,
+      row.h2h,
+      priorMatches,
+      undefined,
+      null,
+      causalEloMap,
+      { ...row.marketOdds },
+      {
+        leagueId: resolvedVol.record?.league_id || row.league || 'DEFAULT',
+        leagueName: resolvedVol.record?.league_name || row.leagueName || row.league,
+        volatilityCoefficient: resolvedVol.volatilityCoefficient,
+        temperatureAlpha: resolvedVol.temperatureAlpha,
+        dixonColesRho: resolvedVol.dixonColesRho,
+        isFallback: resolvedVol.isFallback,
+        leagueRule: activeRule,
+      },
+      null,
+      {
+        calibrationProfile: null,
+        beforeDate: row.matchDate,
+        excludeFixtureId: row.fixtureId || undefined,
+        leagueRule: activeRule,
+      }
+    );
+
+    const actual1X2: 'H' | 'D' | 'A' =
+      row.homeScore > row.awayScore ? 'H' : row.homeScore < row.awayScore ? 'A' : 'D';
+    oneX2Samples.push({
+      pHome: prediction.homeWinProb,
+      pDraw: prediction.drawProb,
+      pAway: prediction.awayWinProb,
+      actual: actual1X2,
+    });
+
+    const totalGoals = row.homeScore + row.awayScore;
+    pushBin('OVER_15', prediction.over15Prob, totalGoals > 1.5 ? 1 : 0);
+    pushBin('OVER_25', prediction.over25Prob, totalGoals > 2.5 ? 1 : 0);
+    pushBin('OVER_35', prediction.over35Prob, totalGoals > 3.5 ? 1 : 0);
+    pushBin('BTTS_YES', prediction.bttsProb, row.homeScore > 0 && row.awayScore > 0 ? 1 : 0);
+    pushBin('DOUBLE_CHANCE_1X', Math.min(0.99, prediction.homeWinProb + prediction.drawProb), actual1X2 !== 'A' ? 1 : 0);
+    pushBin('DOUBLE_CHANCE_X2', Math.min(0.99, prediction.drawProb + prediction.awayWinProb), actual1X2 !== 'H' ? 1 : 0);
+    pushBin('HOME_WIN', prediction.homeWinProb, actual1X2 === 'H' ? 1 : 0);
+    pushBin('AWAY_WIN', prediction.awayWinProb, actual1X2 === 'A' ? 1 : 0);
+  }
+
+  const profile = fitCalibrationProfileFromSamples(
+    oneX2Samples,
+    binarySamplesMap,
+    'live_platt_odds_anchored_v1',
+    'ODDS_ANCHORED'
+  );
+  db.saveOddsAnchoredCalibrationProfile(profile);
+  return profile;
+}
+
 
 
