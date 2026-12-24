@@ -19,6 +19,7 @@ import {
 } from './leagueRules.js';
 import { DEFAULT_ENGINE_SETTINGS, HistoricalMatch, ScrapedMarketOdds } from './types.js';
 import { runBacktestComparison } from './backtestComparison.js';
+import { buildBacktestUploadPayload, compactBacktestExportPayload } from './backtestUpload.js';
 import {
   CalibrationProfile,
   getCalibrationProfileForRegime,
@@ -764,4 +765,97 @@ test('paired devigged Melbet Over 2.5 / 3.5 odds reconcile Totals in logit space
     `Matrix O3.5 (${matO35.toFixed(4)}) should match headline (${anchoredRes.prediction.over35Prob.toFixed(4)})`
   );
 });
+
+test('compactBacktestExportPayload slims heavy blobs, dedupes mirror rows, and preserves source counts', () => {
+  const hugeBlob = 'x'.repeat(20_000);
+  const raw = {
+    exportedAt: '2026-12-20T00:00:00Z',
+    predictions: [
+      {
+        fixtureId: 'fs_12345',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-07-01',
+        homeTeam: 'Alpha FC',
+        awayTeam: 'Beta United',
+        homeWinProb: 0.45,
+        drawProb: 0.25,
+        awayWinProb: 0.30,
+        bttsProb: 0.55,
+        fullFixture: { junk: hugeBlob },
+        scoreMatrix: Array.from({ length: 10 }, () => Array(10).fill(0.01)),
+      },
+      {
+        fixtureId: 'mb_12345',
+        league: 'E0',
+        leagueName: 'Premier League',
+        matchDate: '2026-07-01',
+        homeTeam: 'Alpha FC',
+        awayTeam: 'Beta United',
+        homeScore: 2,
+        awayScore: 1,
+        homeWinProb: 0.45,
+        drawProb: 0.25,
+        awayWinProb: 0.30,
+        bttsProb: 0.55,
+        tipKey: 'HOME_WIN',
+        tipProb: 0.45,
+        marketOdds: {
+          provider: 'MELBET',
+          homeOdds: 2.1,
+          drawOdds: 3.4,
+          awayOdds: 3.5,
+          bttsYesOdds: 1.72,
+          bttsNoOdds: 2.05,
+          rawPayload: hugeBlob,
+        },
+        measurements: {
+          h2h: {
+            recentH2H: [{ homeScore: 1, awayScore: 1, homeTeam: 'Alpha FC', awayTeam: 'Beta United', note: hugeBlob }],
+            homeRecentMatches: [],
+            awayRecentMatches: [],
+          },
+          debugDump: hugeBlob,
+        },
+        extraUnused: hugeBlob,
+      },
+    ],
+  };
+
+  const compacted = compactBacktestExportPayload(raw);
+  assert.ok(compacted);
+  assert.equal(compacted.sourceTotalInFile, 2);
+  assert.equal(compacted.sourceDuplicatesRemovedCount, 1);
+  assert.equal(compacted.sourceTruncatedCount, 0);
+  assert.equal(compacted.predictions.length, 1);
+  assert.equal(compacted.predictions[0].homeScore, 2);
+  assert.equal(compacted.predictions[0].marketOdds?.provider, 'MELBET');
+  assert.equal(compacted.predictions[0].marketOdds?.rawPayload, undefined);
+  assert.equal(compacted.predictions[0].fullFixture, undefined);
+  assert.equal(compacted.predictions[0].measurements?.debugDump, undefined);
+  assert.ok(compacted.predictions[0].measurements?.h2h);
+
+  // Byte budget strips embedded H2H cleanly if oversized
+  const bundle = buildBacktestUploadPayload(compacted, 50, 2000);
+  assert.equal(bundle.strippedH2H, true);
+  assert.equal(bundle.payload.predictions[0].measurements, undefined);
+  assert.ok(bundle.serializedBytes <= 2000);
+
+  // runBacktestComparison keeps accurate source counts after client compaction
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const report = runBacktestComparison(
+    {
+      ...bundle.payload,
+      sourceTotalInFile: 1200,
+      sourceTruncatedCount: 950,
+      sourceDuplicatesRemovedCount: 3,
+    },
+    { historicalMatchesOverride: history, useMelbetOdds: true, useCalibration: false, maxMatches: 50 }
+  );
+  assert.equal(report.success, true);
+  assert.equal(report.summary.totalInFile, 1200);
+  assert.equal(report.summary.truncatedCount, 950);
+  assert.equal(report.summary.duplicatesRemovedCount, 3);
+});
+
 

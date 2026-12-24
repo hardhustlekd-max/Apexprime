@@ -29,6 +29,7 @@ export const fixturesRouter = Router();
 fixturesRouter.use(requireAuth);
 
 const largeJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '16mb' : '32mb' });
+const backtestJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '24mb' : '32mb' });
 
 function isEtagMatch(clientEtag: string | undefined, serverEtag: string): boolean {
   if (!clientEtag) return false;
@@ -488,7 +489,7 @@ fixturesRouter.post('/predictions/evaluate-imported', largeJsonParser, async (re
   }
 });
 
-fixturesRouter.post('/predictions/backtest-compare', largeJsonParser, async (req, res) => {
+fixturesRouter.post('/predictions/backtest-compare', backtestJsonParser, async (req, res) => {
   try {
     if (!isSqliteEnabled()) {
       return res.status(409).json({

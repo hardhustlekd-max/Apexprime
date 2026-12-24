@@ -20,6 +20,11 @@ import {
   BacktestMatchComparisonItem,
   BacktestMatchVerdict,
 } from '../../core/types.js';
+import {
+  buildBacktestUploadPayload,
+  CompactedBacktestPayload,
+  compactBacktestExportPayload,
+} from '../../core/backtestUpload.js';
 import { EngineService } from '../../services/engineService.js';
 import {
   Button,
@@ -63,6 +68,13 @@ function fmtSignedPct(delta: number | null | undefined, digits = 1): string {
 function fmtSignedNum(val: number, digits = 4): string {
   if (!Number.isFinite(val)) return '—';
   return `${val > 0 ? '+' : ''}${val.toFixed(digits)}`;
+}
+
+function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function renderWinnerLabel(winner: BacktestComparisonWinner) {
@@ -151,8 +163,13 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
   onShowToast,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [uploadedPayload, setUploadedPayload] = useState<any | null>(null);
+  const [uploadedPayload, setUploadedPayload] = useState<CompactedBacktestPayload | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [uploadedFileMeta, setUploadedFileMeta] = useState<{
+    originalBytes: number;
+    uploadBytes: number;
+    totalInFile: number;
+  } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [useMelbetOdds, setUseMelbetOdds] = useState(true);
@@ -171,7 +188,12 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
 
   const sqliteBlocked = isLoadDataBlocked || !isLoadDataEnabled;
 
-  const runComparison = async (opts: { payload?: any; useSavedHistory?: boolean; label?: string }) => {
+  const runComparison = async (opts: {
+    payload?: CompactedBacktestPayload;
+    useSavedHistory?: boolean;
+    label?: string;
+    originalBytes?: number;
+  }) => {
     if (sqliteBlocked) {
       setError('Turn on Load Data (SQLite DB) before running a backtest comparison.');
       return;
@@ -179,8 +201,18 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
     setError(null);
     setIsRunning(true);
     try {
+      let payloadToSend: any = opts.payload;
+      if (opts.payload && !opts.useSavedHistory) {
+        const bundle = buildBacktestUploadPayload(opts.payload, maxMatches);
+        payloadToSend = bundle.payload;
+        setUploadedFileMeta((prev) => ({
+          originalBytes: opts.originalBytes ?? prev?.originalBytes ?? bundle.serializedBytes,
+          uploadBytes: bundle.serializedBytes,
+          totalInFile: opts.payload!.sourceTotalInFile,
+        }));
+      }
       const res = await EngineService.runBacktestComparison({
-        payload: opts.payload,
+        payload: payloadToSend,
         useSavedHistory: opts.useSavedHistory,
         sourceLabel: opts.label,
         useMelbetOdds,
@@ -225,11 +257,20 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      setUploadedPayload(parsed);
+      const compacted = compactBacktestExportPayload(parsed);
+      if (!compacted) {
+        setError('Invalid JSON format or empty file: expected predictions, fixtures, or evaluated records.');
+        return;
+      }
+      setUploadedPayload(compacted);
       setUploadedFileName(file.name);
-      await runComparison({ payload: parsed, label: file.name });
-    } catch {
-      setError('Selected file could not be parsed as valid JSON.');
+      await runComparison({ payload: compacted, label: file.name, originalBytes: file.size });
+    } catch (err: any) {
+      if (err instanceof SyntaxError) {
+        setError('Selected file could not be parsed as valid JSON.');
+      } else {
+        setError(err?.message || 'Failed to read or compact the selected file.');
+      }
     }
   };
 
@@ -353,14 +394,26 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
               Upload an exported prediction history JSON from an older engine version. The latest engine re-runs each match causally against prior results and compares both versions to the actual scores.
             </p>
             {uploadedFileName && (
-              <div className="mt-1.5 flex items-center gap-2 text-2xs text-theme-dim">
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-2xs text-theme-dim">
                 <span className="truncate font-medium text-theme-main">{uploadedFileName}</span>
+                {uploadedFileMeta && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums whitespace-nowrap">
+                      {uploadedFileMeta.originalBytes > uploadedFileMeta.uploadBytes * 1.1
+                        ? `${fmtBytes(uploadedFileMeta.originalBytes)} → ${fmtBytes(uploadedFileMeta.uploadBytes)}`
+                        : fmtBytes(uploadedFileMeta.uploadBytes)}
+                      {` · ${uploadedFileMeta.totalInFile.toLocaleString()} rows`}
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
                   onClick={() => {
                     setUploadedPayload(null);
                     setUploadedFileName(null);
+                    setUploadedFileMeta(null);
                     setReport(null);
                   }}
                   className="text-theme-sub hover:text-theme-main cursor-pointer underline-offset-2 hover:underline whitespace-nowrap"

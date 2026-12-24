@@ -75,21 +75,37 @@ function pickFrom1X2(pH: number, pD: number, pA: number): 'HOME_WIN' | 'DRAW' | 
   return 'DRAW';
 }
 
-function extractRawListFromPayload(payload: any): { list: any[]; exportedAt?: string; fileLabel?: string } | null {
+function toNonNegInt(val: unknown): number | undefined {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return Math.floor(n);
+}
+
+function extractRawListFromPayload(payload: any): {
+  list: any[];
+  exportedAt?: string;
+  fileLabel?: string;
+  sourceTotalInFile?: number;
+  sourceTruncatedCount?: number;
+  sourceDuplicatesRemovedCount?: number;
+} | null {
   if (Array.isArray(payload)) {
     return { list: payload };
   }
   if (payload && typeof payload === 'object') {
     const exportedAt = typeof payload.exportedAt === 'string' ? payload.exportedAt : undefined;
     const fileLabel = typeof payload.importedFileName === 'string' ? payload.importedFileName : undefined;
+    const sourceTotalInFile = toNonNegInt(payload.sourceTotalInFile);
+    const sourceTruncatedCount = toNonNegInt(payload.sourceTruncatedCount);
+    const sourceDuplicatesRemovedCount = toNonNegInt(payload.sourceDuplicatesRemovedCount);
     if (Array.isArray(payload.predictions)) {
-      return { list: payload.predictions, exportedAt, fileLabel };
+      return { list: payload.predictions, exportedAt, fileLabel, sourceTotalInFile, sourceTruncatedCount, sourceDuplicatesRemovedCount };
     }
     if (Array.isArray(payload.fixtures)) {
-      return { list: payload.fixtures, exportedAt, fileLabel };
+      return { list: payload.fixtures, exportedAt, fileLabel, sourceTotalInFile, sourceTruncatedCount, sourceDuplicatesRemovedCount };
     }
     if (Array.isArray(payload.evaluated)) {
-      return { list: payload.evaluated, exportedAt, fileLabel };
+      return { list: payload.evaluated, exportedAt, fileLabel, sourceTotalInFile, sourceTruncatedCount, sourceDuplicatesRemovedCount };
     }
   }
   return null;
@@ -429,11 +445,12 @@ export function runBacktestComparison(
     }
   }
 
-  const totalInFile = candidateItems.length;
+  duplicatesRemovedCount += extracted.sourceDuplicatesRemovedCount ?? 0;
+  const totalInFile = Math.max(candidateItems.length, extracted.sourceTotalInFile ?? 0);
   // Prioritize most recent matches when truncating, then sort chronologically ascending for causal Elo reuse
   const sortedNewestFirst = dedupedItems.sort((a, b) => b.normDate.localeCompare(a.normDate));
   const selected = sortedNewestFirst.slice(0, maxMatches).sort((a, b) => a.normDate.localeCompare(b.normDate));
-  const truncatedCount = Math.max(0, dedupedItems.length - selected.length);
+  const truncatedCount = Math.max(0, dedupedItems.length - selected.length) + (extracted.sourceTruncatedCount ?? 0);
 
   // Build monotonic causal prior history cursor + league index
   const priorMatches: HistoricalMatch[] = [];
