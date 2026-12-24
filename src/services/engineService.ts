@@ -2491,6 +2491,7 @@ export class EngineService {
         topWinningCount: Number(res.topWinningCount || 0),
         mostLosingCount: Number(res.mostLosingCount || 0),
         importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+        manualOverridesCount: Number(res.manualOverridesCount || 0),
         rankings,
       };
       if (!mapped.sqliteBlocked) {
@@ -2541,6 +2542,7 @@ export class EngineService {
         topWinningCount: Number(res.topWinningCount || 0),
         mostLosingCount: Number(res.mostLosingCount || 0),
         importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+        manualOverridesCount: Number(res.manualOverridesCount || 0),
         rankings,
       };
       if (!mapped.sqliteBlocked) {
@@ -2586,6 +2588,7 @@ export class EngineService {
         topWinningCount: Number(res.topWinningCount || 0),
         mostLosingCount: Number(res.mostLosingCount || 0),
         importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+        manualOverridesCount: Number(res.manualOverridesCount || 0),
         rankings,
       };
       if (!mapped.sqliteBlocked) {
@@ -2600,7 +2603,65 @@ export class EngineService {
       topWinningCount: 0,
       mostLosingCount: 0,
       importedLeaguesCount: 0,
+      manualOverridesCount: 0,
       rankings: [],
+    };
+  }
+
+  public static async setLeagueRankingOverride(input: {
+    leagueCode?: string;
+    leagueName: string;
+    country?: string;
+    tier: 'TOP_WINNING' | 'MOST_LOSING' | 'NEUTRAL' | 'AUTO';
+  }): Promise<LeaguePerformanceRankingsResponse & { error?: string }> {
+    if (this.isClientLoadDataBlocked()) {
+      return {
+        success: false,
+        sqliteBlocked: true,
+        totalLeagues: 0,
+        topWinningCount: 0,
+        mostLosingCount: 0,
+        importedLeaguesCount: 0,
+        manualOverridesCount: 0,
+        rankings: [],
+        error: 'Data loading is currently disabled.',
+      };
+    }
+
+    const res = await this.safeJsonFetch('/api/stats/league-rankings/override', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (res && res.success) {
+      const rankings: PersistedLeaguePerformanceRecord[] = Array.isArray(res.rankings)
+        ? res.rankings
+        : [];
+      const mapped: LeaguePerformanceRankingsResponse = {
+        success: true,
+        sqliteBlocked: Boolean(res.sqliteBlocked),
+        totalLeagues: Number(res.totalLeagues ?? rankings.length),
+        topWinningCount: Number(res.topWinningCount || 0),
+        mostLosingCount: Number(res.mostLosingCount || 0),
+        importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+        manualOverridesCount: Number(res.manualOverridesCount || 0),
+        rankings,
+      };
+      if (!mapped.sqliteBlocked) {
+        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+      }
+      return mapped;
+    }
+    return {
+      success: false,
+      sqliteBlocked: Boolean(res?.sqliteBlocked),
+      totalLeagues: 0,
+      topWinningCount: 0,
+      mostLosingCount: 0,
+      importedLeaguesCount: 0,
+      manualOverridesCount: 0,
+      rankings: [],
+      error: res?.error || 'Failed to update league ranking.',
     };
   }
 

@@ -1477,6 +1477,8 @@ export interface TeamProfileResponse {
   error?: string;
 }
 
+export type ManualLeagueRankingOverrideTier = 'TOP_WINNING' | 'MOST_LOSING' | 'NEUTRAL';
+
 export interface PersistedLeaguePerformanceRecord {
   leagueKey: string;
   leagueCode: string;
@@ -1500,6 +1502,7 @@ export interface PersistedLeaguePerformanceRecord {
   topWinningRank?: number;
   isMostLosing: boolean;
   mostLosingRank?: number;
+  manualOverride?: ManualLeagueRankingOverrideTier;
   updatedAt: string;
 }
 
@@ -1510,6 +1513,7 @@ export interface LeaguePerformanceRankingsResponse {
   topWinningCount: number;
   mostLosingCount: number;
   importedLeaguesCount?: number;
+  manualOverridesCount?: number;
   rankings: PersistedLeaguePerformanceRecord[];
 }
 

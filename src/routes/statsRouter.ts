@@ -299,6 +299,44 @@ statsRouter.post('/league-rankings/clear-imported', async (_req, res) => {
   }
 });
 
+statsRouter.post('/league-rankings/override', requireAdmin, async (req, res) => {
+  try {
+    if (!isSqliteEnabled()) {
+      return res.json({
+        ...leaguePerformanceDb.getResponse(),
+        success: false,
+        sqliteBlocked: true,
+      });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const leagueName = typeof body.leagueName === 'string' ? body.leagueName.trim().slice(0, 120) : '';
+    const leagueCode = typeof body.leagueCode === 'string' ? body.leagueCode.trim().slice(0, 120) : '';
+    const country = typeof body.country === 'string' ? body.country.trim().slice(0, 80) : '';
+    const tier = typeof body.tier === 'string' ? body.tier.trim().toUpperCase() : '';
+
+    if (!leagueName) {
+      return res.status(400).json({ success: false, error: 'League name is required.' });
+    }
+    if (tier !== 'TOP_WINNING' && tier !== 'MOST_LOSING' && tier !== 'NEUTRAL' && tier !== 'AUTO') {
+      return res.status(400).json({ success: false, error: 'Invalid ranking tier override.' });
+    }
+
+    await db.init().catch(() => {});
+    await predictionsDb.init().catch(() => {});
+    leaguePerformanceDb.setManualOverride({
+      leagueCode: leagueCode || leagueName,
+      leagueName,
+      country: country || undefined,
+      tier,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(leaguePerformanceDb.getResponse());
+  } catch (err: any) {
+    console.error('[StatsRouter] Failed to update manual league ranking override:', err);
+    res.status(500).json({ success: false, error: 'Failed to update league ranking override' });
+  }
+});
+
 statsRouter.get('/completeness', async (req, res) => {
   try {
     if (!isSqliteEnabled()) {

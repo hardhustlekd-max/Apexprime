@@ -5,9 +5,11 @@ import {
   Palette,
   Terminal as TerminalIcon,
   TrendingUp,
+  Trophy,
 } from 'lucide-react';
 import {
   EngineSettings,
+  LeaguePerformanceRankingsResponse,
   LeagueVolatilityRecord,
   ProviderStatus,
   ScrapingGateState,
@@ -26,10 +28,22 @@ import { PWAInstallButton } from './PWAInstallButton.js';
 import { Button, SegmentedTabs, hasActiveModalDialog } from './ui/index.js';
 import { DataSyncSection } from './settings/DataSyncSection.js';
 import { PredictionsSection } from './settings/PredictionsSection.js';
+import {
+  LeagueCandidateOption,
+  LeagueRankingOverridePayload,
+  LeagueRankingsFilterMode,
+  LeagueRankingsSection,
+} from './settings/LeagueRankingsSection.js';
 import { AppearanceSection } from './settings/AppearanceSection.js';
 
-type StoredSettingsTab = 'DATA' | 'PREDICTIONS' | 'STORAGE' | 'APPEARANCE' | 'UI';
-type ActiveSettingsTab = 'DATA' | 'PREDICTIONS' | 'APPEARANCE';
+type StoredSettingsTab =
+  | 'DATA'
+  | 'PREDICTIONS'
+  | 'LEAGUE_RANKINGS'
+  | 'STORAGE'
+  | 'APPEARANCE'
+  | 'UI';
+type ActiveSettingsTab = 'DATA' | 'PREDICTIONS' | 'LEAGUE_RANKINGS' | 'APPEARANCE';
 
 interface NavItem {
   id: ActiveSettingsTab;
@@ -53,6 +67,13 @@ const NAV_ITEMS: NavItem[] = [
     shortLabel: 'Predictions',
     description: 'Calculations, JSON export, and league volatility gates.',
     icon: TrendingUp,
+  },
+  {
+    id: 'LEAGUE_RANKINGS',
+    label: 'League Rankings',
+    shortLabel: 'Rankings',
+    description: 'Top winning and most losing leagues ranked by the learning algorithm.',
+    icon: Trophy,
   },
   {
     id: 'APPEARANCE',
@@ -132,6 +153,8 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const activeTab: ActiveSettingsTab =
     rawActiveTab === 'UI' || rawActiveTab === 'APPEARANCE'
       ? 'APPEARANCE'
+      : rawActiveTab === 'LEAGUE_RANKINGS'
+      ? 'LEAGUE_RANKINGS'
       : rawActiveTab === 'PREDICTIONS'
       ? 'PREDICTIONS'
       : 'DATA';
@@ -200,6 +223,22 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     ''
   );
 
+  const [leagueRankings, setLeagueRankings] =
+    useState<LeaguePerformanceRankingsResponse | null>(() =>
+      EngineService.getCachedLeaguePerformanceRankingsSnapshotSync()
+    );
+  const [isLoadingRankings, setIsLoadingRankings] = useState<boolean>(false);
+  const [isRecomputingRankings, setIsRecomputingRankings] = useState<boolean>(false);
+  const [isClearingImportedRankings, setIsClearingImportedRankings] = useState<boolean>(false);
+  const [mutatingLeagueKey, setMutatingLeagueKey] = useState<string | null>(null);
+  const [rankingsError, setRankingsError] = useState<string | null>(null);
+  const [rankingsFilterMode, setRankingsFilterMode] =
+    usePersistedState<LeagueRankingsFilterMode>('settings.rankingsFilterMode', 'BOTH');
+  const [rankingsSearch, setRankingsSearch] = usePersistedState<string>(
+    'settings.rankingsSearch',
+    ''
+  );
+
   const [isUploadingDb, setIsUploadingDb] = useState<boolean>(false);
   const [isWipingAll, setIsWipingAll] = useState<boolean>(false);
   const [isConfirmingWipeAll, setIsConfirmingWipeAll] = useState<boolean>(false);
@@ -263,6 +302,99 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       if (res.success) setLeagueVolatilities(res.leagues);
     } finally {
       setIsLoadingVolatility(false);
+    }
+  };
+
+  const fetchLeagueRankings = async (forceRefresh = false) => {
+    setIsLoadingRankings(true);
+    setRankingsError(null);
+    try {
+      const res = await EngineService.getLeaguePerformanceRankings(forceRefresh);
+      if (res.success) {
+        setLeagueRankings(res);
+      } else {
+        setRankingsError('Failed to load league performance rankings.');
+      }
+    } catch (err: any) {
+      setRankingsError(err?.message || 'Failed to load league performance rankings.');
+    } finally {
+      setIsLoadingRankings(false);
+    }
+  };
+
+  const handleRecomputeRankings = async () => {
+    setIsRecomputingRankings(true);
+    setRankingsError(null);
+    try {
+      const res = await EngineService.recomputeLeaguePerformanceRankings();
+      if (res.success) {
+        setLeagueRankings(res);
+        onShowToast?.(
+          `Updated rankings: ${res.topWinningCount} top winning · ${res.mostLosingCount} most losing.`,
+          'success'
+        );
+      } else {
+        setRankingsError('Failed to recompute league rankings.');
+        onShowToast?.('Failed to recompute league rankings.', 'danger');
+      }
+    } catch (err: any) {
+      setRankingsError(err?.message || 'Failed to recompute league rankings.');
+      onShowToast?.(err?.message || 'Failed to recompute league rankings.', 'danger');
+    } finally {
+      setIsRecomputingRankings(false);
+    }
+  };
+
+  const handleClearImportedRankings = async () => {
+    setIsClearingImportedRankings(true);
+    setRankingsError(null);
+    try {
+      const res = await EngineService.clearImportedLeagueOutcomes();
+      if (res.success) {
+        setLeagueRankings(res);
+        onShowToast?.('Cleared imported league outcomes and rebuilt DB rankings.', 'success');
+      } else {
+        setRankingsError('Failed to clear imported league outcomes.');
+        onShowToast?.('Failed to clear imported league outcomes.', 'danger');
+      }
+    } catch (err: any) {
+      setRankingsError(err?.message || 'Failed to clear imported league outcomes.');
+      onShowToast?.(err?.message || 'Failed to clear imported league outcomes.', 'danger');
+    } finally {
+      setIsClearingImportedRankings(false);
+    }
+  };
+
+  const handleSetLeagueRankingOverride = async (
+    payload: LeagueRankingOverridePayload
+  ): Promise<boolean> => {
+    setMutatingLeagueKey(payload.leagueName);
+    setRankingsError(null);
+    try {
+      const res = await EngineService.setLeagueRankingOverride(payload);
+      if (res.success) {
+        setLeagueRankings(res);
+        const msg =
+          payload.tier === 'TOP_WINNING'
+            ? `Added ${payload.leagueName} to Top Winning.`
+            : payload.tier === 'MOST_LOSING'
+            ? `Added ${payload.leagueName} to Most Losing.`
+            : payload.tier === 'NEUTRAL'
+            ? `Removed ${payload.leagueName} from ranked tiers.`
+            : `Reset ${payload.leagueName} to automatic ranking.`;
+        onShowToast?.(msg, 'success');
+        return true;
+      }
+      setRankingsError(res.error || 'Failed to update league ranking.');
+      onShowToast?.(res.error || 'Failed to update league ranking.', 'danger');
+      return false;
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to update league ranking.';
+      setRankingsError(msg);
+      onShowToast?.(msg, 'danger');
+      return false;
+    } finally {
+      setMutatingLeagueKey(null);
     }
   };
 
@@ -484,10 +616,16 @@ export const SettingPage: React.FC<SettingPageProps> = ({
         rawFeedsCount: 0,
       });
       setLeagueVolatilities([]);
+      setLeagueRankings(null);
       return;
     }
     if (isLoadDataTogglingNow) return;
-    if (isOpen && (activeTab === 'DATA' || activeTab === 'PREDICTIONS')) {
+    if (
+      isOpen &&
+      (activeTab === 'DATA' ||
+        activeTab === 'PREDICTIONS' ||
+        activeTab === 'LEAGUE_RANKINGS')
+    ) {
       void fetchStorageStatus();
       void fetchScraperStatus();
       if (isLoadDataActive) {
@@ -495,8 +633,14 @@ export const SettingPage: React.FC<SettingPageProps> = ({
         if (activeTab === 'PREDICTIONS') {
           void fetchLeagueVolatilities();
         }
+        if (activeTab === 'LEAGUE_RANKINGS') {
+          void fetchLeagueRankings(false);
+        }
       } else {
         setLeagueVolatilities([]);
+        if (activeTab === 'LEAGUE_RANKINGS') {
+          setLeagueRankings(null);
+        }
       }
     }
   }, [
@@ -732,6 +876,49 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 />
               )}
 
+              {activeTab === 'LEAGUE_RANKINGS' && (
+                <LeagueRankingsSection
+                  isAdmin={isAdmin}
+                  isLoadDataActive={isLoadDataActive}
+                  isOperating={isOperating}
+                  rankingsData={leagueRankings}
+                  availableLeagues={(
+                    Array.isArray(localStats?.leagues)
+                      ? localStats.leagues
+                      : Array.isArray(stats?.leagues)
+                      ? stats.leagues
+                      : []
+                  )
+                    .map((entry: any): LeagueCandidateOption | null => {
+                      if (!entry) return null;
+                      if (typeof entry === 'string') {
+                        return { code: entry, name: entry };
+                      }
+                      const name = String(entry.leagueName || entry.name || entry.div || entry.code || '').trim();
+                      if (!name) return null;
+                      return {
+                        code: String(entry.code || entry.div || entry.id || name).trim(),
+                        name,
+                        country: entry.country ? String(entry.country).trim() : undefined,
+                      };
+                    })
+                    .filter((item): item is LeagueCandidateOption => Boolean(item))}
+                  isLoading={isLoadingRankings}
+                  isRecomputing={isRecomputingRankings}
+                  isClearingImported={isClearingImportedRankings}
+                  mutatingLeagueKey={mutatingLeagueKey}
+                  errorMessage={rankingsError}
+                  filterMode={rankingsFilterMode}
+                  setFilterMode={setRankingsFilterMode}
+                  searchQuery={rankingsSearch}
+                  setSearchQuery={setRankingsSearch}
+                  onRefresh={() => void fetchLeagueRankings(true)}
+                  onRecompute={() => void handleRecomputeRankings()}
+                  onClearImported={() => void handleClearImportedRankings()}
+                  onSetOverride={handleSetLeagueRankingOverride}
+                />
+              )}
+
               {activeTab === 'APPEARANCE' && (
                 <AppearanceSection
                   theme={theme}
@@ -750,7 +937,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
           <Button variant="ghost" size="sm" onClick={onClose}>
             Close
           </Button>
-          {(isAdmin || activeTab === 'APPEARANCE') && (
+          {activeTab !== 'LEAGUE_RANKINGS' && (isAdmin || activeTab === 'APPEARANCE') && (
             <Button id="save-settings-btn" variant="primary" size="sm" onClick={handleSave}>
               Save Settings
             </Button>

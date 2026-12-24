@@ -311,3 +311,126 @@ export function matchesMostLosingLeagueRefs(
     isLeagueRefMatch(ref, leagueCode, leagueName, explicitCountry)
   );
 }
+
+export interface ManualLeagueRankingOverrideEntry {
+  leagueKey: string;
+  leagueCode: string;
+  leagueName: string;
+  country?: string;
+  tier: 'TOP_WINNING' | 'MOST_LOSING' | 'NEUTRAL';
+  updatedAt: string;
+}
+
+export function matchesManualLeagueOverride(
+  ov: Pick<ManualLeagueRankingOverrideEntry, 'leagueKey' | 'leagueCode' | 'leagueName' | 'country'>,
+  code?: string,
+  name?: string,
+  country?: string
+): boolean {
+  const cOvCountry = cleanStr(ov.country || '');
+  const cCountry = cleanStr(country || '');
+  // If both entries specify countries and they disagree, they are never the same league
+  if (cOvCountry && cCountry && cOvCountry !== cCountry) {
+    return false;
+  }
+
+  const cOvName = cleanStr(ov.leagueName || '');
+  const cName = cleanStr(name || '');
+  if (cOvName && cName && cOvName === cName) {
+    return true;
+  }
+
+  const cOvCode = cleanStr(ov.leagueCode || '');
+  const cCode = cleanStr(code || '');
+  if (cOvCode && cCode && cOvCode === cCode) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Applies persisted manual league tier overrides on top of the Wilson lower-bound
+ * ranking output. Keeps Top Winning and Most Losing strictly mutually exclusive
+ * with sequential 1..N ranks, and preserves algorithm ordering within each tier.
+ */
+export function applyManualLeagueRankingOverrides<
+  T extends {
+    code: string;
+    name: string;
+    country?: string;
+    wilsonScore: number;
+    lossWilsonScore: number;
+    isTopWinning: boolean;
+    topWinningRank?: number;
+    isMostLosing: boolean;
+    mostLosingRank?: number;
+    manualOverride?: 'TOP_WINNING' | 'MOST_LOSING' | 'NEUTRAL';
+  }
+>(
+  items: T[],
+  overrides: ManualLeagueRankingOverrideEntry[]
+): Array<T & { manualOverride?: 'TOP_WINNING' | 'MOST_LOSING' | 'NEUTRAL' }> {
+  if (!overrides || overrides.length === 0) {
+    return items;
+  }
+
+  for (const item of items) {
+    const matched = overrides.find((ov) =>
+      matchesManualLeagueOverride(ov, item.code, item.name, item.country)
+    );
+    if (!matched) continue;
+    item.manualOverride = matched.tier;
+    if (matched.tier === 'TOP_WINNING') {
+      item.isTopWinning = true;
+      item.isMostLosing = false;
+      item.mostLosingRank = undefined;
+    } else if (matched.tier === 'MOST_LOSING') {
+      item.isMostLosing = true;
+      item.isTopWinning = false;
+      item.topWinningRank = undefined;
+    } else {
+      item.isTopWinning = false;
+      item.topWinningRank = undefined;
+      item.isMostLosing = false;
+      item.mostLosingRank = undefined;
+    }
+  }
+
+  const topWinning = items
+    .filter((i) => i.isTopWinning)
+    .sort((a, b) => {
+      const aAuto = a.manualOverride !== 'TOP_WINNING';
+      const bAuto = b.manualOverride !== 'TOP_WINNING';
+      if (aAuto !== bAuto) return aAuto ? -1 : 1;
+      if (aAuto && bAuto) {
+        return (a.topWinningRank ?? 999) - (b.topWinningRank ?? 999);
+      }
+      const wDiff = b.wilsonScore - a.wilsonScore;
+      if (Math.abs(wDiff) > 1e-6) return wDiff;
+      return a.name.localeCompare(b.name);
+    });
+  topWinning.forEach((item, idx) => {
+    item.topWinningRank = idx + 1;
+  });
+
+  const mostLosing = items
+    .filter((i) => i.isMostLosing && !i.isTopWinning)
+    .sort((a, b) => {
+      const aAuto = a.manualOverride !== 'MOST_LOSING';
+      const bAuto = b.manualOverride !== 'MOST_LOSING';
+      if (aAuto !== bAuto) return aAuto ? -1 : 1;
+      if (aAuto && bAuto) {
+        return (a.mostLosingRank ?? 999) - (b.mostLosingRank ?? 999);
+      }
+      const wDiff = b.lossWilsonScore - a.lossWilsonScore;
+      if (Math.abs(wDiff) > 1e-6) return wDiff;
+      return a.name.localeCompare(b.name);
+    });
+  mostLosing.forEach((item, idx) => {
+    item.mostLosingRank = idx + 1;
+  });
+
+  return items;
+}
+

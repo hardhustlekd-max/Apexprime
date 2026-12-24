@@ -2,10 +2,21 @@ import { isFavoriteLeagueMatch } from './favoriteLeagues.js';
 import { cleanStr, getLeagueAliases, isSimulationLeague } from './leagueMapper.js';
 import { evaluateMarketOutcome } from './marketEvaluator.js';
 import { isSqliteEnabled, notifyDbMutation, sqliteDb } from './sqliteClient.js';
-import { rankTopWinningLeagues, TopWinningLeagueInput } from './topWinningLeagues.js';
-import { LeaguePerformanceRankingsResponse, PersistedLeaguePerformanceRecord } from './types.js';
+import {
+  applyManualLeagueRankingOverrides,
+  ManualLeagueRankingOverrideEntry,
+  matchesManualLeagueOverride,
+  rankTopWinningLeagues,
+  TopWinningLeagueInput,
+} from './topWinningLeagues.js';
+import {
+  LeaguePerformanceRankingsResponse,
+  ManualLeagueRankingOverrideTier,
+  PersistedLeaguePerformanceRecord,
+} from './types.js';
 
 const IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY = 'imported_league_evaluation_outcomes';
+const MANUAL_LEAGUE_RANKING_OVERRIDES_KEY = 'manual_league_ranking_overrides';
 
 function buildLeagueLookupKeys(code?: string, name?: string, country?: string): string[] {
   const keys = new Set<string>();
@@ -145,6 +156,94 @@ class LeaguePerformanceDatabase {
     } catch (err: any) {
       console.warn('[LeaguePerformanceDB] Failed to persist imported league outcomes:', err?.message);
     }
+  }
+
+  private readManualOverridesMap(): Map<string, ManualLeagueRankingOverrideEntry> {
+    const map = new Map<string, ManualLeagueRankingOverrideEntry>();
+    if (!isSqliteEnabled()) return map;
+    try {
+      const row = sqliteDb
+        .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+        .get(MANUAL_LEAGUE_RANKING_OVERRIDES_KEY) as { value?: string } | undefined;
+      const parsed = safeParseJson<Record<string, ManualLeagueRankingOverrideEntry>>(row?.value, {});
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (
+            v &&
+            typeof v === 'object' &&
+            v.leagueName &&
+            (v.tier === 'TOP_WINNING' || v.tier === 'MOST_LOSING' || v.tier === 'NEUTRAL')
+          ) {
+            map.set(k, {
+              leagueKey: String(v.leagueKey || k),
+              leagueCode: String(v.leagueCode || v.leagueName),
+              leagueName: String(v.leagueName),
+              country: v.country ? String(v.country) : undefined,
+              tier: v.tier,
+              updatedAt: String(v.updatedAt || new Date().toISOString()),
+            });
+          }
+        }
+      }
+    } catch {}
+    return map;
+  }
+
+  private writeManualOverridesMap(map: Map<string, ManualLeagueRankingOverrideEntry>): void {
+    if (!isSqliteEnabled()) return;
+    try {
+      const obj: Record<string, ManualLeagueRankingOverrideEntry> = {};
+      for (const [k, v] of map.entries()) {
+        obj[k] = v;
+      }
+      sqliteDb
+        .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
+        .run(MANUAL_LEAGUE_RANKING_OVERRIDES_KEY, JSON.stringify(obj));
+    } catch (err: any) {
+      console.warn('[LeaguePerformanceDB] Failed to persist manual league overrides:', err?.message);
+    }
+  }
+
+  public setManualOverride(input: {
+    leagueCode?: string;
+    leagueName: string;
+    country?: string;
+    tier: ManualLeagueRankingOverrideTier | 'AUTO';
+  }): PersistedLeaguePerformanceRecord[] {
+    if (!isSqliteEnabled()) return [];
+    const rawName = String(input.leagueName || '').trim();
+    if (!rawName) return this.getPersistedRankings(false);
+    const parsedName = input.country ? { name: rawName, country: input.country } : parseCountryAndName(rawName);
+    const leagueName = parsedName.name.trim();
+    const country = (parsedName.country || input.country || '').trim() || undefined;
+    const leagueCode = String(input.leagueCode || leagueName).trim() || leagueName;
+    const key = buildCanonicalLeagueKey(leagueCode, leagueName, country);
+
+    const map = this.readManualOverridesMap();
+    // Remove any existing alias entry targeting the same league so overrides never conflict
+    for (const [existingKey, existing] of Array.from(map.entries())) {
+      if (
+        existingKey === key ||
+        matchesManualLeagueOverride(existing, leagueCode, leagueName, country)
+      ) {
+        map.delete(existingKey);
+      }
+    }
+
+    if (input.tier !== 'AUTO') {
+      map.set(key, {
+        leagueKey: key,
+        leagueCode,
+        leagueName,
+        country,
+        tier: input.tier,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    this.writeManualOverridesMap(map);
+    notifyDbMutation();
+    return this.recomputeAndPersistRankings();
   }
 
   private collectDbLeagueOutcomes(): Array<{
@@ -319,6 +418,9 @@ class LeaguePerformanceDatabase {
       sqliteDb
         .prepare('DELETE FROM app_settings WHERE key = ?')
         .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY);
+      sqliteDb
+        .prepare('DELETE FROM app_settings WHERE key = ?')
+        .run(MANUAL_LEAGUE_RANKING_OVERRIDES_KEY);
       notifyDbMutation();
     } catch (err: any) {
       console.warn('[LeaguePerformanceDB] Failed clearing rankings:', err?.message);
@@ -331,6 +433,8 @@ class LeaguePerformanceDatabase {
     const dbList = this.collectDbLeagueOutcomes();
     const importedMap = this.readImportedOutcomesMap();
     const importedList = Array.from(importedMap.values());
+    const overridesMap = this.readManualOverridesMap();
+    const overridesList = Array.from(overridesMap.values());
 
     interface MergedLeagueEntry {
       leagueKey: string;
@@ -394,6 +498,28 @@ class LeaguePerformanceDatabase {
       }
     }
 
+    // Ensure manually added TOP_WINNING / MOST_LOSING leagues appear even if they have 0 settled outcomes yet
+    for (const ov of overridesList) {
+      if (ov.tier !== 'TOP_WINNING' && ov.tier !== 'MOST_LOSING') continue;
+      const existing = mergedIndex.find(toMergedFavRef, ov.leagueCode, ov.leagueName, ov.country);
+      if (!existing) {
+        const entry: MergedLeagueEntry = {
+          leagueKey: ov.leagueKey || buildCanonicalLeagueKey(ov.leagueCode, ov.leagueName, ov.country),
+          code: ov.leagueCode,
+          name: ov.leagueName,
+          country: ov.country,
+          dbWon: 0,
+          dbLost: 0,
+          dbVoid: 0,
+          importedWon: 0,
+          importedLost: 0,
+          importedVoid: 0,
+        };
+        merged.push(entry);
+        mergedIndex.add(entry, entry.code, entry.name, entry.country);
+      }
+    }
+
     if (merged.length === 0) {
       try {
         sqliteDb.exec('DELETE FROM league_performance_rankings;');
@@ -402,7 +528,12 @@ class LeaguePerformanceDatabase {
       return [];
     }
 
-    const rankInputs: Array<TopWinningLeagueInput & { _merged: MergedLeagueEntry }> = merged.map((m) => ({
+    const rankInputs: Array<
+      TopWinningLeagueInput & {
+        _merged: MergedLeagueEntry;
+        manualOverride?: ManualLeagueRankingOverrideTier;
+      }
+    > = merged.map((m) => ({
       code: m.code,
       name: m.name,
       country: m.country,
@@ -412,7 +543,10 @@ class LeaguePerformanceDatabase {
       _merged: m,
     }));
 
-    const ranked = rankTopWinningLeagues(rankInputs);
+    const ranked = applyManualLeagueRankingOverrides(
+      rankTopWinningLeagues(rankInputs),
+      overridesList
+    );
     const now = new Date().toISOString();
 
     const records: PersistedLeaguePerformanceRecord[] = ranked.map((r) => ({
@@ -438,6 +572,7 @@ class LeaguePerformanceDatabase {
       topWinningRank: r.topWinningRank,
       isMostLosing: r.isMostLosing,
       mostLosingRank: r.mostLosingRank,
+      manualOverride: r.manualOverride,
       updatedAt: now,
     }));
 
@@ -532,37 +667,47 @@ class LeaguePerformanceDatabase {
         return this.recomputeAndPersistRankings();
       }
 
-      return rows.map((r) => ({
-        leagueKey: String(r.league_key),
-        leagueCode: String(r.league_code || r.league_name),
-        leagueName: String(r.league_name),
-        country: r.country ? String(r.country) : undefined,
-        dbWon: Number(r.db_won || 0),
-        dbLost: Number(r.db_lost || 0),
-        dbVoid: Number(r.db_void || 0),
-        importedWon: Number(r.imported_won || 0),
-        importedLost: Number(r.imported_lost || 0),
-        importedVoid: Number(r.imported_void || 0),
-        totalWon: Number(r.total_won || 0),
-        totalLost: Number(r.total_lost || 0),
-        totalVoid: Number(r.total_void || 0),
-        settledCount: Number(r.settled_count || 0),
-        winRate: Number(r.win_rate || 0),
-        lossRate: Number(r.loss_rate || 0),
-        wilsonScore: Number(r.wilson_score || 0),
-        lossWilsonScore: Number(r.loss_wilson_score || 0),
-        isTopWinning: Boolean(r.is_top_winning),
-        topWinningRank:
-          r.top_winning_rank !== null && r.top_winning_rank !== undefined
-            ? Number(r.top_winning_rank)
-            : undefined,
-        isMostLosing: Boolean(r.is_most_losing),
-        mostLosingRank:
-          r.most_losing_rank !== null && r.most_losing_rank !== undefined
-            ? Number(r.most_losing_rank)
-            : undefined,
-        updatedAt: String(r.updated_at || ''),
-      }));
+      const overridesList = Array.from(this.readManualOverridesMap().values());
+      return rows.map((r) => {
+        const leagueCode = String(r.league_code || r.league_name);
+        const leagueName = String(r.league_name);
+        const country = r.country ? String(r.country) : undefined;
+        const matchedOverride = overridesList.find((ov) =>
+          matchesManualLeagueOverride(ov, leagueCode, leagueName, country)
+        );
+        return {
+          leagueKey: String(r.league_key),
+          leagueCode,
+          leagueName,
+          country,
+          dbWon: Number(r.db_won || 0),
+          dbLost: Number(r.db_lost || 0),
+          dbVoid: Number(r.db_void || 0),
+          importedWon: Number(r.imported_won || 0),
+          importedLost: Number(r.imported_lost || 0),
+          importedVoid: Number(r.imported_void || 0),
+          totalWon: Number(r.total_won || 0),
+          totalLost: Number(r.total_lost || 0),
+          totalVoid: Number(r.total_void || 0),
+          settledCount: Number(r.settled_count || 0),
+          winRate: Number(r.win_rate || 0),
+          lossRate: Number(r.loss_rate || 0),
+          wilsonScore: Number(r.wilson_score || 0),
+          lossWilsonScore: Number(r.loss_wilson_score || 0),
+          isTopWinning: Boolean(r.is_top_winning),
+          topWinningRank:
+            r.top_winning_rank !== null && r.top_winning_rank !== undefined
+              ? Number(r.top_winning_rank)
+              : undefined,
+          isMostLosing: Boolean(r.is_most_losing),
+          mostLosingRank:
+            r.most_losing_rank !== null && r.most_losing_rank !== undefined
+              ? Number(r.most_losing_rank)
+              : undefined,
+          manualOverride: matchedOverride?.tier,
+          updatedAt: String(r.updated_at || ''),
+        };
+      });
     } catch (err: any) {
       console.warn('[LeaguePerformanceDB] Failed loading persisted rankings:', err?.message);
       return [];
@@ -578,11 +723,13 @@ class LeaguePerformanceDatabase {
         topWinningCount: 0,
         mostLosingCount: 0,
         importedLeaguesCount: 0,
+        manualOverridesCount: 0,
         rankings: [],
       };
     }
     const rankings = this.getPersistedRankings(true);
     const importedLeaguesCount = this.readImportedOutcomesMap().size;
+    const manualOverridesCount = this.readManualOverridesMap().size;
     return {
       success: true,
       sqliteBlocked: false,
@@ -590,6 +737,7 @@ class LeaguePerformanceDatabase {
       topWinningCount: rankings.filter((r) => r.isTopWinning).length,
       mostLosingCount: rankings.filter((r) => r.isMostLosing).length,
       importedLeaguesCount,
+      manualOverridesCount,
       rankings,
     };
   }

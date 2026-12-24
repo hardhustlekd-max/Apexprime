@@ -28,6 +28,10 @@ import {
   OneX2CalibrationSample,
   setActiveCalibrationProfile,
 } from './calibration.js';
+import {
+  applyManualLeagueRankingOverrides,
+  rankTopWinningLeagues,
+} from './topWinningLeagues.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
   const teams = ['Alpha FC', 'Beta United', 'Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Athletic'];
@@ -1213,6 +1217,76 @@ test('OVER_15 primary-pick selection trims safe boost below 2.45 total xG', () =
     `Expected DOUBLE_CHANCE_1X to beat OVER_15 at 2.38 xG after boost trim, got ${mostLikelyOutcome!.marketKey}`
   );
 });
+
+test('applyManualLeagueRankingOverrides supports manual add/remove while preserving mutual exclusivity and sequential ranks', () => {
+  const autoRanked = rankTopWinningLeagues([
+    { code: 'E0', name: 'Premier League', country: 'England', won: 18, lost: 4 },
+    { code: 'SP1', name: 'La Liga', country: 'Spain', won: 14, lost: 5 },
+    { code: 'F1', name: 'Ligue 1', country: 'France', won: 5, lost: 15 },
+    { code: 'D2', name: '2. Bundesliga', country: 'Germany', won: 6, lost: 6 },
+    { code: 'CUSTOM_L', name: 'Custom Cup', country: 'World', won: 0, lost: 0 },
+  ]);
+
+  const withOverrides = applyManualLeagueRankingOverrides(autoRanked, [
+    // Manually remove auto-ranked Premier League from Top Winning
+    {
+      leagueKey: 'england::premier league',
+      leagueCode: 'E0',
+      leagueName: 'Premier League',
+      country: 'England',
+      tier: 'NEUTRAL',
+      updatedAt: '2026-12-24T00:00:00Z',
+    },
+    // Manually move 2. Bundesliga into Most Losing
+    {
+      leagueKey: 'germany::2. bundesliga',
+      leagueCode: 'D2',
+      leagueName: '2. Bundesliga',
+      country: 'Germany',
+      tier: 'MOST_LOSING',
+      updatedAt: '2026-12-24T00:00:00Z',
+    },
+    // Manually add zero-outcome Custom Cup to Top Winning
+    {
+      leagueKey: 'world::custom cup',
+      leagueCode: 'CUSTOM_L',
+      leagueName: 'Custom Cup',
+      country: 'World',
+      tier: 'TOP_WINNING',
+      updatedAt: '2026-12-24T00:00:00Z',
+    },
+  ]);
+
+  const pl = withOverrides.find((x) => x.code === 'E0')!;
+  const laLiga = withOverrides.find((x) => x.code === 'SP1')!;
+  const ligue1 = withOverrides.find((x) => x.code === 'F1')!;
+  const bundes2 = withOverrides.find((x) => x.code === 'D2')!;
+  const custom = withOverrides.find((x) => x.code === 'CUSTOM_L')!;
+
+  assert.equal(pl.isTopWinning, false);
+  assert.equal(pl.isMostLosing, false);
+  assert.equal(pl.manualOverride, 'NEUTRAL');
+
+  // Auto-ranked La Liga becomes Top #1; manually added Custom Cup becomes Top #2
+  assert.equal(laLiga.isTopWinning, true);
+  assert.equal(laLiga.topWinningRank, 1);
+  assert.equal(custom.isTopWinning, true);
+  assert.equal(custom.topWinningRank, 2);
+  assert.equal(custom.manualOverride, 'TOP_WINNING');
+
+  // Auto-ranked Ligue 1 stays Losing #1; manually added 2. Bundesliga becomes Losing #2
+  assert.equal(ligue1.isMostLosing, true);
+  assert.equal(ligue1.mostLosingRank, 1);
+  assert.equal(bundes2.isMostLosing, true);
+  assert.equal(bundes2.mostLosingRank, 2);
+  assert.equal(bundes2.manualOverride, 'MOST_LOSING');
+
+  // Strict mutual exclusivity across every league
+  for (const row of withOverrides) {
+    assert.equal(row.isTopWinning && row.isMostLosing, false);
+  }
+});
+
 
 
 
