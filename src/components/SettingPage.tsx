@@ -120,6 +120,7 @@ interface SettingPageProps {
     role?: string | null;
   } | null;
   onOpenAccount?: () => void;
+  onLeaguePerformanceUpdated?: () => void;
 }
 
 export const SettingPage: React.FC<SettingPageProps> = ({
@@ -144,6 +145,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   onShowToast,
   authUser,
   onOpenAccount,
+  onLeaguePerformanceUpdated,
 }) => {
   const isAdmin = PUBLIC_ACCESS_MODE || String(authUser?.role || '').toLowerCase() === 'admin';
   const [rawActiveTab, setRawActiveTab] = usePersistedState<StoredSettingsTab>(
@@ -329,6 +331,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       const res = await EngineService.recomputeLeaguePerformanceRankings();
       if (res.success) {
         setLeagueRankings(res);
+        onLeaguePerformanceUpdated?.();
         onShowToast?.(
           `Updated rankings: ${res.topWinningCount} top winning · ${res.mostLosingCount} most losing.`,
           'success'
@@ -352,6 +355,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       const res = await EngineService.clearImportedLeagueOutcomes();
       if (res.success) {
         setLeagueRankings(res);
+        onLeaguePerformanceUpdated?.();
         onShowToast?.('Cleared imported league outcomes and rebuilt DB rankings.', 'success');
       } else {
         setRankingsError('Failed to clear imported league outcomes.');
@@ -374,6 +378,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       const res = await EngineService.setLeagueRankingOverride(payload);
       if (res.success) {
         setLeagueRankings(res);
+        onLeaguePerformanceUpdated?.();
         const msg =
           payload.tier === 'TOP_WINNING'
             ? `Added ${payload.leagueName} to Top Winning.`
@@ -882,27 +887,37 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   isLoadDataActive={isLoadDataActive}
                   isOperating={isOperating}
                   rankingsData={leagueRankings}
-                  availableLeagues={(
-                    Array.isArray(localStats?.leagues)
-                      ? localStats.leagues
-                      : Array.isArray(stats?.leagues)
-                      ? stats.leagues
-                      : []
-                  )
-                    .map((entry: any): LeagueCandidateOption | null => {
-                      if (!entry) return null;
-                      if (typeof entry === 'string') {
-                        return { code: entry, name: entry };
-                      }
-                      const name = String(entry.leagueName || entry.name || entry.div || entry.code || '').trim();
-                      if (!name) return null;
-                      return {
-                        code: String(entry.code || entry.div || entry.id || name).trim(),
-                        name,
-                        country: entry.country ? String(entry.country).trim() : undefined,
-                      };
-                    })
-                    .filter((item): item is LeagueCandidateOption => Boolean(item))}
+                  availableLeagues={(() => {
+                    const cachedCatalog = EngineService.getCachedLeaguesCatalogSnapshotSync() || [];
+                    const rawPool = [
+                      ...(Array.isArray(localStats?.leagues) ? localStats.leagues : []),
+                      ...(Array.isArray(stats?.leagues) ? stats.leagues : []),
+                      ...cachedCatalog,
+                    ];
+                    const seen = new Set<string>();
+                    const out: LeagueCandidateOption[] = [];
+                    for (const entry of rawPool) {
+                      if (!entry) continue;
+                      const candidate: LeagueCandidateOption | null =
+                        typeof entry === 'string'
+                          ? { code: entry, name: entry }
+                          : (() => {
+                              const name = String(entry.leagueName || entry.name || entry.div || entry.code || '').trim();
+                              if (!name) return null;
+                              return {
+                                code: String(entry.code || entry.div || entry.id || name).trim(),
+                                name,
+                                country: entry.country ? String(entry.country).trim() : undefined,
+                              };
+                            })();
+                      if (!candidate) continue;
+                      const dedupeKey = `${candidate.code.toLowerCase()}|${(candidate.country || '').toLowerCase()}|${candidate.name.toLowerCase()}`;
+                      if (seen.has(dedupeKey)) continue;
+                      seen.add(dedupeKey);
+                      out.push(candidate);
+                    }
+                    return out;
+                  })()}
                   isLoading={isLoadingRankings}
                   isRecomputing={isRecomputingRankings}
                   isClearingImported={isClearingImportedRankings}

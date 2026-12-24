@@ -13,6 +13,7 @@ import {
 import { ServerEngine } from '../core/serverEngine.js';
 import { completenessService } from '../core/completenessService.js';
 import { hydrationWorkerService } from '../services/hydrationWorkerService.js';
+import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
 
 export const statsRouter = Router();
 statsRouter.use(requireAuth);
@@ -252,6 +253,7 @@ statsRouter.get('/league-rankings', async (req, res) => {
     await predictionsDb.init().catch(() => {});
     if (req.query.refresh === '1' || req.query.refresh === 'true') {
       leaguePerformanceDb.recomputeAndPersistRankings();
+      fixturesWorkerService.invalidateLeaguePerformanceCaches();
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json(leaguePerformanceDb.getResponse());
@@ -273,6 +275,8 @@ statsRouter.post('/league-rankings/recompute', async (_req, res) => {
     await db.init().catch(() => {});
     await predictionsDb.init().catch(() => {});
     leaguePerformanceDb.recomputeAndPersistRankings();
+    fixturesWorkerService.invalidateLeaguePerformanceCaches();
+    res.setHeader('Cache-Control', 'no-store');
     res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {
     console.error('[StatsRouter] Failed to recompute league rankings:', err);
@@ -292,6 +296,8 @@ statsRouter.post('/league-rankings/clear-imported', async (_req, res) => {
     await db.init().catch(() => {});
     await predictionsDb.init().catch(() => {});
     leaguePerformanceDb.clearImportedOutcomes();
+    fixturesWorkerService.invalidateLeaguePerformanceCaches();
+    res.setHeader('Cache-Control', 'no-store');
     res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {
     console.error('[StatsRouter] Failed to clear imported league outcomes:', err);
@@ -329,6 +335,7 @@ statsRouter.post('/league-rankings/override', requireAdmin, async (req, res) => 
       country: country || undefined,
       tier,
     });
+    fixturesWorkerService.invalidateLeaguePerformanceCaches();
     res.setHeader('Cache-Control', 'no-store');
     res.json(leaguePerformanceDb.getResponse());
   } catch (err: any) {

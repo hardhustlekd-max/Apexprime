@@ -10,11 +10,12 @@ import {
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
-  isFavoriteLeagueMatch,
+  formatFavoriteLeagueDisplayName,
   isLeagueFavorited,
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
+import { isLeagueRefMatch } from '../core/topWinningLeagues.js';
 import {
   formatLeagueRuleBadge,
   resolveTierRuleFallback,
@@ -652,7 +653,12 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
     const map = new Map<string, LeagueOptionDTO>();
     for (const l of rankedLeaguesPool) {
       if (l.code) map.set(l.code.trim().toLowerCase(), l);
-      if (l.name) map.set(l.name.trim().toLowerCase(), l);
+      const qualified = formatFavoriteLeagueDisplayName({
+        code: l.code,
+        name: l.name,
+        country: l.country,
+      }).trim().toLowerCase();
+      if (qualified) map.set(qualified, l);
     }
     return map;
   }, [rankedLeaguesPool]);
@@ -663,10 +669,19 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
       rankedLeagueByCode.get(leagueKey.trim().toLowerCase()) ||
       rankedLeagueByCode.get(leagueName.trim().toLowerCase()) ||
       (subDivision ? rankedLeagueByCode.get(subDivision.trim().toLowerCase()) : undefined);
-    if (direct) return direct;
+    if (
+      direct &&
+      isLeagueRefMatch(
+        { code: direct.code || direct.name, name: direct.name, country: direct.country },
+        leagueKey,
+        leagueName
+      )
+    ) {
+      return direct;
+    }
     return (
       rankedLeaguesPool.find((l) =>
-        isFavoriteLeagueMatch(
+        isLeagueRefMatch(
           { code: l.code || l.name, name: l.name, country: l.country },
           leagueKey,
           leagueName

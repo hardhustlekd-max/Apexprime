@@ -30,7 +30,10 @@ import {
 } from './calibration.js';
 import {
   applyManualLeagueRankingOverrides,
+  isLeagueRefMatch,
+  matchesManualLeagueOverride,
   rankTopWinningLeagues,
+  syncCatalogWithPersistedRankings,
 } from './topWinningLeagues.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
@@ -1287,6 +1290,178 @@ test('applyManualLeagueRankingOverrides supports manual add/remove while preserv
   }
 });
 
+test('isLeagueRefMatch and matchesManualLeagueOverride prevent cross-country Premier League collisions while preserving code aliases', () => {
+  const engPlRef = { code: 'E0', name: 'Premier League', country: 'England' };
 
+  assert.equal(
+    isLeagueRefMatch(engPlRef, 'england_premier_league', 'England: Premier League', 'England'),
+    true
+  );
+  assert.equal(
+    isLeagueRefMatch(engPlRef, 'ukraine_premier_league', 'Ukraine: Premier League', 'Ukraine'),
+    false
+  );
+  assert.equal(
+    isLeagueRefMatch(engPlRef, 'egypt_premier_league', 'Egypt. Premier League', 'Egypt'),
+    false
+  );
+  assert.equal(
+    isLeagueRefMatch(engPlRef, 'E1', 'England: Championship', 'England'),
+    false
+  );
 
+  const manualOverride = {
+    leagueKey: 'england::premier league',
+    leagueCode: 'E0',
+    leagueName: 'Premier League',
+    country: 'England',
+  };
+  assert.equal(
+    matchesManualLeagueOverride(manualOverride, 'england_premier_league', 'Premier League', 'England'),
+    true
+  );
+  assert.equal(
+    matchesManualLeagueOverride(manualOverride, 'ukraine_premier_league', 'Premier League', 'Ukraine'),
+    false
+  );
+});
 
+test('syncCatalogWithPersistedRankings strips removed flags, keeps country safety, and appends 0-match manual additions', () => {
+  const baseCatalog = [
+    {
+      code: 'E0',
+      name: 'Premier League',
+      country: 'England',
+      isTopWinning: true,
+      topWinningRank: 1,
+      historyWon: 12,
+      historyLost: 4,
+      historySettled: 16,
+      historyWinRate: 75,
+    },
+    {
+      code: 'ukraine_premier_league',
+      name: 'Premier League',
+      country: 'Ukraine',
+      isTopWinning: false,
+      isMostLosing: false,
+    },
+    {
+      code: 'F1',
+      name: 'Ligue 1',
+      country: 'France',
+      isMostLosing: true,
+      mostLosingRank: 1,
+      historyWon: 4,
+      historyLost: 12,
+      historySettled: 16,
+      historyLossRate: 75,
+    },
+  ];
+
+  const persistedRankings = {
+    success: true,
+    sqliteBlocked: false,
+    totalLeagues: 3,
+    topWinningCount: 1,
+    mostLosingCount: 1,
+    importedLeaguesCount: 0,
+    manualOverridesCount: 2,
+    rankings: [
+      // England Premier League manually removed (NEUTRAL)
+      {
+        leagueKey: 'england::premier league',
+        leagueCode: 'E0',
+        leagueName: 'Premier League',
+        country: 'England',
+        dbWon: 12,
+        dbLost: 4,
+        dbVoid: 0,
+        importedWon: 0,
+        importedLost: 0,
+        importedVoid: 0,
+        totalWon: 12,
+        totalLost: 4,
+        totalVoid: 0,
+        settledCount: 16,
+        winRate: 75,
+        lossRate: 25,
+        wilsonScore: 0.58,
+        lossWilsonScore: 0.14,
+        isTopWinning: false,
+        isMostLosing: false,
+        manualOverride: 'NEUTRAL' as const,
+        updatedAt: '2026-12-24T00:00:00Z',
+      },
+      // Manual 0-match league added to Top Winning (not in baseCatalog)
+      {
+        leagueKey: 'brazil::serie a',
+        leagueCode: 'brazil_serie_a',
+        leagueName: 'Serie A',
+        country: 'Brazil',
+        dbWon: 0,
+        dbLost: 0,
+        dbVoid: 0,
+        importedWon: 0,
+        importedLost: 0,
+        importedVoid: 0,
+        totalWon: 0,
+        totalLost: 0,
+        totalVoid: 0,
+        settledCount: 0,
+        winRate: 0,
+        lossRate: 0,
+        wilsonScore: 0,
+        lossWilsonScore: 0,
+        isTopWinning: true,
+        topWinningRank: 1,
+        isMostLosing: false,
+        manualOverride: 'TOP_WINNING' as const,
+        updatedAt: '2026-12-24T00:00:00Z',
+      },
+      // Ligue 1 remains Most Losing #1
+      {
+        leagueKey: 'france::ligue 1',
+        leagueCode: 'F1',
+        leagueName: 'Ligue 1',
+        country: 'France',
+        dbWon: 4,
+        dbLost: 12,
+        dbVoid: 0,
+        importedWon: 0,
+        importedLost: 0,
+        importedVoid: 0,
+        totalWon: 4,
+        totalLost: 12,
+        totalVoid: 0,
+        settledCount: 16,
+        winRate: 25,
+        lossRate: 75,
+        wilsonScore: 0.14,
+        lossWilsonScore: 0.58,
+        isTopWinning: false,
+        isMostLosing: true,
+        mostLosingRank: 1,
+        updatedAt: '2026-12-24T00:00:00Z',
+      },
+    ],
+  };
+
+  const synced = syncCatalogWithPersistedRankings(baseCatalog, persistedRankings);
+  const eng = synced.find((l) => l.code === 'E0')!;
+  const ukr = synced.find((l) => l.code === 'ukraine_premier_league')!;
+  const fra = synced.find((l) => l.code === 'F1')!;
+  const bra = synced.find((l) => l.code === 'brazil_serie_a')!;
+
+  assert.equal(eng.isTopWinning, false);
+  assert.equal(eng.topWinningRank, undefined);
+  assert.equal(eng.isMostLosing, false);
+  assert.equal(ukr.isTopWinning, false);
+  assert.equal(ukr.isMostLosing, false);
+  assert.equal(fra.isMostLosing, true);
+  assert.equal(fra.mostLosingRank, 1);
+  assert.ok(bra, 'Expected 0-match manually added league to be appended to catalog');
+  assert.equal(bra.isTopWinning, true);
+  assert.equal(bra.topWinningRank, 1);
+  assert.equal(bra.country, 'Brazil');
+});

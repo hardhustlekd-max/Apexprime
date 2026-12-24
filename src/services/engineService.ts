@@ -1977,6 +1977,9 @@ export class EngineService {
         ClientCache.invalidateLeaguesCache().catch(() => {}),
         ClientCache.invalidateFixturesCaches().catch(() => {}),
       ]);
+      if (serverData.rankingsUpdated && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('league-performance-updated'));
+      }
       return serverData;
     }
     return {
@@ -2546,7 +2549,14 @@ export class EngineService {
         rankings,
       };
       if (!mapped.sqliteBlocked) {
-        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+        await Promise.all([
+          ClientCache.invalidateLeaguesCache().catch(() => {}),
+          ClientCache.invalidateFixturesCaches().catch(() => {}),
+        ]);
+        await ClientCache.setCachedLeaguePerformanceRankings(mapped).catch(() => {});
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('league-performance-updated', { detail: mapped }));
+        }
       }
       return mapped;
     }
@@ -2592,7 +2602,14 @@ export class EngineService {
         rankings,
       };
       if (!mapped.sqliteBlocked) {
-        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+        await Promise.all([
+          ClientCache.invalidateLeaguesCache().catch(() => {}),
+          ClientCache.invalidateFixturesCaches().catch(() => {}),
+        ]);
+        await ClientCache.setCachedLeaguePerformanceRankings(mapped).catch(() => {});
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('league-performance-updated', { detail: mapped }));
+        }
       }
       return mapped;
     }
@@ -2648,7 +2665,14 @@ export class EngineService {
         rankings,
       };
       if (!mapped.sqliteBlocked) {
-        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+        await Promise.all([
+          ClientCache.invalidateLeaguesCache().catch(() => {}),
+          ClientCache.invalidateFixturesCaches().catch(() => {}),
+        ]);
+        await ClientCache.setCachedLeaguePerformanceRankings(mapped).catch(() => {});
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('league-performance-updated', { detail: mapped }));
+        }
       }
       return mapped;
     }

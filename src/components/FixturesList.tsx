@@ -31,13 +31,14 @@ import {
   subscribeMarketActivity,
 } from '../core/marketActivity.js';
 import {
-  isFavoriteLeagueMatch,
+  formatFavoriteLeagueDisplayName,
   isLeagueFavorited,
   matchesAnyFavoriteLeague,
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
 import {
+  isLeagueRefMatch,
   matchesMostLosingLeagueRefs,
   matchesTopWinningLeagueRefs,
 } from '../core/topWinningLeagues.js';
@@ -311,7 +312,12 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     const map = new Map<string, LeagueOptionDTO>();
     for (const l of rankedLeaguesPool) {
       if (l.code) map.set(l.code.trim().toLowerCase(), l);
-      if (l.name) map.set(l.name.trim().toLowerCase(), l);
+      const qualified = formatFavoriteLeagueDisplayName({
+        code: l.code,
+        name: l.name,
+        country: l.country,
+      }).trim().toLowerCase();
+      if (qualified) map.set(qualified, l);
     }
     return map;
   }, [rankedLeaguesPool]);
@@ -322,10 +328,19 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       rankedLeagueByCode.get(leagueKey.trim().toLowerCase()) ||
       rankedLeagueByCode.get(leagueName.trim().toLowerCase()) ||
       (subDivision ? rankedLeagueByCode.get(subDivision.trim().toLowerCase()) : undefined);
-    if (direct) return direct;
+    if (
+      direct &&
+      isLeagueRefMatch(
+        { code: direct.code || direct.name, name: direct.name, country: direct.country },
+        leagueKey,
+        leagueName
+      )
+    ) {
+      return direct;
+    }
     return (
       rankedLeaguesPool.find((l) =>
-        isFavoriteLeagueMatch(
+        isLeagueRefMatch(
           { code: l.code || l.name, name: l.name, country: l.country },
           leagueKey,
           leagueName
@@ -558,7 +573,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 
     if (selectedLeague === 'EXCLUDE_LOSING' && mostLosingLeagues.length > 0) {
       list = list.filter((f) => !matchesMostLosingLeagueRefs(f.league, f.leagueName, mostLosingLeagues));
-    } else if (selectedLeague === 'TOP_WINNING' && topWinningLeagues.length > 0) {
+    } else if (selectedLeague === 'TOP_WINNING' && resolvedLeaguesCatalog.length > 0) {
       list = list.filter((f) => matchesTopWinningLeagueRefs(f.league, f.leagueName, topWinningLeagues));
     } else if (selectedLeague === 'FAVORITES' && favorites.length > 0) {
       list = list.filter((f) => matchesAnyFavoriteLeague(f.league, f.leagueName, favorites));
@@ -582,6 +597,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     canonicalDateFilter,
     normalizedKickoffWindow,
     selectedLeague,
+    resolvedLeaguesCatalog.length,
     mostLosingLeagues,
     topWinningLeagues,
     favorites,

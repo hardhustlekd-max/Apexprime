@@ -661,7 +661,8 @@ class LeaguePerformanceDatabase {
             .get()
         );
         const hasImported = this.readImportedOutcomesMap().size > 0;
-        if (!hasSettledDb && !hasImported) {
+        const hasManualOverrides = this.readManualOverridesMap().size > 0;
+        if (!hasSettledDb && !hasImported && !hasManualOverrides) {
           return [];
         }
         return this.recomputeAndPersistRankings();

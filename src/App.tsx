@@ -24,6 +24,7 @@ import {
   Fixture,
   LeagueGroupDTO,
   LeagueOptionDTO,
+  LeaguePerformanceRankingsResponse,
   EngineSettings,
   ProviderStatus,
   BetSelection,
@@ -32,6 +33,7 @@ import {
   TeamSuggestionDTO,
   cleanFixtureId,
 } from './core/types.js';
+import { syncCatalogWithPersistedRankings } from './core/topWinningLeagues.js';
 import { getUtcDateStr, matchesResolvedDateFilter, resolveDateFilter } from './core/dateUtils.js';
 import { resolveFixtureAlignment } from './core/feedParser.js';
 import { LiveScore } from './providers/types.js';
@@ -200,6 +202,9 @@ export default function App() {
   );
   const [leaguesCatalog, setLeaguesCatalog] = useState<LeagueOptionDTO[]>(
     () => EngineService.getCachedLeaguesCatalogSnapshotSync() || []
+  );
+  const [leagueRankings, setLeagueRankings] = useState<LeaguePerformanceRankingsResponse | null>(
+    () => EngineService.getCachedLeaguePerformanceRankingsSnapshotSync()
   );
   const [isLoadingFixtures, setIsLoadingFixtures] = useState<boolean>(
     () => !(initialFixturesSnapshot && Array.isArray(initialFixturesSnapshot.fixtures) && initialFixturesSnapshot.fixtures.length > 0)
@@ -587,6 +592,7 @@ export default function App() {
     setFixtureGroups([]);
     setTotalDatabaseCount(0);
     setLeaguesCatalog([]);
+    setLeagueRankings(null);
     setLiveScores([]);
     setLiveFixtures([]);
     setLiveGroups([]);
@@ -1082,7 +1088,7 @@ export default function App() {
       params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
     const activeDateFilter = params.dateFilter || 'TODAY';
 
-    const [, catalog, fixturesRes, scores, liveRes] = await Promise.all([
+    const [, catalog, fixturesRes, scores, liveRes, , perfRes] = await Promise.all([
       fetchSettingsAndProviders(),
       EngineService.getLeaguesCatalog(true),
       EngineService.queryFixtures(
@@ -1123,6 +1129,9 @@ export default function App() {
 
     if (Array.isArray(catalog)) {
       setLeaguesCatalog(catalog);
+    }
+    if (perfRes?.success) {
+      setLeagueRankings(perfRes);
     }
 
     if (fixturesRes?.success && Array.isArray(fixturesRes.fixtures)) {
@@ -1430,6 +1439,7 @@ export default function App() {
   useEffect(() => {
     if ((!isAuthenticated && !isAuthPending) || isLoadDataBlocked) {
       setLeaguesCatalog([]);
+      setLeagueRankings(null);
       return;
     }
     if (!isAuthenticated || !isDataInteractive) {
@@ -1442,9 +1452,13 @@ export default function App() {
     void Promise.all([
       EngineService.getLeaguesCatalog(isRefreshBump),
       EngineService.getLeaguePerformanceRankings(isRefreshBump).catch(() => null),
-    ]).then(([catalog]) => {
-      if (!cancelled && Array.isArray(catalog)) {
+    ]).then(([catalog, perfRes]) => {
+      if (cancelled) return;
+      if (Array.isArray(catalog)) {
         setLeaguesCatalog(catalog);
+      }
+      if (perfRes?.success) {
+        setLeagueRankings(perfRes);
       }
     });
     return () => {
@@ -1455,10 +1469,23 @@ export default function App() {
   const handleLeaguePerformanceUpdated = useCallback(() => {
     if (!isAuthenticated || !isDataInteractive) return;
     forceNextFixturesRefreshRef.current = true;
-    void EngineService.getLeaguesCatalog(true)
-      .then((catalog) => {
+    void ClientCache.invalidateFixturesCaches().catch(() => {});
+    const cachedRankings = EngineService.getCachedLeaguePerformanceRankingsSnapshotSync();
+    if (cachedRankings?.success) {
+      setLeagueRankings(cachedRankings);
+    }
+    void Promise.all([
+      EngineService.getLeaguesCatalog(true),
+      cachedRankings?.success
+        ? Promise.resolve(cachedRankings)
+        : EngineService.getLeaguePerformanceRankings(false).catch(() => null),
+    ])
+      .then(([catalog, perfRes]) => {
         if (Array.isArray(catalog)) {
           setLeaguesCatalog(catalog);
+        }
+        if (perfRes?.success) {
+          setLeagueRankings(perfRes);
         }
       })
       .catch(() => {});
@@ -1466,8 +1493,20 @@ export default function App() {
   }, [isAuthenticated, isDataInteractive]);
 
   useEffect(() => {
-    const onPerfUpdated = () => {
+    const onPerfUpdated = (evt: Event) => {
       if (!isAuthenticated || !isDataInteractive) return;
+      const customEvt = evt as CustomEvent<LeaguePerformanceRankingsResponse | undefined>;
+      if (customEvt?.detail?.success) {
+        setLeagueRankings(customEvt.detail);
+      } else {
+        void EngineService.getLeaguePerformanceRankings(true)
+          .then((perfRes) => {
+            if (perfRes?.success) {
+              setLeagueRankings(perfRes);
+            }
+          })
+          .catch(() => {});
+      }
       void EngineService.getLeaguesCatalog(true)
         .then((catalog) => {
           if (Array.isArray(catalog)) {
@@ -1767,7 +1806,11 @@ export default function App() {
       EngineService.getLeaguesCatalog(true).then((catalog) => {
         if (Array.isArray(catalog)) setLeaguesCatalog(catalog);
       }),
-      EngineService.getLeaguePerformanceRankings(true).catch(() => null),
+      EngineService.getLeaguePerformanceRankings(true)
+        .then((perfRes) => {
+          if (perfRes?.success) setLeagueRankings(perfRes);
+        })
+        .catch(() => null),
       fetchLiveScores(),
       activeScope === 'LIVE' ? fetchLivePredictions() : Promise.resolve(),
     ]);
@@ -1826,6 +1869,7 @@ export default function App() {
         setLiveGroups([]);
         setLiveScores([]);
         setLeaguesCatalog([]);
+        setLeagueRankings(null);
         setTotalDatabaseCount(0);
         setSelectedDetailFixture(null);
         setIsLoadingFixtures(false);
@@ -1844,14 +1888,19 @@ export default function App() {
     }
   };
 
+  const effectiveLeaguesCatalog = useMemo(
+    () => syncCatalogWithPersistedRankings(leaguesCatalog, leagueRankings),
+    [leaguesCatalog, leagueRankings]
+  );
+
   const topWinningLeagues = useMemo(
-    () => leaguesCatalog.filter((l) => l.isTopWinning),
-    [leaguesCatalog]
+    () => effectiveLeaguesCatalog.filter((l) => l.isTopWinning),
+    [effectiveLeaguesCatalog]
   );
 
   const mostLosingLeagues = useMemo(
-    () => leaguesCatalog.filter((l) => l.isMostLosing),
-    [leaguesCatalog]
+    () => effectiveLeaguesCatalog.filter((l) => l.isMostLosing),
+    [effectiveLeaguesCatalog]
   );
 
   const handleSelectTeamSuggestion = useCallback(
@@ -2145,7 +2194,7 @@ export default function App() {
                       liveScores={liveScores}
                       liveFixtures={liveFixtures}
                       liveGroups={liveGroups}
-                      leaguesCatalog={leaguesCatalog}
+                      leaguesCatalog={effectiveLeaguesCatalog}
                       activeScope={activeScope}
                       onSelectScope={setActiveScope}
                       isLoading={isLoadingFixtures}
@@ -2349,6 +2398,7 @@ export default function App() {
           onToggleLoadData={handleToggleLoadData}
           onTriggerSavedOverlay={triggerSavedOverlay}
           onShowToast={showNotification}
+          onLeaguePerformanceUpdated={handleLeaguePerformanceUpdated}
           authUser={ACCOUNT_MANAGEMENT_ENABLED ? authUser : null}
           onOpenAccount={
             ACCOUNT_MANAGEMENT_ENABLED

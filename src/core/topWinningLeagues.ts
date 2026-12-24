@@ -1,5 +1,10 @@
-import { isFavoriteLeagueMatch } from './favoriteLeagues.js';
+import {
+  formatFavoriteLeagueDisplayName,
+  isFavoriteLeagueMatch,
+  parseLeagueCountryAndName,
+} from './favoriteLeagues.js';
 import { cleanStr, matchesLeague } from './leagueMapper.js';
+import type { LeagueOptionDTO, LeaguePerformanceRankingsResponse } from './types.js';
 
 export interface TopWinningLeagueInput {
   code?: string;
@@ -241,18 +246,35 @@ export function extractMostLosingRefs<T extends TopWinningLeagueStat>(
     }));
 }
 
+const GENERIC_REF_COUNTRIES = new Set(['global', 'international', 'world']);
+
+function cleanNonGenericCountry(country?: string): string {
+  const c = cleanStr(country || '');
+  return c && !GENERIC_REF_COUNTRIES.has(c) ? c : '';
+}
+
 export function isLeagueRefMatch(
   ref: { code?: string; name: string; country?: string },
   leagueCode?: string,
   leagueName?: string,
   explicitCountry?: string
 ): boolean {
+  const parsedRef = parseLeagueCountryAndName(ref.name, ref.country, ref.code);
+  const parsedTarget = parseLeagueCountryAndName(leagueName, explicitCountry, leagueCode);
+  const refCountry = cleanNonGenericCountry(parsedRef.country);
+  const targetCountry = cleanNonGenericCountry(parsedTarget.country);
+
+  // Explicit conflicting countries never match (e.g. England: Premier League vs Ukraine: Premier League)
+  if (refCountry && targetCountry && refCountry !== targetCountry) {
+    return false;
+  }
+
   if (
     isFavoriteLeagueMatch(
       {
-        code: ref.code || ref.name,
-        name: ref.name,
-        country: ref.country,
+        code: ref.code || parsedRef.name,
+        name: parsedRef.name,
+        country: parsedRef.country,
       },
       leagueCode,
       leagueName,
@@ -262,28 +284,30 @@ export function isLeagueRefMatch(
     return true;
   }
 
-  // Check alias groups, slug mapping, and dataset matching via matchesLeague
-  if (ref.code && matchesLeague(leagueCode, leagueName, ref.code)) {
-    return true;
-  }
-  if (ref.name && matchesLeague(leagueCode, leagueName, ref.name)) {
-    return true;
-  }
-  if (ref.country && ref.name) {
-    const combined = `${ref.country}: ${ref.name}`;
+  // Country-qualified full name check (safe even for common league names like "Premier League")
+  if (parsedRef.country && parsedRef.name) {
+    const combined = `${parsedRef.country}: ${parsedRef.name}`;
     if (matchesLeague(leagueCode, leagueName, combined)) {
       return true;
     }
   }
 
-  // Clean string direct match
+  // When both share the same explicit country (or neither has a country), allow exact name/code checks
   const cLeague = leagueCode ? cleanStr(leagueCode) : '';
-  const cName = leagueName ? cleanStr(leagueName) : '';
+  const cTargetFullName = leagueName ? cleanStr(leagueName) : '';
+  const cTargetShortName = parsedTarget.name ? cleanStr(parsedTarget.name) : '';
   const cRefCode = ref.code ? cleanStr(ref.code) : '';
-  const cRefName = ref.name ? cleanStr(ref.name) : '';
+  const cRefShortName = parsedRef.name ? cleanStr(parsedRef.name) : '';
 
-  if (cRefCode && (cLeague === cRefCode || cName === cRefCode)) return true;
-  if (cRefName && (cLeague === cRefName || cName === cRefName)) return true;
+  if (cRefCode && (cLeague === cRefCode || cTargetFullName === cRefCode)) return true;
+  if (!refCountry || !targetCountry || refCountry === targetCountry) {
+    if (cRefShortName && (cLeague === cRefShortName || cTargetShortName === cRefShortName || cTargetFullName === cRefShortName)) {
+      return true;
+    }
+    if (!refCountry && parsedRef.name && matchesLeague(leagueCode, leagueName, parsedRef.name)) {
+      return true;
+    }
+  }
 
   return false;
 }
@@ -327,16 +351,33 @@ export function matchesManualLeagueOverride(
   name?: string,
   country?: string
 ): boolean {
-  const cOvCountry = cleanStr(ov.country || '');
-  const cCountry = cleanStr(country || '');
+  const parsedOv = parseLeagueCountryAndName(ov.leagueName, ov.country, ov.leagueCode);
+  const parsedTarget = parseLeagueCountryAndName(name, country, code);
+  const cOvCountry = cleanNonGenericCountry(parsedOv.country);
+  const cCountry = cleanNonGenericCountry(parsedTarget.country);
   // If both entries specify countries and they disagree, they are never the same league
   if (cOvCountry && cCountry && cOvCountry !== cCountry) {
     return false;
   }
 
-  const cOvName = cleanStr(ov.leagueName || '');
-  const cName = cleanStr(name || '');
-  if (cOvName && cName && cOvName === cName) {
+  if (
+    isFavoriteLeagueMatch(
+      {
+        code: ov.leagueCode || parsedOv.name,
+        name: parsedOv.name,
+        country: parsedOv.country,
+      },
+      code,
+      parsedTarget.name,
+      parsedTarget.country
+    )
+  ) {
+    return true;
+  }
+
+  const cOvName = cleanStr(parsedOv.name || '');
+  const cName = cleanStr(parsedTarget.name || '');
+  if (cOvName && cName && cOvName === cName && (!cOvCountry || !cCountry || cOvCountry === cCountry)) {
     return true;
   }
 
@@ -432,5 +473,120 @@ export function applyManualLeagueRankingOverrides<
   });
 
   return items;
+}
+
+/**
+ * Overlays canonical persisted league rankings onto a leagues catalog.
+ * - Strips stale Top Winning / Most Losing flags from leagues no longer ranked
+ * - Applies persisted flags, sequential ranks, and combined W-L telemetry
+ * - Appends ranked entries (including 0-match manual additions) missing from the base catalog
+ */
+export function syncCatalogWithPersistedRankings(
+  catalog: LeagueOptionDTO[],
+  rankingsData: LeaguePerformanceRankingsResponse | null | undefined
+): LeagueOptionDTO[] {
+  if (!rankingsData || !rankingsData.success || rankingsData.sqliteBlocked) {
+    return catalog;
+  }
+
+  const persisted = Array.isArray(rankingsData.rankings) ? rankingsData.rankings : [];
+  const consumedKeys = new Set<string>();
+
+  const findPersistedMatch = (entry: LeagueOptionDTO) => {
+    const entryCodeLower = String(entry.code || '').trim().toLowerCase();
+    // 1. Prefer exact code match
+    if (entryCodeLower) {
+      const byExactCode = persisted.find(
+        (r) => String(r.leagueCode || '').trim().toLowerCase() === entryCodeLower
+      );
+      if (byExactCode) return byExactCode;
+    }
+
+    // 2. Country-safe structural match (prefer ranked rows over neutral rows if both match)
+    const candidates = persisted.filter((r) =>
+      isLeagueRefMatch(
+        { code: r.leagueCode, name: r.leagueName, country: r.country },
+        entry.code,
+        entry.name,
+        entry.country
+      )
+    );
+    if (candidates.length === 0) return undefined;
+    return (
+      candidates.find((c) => !consumedKeys.has(c.leagueKey) && (c.isTopWinning || c.isMostLosing)) ||
+      candidates.find((c) => !consumedKeys.has(c.leagueKey)) ||
+      candidates[0]
+    );
+  };
+
+  const synced: LeagueOptionDTO[] = catalog.map((entry) => {
+    const matched = findPersistedMatch(entry);
+    if (!matched) {
+      return {
+        ...entry,
+        isTopWinning: false,
+        topWinningRank: undefined,
+        isMostLosing: false,
+        mostLosingRank: undefined,
+      };
+    }
+
+    consumedKeys.add(matched.leagueKey);
+    const claimRank = matched.isTopWinning || matched.isMostLosing;
+
+    return {
+      ...entry,
+      isTopWinning: Boolean(matched.isTopWinning),
+      topWinningRank: matched.isTopWinning ? matched.topWinningRank : undefined,
+      isMostLosing: Boolean(matched.isMostLosing),
+      mostLosingRank: matched.isMostLosing ? matched.mostLosingRank : undefined,
+      ...(claimRank || matched.settledCount > 0
+        ? {
+            historyWon: matched.totalWon,
+            historyLost: matched.totalLost,
+            historySettled: matched.settledCount,
+            historyWinRate: matched.winRate,
+            historyLossRate: matched.lossRate,
+          }
+        : {}),
+    };
+  });
+
+  // Append ranked leagues (e.g. manual additions or custom leagues) not in the base catalog
+  for (const r of persisted) {
+    if (!r.isTopWinning && !r.isMostLosing) continue;
+    if (consumedKeys.has(r.leagueKey)) continue;
+    const alreadyInCatalog = synced.some((entry) =>
+      isLeagueRefMatch(
+        { code: r.leagueCode, name: r.leagueName, country: r.country },
+        entry.code,
+        entry.name,
+        entry.country
+      )
+    );
+    if (alreadyInCatalog) {
+      consumedKeys.add(r.leagueKey);
+      continue;
+    }
+
+    const parsed = parseLeagueCountryAndName(r.leagueName, r.country, r.leagueCode);
+    synced.push({
+      code: r.leagueCode || formatFavoriteLeagueDisplayName({ code: r.leagueCode, name: parsed.name, country: parsed.country }) || r.leagueName,
+      name: parsed.name || r.leagueName,
+      country: parsed.country || r.country || 'International',
+      isTopWinning: Boolean(r.isTopWinning),
+      topWinningRank: r.isTopWinning ? r.topWinningRank : undefined,
+      isMostLosing: Boolean(r.isMostLosing),
+      mostLosingRank: r.isMostLosing ? r.mostLosingRank : undefined,
+      historyWon: r.totalWon,
+      historyLost: r.totalLost,
+      historySettled: r.settledCount,
+      historyWinRate: r.winRate,
+      historyLossRate: r.lossRate,
+    });
+    consumedKeys.add(r.leagueKey);
+  }
+
+  return synced;
 }
 

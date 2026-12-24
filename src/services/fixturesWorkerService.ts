@@ -276,6 +276,19 @@ class FixturesWorkerService {
     this.historyQueryCache.clear();
   }
 
+  /**
+   * Flushes all league-ranking-dependent caches (catalog, filtered fixture queries, history, live, accumulators)
+   * without dropping the warm upcoming fixtures index.
+   */
+  public invalidateLeaguePerformanceCaches(): void {
+    this.leaguesCatalogCache = null;
+    this.queryCache.clear();
+    this.historyQueryCache.clear();
+    this.liveQueryCache.clear();
+    this.featuredTipsCache = null;
+    this.featuredTipsByRangeCache.clear();
+  }
+
   private getRankedHistoricalLeagues(): Array<TopWinningLeagueInput & TopWinningLeagueStat> {
     if (!isSqliteEnabled()) return [];
     const persisted = leaguePerformanceDb.getPersistedRankings(true);
@@ -2480,6 +2493,12 @@ class FixturesWorkerService {
         if (!list.includes(entry)) list.push(entry);
       }
     };
+    const genericCountrySet = new Set(['global', 'international', 'world']);
+    const normCountry = (c?: string): string => {
+      const cleaned = cleanStr(c || '');
+      return cleaned && !genericCountrySet.has(cleaned) ? cleaned : '';
+    };
+
     const findCatalogMatches = (code?: string, name?: string, country?: string): LeagueOptionDTO[] => {
       const keys = new Set<string>();
       const cCode = cleanStr(code || '');
@@ -2493,6 +2512,7 @@ class FixturesWorkerService {
       const cCountry = cleanStr(country || '');
       if (cCountry && cName) keys.add(`c:${cCountry}_${cName}`);
 
+      const targetCountry = normCountry(country);
       const seen = new Set<LeagueOptionDTO>();
       const hits: LeagueOptionDTO[] = [];
       for (const k of keys) {
@@ -2501,6 +2521,10 @@ class FixturesWorkerService {
         for (const entry of list) {
           if (seen.has(entry)) continue;
           seen.add(entry);
+          const entryCountry = normCountry(entry.country);
+          if (targetCountry && entryCountry && targetCountry !== entryCountry) {
+            continue;
+          }
           if (
             (cCode && cleanStr(entry.code) === cCode) ||
             (cCode && getLeagueAliases(entry.code).some((a) => cleanStr(a) === cCode)) ||
@@ -2517,11 +2541,18 @@ class FixturesWorkerService {
       addCatalogToBuckets(entry);
     }
 
-    // Only append historical-only entries during cold-start before the canonical Melbet list is loaded
-    if (!melbetLoaded) {
-      for (const hist of rankedHistory) {
-        const existingMatches = findCatalogMatches(hist.code, hist.name, hist.country);
-        if (existingMatches.length === 0 && isAllowedOnLeagueList(hist.code, hist.name, hist.country)) {
+    // Always include persisted Top Winning / Most Losing leagues (including manual additions & custom leagues),
+    // and during cold-start before Melbet list loads also include all remaining historical leagues.
+    for (const hist of rankedHistory) {
+      const isRankedTier = Boolean(hist.isTopWinning || hist.isMostLosing);
+      if (!isRankedTier && melbetLoaded) continue;
+      const existingMatches = findCatalogMatches(hist.code, hist.name, hist.country);
+      if (existingMatches.length === 0) {
+        const allowAppend = isRankedTier
+          ? !isSimulationLeague(hist.code, hist.name, hist.country) &&
+            !isExcludedLeague(hist.code, hist.name, hist.country)
+          : isAllowedOnLeagueList(hist.code, hist.name, hist.country);
+        if (allowAppend) {
           const newEntry: LeagueOptionDTO = {
             code: hist.code || hist.name,
             name: hist.name,
@@ -2540,11 +2571,15 @@ class FixturesWorkerService {
       const matchingEntries = findCatalogMatches(hist.code, hist.name, hist.country);
       if (matchingEntries.length === 0) continue;
 
-      // Prefer exact code match or canonical slug match when picking the primary ranked row
+      // Prefer exact code match not already assigned a rank from another persisted league
+      const unassignedMatches = matchingEntries.filter(
+        (entry) => !entry.isTopWinning && !entry.isMostLosing
+      );
+      const candidatePool = unassignedMatches.length > 0 ? unassignedMatches : matchingEntries;
       const primaryEntry =
-        matchingEntries.find(
+        candidatePool.find(
           (entry) => entry.code.toLowerCase() === (hist.code || '').toLowerCase()
-        ) || matchingEntries[0];
+        ) || candidatePool[0];
 
       for (const entry of matchingEntries) {
         entry.historyWon = hist.won;
