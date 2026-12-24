@@ -2941,27 +2941,37 @@ export class ApexEngine {
     const meanShift = -0.5 * sigmaDisp * sigmaDisp;
 
     const buildOverdispersedDCMatrix = (lam: number, mu: number, maxGoals: number): number[][] => {
-      const hMarg = new Array<number>(maxGoals + 1).fill(0);
-      const aMarg = new Array<number>(maxGoals + 1).fill(0);
+      // Joint shared-tempo Gauss-Hermite integration preserves positive match-level
+      // scoring covariance between Home and Away instead of independently inflating P(0).
+      const mat: number[][] = Array.from({ length: maxGoals + 1 }, () =>
+        new Array<number>(maxGoals + 1).fill(0)
+      );
+      const hPois = new Array<number>(maxGoals + 1);
+      const aPois = new Array<number>(maxGoals + 1);
+
       for (let k = 0; k < GH_NODES.length; k++) {
         const mult = Math.exp(GH_SQRT2_SIGMA * GH_NODES[k] + meanShift);
         const w = GH_WEIGHTS[k];
         const lamK = lam * mult;
         const muK = mu * mult;
         for (let g = 0; g <= maxGoals; g++) {
-          hMarg[g] += w * this.poissonProb(g, lamK);
-          aMarg[g] += w * this.poissonProb(g, muK);
+          hPois[g] = this.poissonProb(g, lamK);
+          aPois[g] = this.poissonProb(g, muK);
+        }
+        for (let h = 0; h <= maxGoals; h++) {
+          const row = mat[h];
+          const ph = hPois[h];
+          for (let a = 0; a <= maxGoals; a++) {
+            const tau = h <= 1 && a <= 1 ? this.dixonColesTau(h, a, lamK, muK, RHO) : 1.0;
+            row[a] += w * ph * aPois[a] * tau;
+          }
         }
       }
-      const mat: number[][] = new Array(maxGoals + 1);
+
       let s = 0;
       for (let h = 0; h <= maxGoals; h++) {
-        const row = new Array<number>(maxGoals + 1);
-        mat[h] = row;
         for (let a = 0; a <= maxGoals; a++) {
-          const p = hMarg[h] * aMarg[a] * this.dixonColesTau(h, a, lam, mu, RHO);
-          row[a] = p;
-          s += p;
+          s += mat[h][a];
         }
       }
       const inv = 1 / (s || 1);
@@ -2971,6 +2981,12 @@ export class ApexEngine {
         }
       }
       return mat;
+    };
+
+    const klBinary = (target: number, model: number): number => {
+      const t = Math.max(1e-5, Math.min(1 - 1e-5, target));
+      const p = Math.max(1e-5, Math.min(1 - 1e-5, model));
+      return t * Math.log(t / p) + (1 - t) * Math.log((1 - t) / (1 - p));
     };
 
     const evalJointMarketLoss = (
@@ -3007,16 +3023,31 @@ export class ApexEngine {
         }
       }
 
+      // Weighted KL divergence (proper scoring rule) properly weights tail odds
+      // and avoids squared-error underfitting on extreme BTTS / Totals lines.
       let loss = 0;
-      if (targets.h !== undefined) loss += 2.2 * (pH - targets.h) ** 2;
-      if (targets.d !== undefined) loss += 1.4 * (pD - targets.d) ** 2;
-      if (targets.a !== undefined) loss += 2.2 * (pA - targets.a) ** 2;
-      if (targets.o25 !== undefined) loss += 1.8 * (o25 - targets.o25) ** 2;
-      if (targets.o15 !== undefined) loss += 0.9 * (o15 - targets.o15) ** 2;
-      if (targets.o35 !== undefined) loss += 0.9 * (o35 - targets.o35) ** 2;
-      if (targets.btts !== undefined) loss += 1.2 * (btts - targets.btts) ** 2;
-      if (targets.homeCs !== undefined) loss += 0.7 * (hCs - targets.homeCs) ** 2;
-      if (targets.awayCs !== undefined) loss += 0.7 * (aCs - targets.awayCs) ** 2;
+      if (targets.h !== undefined && targets.d !== undefined && targets.a !== undefined) {
+        const tSum = targets.h + targets.d + targets.a || 1;
+        const mSum = pH + pD + pA || 1;
+        const tH = Math.max(1e-5, targets.h / tSum);
+        const tD = Math.max(1e-5, targets.d / tSum);
+        const tA = Math.max(1e-5, targets.a / tSum);
+        loss +=
+          2.2 *
+          (tH * Math.log(tH / Math.max(1e-5, pH / mSum)) +
+            tD * Math.log(tD / Math.max(1e-5, pD / mSum)) +
+            tA * Math.log(tA / Math.max(1e-5, pA / mSum)));
+      } else {
+        if (targets.h !== undefined) loss += 1.1 * klBinary(targets.h, pH);
+        if (targets.d !== undefined) loss += 0.9 * klBinary(targets.d, pD);
+        if (targets.a !== undefined) loss += 1.1 * klBinary(targets.a, pA);
+      }
+      if (targets.o25 !== undefined) loss += 1.8 * klBinary(targets.o25, o25);
+      if (targets.o15 !== undefined) loss += 0.9 * klBinary(targets.o15, o15);
+      if (targets.o35 !== undefined) loss += 0.9 * klBinary(targets.o35, o35);
+      if (targets.btts !== undefined) loss += 1.6 * klBinary(targets.btts, btts);
+      if (targets.homeCs !== undefined) loss += 0.7 * klBinary(targets.homeCs, hCs);
+      if (targets.awayCs !== undefined) loss += 0.7 * klBinary(targets.awayCs, aCs);
       return loss;
     };
 
@@ -3405,7 +3436,9 @@ export class ApexEngine {
       calibrationApplied = true;
     }
 
-    // Apply heavily shrunk 2-season H2H BTTS posterior shift (capped at ±4.5%, damped when odds-anchored)
+    // H2H BTTS post-shift is disabled by default (weight=0) because small 2-season H2H
+    // samples add variance and degraded BTTS Brier/Log-Loss in backtest comparison.
+    // The 2-season H2H BTTS stats remain attached to measurements.h2h as informational context.
     const h2hBttsAdj = this.applyShrunkH2HBttsAdjustment(
       calibratedBtts,
       h2hBttsAnalysis,
@@ -3980,24 +4013,27 @@ export class ApexEngine {
   }
 
   /**
-   * Applies a heavily shrunk Beta-Bernoulli posterior shift from 2-season H2H BTTS
-   * history onto the baseline model BTTS probability. Capped tightly at ±4.5% and
-   * damped when market odds are already anchored to prevent double-counting.
+   * Applies an optional shrunk Beta-Bernoulli posterior shift from 2-season H2H BTTS
+   * history onto the baseline model BTTS probability.
+   * Defaults to weight=0 (display-only) after out-of-sample backtest comparison showed
+   * small-sample H2H BTTS adjustments degraded BTTS log-loss/Brier score.
    */
   public static applyShrunkH2HBttsAdjustment(
     baseBttsProb: number,
     analysis: { bttsTotal: number; weightedBttsRate: number; weightedTotal: number },
-    marketOddsWeight = 0
+    marketOddsWeight = 0,
+    options?: { weight?: number }
   ): { adjustedProb: number; delta: number } {
     const safeBase = Math.max(0.01, Math.min(0.99, baseBttsProb));
-    if (analysis.bttsTotal <= 0 || analysis.weightedTotal <= 0) {
+    const weight = Math.max(0, Math.min(1, options?.weight ?? 0));
+    if (weight <= 0 || analysis.bttsTotal <= 0 || analysis.weightedTotal <= 0) {
       return { adjustedProb: safeBase, delta: 0 };
     }
     const PRIOR_STRENGTH = 8.0;
     const MAX_SHIFT = 0.045;
     const shrink = analysis.weightedTotal / (analysis.weightedTotal + PRIOR_STRENGTH);
     const regimeScale = 1 - Math.max(0, Math.min(1, marketOddsWeight)) * 0.5;
-    const rawDelta = (analysis.weightedBttsRate - safeBase) * shrink * regimeScale;
+    const rawDelta = (analysis.weightedBttsRate - safeBase) * shrink * regimeScale * weight;
     const clampedDelta = Math.max(-MAX_SHIFT, Math.min(MAX_SHIFT, rawDelta));
     const adjustedProb = Math.max(0.01, Math.min(0.99, safeBase + clampedDelta));
     return {

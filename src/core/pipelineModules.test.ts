@@ -272,19 +272,24 @@ test('2-season H2H BTTS analysis deduplicates, enforces 730d & causality, and ap
   assert.equal(analysis.bttsRate, Number((2 / 3).toFixed(3)));
   assert.ok(analysis.weightedTotal > 0 && analysis.weightedTotal <= 3);
 
-  // Shrinkage, damping & max shift cap (±0.045)
-  const noOp = ApexEngine.applyShrunkH2HBttsAdjustment(0.52, { bttsTotal: 0, weightedBttsRate: 0, weightedTotal: 0 }, 0);
+  // Default mode is display-only (weight=0) so small-sample H2H never perturbs calibrated BTTS
+  const defaultNoOp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 6, weightedBttsRate: 1.0, weightedTotal: 6 }, 0);
+  assert.equal(defaultNoOp.delta, 0);
+  assert.equal(defaultNoOp.adjustedProb, 0.45);
+
+  // Explicit opt-in weight still enforces shrinkage, damping & max shift cap (±0.045)
+  const noOp = ApexEngine.applyShrunkH2HBttsAdjustment(0.52, { bttsTotal: 0, weightedBttsRate: 0, weightedTotal: 0 }, 0, { weight: 1 });
   assert.equal(noOp.delta, 0);
   assert.equal(noOp.adjustedProb, 0.52);
 
-  const extremeUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 6, weightedBttsRate: 1.0, weightedTotal: 6 }, 0);
+  const extremeUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 6, weightedBttsRate: 1.0, weightedTotal: 6 }, 0, { weight: 1 });
   assert.equal(extremeUp.delta, 0.045);
 
-  const moderateUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 4, weightedBttsRate: 0.55, weightedTotal: 4 }, 0);
-  const dampedUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 4, weightedBttsRate: 0.55, weightedTotal: 4 }, 0.8);
+  const moderateUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 4, weightedBttsRate: 0.55, weightedTotal: 4 }, 0, { weight: 1 });
+  const dampedUp = ApexEngine.applyShrunkH2HBttsAdjustment(0.45, { bttsTotal: 4, weightedBttsRate: 0.55, weightedTotal: 4 }, 0.8, { weight: 1 });
   assert.ok(dampedUp.delta > 0 && dampedUp.delta < moderateUp.delta);
 
-  const extremeDown = ApexEngine.applyShrunkH2HBttsAdjustment(0.65, { bttsTotal: 6, weightedBttsRate: 0.0, weightedTotal: 6 }, 0);
+  const extremeDown = ApexEngine.applyShrunkH2HBttsAdjustment(0.65, { bttsTotal: 6, weightedBttsRate: 0.0, weightedTotal: 6 }, 0, { weight: 1 });
   assert.equal(extremeDown.delta, -0.045);
 
   // End-to-end predictMatch coherence: matrix BTTS matches prediction.bttsProb
