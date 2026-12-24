@@ -671,3 +671,97 @@ test('runBacktestComparison deduplicates mirror mb_/fs_ rows and keeps the riche
   assert.equal(kept.actualHomeScore, 2);
   assert.equal(kept.actualAwayScore, 1);
 });
+
+test('paired devigged Melbet Over 2.5 / 3.5 odds reconcile Totals in logit space and keep matrix monotonic', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const statsRes = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    null,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  );
+
+  // Sharp high-scoring paired Totals odds
+  const totalsOdds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 2.1,
+    drawOdds: 3.5,
+    awayOdds: 3.3,
+    over15Odds: 1.16,
+    under15Odds: 5.0,
+    over25Odds: 1.50,
+    under25Odds: 2.55,
+    over35Odds: 2.25,
+    under35Odds: 1.65,
+    bttsYesOdds: 1.55,
+    bttsNoOdds: 2.40,
+  };
+
+  const anchoredRes = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    totalsOdds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  );
+
+  const pMktO25 = (1 / 1.50) / (1 / 1.50 + 1 / 2.55);
+  const pMktO35 = (1 / 2.25) / (1 / 2.25 + 1 / 1.65);
+
+  const o25DistStats = Math.abs(statsRes.prediction.over25Prob - pMktO25);
+  const o25DistAnchored = Math.abs(anchoredRes.prediction.over25Prob - pMktO25);
+  const o35DistStats = Math.abs(statsRes.prediction.over35Prob - pMktO35);
+  const o35DistAnchored = Math.abs(anchoredRes.prediction.over35Prob - pMktO35);
+
+  // Light Totals logit reconciliation should close >55% of the stats-vs-market gap (less aggressive than BTTS)
+  assert.ok(
+    o25DistAnchored < o25DistStats * 0.45,
+    `Expected paired O2.5 odds to close >55% of gap (stats=${o25DistStats.toFixed(4)}, anchored=${o25DistAnchored.toFixed(4)})`
+  );
+  assert.ok(
+    o35DistAnchored < o35DistStats * 0.45,
+    `Expected paired O3.5 odds to close >55% of gap (stats=${o35DistStats.toFixed(4)}, anchored=${o35DistAnchored.toFixed(4)})`
+  );
+  assert.ok(
+    anchoredRes.prediction.over15Prob >= anchoredRes.prediction.over25Prob &&
+      anchoredRes.prediction.over25Prob >= anchoredRes.prediction.over35Prob
+  );
+
+  // Verify unconditional IPF matrix harmonization keeps matrix totals aligned
+  const mat = anchoredRes.prediction.probabilityMatrix;
+  let matO25 = 0;
+  let matO35 = 0;
+  for (let h = 0; h < mat.length; h++) {
+    for (let a = 0; a < mat[h].length; a++) {
+      if (h + a > 2.5) matO25 += mat[h][a];
+      if (h + a > 3.5) matO35 += mat[h][a];
+    }
+  }
+  assert.ok(
+    Math.abs(matO25 - anchoredRes.prediction.over25Prob) < 0.015,
+    `Matrix O2.5 (${matO25.toFixed(4)}) should match headline (${anchoredRes.prediction.over25Prob.toFixed(4)})`
+  );
+  assert.ok(
+    Math.abs(matO35 - anchoredRes.prediction.over35Prob) < 0.015,
+    `Matrix O3.5 (${matO35.toFixed(4)}) should match headline (${anchoredRes.prediction.over35Prob.toFixed(4)})`
+  );
+});
+

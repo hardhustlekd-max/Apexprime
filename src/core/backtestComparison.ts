@@ -22,6 +22,7 @@ import { getActiveCalibrationProfile, setActiveCalibrationProfile } from './cali
 import { buildLeagueVolatilityLookup, resolveLeagueVolatility } from './leagueVolatility.js';
 import { buildLeagueRuleLookup, resolveLeagueRule } from './leagueRules.js';
 import { getPersistedEngineSettings } from './predictionsImportEvaluator.js';
+import { recalibrateOddsAnchoredLiveProfile } from './backtestEngine.js';
 
 export interface BacktestComparisonOptions {
   useMelbetOdds?: boolean;
@@ -221,7 +222,7 @@ export function runBacktestComparison(
   const calibrationProfile = useCalibration
     ? (sqliteActive ? db.getCalibrationProfile() : null) || getActiveCalibrationProfile('STATS_ONLY')
     : null;
-  const oddsAnchoredProfile = useCalibration
+  let oddsAnchoredProfile = useCalibration
     ? (sqliteActive ? db.getOddsAnchoredCalibrationProfile() : null) || getActiveCalibrationProfile('ODDS_ANCHORED')
     : null;
   if (calibrationProfile) {
@@ -230,12 +231,6 @@ export function runBacktestComparison(
   if (oddsAnchoredProfile) {
     setActiveCalibrationProfile(oddsAnchoredProfile);
   }
-  const activeCalibrationLabel =
-    useMelbetOdds && oddsAnchoredProfile
-      ? calibrationProfile
-        ? `${oddsAnchoredProfile.version} + ${calibrationProfile.version}`
-        : oddsAnchoredProfile.version
-      : calibrationProfile?.version;
 
   const volLookup = sqliteActive ? buildLeagueVolatilityLookup(db.getAllLeagueVolatilities()) : buildLeagueVolatilityLookup([]);
   const ruleLookup = sqliteActive ? buildLeagueRuleLookup(db.getAllLeagueRules()) : buildLeagueRuleLookup([]);
@@ -246,6 +241,24 @@ export function runBacktestComparison(
     .filter((m) => m && m.matchDate && Number.isFinite(m.fthg) && Number.isFinite(m.ftag))
     .map((m) => ({ match: m, normDate: normalizeDateStr(m.matchDate) }))
     .sort((a, b) => a.normDate.localeCompare(b.normDate));
+
+  // Auto-fit ODDS_ANCHORED calibration profile on first run if SQLite has >= 60 settled Melbet predictions
+  if (useCalibration && sqliteActive && !oddsAnchoredProfile && !options?.historicalMatchesOverride) {
+    try {
+      const fitted = recalibrateOddsAnchoredLiveProfile(rawHistory);
+      if (fitted) {
+        oddsAnchoredProfile = fitted;
+        setActiveCalibrationProfile(fitted);
+      }
+    } catch {}
+  }
+
+  const activeCalibrationLabel =
+    useMelbetOdds && oddsAnchoredProfile
+      ? calibrationProfile
+        ? `${oddsAnchoredProfile.version} + ${calibrationProfile.version}`
+        : oddsAnchoredProfile.version
+      : calibrationProfile?.version;
 
   // Pre-prepare SQLite statements for score & odds reconciliation
   const predStmt = sqliteActive

@@ -3059,6 +3059,9 @@ export class ApexEngine {
     let mktOver25Prob: number | undefined;
     let mktOver35Prob: number | undefined;
     let mktBttsYesProb: number | undefined;
+    let hasPairedOver15 = false;
+    let hasPairedOver25 = false;
+    let hasPairedOver35 = false;
     let hasPairedBtts = false;
 
     if (marketOdds) {
@@ -3108,6 +3111,9 @@ export class ApexEngine {
       const [pO35] = powerDevig2Way(byKey?.OVER_35 ?? marketOdds.over35Odds, byKey?.UNDER_35 ?? marketOdds.under35Odds);
       const [pO45] = powerDevig2Way(byKey?.OVER_45 ?? marketOdds.over45Odds, byKey?.UNDER_45 ?? marketOdds.under45Odds);
       const [pBtts] = powerDevig2Way(byKey?.BTTS_YES ?? marketOdds.bttsYesOdds, byKey?.BTTS_NO ?? marketOdds.bttsNoOdds);
+      hasPairedOver15 = pO15 !== undefined && pO15 > 0.01 && pO15 < 0.99;
+      hasPairedOver25 = pO25 !== undefined && pO25 > 0.01 && pO25 < 0.99;
+      hasPairedOver35 = pO35 !== undefined && pO35 > 0.01 && pO35 < 0.99;
       hasPairedBtts = pBtts !== undefined && pBtts > 0.01 && pBtts < 0.99;
 
       mktOver15Prob = pO15 ?? (marketOdds.over15ImpliedProb ? marketOdds.over15ImpliedProb / 1.085 : undefined);
@@ -3430,17 +3436,39 @@ export class ApexEngine {
     let calibratedOver35 = over35ProbRaw;
     let calibratedBtts = Math.max(0.01, Math.min(0.99, bttsProbRaw));
 
-    // Phase 3: Direct logit-space reconciliation against sharp paired devigged BTTS odds
-    // recovers pace/lineup signal that can be diluted during the 2D (lambda, mu) joint fit.
-    if (marketOddsWeight > 0 && hasPairedBtts && mktBttsYesProb !== undefined) {
-      const clampB = (p: number) => Math.max(0.01, Math.min(0.99, p));
-      const pMod = clampB(calibratedBtts);
-      const pMkt = clampB(mktBttsYesProb);
-      const zMod = Math.log(pMod / (1 - pMod));
-      const zMkt = Math.log(pMkt / (1 - pMkt));
-      const wBtts = Math.min(0.76, Math.max(0.55, marketOddsWeight * 1.38));
-      const zBlend = (1 - wBtts) * zMod + wBtts * zMkt;
-      calibratedBtts = clampB(1 / (1 + Math.exp(-zBlend)));
+    // Phase 3: Direct logit-space reconciliation against sharp paired devigged odds
+    // recovers pace/tail signal that can be diluted during the 2D (lambda, mu) joint fit.
+    // Totals use lighter weights than BTTS so the stats blend retains its edge over raw lines.
+    if (marketOddsWeight > 0) {
+      const clampP = (p: number) => Math.max(0.01, Math.min(0.99, p));
+      const blendLogit = (pModel: number, pMarket: number, w: number) => {
+        const pm = clampP(pModel);
+        const pk = clampP(pMarket);
+        const z = (1 - w) * Math.log(pm / (1 - pm)) + w * Math.log(pk / (1 - pk));
+        return clampP(1 / (1 + Math.exp(-z)));
+      };
+
+      if (hasPairedOver15 && mktOver15Prob !== undefined) {
+        const wO15 = Math.min(0.28, marketOddsWeight * 0.45);
+        calibratedOver15 = blendLogit(calibratedOver15, mktOver15Prob, wO15);
+      }
+      if (hasPairedOver25 && mktOver25Prob !== undefined) {
+        const wO25 = Math.min(0.42, marketOddsWeight * 0.72);
+        calibratedOver25 = blendLogit(calibratedOver25, mktOver25Prob, wO25);
+      }
+      if (hasPairedOver35 && mktOver35Prob !== undefined) {
+        const wO35 = Math.min(0.46, marketOddsWeight * 0.78);
+        calibratedOver35 = blendLogit(calibratedOver35, mktOver35Prob, wO35);
+      }
+      if (hasPairedBtts && mktBttsYesProb !== undefined) {
+        const wBtts = Math.min(0.76, Math.max(0.55, marketOddsWeight * 1.38));
+        calibratedBtts = blendLogit(calibratedBtts, mktBttsYesProb, wBtts);
+      }
+
+      // Preserve monotonic Totals ordering before downstream consistency/Platt stages
+      calibratedOver15 = clampP(calibratedOver15);
+      calibratedOver25 = Math.max(0.01, Math.min(calibratedOver15, calibratedOver25));
+      calibratedOver35 = Math.max(0.01, Math.min(calibratedOver25, calibratedOver35));
     }
 
     // Phase 2: Team-level venue-aware scoring/clean-sheet consistency residual
@@ -3500,10 +3528,10 @@ export class ApexEngine {
     const needsHarmonization =
       (calibrationApplied &&
         (Math.abs(finalHomeWin - homeWinProbRaw) > 5e-4 ||
-          Math.abs(finalDraw - drawProbRaw) > 5e-4 ||
-          Math.abs(calibratedOver15 - over15ProbRaw) > 5e-4 ||
-          Math.abs(calibratedOver25 - over25ProbRaw) > 5e-4 ||
-          Math.abs(calibratedOver35 - over35ProbRaw) > 5e-4)) ||
+          Math.abs(finalDraw - drawProbRaw) > 5e-4)) ||
+      Math.abs(calibratedOver15 - over15ProbRaw) > 5e-4 ||
+      Math.abs(calibratedOver25 - over25ProbRaw) > 5e-4 ||
+      Math.abs(calibratedOver35 - over35ProbRaw) > 5e-4 ||
       Math.abs(calibratedBtts - bttsProbRaw) > 5e-4;
 
     if (needsHarmonization) {

@@ -1217,8 +1217,8 @@ export function recalibrateOddsAnchoredLiveProfile(
     match_date: string;
     home_team: string;
     away_team: string;
-    home_score: number;
-    away_score: number;
+    home_score: number | null;
+    away_score: number | null;
     full_fixture_json: string | null;
     predicted_at: string | null;
   }> = [];
@@ -1230,9 +1230,8 @@ export function recalibrateOddsAnchoredLiveProfile(
         SELECT fixture_id, league, league_name, match_date, home_team, away_team,
                home_score, away_score, full_fixture_json, predicted_at
         FROM predictions
-        WHERE home_score IS NOT NULL
-          AND away_score IS NOT NULL
-          AND full_fixture_json IS NOT NULL
+        WHERE (home_score IS NOT NULL AND away_score IS NOT NULL)
+           OR full_fixture_json IS NOT NULL
         ORDER BY match_date ASC
       `
       )
@@ -1240,6 +1239,30 @@ export function recalibrateOddsAnchoredLiveProfile(
   } catch {
     return null;
   }
+
+  let upcomingOddsStmt: any = null;
+  let oddsCacheStmt: any = null;
+  try {
+    upcomingOddsStmt = sqliteDb.prepare(
+      `
+      SELECT market_odds_json
+      FROM upcoming_fixtures
+      WHERE id IN (?, ?, ?, ?)
+        OR (LOWER(home_team) = LOWER(?) AND LOWER(away_team) = LOWER(?) AND match_date = ?)
+      LIMIT 1
+      `
+    );
+  } catch {}
+  try {
+    oddsCacheStmt = sqliteDb.prepare(
+      `
+      SELECT odds_json
+      FROM match_odds_cache
+      WHERE fixture_id IN (?, ?, ?, ?, ?)
+      LIMIT 1
+      `
+    );
+  } catch {}
 
   interface DedupMelbetRow {
     fixtureId: string;
@@ -1259,7 +1282,6 @@ export function recalibrateOddsAnchoredLiveProfile(
 
   const parsedCandidates: DedupMelbetRow[] = [];
   for (const r of rows) {
-    if (!Number.isFinite(r.home_score) || !Number.isFinite(r.away_score)) continue;
     const homeTeam = String(r.home_team || '').trim();
     const awayTeam = String(r.away_team || '').trim();
     if (!homeTeam || !awayTeam) continue;
@@ -1268,28 +1290,75 @@ export function recalibrateOddsAnchoredLiveProfile(
     }
 
     let fullObj: any = null;
-    try {
-      fullObj = r.full_fixture_json ? JSON.parse(r.full_fixture_json) : null;
-    } catch {
-      continue;
+    if (r.full_fixture_json) {
+      try {
+        fullObj = JSON.parse(r.full_fixture_json);
+      } catch {
+        fullObj = null;
+      }
     }
-    const mo = fullObj?.marketOdds as ScrapedMarketOdds | undefined;
-    if (!mo || mo.provider !== 'MELBET') continue;
+
+    const hRaw = r.home_score ?? fullObj?.score?.home;
+    const aRaw = r.away_score ?? fullObj?.score?.away;
+    if (hRaw === null || hRaw === undefined || aRaw === null || aRaw === undefined) continue;
+    const homeScore = Number(hRaw);
+    const awayScore = Number(aRaw);
+    if (!Number.isFinite(homeScore) || !Number.isFinite(awayScore)) continue;
 
     const fixtureId = String(r.fixture_id || '').trim();
+    const cleanId = cleanFixtureId(fixtureId);
     const normDate = normalizeDateStr(r.match_date);
+
+    let mo = fullObj?.marketOdds as ScrapedMarketOdds | undefined;
+    if (!mo || mo.provider !== 'MELBET') {
+      mo = undefined;
+      if (upcomingOddsStmt) {
+        try {
+          const uRow = upcomingOddsStmt.get(
+            fixtureId,
+            cleanId,
+            `fs_${cleanId}`,
+            `mb_${cleanId}`,
+            homeTeam,
+            awayTeam,
+            normDate
+          ) as { market_odds_json?: string } | undefined;
+          if (uRow?.market_odds_json) {
+            const parsed = JSON.parse(uRow.market_odds_json) as ScrapedMarketOdds;
+            if (parsed?.provider === 'MELBET') mo = parsed;
+          }
+        } catch {}
+      }
+      if (!mo && oddsCacheStmt) {
+        try {
+          const cRow = oddsCacheStmt.get(
+            cleanId,
+            fixtureId,
+            `fs_${cleanId}`,
+            `mb_${cleanId}`,
+            `hist_${cleanId}`
+          ) as { odds_json?: string } | undefined;
+          if (cRow?.odds_json) {
+            const parsed = JSON.parse(cRow.odds_json) as ScrapedMarketOdds;
+            if (parsed?.provider === 'MELBET') mo = parsed;
+          }
+        } catch {}
+      }
+    }
+    if (!mo || mo.provider !== 'MELBET') continue;
+
     const predictedAtMs = r.predicted_at ? Date.parse(r.predicted_at) || 0 : 0;
 
     parsedCandidates.push({
       fixtureId,
-      cleanId: cleanFixtureId(fixtureId),
+      cleanId,
       league: String(r.league || 'ALL'),
       leagueName: String(r.league_name || r.league || 'ALL'),
       matchDate: normDate,
       homeTeam,
       awayTeam,
-      homeScore: Number(r.home_score),
-      awayScore: Number(r.away_score),
+      homeScore,
+      awayScore,
       marketOdds: mo,
       h2h: fullObj?.measurements?.h2h || fullObj?.h2h || null,
       predictedAtMs,
