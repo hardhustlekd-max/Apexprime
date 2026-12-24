@@ -858,4 +858,309 @@ test('compactBacktestExportPayload slims heavy blobs, dedupes mirror rows, and p
   assert.equal(report.summary.duplicatesRemovedCount, 3);
 });
 
+test('baseline engine profile matches omitted profile bit-for-bit and unknown IDs fall back safely', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const odds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 2.05,
+    drawOdds: 3.45,
+    awayOdds: 3.55,
+    over15Odds: 1.24,
+    under15Odds: 3.85,
+    over25Odds: 1.78,
+    under25Odds: 2.05,
+    over35Odds: 2.85,
+    under35Odds: 1.42,
+    over45Odds: 5.2,
+    under45Odds: 1.15,
+    bttsYesOdds: 1.68,
+    bttsNoOdds: 2.15,
+  };
 
+  const omitted = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    odds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  ).prediction;
+
+  const explicitBaseline = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    odds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01', engineProfile: 'baseline' }
+  ).prediction;
+
+  const unknownFallback = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    odds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01', engineProfile: 'does_not_exist' as any }
+  ).prediction;
+
+  assert.equal(explicitBaseline.homeWinProb, omitted.homeWinProb);
+  assert.equal(explicitBaseline.drawProb, omitted.drawProb);
+  assert.equal(explicitBaseline.awayWinProb, omitted.awayWinProb);
+  assert.equal(explicitBaseline.over15Prob, omitted.over15Prob);
+  assert.equal(explicitBaseline.over25Prob, omitted.over25Prob);
+  assert.equal(explicitBaseline.over35Prob, omitted.over35Prob);
+  assert.equal(explicitBaseline.bttsProb, omitted.bttsProb);
+  assert.equal(unknownFallback.over25Prob, omitted.over25Prob);
+  assert.equal(unknownFallback.over35Prob, omitted.over35Prob);
+});
+
+test('non_btts_v2 lifts overdispersed goal tails, preserves invariants, and keeps BTTS tightly isolated', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const odds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 2.15,
+    drawOdds: 3.4,
+    awayOdds: 3.35,
+    over15Odds: 1.24,
+    under15Odds: 3.9,
+    over25Odds: 1.82,
+    under25Odds: 2.0,
+    over35Odds: 2.85,
+    under35Odds: 1.42,
+    over45Odds: 4.9,
+    under45Odds: 1.17,
+    bttsYesOdds: 1.66,
+    bttsNoOdds: 2.2,
+  };
+
+  const basePred = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    odds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01', engineProfile: 'baseline' }
+  ).prediction;
+
+  const v2Pred = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    odds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01', engineProfile: 'non_btts_v2' }
+  ).prediction;
+
+  // Monotonicity & normalization invariants
+  assert.ok(v2Pred.over15Prob >= v2Pred.over25Prob && v2Pred.over25Prob >= v2Pred.over35Prob);
+  let matSum = 0;
+  for (const row of v2Pred.probabilityMatrix) {
+    for (const p of row) matSum += p;
+  }
+  assert.ok(Math.abs(matSum - 1.0) < 0.015, `Expected normalized matrix sum ~1, got ${matSum}`);
+
+  // Overdispersion + tail recalibration should shift O3.5 upward and O1.5 downward while keeping BTTS locked close
+  assert.ok(
+    v2Pred.over35Prob > basePred.over35Prob,
+    `Expected v2 O3.5 (${v2Pred.over35Prob}) > baseline (${basePred.over35Prob})`
+  );
+  assert.ok(
+    v2Pred.over15Prob < basePred.over15Prob,
+    `Expected v2 O1.5 (${v2Pred.over15Prob}) < baseline (${basePred.over15Prob})`
+  );
+  assert.ok(
+    Math.abs(v2Pred.bttsProb - basePred.bttsProb) <= 0.025,
+    `Expected BTTS tightly isolated (base=${basePred.bttsProb}, v2=${v2Pred.bttsProb})`
+  );
+
+  // Backtest metadata stamping + invalid ID fallback
+  const reportV2 = runBacktestComparison(
+    {
+      exportedAt: '2026-07-02T00:00:00Z',
+      predictions: [
+        {
+          fixtureId: 'mb_prof1',
+          league: 'E0',
+          leagueName: 'Premier League',
+          matchDate: '2026-07-01',
+          homeTeam: 'Alpha FC',
+          awayTeam: 'Beta United',
+          homeScore: 2,
+          awayScore: 2,
+          homeWinProb: 0.45,
+          drawProb: 0.25,
+          awayWinProb: 0.30,
+          over15Prob: 0.78,
+          over25Prob: 0.55,
+          over35Prob: 0.33,
+          bttsProb: 0.56,
+          tipKey: 'OVER_15',
+          tipProb: 0.78,
+          status: 'FINISHED',
+        },
+      ],
+    },
+    {
+      historicalMatchesOverride: history,
+      settingsOverride: DEFAULT_ENGINE_SETTINGS,
+      useCalibration: false,
+      useMelbetOdds: false,
+      engineProfileId: 'non_btts_v2',
+    }
+  );
+  assert.equal(reportV2.success, true);
+  assert.equal(reportV2.options.engineProfileId, 'non_btts_v2');
+  assert.equal(reportV2.summary.engineProfileId, 'non_btts_v2');
+  assert.equal(reportV2.summary.engineProfileLabel, 'Non-BTTS v2 (Overdispersed Tails)');
+
+  const reportFallback = runBacktestComparison(
+    {
+      predictions: [
+        {
+          fixtureId: 'mb_prof2',
+          league: 'E0',
+          matchDate: '2026-07-01',
+          homeTeam: 'Alpha FC',
+          awayTeam: 'Beta United',
+          homeScore: 1,
+          awayScore: 0,
+          homeWinProb: 0.45,
+          drawProb: 0.25,
+          awayWinProb: 0.30,
+          status: 'FINISHED',
+        },
+      ],
+    },
+    {
+      historicalMatchesOverride: history,
+      settingsOverride: DEFAULT_ENGINE_SETTINGS,
+      useCalibration: false,
+      useMelbetOdds: false,
+      engineProfileId: 'invalid_profile',
+    }
+  );
+  assert.equal(reportFallback.options.engineProfileId, 'baseline');
+});
+
+test('non_btts_v2 market ranking trims OVER_15 boost and guards uncorroborated DC_X2 without touching baseline', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const odds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 2.9,
+    drawOdds: 3.3,
+    awayOdds: 2.55,
+    over15Odds: 1.32,
+    under15Odds: 3.35,
+    over25Odds: 2.02,
+    under25Odds: 1.8,
+    bttsYesOdds: 1.78,
+    bttsNoOdds: 2.02,
+  };
+  const pred = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    odds,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01', engineProfile: 'baseline' }
+  ).prediction;
+
+  // Slightly nudge prediction to create a clear OVER_15 vs alternative / uncorroborated DC_X2 test case
+  const tunedPred = {
+    ...pred,
+    homeWinProb: 0.26,
+    drawProb: 0.28,
+    awayWinProb: 0.46,
+    over15Prob: 0.74,
+    over25Prob: 0.48,
+    over35Prob: 0.24,
+    homeXG: 1.18,
+    awayXG: 1.36,
+  };
+  // Case 1: Baseline favors OVER_15 heavily; v2 trims its safe boost and lowers its conviction score
+  const baseOver15 = ApexEngine.calculateMarkets(tunedPred, DEFAULT_ENGINE_SETTINGS, 'Alpha FC', 'Beta United', odds, {
+    engineProfile: 'baseline',
+    effectiveMinDepth: 6,
+  });
+  const v2Over15 = ApexEngine.calculateMarkets(tunedPred, DEFAULT_ENGINE_SETTINGS, 'Alpha FC', 'Beta United', odds, {
+    engineProfile: 'non_btts_v2',
+    effectiveMinDepth: 6,
+  });
+  assert.ok(baseOver15.mostLikelyOutcome && v2Over15.mostLikelyOutcome);
+  assert.equal(baseOver15.mostLikelyOutcome.marketKey, 'OVER_15');
+  assert.ok(
+    (v2Over15.mostLikelyOutcome.convictionScore ?? 1) < (baseOver15.mostLikelyOutcome.convictionScore ?? 1) ||
+      v2Over15.mostLikelyOutcome.marketKey !== 'OVER_15'
+  );
+
+  // Case 2: Clear DC_X2 pick exceeding fair market X2 (~0.665) receives v2's asymmetric haircut
+  const x2Pred = {
+    ...tunedPred,
+    homeWinProb: 0.22,
+    drawProb: 0.30,
+    awayWinProb: 0.48,
+    over15Prob: 0.62,
+    over25Prob: 0.38,
+    over35Prob: 0.19,
+  };
+  const baseX2 = ApexEngine.calculateMarkets(x2Pred, DEFAULT_ENGINE_SETTINGS, 'Alpha FC', 'Beta United', odds, {
+    engineProfile: 'baseline',
+    effectiveMinDepth: 6,
+  });
+  const v2X2 = ApexEngine.calculateMarkets(x2Pred, DEFAULT_ENGINE_SETTINGS, 'Alpha FC', 'Beta United', odds, {
+    engineProfile: 'non_btts_v2',
+    effectiveMinDepth: 6,
+  });
+  assert.ok(baseX2.mostLikelyOutcome && v2X2.mostLikelyOutcome);
+  assert.equal(baseX2.mostLikelyOutcome.marketKey, 'DOUBLE_CHANCE_X2');
+  assert.ok(
+    (v2X2.mostLikelyOutcome.convictionScore ?? 1) < (baseX2.mostLikelyOutcome.convictionScore ?? 1) ||
+      v2X2.mostLikelyOutcome.marketKey !== 'DOUBLE_CHANCE_X2'
+  );
+});

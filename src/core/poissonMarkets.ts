@@ -11,6 +11,16 @@ import {
 } from './types.js';
 import { resolveTierRuleFallback, toLeagueRuleContext } from './leagueRules.js';
 import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds } from './oddsMath.js';
+import {
+  applyPlattCalibration,
+  CalibrationProfile,
+  getCalibrationProfileForRegime,
+} from './calibration.js';
+import {
+  EngineProfileConfig,
+  EngineProfileId,
+  resolveEngineProfile,
+} from './engineProfiles.js';
 
 const EXCLUDED_TIP_KEYS = new Set<MarketOption['key']>([
   'DOUBLE_CHANCE_12',
@@ -138,12 +148,15 @@ export function calculatePredictionMarkets(
   options?: {
     effectiveMinDepth?: number;
     leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
+    engineProfile?: EngineProfileId | EngineProfileConfig | null;
+    calibrationProfile?: CalibrationProfile | null;
   }
 ): {
   markets: MarketOption[];
   mostLikelyOutcome?: MostLikelyOutcome;
   bestValueBet?: ValueBetRecommendation;
 } {
+  const activeEngineProfile = resolveEngineProfile(options?.engineProfile);
   const markets: MarketOption[] = [];
 
   // Downstream Risk & Staking Filter scaled by V_L
@@ -238,10 +251,29 @@ export function calculatePredictionMarkets(
   addMarket('AWAY_WIN', `${awayTeam} to Win`, prediction.awayWinProb);
 
   // Double Chance
-  const dc1XProb = Number(Math.min(0.99, prediction.homeWinProb + prediction.drawProb).toFixed(3));
+  const predictionRegime: 'ODDS_ANCHORED' | 'STATS_ONLY' =
+    oddsObj && (oddsObj.homeOdds || oddsObj.marketOddsByKey?.HOME_WIN) ? 'ODDS_ANCHORED' : 'STATS_ONLY';
+  const dcCalProfile = activeEngineProfile.applyDoubleChanceTipCalibration
+    ? getCalibrationProfileForRegime(options?.calibrationProfile, predictionRegime)
+    : null;
+  const rawDc1XProb = Math.min(0.99, prediction.homeWinProb + prediction.drawProb);
+  const dc1XProb = Number(
+    (
+      dcCalProfile?.binary?.DOUBLE_CHANCE_1X && (dcCalProfile.binary.DOUBLE_CHANCE_1X.n ?? 0) >= 60
+        ? applyPlattCalibration(rawDc1XProb, 'DOUBLE_CHANCE_1X', dcCalProfile)
+        : rawDc1XProb
+    ).toFixed(3)
+  );
   addMarket('DOUBLE_CHANCE_1X', `${homeTeam} or Draw (1X)`, dc1XProb);
 
-  const dcX2Prob = Number(Math.min(0.99, prediction.awayWinProb + prediction.drawProb).toFixed(3));
+  const rawDcX2Prob = Math.min(0.99, prediction.awayWinProb + prediction.drawProb);
+  const dcX2Prob = Number(
+    (
+      dcCalProfile?.binary?.DOUBLE_CHANCE_X2 && (dcCalProfile.binary.DOUBLE_CHANCE_X2.n ?? 0) >= 60
+        ? applyPlattCalibration(rawDcX2Prob, 'DOUBLE_CHANCE_X2', dcCalProfile)
+        : rawDcX2Prob
+    ).toFixed(3)
+  );
   addMarket('DOUBLE_CHANCE_X2', `Draw or ${awayTeam} (X2)`, dcX2Prob);
 
   const dc12Prob = Number(Math.min(0.99, prediction.homeWinProb + prediction.awayWinProb).toFixed(3));
@@ -559,7 +591,15 @@ export function calculatePredictionMarkets(
 
   const scoreCandidateTip = (m: MarketOption): number => {
     let score = m.probability;
-    if (FRAGILE_BAND_KEYS.has(m.key)) {
+    const deviggedProb = deviggedMarketProb(m.key);
+    const awayUnder15Corroborated =
+      activeEngineProfile.relieveCorroboratedAwayUnder15 &&
+      m.key === 'AWAY_UNDER_15' &&
+      (prediction.awayXG ?? 99) <= activeEngineProfile.awayUnder15MaxXG &&
+      inferredMinDepth >= 3 &&
+      (deviggedProb === undefined || m.probability - deviggedProb <= 0.06);
+
+    if (FRAGILE_BAND_KEYS.has(m.key) && !awayUnder15Corroborated) {
       score -= 0.055;
     }
 
@@ -573,9 +613,19 @@ export function calculatePredictionMarkets(
       }
     } else if (isDoubleChance) {
       score += activeRule.safeMarketBoost;
+      if (m.key === 'DOUBLE_CHANCE_X2' && activeEngineProfile.dcX2VarianceHaircut > 0) {
+        const x2Corroborated =
+          inferredMinDepth >= 4 &&
+          deviggedProb !== undefined &&
+          deviggedProb >= activeEngineProfile.dcX2CorroboratedFairProb &&
+          m.probability - deviggedProb <= activeEngineProfile.dcX2MarketGapThreshold;
+        if (!x2Corroborated) {
+          score -= activeEngineProfile.dcX2VarianceHaircut;
+        }
+      }
     } else if (m.key === 'OVER_15') {
-      if (predTotalXG >= 2.30) {
-        score += activeRule.safeMarketBoost * 0.85;
+      if (predTotalXG >= activeEngineProfile.over15BoostMinXG) {
+        score += activeRule.safeMarketBoost * activeEngineProfile.over15BoostScale;
       }
       if (predTotalXG < 2.35) {
         score -= Math.min(0.05, (2.35 - predTotalXG) * 0.06);
@@ -585,6 +635,14 @@ export function calculatePredictionMarkets(
         Math.min(prediction.xgBreakdown.homeRawXG, prediction.xgBreakdown.awayRawXG) < 0.65
       ) {
         score -= 0.025;
+      }
+    } else if (m.key === 'UNDER_25' && activeEngineProfile.under25LowTempoBoost > 0) {
+      if (
+        predTotalXG <= activeEngineProfile.under25MaxXG &&
+        inferredMinDepth >= 3 &&
+        (deviggedProb === undefined || m.probability - deviggedProb <= 0.05)
+      ) {
+        score += activeEngineProfile.under25LowTempoBoost;
       }
     } else if (m.key === 'UNDER_35') {
       if (predTotalXG > 2.25) {
@@ -618,11 +676,12 @@ export function calculatePredictionMarkets(
       score += 0.01;
     }
 
-    const deviggedProb = deviggedMarketProb(m.key);
     if (deviggedProb !== undefined) {
       const divGap = m.probability - deviggedProb;
-      if (divGap > 0.07) {
-        score -= Math.min(0.18, (divGap - 0.07) * 0.8);
+      const gapThreshold =
+        m.key === 'DOUBLE_CHANCE_X2' ? activeEngineProfile.dcX2MarketGapThreshold : 0.07;
+      if (divGap > gapThreshold) {
+        score -= Math.min(0.18, (divGap - gapThreshold) * 0.8);
       } else if (divGap >= -0.04 && divGap <= 0.05) {
         score += 0.01;
       }

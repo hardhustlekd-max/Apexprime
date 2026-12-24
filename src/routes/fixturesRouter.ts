@@ -8,6 +8,7 @@ import { getSqliteGateState, isSqliteEnabled, sqliteDb } from '../core/sqliteCli
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanFixtureId, HeadToHeadMeasurement } from '../core/types.js';
 import { runBacktestComparison } from '../core/backtestComparison.js';
+import { normalizeEngineProfileId } from '../core/engineProfiles.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { loggerService } from '../services/loggerService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
@@ -509,6 +510,7 @@ fixturesRouter.post('/predictions/backtest-compare', backtestJsonParser, async (
       : 250;
     const useMelbetOdds = body.useMelbetOdds !== false;
     const useCalibration = body.useCalibration !== false;
+    const engineProfileId = normalizeEngineProfileId(body.engineProfileId);
     const sourceLabel =
       typeof body.sourceLabel === 'string' && body.sourceLabel.trim()
         ? body.sourceLabel.trim().slice(0, 140)
@@ -578,6 +580,7 @@ fixturesRouter.post('/predictions/backtest-compare', backtestJsonParser, async (
       useMelbetOdds,
       useCalibration,
       maxMatches,
+      engineProfileId,
       sourceLabel: effectiveLabel,
     });
     res.setHeader('Cache-Control', 'no-store');

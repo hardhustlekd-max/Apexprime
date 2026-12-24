@@ -25,6 +25,11 @@ import {
   CompactedBacktestPayload,
   compactBacktestExportPayload,
 } from '../../core/backtestUpload.js';
+import {
+  DEFAULT_ENGINE_PROFILE_ID,
+  ENGINE_PROFILE_LIST,
+  EngineProfileId,
+} from '../../core/engineProfiles.js';
 import { EngineService } from '../../services/engineService.js';
 import {
   Button,
@@ -175,6 +180,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
   const [useMelbetOdds, setUseMelbetOdds] = useState(true);
   const [useCalibration, setUseCalibration] = useState(true);
   const [maxMatches, setMaxMatches] = useState<number>(250);
+  const [engineProfileId, setEngineProfileId] = useState<EngineProfileId>(DEFAULT_ENGINE_PROFILE_ID);
 
   const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -218,6 +224,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
         useMelbetOdds,
         useCalibration,
         maxMatches,
+        engineProfileId,
       });
       if (!res.success) {
         setError(res.error || 'Backtest comparison failed.');
@@ -297,7 +304,8 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `backtest_comparison_${new Date().toISOString().slice(0, 10)}.json`;
+      const profileSlug = report.options.engineProfileId || 'baseline';
+      a.download = `backtest_comparison_${profileSlug}_${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -495,6 +503,22 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
           </label>
 
           <div className="inline-flex items-center gap-2 whitespace-nowrap">
+            <span className="text-theme-dim">Engine profile</span>
+            <Select
+              selectSize="xs"
+              value={engineProfileId}
+              onChange={(e) => setEngineProfileId(e.target.value as EngineProfileId)}
+              aria-label="Engine profile for backtest comparison"
+            >
+              {ENGINE_PROFILE_LIST.map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.label}
+                </option>
+              ))}
+            </Select>
+          </div>
+
+          <div className="inline-flex items-center gap-2 whitespace-nowrap">
             <span className="text-theme-dim">Match limit</span>
             <Select
               selectSize="xs"
@@ -510,6 +534,14 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
             </Select>
           </div>
         </div>
+        {report && report.options.engineProfileId && report.options.engineProfileId !== engineProfileId && (
+          <div className="mt-2 text-2xs text-theme-warning flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Profile selection changed since the last run ({report.summary.engineProfileLabel || report.options.engineProfileId}). Re-run comparison to inspect the new profile.
+            </span>
+          </div>
+        )}
       </div>
 
       {error && (
@@ -601,6 +633,14 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
               <span>
                 Source: <span className="text-theme-main font-medium">{report.sourceLabel}</span>
               </span>
+              {report.summary.engineProfileLabel && (
+                <>
+                  <span aria-hidden="true" className="text-theme-dim">·</span>
+                  <span>
+                    Profile: <span className="text-theme-main font-medium">{report.summary.engineProfileLabel}</span>
+                  </span>
+                </>
+              )}
               <span aria-hidden="true" className="text-theme-dim">·</span>
               <span>
                 Latest better: <span className="text-theme-success font-semibold">{report.summary.latestBetterCount}</span>
