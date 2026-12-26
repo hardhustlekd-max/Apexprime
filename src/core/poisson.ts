@@ -1657,7 +1657,7 @@ export class ApexEngine {
     };
 
     const maxSingleMatchXG = Math.max(3.8, leagueTeamAvgGoals * 3.2);
-    const shotSotWeight = leagueTeamAvgGoals >= 1.55 ? 0.33 : leagueTeamAvgGoals <= 1.15 ? 0.28 : 0.31;
+    const shotSotWeight = leagueTeamAvgGoals >= 1.55 ? 0.24 : leagueTeamAvgGoals <= 1.15 ? 0.19 : 0.215;
 
     for (let i = 0; i < recentMatchesList.length; i++) {
       const m = recentMatchesList[i];
@@ -1681,9 +1681,9 @@ export class ApexEngine {
         shotTelemetryMatches++;
         const offTarget = Math.max(0, m.shotsFor! - m.shotsOnTargetFor!);
         const corners = m.cornersFor ?? 0;
-        matchShotThreat = (m.shotsOnTargetFor! * shotSotWeight) + (offTarget * 0.055) + (corners * 0.02);
-        // Convex blend: 60% shot creation threat + 40% unbiased scoreline
-        matchXG = (0.60 * matchShotThreat) + (0.40 * capGf);
+        matchShotThreat = (m.shotsOnTargetFor! * shotSotWeight) + (offTarget * 0.032) + (corners * 0.010);
+        // Balanced convex blend: 50% normalized shot creation threat + 50% actual goals
+        matchXG = (0.50 * matchShotThreat) + (0.50 * capGf);
       } else {
         matchShotThreat = capGf;
         // Unbiased Empirical Bayes shrinkage toward league team mean (preserves true scoring expectation)
@@ -1693,8 +1693,8 @@ export class ApexEngine {
       if (hasAgainstShots) {
         const offTargetAgainst = Math.max(0, m.shotsAgainst! - m.shotsOnTargetAgainst!);
         const cornersAgainst = m.cornersAgainst ?? 0;
-        matchShotThreatConceded = (m.shotsOnTargetAgainst! * shotSotWeight) + (offTargetAgainst * 0.055) + (cornersAgainst * 0.02);
-        matchXGA = (0.60 * matchShotThreatConceded) + (0.40 * capGa);
+        matchShotThreatConceded = (m.shotsOnTargetAgainst! * shotSotWeight) + (offTargetAgainst * 0.032) + (cornersAgainst * 0.010);
+        matchXGA = (0.50 * matchShotThreatConceded) + (0.50 * capGa);
       } else {
         matchShotThreatConceded = capGa;
         matchXGA = (0.86 * capGa) + (0.14 * leagueTeamAvgGoals);
@@ -2739,7 +2739,7 @@ export class ApexEngine {
         : homeGroupAvg || awayGroupAvg;
     if (activeGroupAvg > 0 && homeSnap && awaySnap) {
       const avgPlayed = Math.min(homeSnap.played, awaySnap.played);
-      const tableEnvWeight = Math.min(0.45, (avgPlayed / (avgPlayed + 12)) * 0.50);
+      const tableEnvWeight = Math.min(0.32, (avgPlayed / (avgPlayed + 14)) * 0.36);
       const homeShare = leagueHomeAvg / Math.max(0.1, leagueHomeAvg + leagueAwayAvg);
       const targetTotal = 2 * activeGroupAvg;
       const blendedTotal = (1 - tableEnvWeight) * (leagueHomeAvg + leagueAwayAvg) + tableEnvWeight * targetTotal;
@@ -2777,7 +2777,7 @@ export class ApexEngine {
     // Residual Elo rate factor: shrinks smoothly as rolling sample depth grows so Elo is never double-counted on top of opponent-adjusted xG
     const eloPureDiff = homeElo - awayElo;
     const minXgDepth = Math.min(homeXGProfile.rollingMatchesCount, awayXGProfile.rollingMatchesCount);
-    const eloResidualWeight = Math.max(0.25, 1.0 - minXgDepth / 18);
+    const eloResidualWeight = Math.max(0.12, 1.0 - minXgDepth / 15);
     const eloMultiplierHome = Math.max(0.84, Math.min(1.20, Math.pow(10, (eloPureDiff * eloResidualWeight) / 1800)));
     const eloMultiplierAway = Math.max(0.84, Math.min(1.20, Math.pow(10, (-eloPureDiff * eloResidualWeight) / 1800)));
 
@@ -2818,7 +2818,7 @@ export class ApexEngine {
     if (homeSnap && homeGroupAvg > 0) {
       attackAnchorHome = Number(Math.max(0.55, Math.min(1.85, homeSnap.gfPerGame / homeGroupAvg)).toFixed(3));
       defenseAnchorHome = Number(Math.max(0.55, Math.min(1.85, homeSnap.gaPerGame / homeGroupAvg)).toFixed(3));
-      const hTableBlend = 0.42 * homeSnap.reliabilityWeight;
+      const hTableBlend = 0.34 * homeSnap.reliabilityWeight;
       homeAttackPower = (1 - hTableBlend) * homeAttackPower + hTableBlend * attackAnchorHome;
       homeDefensePower = (1 - hTableBlend) * homeDefensePower + hTableBlend * defenseAnchorHome;
     }
@@ -2826,7 +2826,7 @@ export class ApexEngine {
     if (awaySnap && awayGroupAvg > 0) {
       attackAnchorAway = Number(Math.max(0.55, Math.min(1.85, awaySnap.gfPerGame / awayGroupAvg)).toFixed(3));
       defenseAnchorAway = Number(Math.max(0.55, Math.min(1.85, awaySnap.gaPerGame / awayGroupAvg)).toFixed(3));
-      const aTableBlend = 0.42 * awaySnap.reliabilityWeight;
+      const aTableBlend = 0.34 * awaySnap.reliabilityWeight;
       awayAttackPower = (1 - aTableBlend) * awayAttackPower + aTableBlend * attackAnchorAway;
       awayDefensePower = (1 - aTableBlend) * awayDefensePower + aTableBlend * defenseAnchorAway;
     }
@@ -2895,14 +2895,22 @@ export class ApexEngine {
         : undefined;
 
     // Apply small-sample League Rule goal scaling that converges smoothly to 1.0 as empirical
-    // league matches and standings samples accumulate (no permanent double-discounting).
+    // league matches and standings samples accumulate, plus settled O/U goal-bias damping.
     const empGoalSampleShare = mLeague / (mLeague + 18);
     const hasSolidStandingsEnv = Boolean(homeSnap && awaySnap && homeSnap.played >= 6 && awaySnap.played >= 6);
     const rawTaperedGoalScale =
       activeLeagueRule.goalScale * (1 - empGoalSampleShare) + 1.0 * empGoalSampleShare;
-    const taperedRuleGoalScale = hasSolidStandingsEnv
-      ? 1.0 + (rawTaperedGoalScale - 1.0) * 0.35
-      : rawTaperedGoalScale;
+    const ouGoalBias = Number.isFinite(activeLeagueRule.overUnderGoalBias)
+      ? Number(activeLeagueRule.overUnderGoalBias)
+      : 0;
+    const ouBiasCounterMult =
+      Math.abs(ouGoalBias) > 0.02
+        ? Math.exp(Math.max(-0.08, Math.min(0.08, -ouGoalBias * 0.35)))
+        : 1.0;
+    const taperedRuleGoalScale =
+      (hasSolidStandingsEnv
+        ? 1.0 + (rawTaperedGoalScale - 1.0) * 0.35
+        : rawTaperedGoalScale) * ouBiasCounterMult;
     homeLambda *= taperedRuleGoalScale;
     awayMu *= taperedRuleGoalScale;
 
@@ -2941,7 +2949,7 @@ export class ApexEngine {
     const stakesRhoShift = isStakesTense ? -0.02 : 0;
     const tempoRhoShift = Math.max(-0.025, Math.min(0.04, (leagueTeamAvg - 1.30) * 0.045));
     const RHO = Math.max(-0.18, Math.min(0.06, baseRho + stakesRhoShift + tempoRhoShift));
-    const sigmaDisp = Math.max(0.16, Math.min(0.32, 0.22 * vL));
+    const sigmaDisp = Math.max(0.08, Math.min(0.20, 0.13 * vL));
     const GH_NODES = [-2.02018287, -0.95857246, 0.0, 0.95857246, 2.02018287];
     const GH_WEIGHTS = [0.01125741, 0.22207592, 0.53333333, 0.22207592, 0.01125741];
     const GH_SQRT2_SIGMA = Math.SQRT2 * sigmaDisp;
@@ -3039,7 +3047,7 @@ export class ApexEngine {
         awayCs?: number;
       }
     ): number => {
-      const fitMaxGoals = Math.max(lam, mu) > 2.2 ? 10 : 8;
+      const fitMaxGoals = Math.max(lam, mu) > 2.0 ? 11 : 9;
       const mat = buildOverdispersedDCMatrix(lam, mu, fitMaxGoals);
       let pH = 0, pD = 0, pA = 0, o15 = 0, o25 = 0, o35 = 0, o45 = 0, btts = 0, hCs = 0, aCs = 0;
       for (let hg = 0; hg <= fitMaxGoals; hg++) {
@@ -3143,27 +3151,44 @@ export class ApexEngine {
         }
       }
 
-      const [pO15] = powerDevig2Way(byKey?.OVER_15 ?? marketOdds.over15Odds, byKey?.UNDER_15 ?? marketOdds.under15Odds);
-      const [pO25] = powerDevig2Way(byKey?.OVER_25 ?? marketOdds.over25Odds, byKey?.UNDER_25 ?? marketOdds.under25Odds);
-      const [pO35] = powerDevig2Way(byKey?.OVER_35 ?? marketOdds.over35Odds, byKey?.UNDER_35 ?? marketOdds.under35Odds);
-      const [pO45] = powerDevig2Way(byKey?.OVER_45 ?? marketOdds.over45Odds, byKey?.UNDER_45 ?? marketOdds.under45Odds);
+      const o15Odd = byKey?.OVER_15 ?? marketOdds.over15Odds;
+      const u15Odd = byKey?.UNDER_15 ?? marketOdds.under15Odds;
+      const o25Odd = byKey?.OVER_25 ?? marketOdds.over25Odds;
+      const u25Odd = byKey?.UNDER_25 ?? marketOdds.under25Odds;
+      const o35Odd = byKey?.OVER_35 ?? marketOdds.over35Odds;
+      const u35Odd = byKey?.UNDER_35 ?? marketOdds.under35Odds;
+      const o45Odd = byKey?.OVER_45 ?? marketOdds.over45Odds;
+      const u45Odd = byKey?.UNDER_45 ?? marketOdds.under45Odds;
+      const [pO15] = powerDevig2Way(o15Odd, u15Odd);
+      const [pO25] = powerDevig2Way(o25Odd, u25Odd);
+      const [pO35] = powerDevig2Way(o35Odd, u35Odd);
+      const [pO45] = powerDevig2Way(o45Odd, u45Odd);
       const [pBtts] = powerDevig2Way(byKey?.BTTS_YES ?? marketOdds.bttsYesOdds, byKey?.BTTS_NO ?? marketOdds.bttsNoOdds);
       hasPairedOver15 = pO15 !== undefined && pO15 > 0.01 && pO15 < 0.99;
       hasPairedOver25 = pO25 !== undefined && pO25 > 0.01 && pO25 < 0.99;
       hasPairedOver35 = pO35 !== undefined && pO35 > 0.01 && pO35 < 0.99;
       hasPairedBtts = pBtts !== undefined && pBtts > 0.01 && pBtts < 0.99;
 
-      const estimateUnpairedFairProb = (rawImp?: number): number | undefined => {
-        if (rawImp === undefined || !Number.isFinite(rawImp) || rawImp <= 0.01 || rawImp >= 0.99) {
-          return undefined;
+      const estimateSingleSideOverProb = (
+        overOdd?: number,
+        underOdd?: number,
+        rawImp?: number
+      ): number | undefined => {
+        if (overOdd !== undefined && Number.isFinite(overOdd) && overOdd > 1.01) {
+          return Math.max(0.02, Math.min(0.98, Math.pow(1 / overOdd, 1.07)));
         }
-        // Power-method single-line overround estimate removes proportionally more vig from longshots
-        return Math.max(0.02, Math.min(0.98, Math.pow(rawImp, 1.07)));
+        if (underOdd !== undefined && Number.isFinite(underOdd) && underOdd > 1.01) {
+          return Math.max(0.02, Math.min(0.98, 1 - Math.pow(1 / underOdd, 1.07)));
+        }
+        if (rawImp !== undefined && Number.isFinite(rawImp) && rawImp > 0.01 && rawImp < 0.99) {
+          return Math.max(0.02, Math.min(0.98, Math.pow(rawImp, 1.07)));
+        }
+        return undefined;
       };
 
-      mktOver15Prob = pO15 ?? estimateUnpairedFairProb(marketOdds.over15ImpliedProb);
-      mktOver25Prob = pO25 ?? estimateUnpairedFairProb(marketOdds.over25ImpliedProb);
-      mktOver35Prob = pO35 ?? estimateUnpairedFairProb(marketOdds.over35ImpliedProb);
+      mktOver15Prob = pO15 ?? estimateSingleSideOverProb(o15Odd, u15Odd, marketOdds.over15ImpliedProb);
+      mktOver25Prob = pO25 ?? estimateSingleSideOverProb(o25Odd, u25Odd, marketOdds.over25ImpliedProb);
+      mktOver35Prob = pO35 ?? estimateSingleSideOverProb(o35Odd, u35Odd, marketOdds.over35ImpliedProb);
       const mktOver45Prob = pO45;
       mktBttsYesProb = pBtts ?? (marketOdds.bttsYesImpliedProb ? marketOdds.bttsYesImpliedProb / 1.085 : undefined);
 
@@ -3337,7 +3362,7 @@ export class ApexEngine {
     }
 
     const maxRateForGrid = Math.max(homeLambda, awayMu, mktLamForMat ?? 0, mktMuForMat ?? 0);
-    const MAX_GOALS = maxRateForGrid > 2.2 || sigmaDisp > 0.22 ? 11 : 9;
+    const MAX_GOALS = maxRateForGrid > 2.2 || sigmaDisp > 0.19 ? 11 : 9;
     let matrix: number[][];
     if (
       marketOddsWeight > 0 &&
@@ -3497,9 +3522,8 @@ export class ApexEngine {
     let calibratedOver35 = over35ProbRaw;
     let calibratedBtts = Math.max(0.01, Math.min(0.99, bttsProbRaw));
 
-    // Phase 3: Direct logit-space reconciliation against sharp paired devigged odds
-    // recovers pace/tail signal that can be diluted during the 2D (lambda, mu) joint fit.
-    // Totals use lighter weights than BTTS so the stats blend retains its edge over raw lines.
+    // Phase 3: Strong logit-space reconciliation against Melbet Totals & BTTS odds
+    // (paired lines use sharp bookmaker-anchored weights; unpaired single-side odds apply lighter fallback)
     if (marketOddsWeight > 0) {
       const clampP = (p: number) => Math.max(0.01, Math.min(0.99, p));
       const blendLogit = (pModel: number, pMarket: number, w: number) => {
@@ -3509,16 +3533,22 @@ export class ApexEngine {
         return clampP(1 / (1 + Math.exp(-z)));
       };
 
-      if (hasPairedOver15 && mktOver15Prob !== undefined) {
-        const wO15 = Math.min(0.28, marketOddsWeight * 0.45);
+      if (mktOver15Prob !== undefined) {
+        const wO15 = hasPairedOver15
+          ? Math.min(0.58, Math.max(0.42, marketOddsWeight * 0.98))
+          : Math.min(0.34, marketOddsWeight * 0.58);
         calibratedOver15 = blendLogit(calibratedOver15, mktOver15Prob, wO15);
       }
-      if (hasPairedOver25 && mktOver25Prob !== undefined) {
-        const wO25 = Math.min(0.42, marketOddsWeight * 0.72);
+      if (mktOver25Prob !== undefined) {
+        const wO25 = hasPairedOver25
+          ? Math.min(0.68, Math.max(0.52, marketOddsWeight * 1.15))
+          : Math.min(0.38, marketOddsWeight * 0.65);
         calibratedOver25 = blendLogit(calibratedOver25, mktOver25Prob, wO25);
       }
-      if (hasPairedOver35 && mktOver35Prob !== undefined) {
-        const wO35 = Math.min(0.46, marketOddsWeight * 0.78);
+      if (mktOver35Prob !== undefined) {
+        const wO35 = hasPairedOver35
+          ? Math.min(0.64, Math.max(0.48, marketOddsWeight * 1.08))
+          : Math.min(0.36, marketOddsWeight * 0.62);
         calibratedOver35 = blendLogit(calibratedOver35, mktOver35Prob, wO35);
       }
       if (hasPairedBtts && mktBttsYesProb !== undefined) {
@@ -3578,14 +3608,18 @@ export class ApexEngine {
       };
     }
 
-    // Enforce monotonic threshold invariant: Over 1.5 >= Over 2.5 >= Over 3.5
+    // Enforce monotonic threshold invariant (Over 1.5 >= Over 2.5 >= Over 3.5) and
+    // BTTS feasibility (P(BTTS Yes) <= P(Over 1.5) because both teams scoring guarantees >= 2 goals).
     calibratedOver15 = Math.max(0.01, Math.min(0.99, calibratedOver15));
     calibratedOver25 = Math.max(0.01, Math.min(calibratedOver15, calibratedOver25));
     calibratedOver35 = Math.max(0.01, Math.min(calibratedOver25, calibratedOver35));
+    calibratedBtts = Math.max(
+      0.01,
+      Math.min(0.99, Math.min(calibratedBtts, Math.max(0.01, calibratedOver15 - 1e-4)))
+    );
 
     // Convergent Damped Iterative Proportional Fitting (IPF) Score Matrix Harmonization:
-    // Tighter step bounds [0.65, 1.55] + fractional exponent 0.75 minimize KL divergence and
-    // prevent arbitrary skew on unconstrained team-goal and clean-sheet cells.
+    // Step bounds [0.60, 1.65] + exponent 0.85 + 48 iterations converge Totals + 1X2 + BTTS cleanly.
     const needsHarmonization =
       (calibrationApplied &&
         (Math.abs(finalHomeWin - homeWinProbRaw) > 5e-4 ||
@@ -3604,9 +3638,9 @@ export class ApexEngine {
       ];
       const bttsTargetYes = calibratedBtts;
       const bttsTargetNo = Math.max(1e-4, 1 - calibratedBtts);
-      const damp = (ratio: number) => Math.pow(Math.max(0.65, Math.min(1.55, ratio)), 0.75);
+      const damp = (ratio: number) => Math.pow(Math.max(0.60, Math.min(1.65, ratio)), 0.85);
 
-      for (let iter = 0; iter < 32; iter++) {
+      for (let iter = 0; iter < 48; iter++) {
         // Pass A: Harmonize 1X2 partitions
         let sumH = 0, sumD = 0, sumA = 0;
         for (let h = 0; h <= MAX_GOALS; h++) {

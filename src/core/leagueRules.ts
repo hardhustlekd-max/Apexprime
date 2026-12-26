@@ -102,6 +102,8 @@ export interface TierRulePrior {
   minTeamDepth: number;
   minActionableProb: number;
   straight1X2MinProb: number;
+  overUnderPenalty: number;
+  overUnderMinProb: number;
   defaultNote: string;
 }
 
@@ -120,6 +122,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 3,
     minActionableProb: 0.64,
     straight1X2MinProb: 0.6,
+    overUnderPenalty: 0.005,
+    overUnderMinProb: 0.62,
     defaultNote: 'Standard domestic prior with calibrated 1X2 safety margin',
   },
   SECONDARY_DOMESTIC: {
@@ -136,6 +140,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 3,
     minActionableProb: 0.66,
     straight1X2MinProb: 0.63,
+    overUnderPenalty: 0.012,
+    overUnderMinProb: 0.63,
     defaultNote: 'Higher draw variance · Double Chance & Over 1.5 preferred',
   },
   LOWER_NON_LEAGUE: {
@@ -152,6 +158,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 4,
     minActionableProb: 0.70,
     straight1X2MinProb: 0.68,
+    overUnderPenalty: 0.025,
+    overUnderMinProb: 0.66,
     defaultNote: 'Semi-pro variance · strict Skip below 70% & depth ≥4',
   },
   CUP_QUALIFIER: {
@@ -168,6 +176,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 3,
     minActionableProb: 0.68,
     straight1X2MinProb: 0.66,
+    overUnderPenalty: 0.02,
+    overUnderMinProb: 0.65,
     defaultNote: 'Knockout/qualifier draw risk · dampened xG & HA (0.74×)',
   },
   INTERNATIONAL_FRIENDLY: {
@@ -184,6 +194,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 4,
     minActionableProb: 0.72,
     straight1X2MinProb: 0.70,
+    overUnderPenalty: 0.03,
+    overUnderMinProb: 0.68,
     defaultNote: 'Friendly rotation risk · halved HA (0.50×) & strict Skip <72%',
   },
   YOUTH_RESERVE: {
@@ -200,6 +212,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 4,
     minActionableProb: 0.70,
     straight1X2MinProb: 0.68,
+    overUnderPenalty: 0.025,
+    overUnderMinProb: 0.66,
     defaultNote: 'High-turnover youth/reserve squads · strict Skip <70% & depth ≥4',
   },
   WOMEN_SENIOR: {
@@ -216,6 +230,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 3,
     minActionableProb: 0.66,
     straight1X2MinProb: 0.64,
+    overUnderPenalty: 0.012,
+    overUnderMinProb: 0.63,
     defaultNote: 'Women senior prior · calibrated goals & strict depth ≥3',
   },
   NOVELTY_SMALL_SIDED: {
@@ -232,6 +248,8 @@ export const TIER_RULE_PRIORS: Record<LeagueRuleTier, TierRulePrior> = {
     minTeamDepth: 5,
     minActionableProb: 0.74,
     straight1X2MinProb: 0.72,
+    overUnderPenalty: 0.04,
+    overUnderMinProb: 0.70,
     defaultNote: 'Novelty format · high variance, strict Skip <74%',
   },
 };
@@ -328,6 +346,10 @@ export function buildRuleFromTierPrior(
     min_team_depth: prior.minTeamDepth,
     min_actionable_prob: prior.minActionableProb,
     straight_1x2_min_prob: prior.straight1X2MinProb,
+    over_under_hit_rate: undefined,
+    over_under_goal_bias: 0,
+    over_under_penalty: prior.overUnderPenalty,
+    over_under_min_prob: prior.overUnderMinProb,
     historical_hit_rate: undefined,
     dixon_coles_rho: DEFAULT_DIXON_COLES_RHO,
     volatility_coefficient: 1.0,
@@ -362,29 +384,82 @@ export function learnLeagueRules(
     }
   }
 
-  // Group settled prediction outcomes per league (for feedback calibration of hit rate)
-  const settledByLeague = new Map<string, { won: number; total: number; probSum: number; straight1X2Total: number; straight1X2Won: number }>();
+  // Group settled prediction outcomes per league (for feedback calibration of hit rate & O/U bias)
+  const OU_MARKET_KEYS = new Set([
+    'OVER_15',
+    'UNDER_15',
+    'OVER_25',
+    'UNDER_25',
+    'OVER_35',
+    'UNDER_35',
+    'OVER_45',
+    'UNDER_45',
+  ]);
+  const settledByLeague = new Map<
+    string,
+    {
+      won: number;
+      total: number;
+      probSum: number;
+      straight1X2Total: number;
+      straight1X2Won: number;
+      ouWon: number;
+      ouTotal: number;
+      ouProbSum: number;
+      ouGoalBiasSum: number;
+      ouGoalBiasCount: number;
+    }
+  >();
   if (Array.isArray(options?.settledPredictions)) {
     for (const f of options.settledPredictions) {
       if (f.status !== 'FINISHED' || !f.score) continue;
       const hG = Number(f.score.home);
       const aG = Number(f.score.away);
       if (!Number.isFinite(hG) || !Number.isFinite(aG)) continue;
-      const tip = f.mostLikelyOutcome || f.prediction?.mostLikelyOutcome;
-      if (!tip?.marketKey) continue;
-      const out = evaluateMarketOutcome(tip.marketKey, hG, aG);
-      if (out !== 'WON' && out !== 'LOST') continue;
       const lid = String(f.league || f.leagueName || 'DEFAULT').trim();
       const lName = String(f.leagueName || f.league || 'DEFAULT').trim();
       const keys = Array.from(new Set([cleanStr(lid), cleanStr(lName)].filter(Boolean)));
+      const tip = f.mostLikelyOutcome || f.prediction?.mostLikelyOutcome;
+      const hasPredXG =
+        typeof f.prediction?.homeXG === 'number' &&
+        Number.isFinite(f.prediction.homeXG) &&
+        typeof f.prediction?.awayXG === 'number' &&
+        Number.isFinite(f.prediction.awayXG);
+      const goalBiasDelta = hasPredXG
+        ? Number(f.prediction!.homeXG) + Number(f.prediction!.awayXG) - (hG + aG)
+        : null;
+      const out = tip?.marketKey ? evaluateMarketOutcome(tip.marketKey, hG, aG) : null;
+
       for (const k of keys) {
-        const bucket = settledByLeague.get(k) || { won: 0, total: 0, probSum: 0, straight1X2Total: 0, straight1X2Won: 0 };
-        bucket.total++;
-        if (out === 'WON') bucket.won++;
-        bucket.probSum += Number(tip.probability || 0);
-        if (tip.marketKey === 'HOME_WIN' || tip.marketKey === 'AWAY_WIN' || tip.marketKey === 'DRAW') {
-          bucket.straight1X2Total++;
-          if (out === 'WON') bucket.straight1X2Won++;
+        const bucket = settledByLeague.get(k) || {
+          won: 0,
+          total: 0,
+          probSum: 0,
+          straight1X2Total: 0,
+          straight1X2Won: 0,
+          ouWon: 0,
+          ouTotal: 0,
+          ouProbSum: 0,
+          ouGoalBiasSum: 0,
+          ouGoalBiasCount: 0,
+        };
+        if (goalBiasDelta !== null) {
+          bucket.ouGoalBiasSum += goalBiasDelta;
+          bucket.ouGoalBiasCount++;
+        }
+        if (tip?.marketKey && (out === 'WON' || out === 'LOST')) {
+          bucket.total++;
+          if (out === 'WON') bucket.won++;
+          bucket.probSum += Number(tip.probability || 0);
+          if (tip.marketKey === 'HOME_WIN' || tip.marketKey === 'AWAY_WIN' || tip.marketKey === 'DRAW') {
+            bucket.straight1X2Total++;
+            if (out === 'WON') bucket.straight1X2Won++;
+          }
+          if (OU_MARKET_KEYS.has(tip.marketKey)) {
+            bucket.ouTotal++;
+            if (out === 'WON') bucket.ouWon++;
+            bucket.ouProbSum += Number(tip.probability || 0);
+          }
         }
         settledByLeague.set(k, bucket);
       }
@@ -445,8 +520,11 @@ export function learnLeagueRules(
     let draws = 0;
     let homeWins = 0;
     let awayWins = 0;
+    const totalGoalsList: number[] = [];
     for (const m of lMatches) {
-      sumGoals += m.fthg + m.ftag;
+      const tot = m.fthg + m.ftag;
+      sumGoals += tot;
+      totalGoalsList.push(tot);
       if (m.ftr === 'D') draws++;
       else if (m.ftr === 'H') homeWins++;
       else if (m.ftr === 'A') awayWins++;
@@ -460,6 +538,16 @@ export function learnLeagueRules(
     const shrunkAvgGoals = empiricalEligible
       ? empWeight * rawAvgGoals + (1 - empWeight) * prior.baselineAvgGoals
       : prior.baselineAvgGoals;
+
+    let totalGoalsVariance = 0;
+    if (totalGoalsList.length >= 6) {
+      for (const g of totalGoalsList) {
+        totalGoalsVariance += (g - rawAvgGoals) ** 2;
+      }
+      totalGoalsVariance /= totalGoalsList.length;
+    }
+    const stdDevTotalGoals = totalGoalsList.length >= 6 ? Math.sqrt(totalGoalsVariance) : 1.55;
+    const excessTotalStd = empiricalEligible ? Math.max(0, stdDevTotalGoals - 1.55) : 0;
 
     const rawDrawRate = n > 0 ? draws / n : prior.baselineDrawRate;
     const shrunkDrawRate = empiricalEligible
@@ -502,6 +590,21 @@ export function learnLeagueRules(
       settledStats && settledStats.total > 0
         ? Number((settledStats.won / settledStats.total).toFixed(4))
         : undefined;
+    const overUnderHitRate =
+      settledStats && settledStats.ouTotal > 0
+        ? Number((settledStats.ouWon / settledStats.ouTotal).toFixed(4))
+        : undefined;
+    const overUnderGoalBias =
+      settledStats && settledStats.ouGoalBiasCount >= 3
+        ? Number(
+            clamp(
+              (settledStats.ouGoalBiasSum / settledStats.ouGoalBiasCount) *
+                (settledStats.ouGoalBiasCount / (settledStats.ouGoalBiasCount + 12)),
+              -0.45,
+              0.45
+            ).toFixed(4)
+          )
+        : 0;
 
     // Empirical calibration penalty when settled hit-rate underperforms expected confidence
     let settledUnderperfPenalty = 0;
@@ -512,6 +615,30 @@ export function learnLeagueRules(
       const feedbackWeight = settledStats.total / (settledStats.total + 8);
       settledUnderperfPenalty = clamp(gap * 0.28 * feedbackWeight, 0, 0.055);
     }
+
+    let ouUnderperfPenalty = 0;
+    if (settledStats && settledStats.ouTotal >= 3) {
+      const avgOuPred = settledStats.ouProbSum / settledStats.ouTotal;
+      const actualOuHit = settledStats.ouWon / settledStats.ouTotal;
+      const ouGap = Math.max(0, avgOuPred - actualOuHit);
+      const ouFeedbackWeight = settledStats.ouTotal / (settledStats.ouTotal + 6);
+      ouUnderperfPenalty = clamp(ouGap * 0.30 * ouFeedbackWeight, 0, 0.055);
+    }
+
+    const overUnderPenalty = Number(
+      clamp(
+        prior.overUnderPenalty + excessVol * 0.06 + excessTotalStd * 0.03 + ouUnderperfPenalty,
+        0,
+        0.08
+      ).toFixed(4)
+    );
+    const overUnderMinProb = Number(
+      clamp(
+        prior.overUnderMinProb + excessVol * 0.08 + excessTotalStd * 0.03 + ouUnderperfPenalty * 0.75,
+        0.60,
+        0.76
+      ).toFixed(4)
+    );
 
     const oneX2Penalty = Number(
       clamp(
@@ -572,6 +699,9 @@ export function learnLeagueRules(
     if (minActionableProb >= 0.66) {
       ruleNotes.push(`Strict Skip below ${Math.round(minActionableProb * 100)}% (min depth ${minTeamDepth})`);
     }
+    if (settledStats && settledStats.ouTotal >= 3 && overUnderHitRate !== undefined) {
+      ruleNotes.push(`O/U hit ${(overUnderHitRate * 100).toFixed(1)}% (${settledStats.ouWon}/${settledStats.ouTotal}) · min ${Math.round(overUnderMinProb * 100)}%`);
+    }
     if (settledStats && settledStats.total >= 3 && historicalHitRate !== undefined) {
       ruleNotes.push(`History hit ${(historicalHitRate * 100).toFixed(1)}% (${settledStats.won}/${settledStats.total})`);
     }
@@ -594,6 +724,10 @@ export function learnLeagueRules(
       min_team_depth: minTeamDepth,
       min_actionable_prob: minActionableProb,
       straight_1x2_min_prob: straight1X2MinProb,
+      over_under_hit_rate: overUnderHitRate,
+      over_under_goal_bias: overUnderGoalBias,
+      over_under_penalty: overUnderPenalty,
+      over_under_min_prob: overUnderMinProb,
       historical_hit_rate: historicalHitRate,
       dixon_coles_rho: Number(rho.toFixed(4)),
       volatility_coefficient: Number(vL.toFixed(3)),
@@ -681,6 +815,10 @@ export function toLeagueRuleContext(profile: LeagueRuleProfile): LeagueRuleConte
     minTeamDepth: profile.min_team_depth,
     minActionableProb: profile.min_actionable_prob,
     straight1X2MinProb: profile.straight_1x2_min_prob,
+    overUnderHitRate: profile.over_under_hit_rate,
+    overUnderGoalBias: profile.over_under_goal_bias,
+    overUnderPenalty: profile.over_under_penalty,
+    overUnderMinProb: profile.over_under_min_prob,
     historicalHitRate: profile.historical_hit_rate,
     dixonColesRho: profile.dixon_coles_rho,
     volatilityCoefficient: profile.volatility_coefficient,

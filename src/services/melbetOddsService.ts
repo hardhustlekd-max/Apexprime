@@ -18,6 +18,8 @@ import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { valueEdgeDb } from '../core/valueEdgeDb.js';
 import { ApexEngine } from '../core/poisson.js';
+import { ServerEngine } from '../core/serverEngine.js';
+import { getActiveCalibrationProfile } from '../core/calibration.js';
 import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js';
 import { resolveTierRuleFallback } from '../core/leagueRules.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
@@ -1864,6 +1866,40 @@ export class MelbetOddsService {
       const fixturesToResyncPredictions: Fixture[] = [];
       const fixturesToSaveValueEdge: Fixture[] = [];
 
+      const shouldFullRepredict = (
+        prevOdds: ScrapedMarketOdds | undefined,
+        nextOdds: ScrapedMarketOdds
+      ): boolean => {
+        if (!prevOdds || prevOdds.provider !== 'MELBET') return true;
+        const fields: Array<keyof ScrapedMarketOdds> = [
+          'homeOdds',
+          'drawOdds',
+          'awayOdds',
+          'over15Odds',
+          'under15Odds',
+          'over25Odds',
+          'under25Odds',
+          'over35Odds',
+          'under35Odds',
+          'bttsYesOdds',
+          'bttsNoOdds',
+        ];
+        for (const fKey of fields) {
+          const prevVal = Number(prevOdds[fKey]);
+          const nextVal = Number(nextOdds[fKey]);
+          const hasPrev = Number.isFinite(prevVal) && prevVal > 1.01;
+          const hasNext = Number.isFinite(nextVal) && nextVal > 1.01;
+          if (!hasPrev && hasNext) return true;
+          if (hasPrev && hasNext && Math.abs(1 / nextVal - 1 / prevVal) >= 0.025) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      let cachedUniverse: ReturnType<typeof ServerEngine.getUnifiedHistoricalUniverse> | null = null;
+      let cachedOddsCalProfile: ReturnType<typeof getActiveCalibrationProfile> | undefined;
+
       for (const entry of entries) {
         const target = entry.candidateFixture;
         const predictedFixture = predictionsDb.getPredictionById(entry.cleanId);
@@ -1884,37 +1920,97 @@ export class MelbetOddsService {
             isMatchStarted(baseFixture);
 
           if (!isImmutableStatus) {
-            const updatedPred = {
-              ...baseFixture.prediction,
-              marketOdds: entry.mergedOdds,
-            };
-            const leagueRule =
-              updatedPred.leagueRuleContext ||
-              db.getLeagueRule(baseFixture.league, baseFixture.leagueName) ||
-              resolveTierRuleFallback(baseFixture.league, baseFixture.leagueName, baseFixture.stage);
+            const prevPredOdds = baseFixture.prediction.marketOdds || baseFixture.marketOdds;
             const effectiveMinDepth = inferEffectiveMinDepthFromPrediction(
-              updatedPred,
+              baseFixture.prediction,
               baseFixture.mostLikelyOutcome
             );
-            const calc = ApexEngine.calculateMarkets(
-              updatedPred,
-              activeSettings,
-              baseFixture.homeTeam,
-              baseFixture.awayTeam,
-              entry.mergedOdds,
-              { effectiveMinDepth, leagueRule }
-            );
-            const syncedFixture: Fixture = {
-              ...baseFixture,
-              marketOdds: entry.mergedOdds,
-              markets: calc.markets,
-              mostLikelyOutcome: calc.mostLikelyOutcome,
-              prediction: {
-                ...updatedPred,
+
+            let syncedFixture: Fixture | null = null;
+            if (shouldFullRepredict(prevPredOdds, entry.mergedOdds)) {
+              try {
+                if (!cachedUniverse) {
+                  cachedUniverse = ServerEngine.getUnifiedHistoricalUniverse();
+                  ServerEngine.ensureCalibrationProfileFresh(cachedUniverse, { quiet: true });
+                  cachedOddsCalProfile = getActiveCalibrationProfile('ODDS_ANCHORED');
+                }
+                const cachedH2H =
+                  baseFixture.prediction.measurements?.h2h ||
+                  db.getPredictionMeasurement(baseFixture.id, baseFixture.homeTeam, baseFixture.awayTeam, {
+                    div: baseFixture.league,
+                    leagueName: baseFixture.leagueName,
+                    stage: baseFixture.stage,
+                  });
+                const repredicted = ServerEngine.predictFixtureUnified(
+                  { ...baseFixture, marketOdds: entry.mergedOdds },
+                  cachedUniverse,
+                  activeSettings,
+                  cachedH2H,
+                  {
+                    information: baseFixture.information,
+                    restDaysHome: baseFixture.restDaysHome,
+                    restDaysAway: baseFixture.restDaysAway,
+                    stage: baseFixture.stage,
+                  },
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  {
+                    effectiveMinDepth,
+                    calibrationProfile: cachedOddsCalProfile ?? undefined,
+                    beforeDate: baseFixture.matchDate,
+                    excludeFixtureId: baseFixture.id,
+                    leagueRule: baseFixture.prediction.leagueRuleContext ?? undefined,
+                  }
+                );
+                if (repredicted?.prediction) {
+                  syncedFixture = {
+                    ...repredicted,
+                    marketOdds: entry.mergedOdds,
+                    prediction: {
+                      ...repredicted.prediction,
+                      marketOdds: entry.mergedOdds,
+                    },
+                  };
+                }
+              } catch {
+                syncedFixture = null;
+              }
+            }
+
+            if (!syncedFixture) {
+              const updatedPred = {
+                ...baseFixture.prediction,
+                marketOdds: entry.mergedOdds,
+              };
+              const leagueRule =
+                updatedPred.leagueRuleContext ||
+                db.getLeagueRule(baseFixture.league, baseFixture.leagueName) ||
+                resolveTierRuleFallback(baseFixture.league, baseFixture.leagueName, baseFixture.stage);
+              const calc = ApexEngine.calculateMarkets(
+                updatedPred,
+                activeSettings,
+                baseFixture.homeTeam,
+                baseFixture.awayTeam,
+                entry.mergedOdds,
+                { effectiveMinDepth, leagueRule }
+              );
+              syncedFixture = {
+                ...baseFixture,
+                marketOdds: entry.mergedOdds,
+                markets: calc.markets,
                 mostLikelyOutcome: calc.mostLikelyOutcome,
-                bestValueBet: calc.bestValueBet,
-              },
-            };
+                prediction: {
+                  ...updatedPred,
+                  mostLikelyOutcome: calc.mostLikelyOutcome,
+                  bestValueBet: calc.bestValueBet,
+                },
+              };
+            }
+
             if (target) {
               target.marketOdds = entry.mergedOdds;
               target.markets = syncedFixture.markets;

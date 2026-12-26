@@ -489,6 +489,10 @@ export interface LeagueRuleProfile {
   min_actionable_prob: number;
   straight_1x2_min_prob: number;
   historical_hit_rate?: number;
+  over_under_hit_rate?: number;
+  over_under_goal_bias?: number;
+  over_under_penalty?: number;
+  over_under_min_prob?: number;
   dixon_coles_rho: number;
   volatility_coefficient: number;
   rule_notes: string[];
@@ -514,6 +518,10 @@ export interface LeagueRuleContext {
   minActionableProb: number;
   straight1X2MinProb: number;
   historicalHitRate?: number;
+  overUnderHitRate?: number;
+  overUnderGoalBias?: number;
+  overUnderPenalty?: number;
+  overUnderMinProb?: number;
   dixonColesRho: number;
   volatilityCoefficient: number;
   ruleNotes: string[];

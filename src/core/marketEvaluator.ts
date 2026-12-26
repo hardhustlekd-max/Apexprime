@@ -6,7 +6,7 @@ import {
   ScrapedMarketOdds,
 } from './types.js';
 import { ApexEngine } from './poisson.js';
-import { isAboveMinRecommendationOdds } from './oddsMath.js';
+import { isAboveMinRecommendationOdds, powerDevig2Way } from './oddsMath.js';
 
 export type HistoryMarketCategory =
   | 'ALL'
@@ -846,9 +846,19 @@ export function evaluateFixtureForMarketFilter(
           );
 
     if (pool.length > 0) {
-      selected = pool.reduce((best, cur) =>
-        cur.probability > best.probability ? cur : best
-      );
+      if (category === 'OVER_UNDER') {
+        const oddsRef = f.marketOdds || f.prediction?.marketOdds;
+        selected = pool.reduce((best, cur) =>
+          scoreOverUnderCandidate(String(cur.key), cur.probability, cur.marketOdds, oddsRef) >
+          scoreOverUnderCandidate(String(best.key), best.probability, best.marketOdds, oddsRef)
+            ? cur
+            : best
+        );
+      } else {
+        selected = pool.reduce((best, cur) =>
+          cur.probability > best.probability ? cur : best
+        );
+      }
     }
   }
 
@@ -898,6 +908,62 @@ export function resolveDisplayMarketOdds(
   const rawFair = probability > 0 ? 1 / probability : 1.5;
   const clampedFair = Math.max(1.02, Math.min(50, rawFair));
   return { odds: Number(clampedFair.toFixed(2)), isMelbet: false };
+}
+
+const OU_COMPLEMENT_MAP: Record<string, string> = {
+  OVER_15: 'UNDER_15',
+  UNDER_15: 'OVER_15',
+  OVER_25: 'UNDER_25',
+  UNDER_25: 'OVER_25',
+  OVER_35: 'UNDER_35',
+  UNDER_35: 'OVER_35',
+  OVER_45: 'UNDER_45',
+  UNDER_45: 'OVER_45',
+};
+
+export function scoreOverUnderCandidate(
+  key: string,
+  probability: number,
+  marketOdds?: number,
+  oddsRef?: ScrapedMarketOdds | null
+): number {
+  const normKey = normalizeMarketKey(key);
+  let score = probability;
+  if (probability < 0.60) {
+    score -= (0.60 - probability) * 0.45;
+  }
+
+  const decOdds =
+    marketOdds && marketOdds > 1.01
+      ? marketOdds
+      : extractMelbetOddFromScraped(normKey, oddsRef);
+
+  if (decOdds && decOdds > 1.01) {
+    const compKey = OU_COMPLEMENT_MAP[normKey];
+    const compOdds = compKey ? extractMelbetOddFromScraped(compKey, oddsRef) : undefined;
+    const deviggedProb =
+      compOdds && compOdds > 1.01
+        ? powerDevig2Way(decOdds, compOdds)[0]
+        : Math.min(0.96, Math.max(0.04, Math.pow(1 / decOdds, 1.06)));
+
+    const divGap = probability - deviggedProb;
+    if (divGap > 0.035) {
+      score -= Math.min(0.22, (divGap - 0.035) * 1.15);
+    } else if (Math.abs(divGap) <= 0.025) {
+      score += 0.008;
+    }
+
+    const expectedReturn = probability * decOdds;
+    if (decOdds < 1.28) {
+      score -= (1.28 - decOdds) * 0.30;
+      if (expectedReturn < 0.99) {
+        score -= 0.045;
+      }
+    } else if (expectedReturn < 0.975) {
+      score -= 0.03;
+    }
+  }
+  return score;
 }
 
 export function resolvePickMarketKey(

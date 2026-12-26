@@ -17,8 +17,10 @@ import {
   resolveLeagueRule,
   toLeagueRuleContext,
 } from './leagueRules.js';
-import { DEFAULT_ENGINE_SETTINGS, HistoricalMatch, ScrapedMarketOdds } from './types.js';
+import { DEFAULT_ENGINE_SETTINGS, Fixture, HistoricalMatch, ScrapedMarketOdds } from './types.js';
+import { evaluateFixtureForMarketFilter, scoreOverUnderCandidate } from './marketEvaluator.js';
 import { runBacktestComparison } from './backtestComparison.js';
+import { runRealModelWalkForwardBacktest } from './backtestEngine.js';
 import { buildBacktestUploadPayload, compactBacktestExportPayload } from './backtestUpload.js';
 import {
   BinaryCalibrationSample,
@@ -1885,5 +1887,294 @@ test('BackNavigationCoordinator preserves history depth on synchronous modal swa
 
   coordinator.destroy();
 });
+
+test('Phase 1: OVER_UNDER scoring penalizes coin-flips and short-odds negative-EV traps', () => {
+  const odds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    over15Odds: 1.18,
+    under15Odds: 4.5,
+    over25Odds: 1.72,
+    under25Odds: 2.12,
+    over35Odds: 2.85,
+    under35Odds: 1.42,
+  };
+
+  // Coin-flip 56% receives a material penalty below its raw 0.56 probability
+  const coinFlipScore = scoreOverUnderCandidate('OVER_25', 0.56, 1.72, odds);
+  assert.ok(coinFlipScore < 0.55, `Expected coin-flip penalty below 0.55, got ${coinFlipScore}`);
+
+  // Short-odds negative-EV OVER_15 (0.72 * 1.18 = 0.85, vs market fair ~0.79) must lose to fair-value UNDER_35 (0.70 * 1.42 = 0.994)
+  const badO15Score = scoreOverUnderCandidate('OVER_15', 0.72, 1.18, odds);
+  const fairU35Score = scoreOverUnderCandidate('UNDER_35', 0.70, 1.42, odds);
+  assert.ok(
+    fairU35Score > badO15Score,
+    `Expected fair UNDER_35 (${fairU35Score.toFixed(4)}) to outscore -EV OVER_15 (${badO15Score.toFixed(4)})`
+  );
+
+  // evaluateFixtureForMarketFilter respects EV/divergence quality over raw probability argmax
+  const fixture = {
+    id: 'fx_ou_gate',
+    league: 'E0',
+    leagueName: 'Premier League',
+    homeTeam: 'Alpha FC',
+    awayTeam: 'Beta United',
+    matchDate: '2026-07-02',
+    status: 'SCHEDULED',
+    marketOdds: odds,
+    prediction: {
+      homeWinProb: 0.45,
+      drawProb: 0.28,
+      awayWinProb: 0.27,
+      over15Prob: 0.72,
+      over25Prob: 0.48,
+      over35Prob: 0.30,
+      bttsProb: 0.52,
+      homeXG: 1.25,
+      awayXG: 1.05,
+      topCorrectScores: [],
+      homeAttackStrength: 1.0,
+      homeDefenseStrength: 1.0,
+      awayAttackStrength: 1.0,
+      awayDefenseStrength: 1.0,
+      homeFormMultiplier: 1.0,
+      awayFormMultiplier: 1.0,
+      headToHeadAdvantage: 0,
+      confidenceScore: 70,
+    },
+    markets: [
+      { key: 'OVER_15', name: 'Over 1.5 Goals', category: 'OVER_UNDER', probability: 0.72, marketOdds: 1.18 },
+      { key: 'UNDER_35', name: 'Under 3.5 Goals', category: 'OVER_UNDER', probability: 0.70, marketOdds: 1.42 },
+    ],
+  } as unknown as Fixture;
+
+  const pick = evaluateFixtureForMarketFilter(fixture, 'OVER_UNDER', 'AUTO');
+  assert.equal(pick.hasMatch, true);
+  assert.equal(pick.pickKey, 'UNDER_35');
+
+  // Primary market selector skips/downgrades coin-flip Totals vs fair 1X2
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const { prediction } = ApexEngine.predictMatch('Alpha FC', 'Beta United', history);
+  const res = ApexEngine.calculateMarkets(
+    { ...prediction, over15Prob: 0.58, over25Prob: 0.58, over35Prob: 0.45 },
+    DEFAULT_ENGINE_SETTINGS,
+    'Alpha FC',
+    'Beta United',
+    null
+  );
+  if (res.mostLikelyOutcome && ['OVER_15', 'OVER_25', 'UNDER_25'].includes(res.mostLikelyOutcome.marketKey)) {
+    assert.ok(
+      res.mostLikelyOutcome.convictionTier === 'SKIP' || res.mostLikelyOutcome.probability >= 0.60,
+      'Actionable goal-total primary pick must clear 60% floor'
+    );
+  }
+});
+
+test('Phase 2: shot telemetry normalization keeps predicted total goals aligned with empirical league goal rate', () => {
+  const teams = ['Shot A', 'Shot B', 'Shot C', 'Shot D', 'Shot E', 'Shot F'];
+  const matches: HistoricalMatch[] = [];
+  let idx = 0;
+  for (let round = 0; round < 6; round++) {
+    for (let i = 0; i < teams.length; i++) {
+      for (let j = i + 1; j < teams.length; j++) {
+        idx++;
+        const day = String((idx % 28) + 1).padStart(2, '0');
+        const month = String(((Math.floor(idx / 28) % 6) + 1)).padStart(2, '0');
+        // Realistic ~2.60 goals/match league with typical 12 total shots / 4.5 SoT / 5 corners per team
+        const fthg = idx % 3 === 0 ? 2 : 1;
+        const ftag = idx % 2 === 0 ? 1 : 1;
+        matches.push({
+          id: `shot_${idx}`,
+          div: 'SHOT_TEST',
+          leagueName: 'Shot Normalized League',
+          season: '2025/2026',
+          matchDate: `2026-${month}-${day}`,
+          homeTeam: round % 2 === 0 ? teams[i] : teams[j],
+          awayTeam: round % 2 === 0 ? teams[j] : teams[i],
+          fthg,
+          ftag,
+          ftr: fthg > ftag ? 'H' : fthg < ftag ? 'A' : 'D',
+          hs: 12,
+          asShots: 11,
+          hst: 5,
+          ast: 4,
+          cornersHome: 5,
+          cornersAway: 5,
+        });
+      }
+    }
+  }
+  const empiricalAvg = matches.reduce((s, m) => s + m.fthg + m.ftag, 0) / matches.length;
+  const { prediction } = ApexEngine.predictMatch('Shot A', 'Shot B', matches, DEFAULT_ENGINE_SETTINGS, null, matches);
+  const predTotal = prediction.homeXG + prediction.awayXG;
+  assert.ok(
+    predTotal >= empiricalAvg * 0.88 && predTotal <= empiricalAvg * 1.12,
+    `Shot-normalized predicted total (${predTotal.toFixed(2)}) must stay aligned with empirical league avg (${empiricalAvg.toFixed(2)})`
+  );
+});
+
+test('Phase 3: single-side O/U odds anchor Totals, BTTS obeys <= Over1.5 feasibility, and holdout Platt works at 45+ samples', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const statsOnly = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    null,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  ).prediction;
+
+  // Single-side over25Odds (no under25Odds pair) still shifts over25Prob toward implied market line
+  const singleSideO25 = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    {
+      provider: 'MELBET',
+      fetchedAt: '2026-07-01T00:00:00Z',
+      homeOdds: 2.1,
+      drawOdds: 3.4,
+      awayOdds: 3.3,
+      over25Odds: 1.42,
+    },
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  ).prediction;
+  assert.ok(
+    singleSideO25.over25Prob > statsOnly.over25Prob + 0.08,
+    `Single-side over25Odds=1.42 should raise over25Prob above stats (${statsOnly.over25Prob} -> ${singleSideO25.over25Prob})`
+  );
+
+  // Impossible BTTS > Over 1.5 market stress maintains physical probability ordering (BTTS <= Over 1.5)
+  const extremeBtts = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    {
+      provider: 'MELBET',
+      fetchedAt: '2026-07-01T00:00:00Z',
+      homeOdds: 2.5,
+      drawOdds: 3.1,
+      awayOdds: 2.9,
+      over15Odds: 1.58,
+      under15Odds: 2.35,
+      bttsYesOdds: 1.20,
+      bttsNoOdds: 4.40,
+    },
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: '2026-07-01' }
+  ).prediction;
+  assert.ok(
+    extremeBtts.bttsProb <= extremeBtts.over15Prob + 0.01,
+    `BTTS (${extremeBtts.bttsProb}) must obey Over1.5 feasibility ceiling (${extremeBtts.over15Prob})`
+  );
+
+  // Holdout calibration accepts helpful 45-sample market fits cleanly
+  const oneX2Small: OneX2CalibrationSample[] = Array.from({ length: 45 }, (_, i) => ({
+    pHome: 0.44,
+    pDraw: 0.28,
+    pAway: 0.28,
+    actual: i % 3 === 0 ? 'H' : i % 3 === 1 ? 'D' : 'A',
+  }));
+  const goodO25Small: BinaryCalibrationSample[] = Array.from({ length: 45 }, (_, i) => ({
+    prob: 0.50,
+    actual: i % 5 === 0 ? 0 : 1,
+  }));
+  const smallProfile = fitCalibrationProfileWithHoldout(
+    oneX2Small,
+    new Map([['OVER_25' as const, goodO25Small]]),
+    'small_holdout_v1',
+    'STATS_ONLY',
+    0.25
+  );
+  assert.ok(
+    (smallProfile.binary.OVER_25?.intercept ?? 0) > 0.03,
+    `Holdout validator should calibrate 45-sample consistent bias instead of returning identity, got ${JSON.stringify(smallProfile.binary.OVER_25)}`
+  );
+});
+
+test('Phase 4: learnLeagueRules computes O/U penalties & goal bias and walk-forward reports all 6 O/U lines', () => {
+  const history = createSampleHistory('OU_LG', 'Test O/U League', 60);
+  const settledOuLosses: Fixture[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `set_ou_${i}`,
+    providerId: `set_ou_${i}`,
+    league: 'OU_LG',
+    leagueName: 'Test O/U League',
+    homeTeam: 'Alpha FC',
+    awayTeam: 'Beta United',
+    matchDate: `2026-07-${String(i + 1).padStart(2, '0')}`,
+    kickOffTime: '15:00',
+    status: 'FINISHED',
+    score: { home: 1, away: 0 }, // 1 total goal
+    prediction: {
+      homeWinProb: 0.5,
+      drawProb: 0.25,
+      awayWinProb: 0.25,
+      over15Prob: 0.78,
+      over25Prob: 0.56,
+      over35Prob: 0.34,
+      bttsProb: 0.48,
+      homeXG: 1.9,
+      awayXG: 1.2, // pred total 3.1 vs actual 1.0 -> +2.1 bias
+      topCorrectScores: [],
+      homeAttackStrength: 1.1,
+      homeDefenseStrength: 1.0,
+      awayAttackStrength: 1.0,
+      awayDefenseStrength: 1.0,
+      homeFormMultiplier: 1.0,
+      awayFormMultiplier: 1.0,
+      headToHeadAdvantage: 0,
+      confidenceScore: 76,
+      probabilityMatrix: [],
+    },
+    mostLikelyOutcome: {
+      marketKey: 'OVER_15',
+      label: 'Over 1.5 Goals',
+      selection: 'Over 1.5 Goals',
+      commentary: 'Test O/U settlement fixture',
+      probability: 0.78,
+    },
+  }));
+
+  const learned = learnLeagueRules(history, { settledPredictions: settledOuLosses });
+  const rule = resolveLeagueRule(buildLeagueRuleLookup(learned), 'OU_LG', 'Test O/U League');
+  const ctx = toLeagueRuleContext(rule);
+
+  assert.equal(rule.over_under_hit_rate, 0);
+  assert.ok((rule.over_under_goal_bias ?? 0) > 0.15, `Expected positive O/U goal bias, got ${rule.over_under_goal_bias}`);
+  assert.ok((ctx.overUnderMinProb ?? 0) >= 0.65, `Expected raised O/U minProb, got ${ctx.overUnderMinProb}`);
+  assert.ok((ctx.overUnderPenalty ?? 0) > 0.02, `Expected O/U penalty for underperforming league, got ${ctx.overUnderPenalty}`);
+
+  const report = runRealModelWalkForwardBacktest(history, {
+    maxEvalMatches: 30,
+    warmupFraction: 0.5,
+    persist: false,
+    useLeagueRules: true,
+  });
+  const ouKeys = (report.overUnderAudit?.lines || []).map((l) => l.marketKey);
+  assert.deepEqual(ouKeys, ['OVER_15', 'UNDER_15', 'OVER_25', 'UNDER_25', 'OVER_35', 'UNDER_35']);
+});
+
 
 

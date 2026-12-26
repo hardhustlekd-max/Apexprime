@@ -106,9 +106,12 @@ function sigmoid(z: number): number {
  * Fits regularized Platt logistic calibration: p_cal = sigmoid(slope * logit(p) + intercept)
  * using damped Newton-Raphson with L2 shrinkage toward identity (slope=1, intercept=0).
  */
-export function fitBinaryPlatt(samples: BinaryCalibrationSample[]): BinaryPlattParams {
+export function fitBinaryPlatt(
+  samples: BinaryCalibrationSample[],
+  minSamples = 60
+): BinaryPlattParams {
   const n = samples.length;
-  if (n < 20) {
+  if (n < Math.min(20, minSamples)) {
     return { slope: 1.0, intercept: 0.0, n };
   }
 
@@ -182,7 +185,7 @@ export function fitBinaryPlatt(samples: BinaryCalibrationSample[]): BinaryPlattP
     if (!accepted) break;
   }
 
-  if (n < 60 || curLoss >= identityLoss - 1e-4) {
+  if (n < minSamples || curLoss >= identityLoss - 1e-4) {
     return { slope: 1.0, intercept: 0.0, n };
   }
 
@@ -197,9 +200,12 @@ export function fitBinaryPlatt(samples: BinaryCalibrationSample[]): BinaryPlattP
  * Fits regularized multiclass 1X2 logit calibration:
  * log_odds_k = invTemp * ln(p_k) + bias_k, with sum(bias_k) = 0.
  */
-export function fitOneX2Calibration(samples: OneX2CalibrationSample[]): OneX2CalibrationParams {
+export function fitOneX2Calibration(
+  samples: OneX2CalibrationSample[],
+  minSamples = 80
+): OneX2CalibrationParams {
   const n = samples.length;
-  if (n < 30) {
+  if (n < Math.min(30, minSamples)) {
     return { invTemp: 1.0, biasH: 0.0, biasD: 0.0, biasA: 0.0, n };
   }
 
@@ -308,7 +314,7 @@ export function fitOneX2Calibration(samples: OneX2CalibrationSample[]): OneX2Cal
     if (!improved) break;
   }
 
-  if (n < 80 || cur.loss >= identityLoss - 1e-4) {
+  if (n < minSamples || cur.loss >= identityLoss - 1e-4) {
     return { invTemp: 1.0, biasH: 0.0, biasD: 0.0, biasA: 0.0, n };
   }
 
@@ -418,7 +424,7 @@ export function fitCalibrationProfileWithHoldout(
   holdoutFraction = 0.25
 ): CalibrationProfile {
   const nTotal = oneX2Samples.length;
-  if (nTotal < 80) {
+  if (nTotal < 40) {
     return {
       version,
       fittedAt: new Date().toISOString(),
@@ -429,10 +435,12 @@ export function fitCalibrationProfileWithHoldout(
     };
   }
 
-  const splitIdx = Math.max(60, Math.min(nTotal - 20, Math.floor(nTotal * (1 - holdoutFraction))));
+  const minTrain = nTotal < 80 ? 28 : 60;
+  const minVal = nTotal < 80 ? 12 : 20;
+  const splitIdx = Math.max(minTrain, Math.min(nTotal - minVal, Math.floor(nTotal * (1 - holdoutFraction))));
   const oneX2Train = oneX2Samples.slice(0, splitIdx);
   const oneX2Val = oneX2Samples.slice(splitIdx);
-  const candOneX2 = fitOneX2Calibration(oneX2Train);
+  const candOneX2 = fitOneX2Calibration(oneX2Train, 25);
   const baseOneX2Loss = evalOneX2LogLoss(oneX2Val);
   const candOneX2Loss = evalOneX2LogLoss(oneX2Val, candOneX2);
   const acceptedOneX2: OneX2CalibrationParams =
@@ -456,14 +464,19 @@ export function fitCalibrationProfileWithHoldout(
 
   for (const mk of targetKeys) {
     const list = binarySamplesMap.get(mk) || [];
-    if (list.length < 80) {
+    if (list.length < 40) {
       binary[mk] = { slope: 1.0, intercept: 0.0, n: list.length };
       continue;
     }
-    const mkSplit = Math.max(60, Math.min(list.length - 20, Math.floor(list.length * (1 - holdoutFraction))));
+    const mkMinTrain = list.length < 80 ? 28 : 60;
+    const mkMinVal = list.length < 80 ? 12 : 20;
+    const mkSplit = Math.max(
+      mkMinTrain,
+      Math.min(list.length - mkMinVal, Math.floor(list.length * (1 - holdoutFraction)))
+    );
     const train = list.slice(0, mkSplit);
     const val = list.slice(mkSplit);
-    const cand = fitBinaryPlatt(train);
+    const cand = fitBinaryPlatt(train, 25);
     const baseLoss = evalBinaryLogLoss(val);
     const candLoss = evalBinaryLogLoss(val, cand);
     binary[mk] =

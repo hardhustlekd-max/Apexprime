@@ -167,10 +167,23 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
       return null;
     }
     if (marketFilter === 'OVER_UNDER' && over25 !== null && under25 !== null) {
-      const bestOu = [
-        { key: 'OVER_25' as const, sl: 'O2.5', label: 'Over 2.5 Goals', pct: over25 },
-        { key: 'UNDER_25' as const, sl: 'U2.5', label: 'Under 2.5 Goals', pct: under25 },
-      ]
+      const ouCandidates: Array<{ key: string; sl: string; label: string; pct: number }> = [
+        { key: 'OVER_25', sl: 'O2.5', label: 'Over 2.5 Goals', pct: over25 },
+        { key: 'UNDER_25', sl: 'U2.5', label: 'Under 2.5 Goals', pct: under25 },
+      ];
+      if (typeof fixture.prediction?.over15Prob === 'number' && fixture.prediction.over15Prob > 0) {
+        const o15 = Number((fixture.prediction.over15Prob * 100).toFixed(1));
+        const u15 = Number((100 - o15).toFixed(1));
+        ouCandidates.push({ key: 'OVER_15', sl: 'O1.5', label: 'Over 1.5 Goals', pct: o15 });
+        ouCandidates.push({ key: 'UNDER_15', sl: 'U1.5', label: 'Under 1.5 Goals', pct: u15 });
+      }
+      if (typeof fixture.prediction?.over35Prob === 'number' && fixture.prediction.over35Prob > 0) {
+        const o35 = Number((fixture.prediction.over35Prob * 100).toFixed(1));
+        const u35 = Number((100 - o35).toFixed(1));
+        ouCandidates.push({ key: 'OVER_35', sl: 'O3.5', label: 'Over 3.5 Goals', pct: o35 });
+        ouCandidates.push({ key: 'UNDER_35', sl: 'U3.5', label: 'Under 3.5 Goals', pct: u35 });
+      }
+      const bestOu = ouCandidates
         .filter((c) => passesRowMinOdds(c.key, c.pct / 100))
         .sort((a, b) => b.pct - a.pct)[0];
       if (!bestOu) return null;
@@ -229,8 +242,9 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
   const tier = marketFilter === 'MOST_LIKELY' ? fixture.mostLikelyOutcome?.convictionTier : undefined;
   const reason = marketFilter === 'MOST_LIKELY' ? fixture.mostLikelyOutcome?.selectionReason : undefined;
   const isTwoWayCoinFlip =
-    (marketFilter === 'OVER_UNDER' || marketFilter === 'BTTS' || marketFilter === 'DOUBLE_CHANCE') &&
-    Boolean(pick && pick.probabilityPercent < 55);
+    Boolean(pick) &&
+    ((marketFilter === 'OVER_UNDER' && pick!.probabilityPercent < 60) ||
+      ((marketFilter === 'BTTS' || marketFilter === 'DOUBLE_CHANCE') && pick!.probabilityPercent < 55));
   const isSkipPick = tier === 'SKIP' || isTwoWayCoinFlip;
 
   return (

@@ -19,7 +19,12 @@ import {
   MarketKey,
   ScrapedMarketOdds,
 } from './types.js';
-import { evaluateMarketOutcome, getHistoryMarketCategory, isDisallowedMarketKey } from './marketEvaluator.js';
+import {
+  evaluateMarketOutcome,
+  getHistoryMarketCategory,
+  isDisallowedMarketKey,
+  scoreOverUnderCandidate,
+} from './marketEvaluator.js';
 import { normalizeDateStr, parseDateMsNoon } from './dateUtils.js';
 import { getTeamHistoricalMatches, teamMatchScore } from './feedParser.js';
 import { cleanStr, getCompetitionHomeAdvantageScale, isSimulationLeague } from './leagueMapper.js';
@@ -34,7 +39,6 @@ import { isSqliteEnabled, sqliteDb } from './sqliteClient.js';
 import {
   BinaryCalibrationSample,
   CalibrationProfile,
-  fitCalibrationProfileFromSamples,
   fitCalibrationProfileWithHoldout,
   OneX2CalibrationSample,
 } from './calibration.js';
@@ -89,6 +93,18 @@ export interface GatedTipPerformanceSummary {
   coverageRate: number;
 }
 
+export interface OverUnderAuditSummary {
+  lines: BinaryMarketCalibrationMetrics[];
+  primaryOuTipCount: number;
+  primaryOuTipWon: number;
+  primaryOuTipHitRate: number;
+  categoryPickCount: number;
+  categoryPickWon: number;
+  categoryPickHitRate: number;
+  categoryPickWithOddsCount: number;
+  categoryPickFlatRoiPct: number;
+}
+
 export interface WalkForwardRealModelReport {
   modelVersion: string;
   createdAt: string;
@@ -103,6 +119,7 @@ export interface WalkForwardRealModelReport {
     bias: { home: number; draw: number; away: number };
   };
   binaryMarkets: BinaryMarketCalibrationMetrics[];
+  overUnderAudit?: OverUnderAuditSummary;
   tipPerformance: {
     overallCount: number;
     overallWon: number;
@@ -154,6 +171,7 @@ export interface SettledPredictionsAuditReport {
     bias: { home: number; draw: number; away: number };
   };
   binaryMarkets: BinaryMarketCalibrationMetrics[];
+  overUnderAudit?: OverUnderAuditSummary;
   tipPerformance: {
     overallCount: number;
     overallWon: number;
@@ -368,12 +386,16 @@ export function auditSettledPredictions(options?: {
 
   const trackedBinaryKeys: MarketKey[] = [
     'OVER_15',
+    'UNDER_15',
     'OVER_25',
+    'UNDER_25',
     'OVER_35',
+    'UNDER_35',
     'BTTS_YES',
     'DOUBLE_CHANCE_1X',
     'DOUBLE_CHANCE_X2',
   ];
+  const OU_LINE_KEYS: MarketKey[] = ['OVER_15', 'UNDER_15', 'OVER_25', 'UNDER_25', 'OVER_35', 'UNDER_35'];
   const binarySamplesMap = new Map<MarketKey, BinarySample[]>(
     trackedBinaryKeys.map((k) => [k, []])
   );
@@ -384,6 +406,13 @@ export function auditSettledPredictions(options?: {
   const tipBucketItems: Array<{ prob: number; won: boolean }> = [];
   const tipConvictionItems: Array<{ tier: ConvictionTier; prob: number; won: boolean }> = [];
   const categoryCounters = new Map<string, { count: number; won: number }>();
+
+  let ouPrimaryTipCount = 0;
+  let ouPrimaryTipWon = 0;
+  let ouCategoryPickCount = 0;
+  let ouCategoryPickWon = 0;
+  let ouCategoryPickWithOddsCount = 0;
+  let ouCategoryFlatProfitSum = 0;
 
   let oddsCoverageCount = 0;
   let clvSampleCount = 0;
@@ -498,9 +527,18 @@ export function auditSettledPredictions(options?: {
           marketProbMap.set(m.key, m.probability);
         }
       }
-      if (typeof pred.over15Prob === 'number') marketProbMap.set('OVER_15', pred.over15Prob);
-      if (typeof pred.over25Prob === 'number') marketProbMap.set('OVER_25', pred.over25Prob);
-      if (typeof pred.over35Prob === 'number') marketProbMap.set('OVER_35', pred.over35Prob);
+      if (typeof pred.over15Prob === 'number') {
+        marketProbMap.set('OVER_15', pred.over15Prob);
+        marketProbMap.set('UNDER_15', Math.max(0.01, Math.min(0.99, 1 - pred.over15Prob)));
+      }
+      if (typeof pred.over25Prob === 'number') {
+        marketProbMap.set('OVER_25', pred.over25Prob);
+        marketProbMap.set('UNDER_25', Math.max(0.01, Math.min(0.99, 1 - pred.over25Prob)));
+      }
+      if (typeof pred.over35Prob === 'number') {
+        marketProbMap.set('OVER_35', pred.over35Prob);
+        marketProbMap.set('UNDER_35', Math.max(0.01, Math.min(0.99, 1 - pred.over35Prob)));
+      }
       if (typeof pred.bttsProb === 'number') marketProbMap.set('BTTS_YES', pred.bttsProb);
       marketProbMap.set('DOUBLE_CHANCE_1X', Math.min(0.99, pH + pD));
       marketProbMap.set('DOUBLE_CHANCE_X2', Math.min(0.99, pA + pD));
@@ -511,6 +549,33 @@ export function auditSettledPredictions(options?: {
           const outcome = evaluateMarketOutcome(mk, hG, aG);
           if (outcome === 'WON' || outcome === 'LOST') {
             binarySamplesMap.get(mk)!.push({ prob: p, actual: outcome === 'WON' ? 1 : 0 });
+          }
+        }
+      }
+
+      // Evaluate OVER_UNDER category pick using production O/U selector
+      let bestOuKey: MarketKey | null = null;
+      let bestOuScore = -Infinity;
+      for (const ouKey of OU_LINE_KEYS) {
+        const prob = marketProbMap.get(ouKey);
+        if (typeof prob !== 'number' || !Number.isFinite(prob) || prob < 0.56) continue;
+        const mktOdd = resolveMarketOddsForKey(f, ouKey);
+        const s = scoreOverUnderCandidate(ouKey, prob, mktOdd, odds);
+        if (s > bestOuScore) {
+          bestOuScore = s;
+          bestOuKey = ouKey;
+        }
+      }
+      if (bestOuKey) {
+        const ouOut = evaluateMarketOutcome(bestOuKey, hG, aG);
+        if (ouOut === 'WON' || ouOut === 'LOST') {
+          ouCategoryPickCount++;
+          const won = ouOut === 'WON';
+          if (won) ouCategoryPickWon++;
+          const ouOdd = resolveMarketOddsForKey(f, bestOuKey);
+          if (ouOdd && ouOdd > 1.01) {
+            ouCategoryPickWithOddsCount++;
+            ouCategoryFlatProfitSum += won ? ouOdd - 1 : -1;
           }
         }
       }
@@ -537,6 +602,11 @@ export function auditSettledPredictions(options?: {
         cur.count++;
         if (won) cur.won++;
         categoryCounters.set(cat, cur);
+
+        if (cat === 'OVER_UNDER') {
+          ouPrimaryTipCount++;
+          if (won) ouPrimaryTipWon++;
+        }
 
         const tipOdds = resolveMarketOddsForKey(f, tip.marketKey);
         if (tipOdds && tipOdds > 1.01) {
@@ -617,6 +687,24 @@ export function auditSettledPredictions(options?: {
     binaryMarkets: trackedBinaryKeys.map((mk) =>
       computeBinaryMarketStats(mk, binarySamplesMap.get(mk) || [])
     ),
+    overUnderAudit: {
+      lines: OU_LINE_KEYS.map((mk) =>
+        computeBinaryMarketStats(mk, binarySamplesMap.get(mk) || [])
+      ),
+      primaryOuTipCount: ouPrimaryTipCount,
+      primaryOuTipWon: ouPrimaryTipWon,
+      primaryOuTipHitRate:
+        ouPrimaryTipCount > 0 ? Number((ouPrimaryTipWon / ouPrimaryTipCount).toFixed(4)) : 0,
+      categoryPickCount: ouCategoryPickCount,
+      categoryPickWon: ouCategoryPickWon,
+      categoryPickHitRate:
+        ouCategoryPickCount > 0 ? Number((ouCategoryPickWon / ouCategoryPickCount).toFixed(4)) : 0,
+      categoryPickWithOddsCount: ouCategoryPickWithOddsCount,
+      categoryPickFlatRoiPct:
+        ouCategoryPickWithOddsCount > 0
+          ? Number(((ouCategoryFlatProfitSum / ouCategoryPickWithOddsCount) * 100).toFixed(2))
+          : 0,
+    },
     tipPerformance: {
       overallCount: tipSettled,
       overallWon: tipWon,
@@ -886,7 +974,7 @@ export function runRealModelWalkForwardBacktest(
 
   const causalCalibrationProfile =
     calOneX2Samples.length >= 40
-      ? fitCalibrationProfileFromSamples(calOneX2Samples, calBinaryMap, `${modelVersion}_platt_v2`, 'STATS_ONLY')
+      ? fitCalibrationProfileWithHoldout(calOneX2Samples, calBinaryMap, `${modelVersion}_platt_v2`, 'STATS_ONLY', 0.25)
       : null;
 
   const evalInitRefMs = priorMatches.length > 0
@@ -909,12 +997,16 @@ export function runRealModelWalkForwardBacktest(
 
   const trackedBinaryKeys: MarketKey[] = [
     'OVER_15',
+    'UNDER_15',
     'OVER_25',
+    'UNDER_25',
     'OVER_35',
+    'UNDER_35',
     'BTTS_YES',
     'DOUBLE_CHANCE_1X',
     'COMBO_1X_OVER_15',
   ];
+  const OU_LINE_KEYS: MarketKey[] = ['OVER_15', 'UNDER_15', 'OVER_25', 'UNDER_25', 'OVER_35', 'UNDER_35'];
   const binarySamplesMap = new Map<MarketKey, BinarySample[]>(
     trackedBinaryKeys.map((k) => [k, []])
   );
@@ -929,6 +1021,10 @@ export function runRealModelWalkForwardBacktest(
   };
   let tipWon = 0;
   let tipCount = 0;
+  let ouPrimaryTipCount = 0;
+  let ouPrimaryTipWon = 0;
+  let ouCategoryPickCount = 0;
+  let ouCategoryPickWon = 0;
 
   let cursor = warmupCount;
   while (cursor < nTotal) {
@@ -1037,6 +1133,9 @@ export function runRealModelWalkForwardBacktest(
         for (const mkOpt of markets) {
           marketMap.set(mkOpt.key, mkOpt.probability);
         }
+        if (!marketMap.has('UNDER_15')) marketMap.set('UNDER_15', Math.max(0.01, Math.min(0.99, 1 - prediction.over15Prob)));
+        if (!marketMap.has('UNDER_25')) marketMap.set('UNDER_25', Math.max(0.01, Math.min(0.99, 1 - prediction.over25Prob)));
+        if (!marketMap.has('UNDER_35')) marketMap.set('UNDER_35', Math.max(0.01, Math.min(0.99, 1 - prediction.over35Prob)));
         for (const mk of trackedBinaryKeys) {
           const prob = marketMap.get(mk);
           if (typeof prob === 'number' && Number.isFinite(prob)) {
@@ -1044,6 +1143,25 @@ export function runRealModelWalkForwardBacktest(
             if (out === 'WON' || out === 'LOST') {
               binarySamplesMap.get(mk)!.push({ prob, actual: out === 'WON' ? 1 : 0 });
             }
+          }
+        }
+
+        let bestOuKey: MarketKey | null = null;
+        let bestOuScore = -Infinity;
+        for (const ouKey of OU_LINE_KEYS) {
+          const prob = marketMap.get(ouKey);
+          if (typeof prob !== 'number' || !Number.isFinite(prob) || prob < 0.56) continue;
+          const s = scoreOverUnderCandidate(ouKey, prob, undefined, null);
+          if (s > bestOuScore) {
+            bestOuScore = s;
+            bestOuKey = ouKey;
+          }
+        }
+        if (bestOuKey) {
+          const ouOut = evaluateMarketOutcome(bestOuKey, m.fthg, m.ftag);
+          if (ouOut === 'WON' || ouOut === 'LOST') {
+            ouCategoryPickCount++;
+            if (ouOut === 'WON') ouCategoryPickWon++;
           }
         }
 
@@ -1064,6 +1182,11 @@ export function runRealModelWalkForwardBacktest(
             cur.count++;
             if (won) cur.won++;
             categoryCounters.set(cat, cur);
+
+            if (cat === 'OVER_UNDER') {
+              ouPrimaryTipCount++;
+              if (won) ouPrimaryTipWon++;
+            }
           }
         }
       }
@@ -1117,6 +1240,21 @@ export function runRealModelWalkForwardBacktest(
     binaryMarkets: trackedBinaryKeys.map((mk) =>
       computeBinaryMarketStats(mk, binarySamplesMap.get(mk) || [])
     ),
+    overUnderAudit: {
+      lines: OU_LINE_KEYS.map((mk) =>
+        computeBinaryMarketStats(mk, binarySamplesMap.get(mk) || [])
+      ),
+      primaryOuTipCount: ouPrimaryTipCount,
+      primaryOuTipWon: ouPrimaryTipWon,
+      primaryOuTipHitRate:
+        ouPrimaryTipCount > 0 ? Number((ouPrimaryTipWon / ouPrimaryTipCount).toFixed(4)) : 0,
+      categoryPickCount: ouCategoryPickCount,
+      categoryPickWon: ouCategoryPickWon,
+      categoryPickHitRate:
+        ouCategoryPickCount > 0 ? Number((ouCategoryPickWon / ouCategoryPickCount).toFixed(4)) : 0,
+      categoryPickWithOddsCount: 0,
+      categoryPickFlatRoiPct: 0,
+    },
     tipPerformance: {
       overallCount: tipCount,
       overallWon: tipWon,

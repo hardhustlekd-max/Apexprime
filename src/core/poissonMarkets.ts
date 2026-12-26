@@ -557,6 +557,20 @@ export function calculatePredictionMarkets(
     (prediction.homeDefenseStrength ?? 0) >= 1.30 ||
     (prediction.awayDefenseStrength ?? 0) >= 1.30;
 
+  const GOAL_TOTAL_KEYS = new Set<MarketOption['key']>([
+    'OVER_15',
+    'UNDER_15',
+    'OVER_25',
+    'UNDER_25',
+    'OVER_35',
+    'UNDER_35',
+  ]);
+  const isHighVarianceTier =
+    activeRule.tier === 'INTERNATIONAL_FRIENDLY' ||
+    activeRule.tier === 'YOUTH_RESERVE' ||
+    activeRule.tier === 'NOVELTY_SMALL_SIDED' ||
+    (activeRule.tier === 'LOWER_NON_LEAGUE' && activeRule.source === 'TIER_PRIOR');
+
   const scoreCandidateTip = (m: MarketOption): number => {
     let score = m.probability;
     if (FRAGILE_BAND_KEYS.has(m.key)) {
@@ -565,6 +579,7 @@ export function calculatePredictionMarkets(
 
     const isStraight1X2 = m.key === 'HOME_WIN' || m.key === 'AWAY_WIN' || m.key === 'DRAW';
     const isDoubleChance = m.key === 'DOUBLE_CHANCE_1X' || m.key === 'DOUBLE_CHANCE_X2';
+    const isGoalTotal = GOAL_TOTAL_KEYS.has(m.key);
 
     if (isStraight1X2) {
       score -= activeRule.oneX2Penalty;
@@ -574,11 +589,8 @@ export function calculatePredictionMarkets(
     } else if (isDoubleChance) {
       score += activeRule.safeMarketBoost;
     } else if (m.key === 'OVER_15') {
-      if (predTotalXG >= 2.45) {
-        score += activeRule.safeMarketBoost * 0.50;
-      }
       if (predTotalXG < 2.40) {
-        score -= Math.min(0.05, (2.40 - predTotalXG) * 0.06);
+        score -= Math.min(0.055, (2.40 - predTotalXG) * 0.065);
       }
       if (
         prediction.xgBreakdown &&
@@ -586,22 +598,45 @@ export function calculatePredictionMarkets(
       ) {
         score -= 0.025;
       }
+      if (vL >= 1.12) {
+        score -= 0.015;
+      }
     } else if (m.key === 'UNDER_35') {
       if (predTotalXG > 2.25) {
-        score -= Math.min(0.06, (predTotalXG - 2.25) * 0.075);
+        score -= Math.min(0.065, (predTotalXG - 2.25) * 0.08);
       }
       if (hasLeakyDefenseSignal) {
+        score -= 0.03;
+      }
+      if (isHighVarianceTier) {
         score -= 0.025;
+      }
+    }
+
+    if (isGoalTotal) {
+      if (activeRule.overUnderPenalty && activeRule.overUnderPenalty > 0) {
+        score -= activeRule.overUnderPenalty;
+      }
+      if (m.probability < 0.60) {
+        score -= (0.60 - m.probability) * 0.35;
+      }
+      if (m.marketOdds && m.marketOdds > 1.01) {
+        const expectedReturn = m.probability * m.marketOdds;
+        if (m.marketOdds < 1.30 && expectedReturn < 0.99) {
+          score -= 0.045;
+        } else if (expectedReturn < 0.975) {
+          score -= 0.035;
+        }
       }
     }
 
     if (
       m.marketOdds &&
       m.marketOdds > 1.01 &&
-      m.marketOdds < 1.22 &&
+      m.marketOdds < 1.24 &&
       (m.key === 'UNDER_35' || m.key === 'OVER_15' || m.key === 'HOME_UNDER_15' || m.key === 'AWAY_UNDER_15')
     ) {
-      score -= m.marketOdds < 1.15 ? 0.075 : m.marketOdds < 1.18 ? 0.055 : 0.032;
+      score -= m.marketOdds < 1.15 ? 0.085 : m.marketOdds < 1.19 ? 0.065 : 0.042;
     }
 
     score -= Math.max(0, vL - 1.0) * 0.055;
@@ -621,7 +656,13 @@ export function calculatePredictionMarkets(
     const deviggedProb = deviggedMarketProb(m.key);
     if (deviggedProb !== undefined) {
       const divGap = m.probability - deviggedProb;
-      if (divGap > 0.07) {
+      if (isGoalTotal) {
+        if (divGap > 0.035) {
+          score -= Math.min(0.22, (divGap - 0.035) * 1.2);
+        } else if (Math.abs(divGap) <= 0.025) {
+          score += 0.008;
+        }
+      } else if (divGap > 0.07) {
         score -= Math.min(0.18, (divGap - 0.07) * 0.8);
       } else if (divGap >= -0.04 && divGap <= 0.05) {
         score += 0.01;
@@ -658,7 +699,12 @@ export function calculatePredictionMarkets(
       mostLikelyMarket.key === 'HOME_WIN' ||
       mostLikelyMarket.key === 'AWAY_WIN' ||
       mostLikelyMarket.key === 'DRAW';
+    const selectedIsGoalTotal = GOAL_TOTAL_KEYS.has(mostLikelyMarket.key);
     const fails1X2Gate = selectedIsStraight1X2 && p < activeRule.straight1X2MinProb;
+    const leagueOuMinProb = selectedIsGoalTotal
+      ? Math.max(0.60, activeRule.overUnderMinProb ?? 0.62)
+      : 0;
+    const failsOuGate = selectedIsGoalTotal && p < leagueOuMinProb;
     const failsDepthGate =
       inferredMinDepth < 2 ||
       (!hasCorroboration && inferredMinDepth < activeRule.minTeamDepth) ||
@@ -667,17 +713,14 @@ export function calculatePredictionMarkets(
     const selectedDeviggedProb = deviggedMarketProb(mostLikelyMarket.key);
     const marketDivergenceGap =
       selectedDeviggedProb !== undefined ? p - selectedDeviggedProb : 0;
+    const maxAllowedDivGap = selectedIsGoalTotal ? 0.075 : 0.13;
     const failsMarketDivergenceGate =
       selectedDeviggedProb !== undefined &&
-      (marketDivergenceGap > 0.13 || (selectedDeviggedProb < 0.58 && p >= 0.68));
+      (marketDivergenceGap > maxAllowedDivGap ||
+        (selectedDeviggedProb < (selectedIsGoalTotal ? 0.60 : 0.58) &&
+          p >= (selectedIsGoalTotal ? 0.67 : 0.68)));
 
-    const failsCoinFlipFloor = p < 0.55;
-
-    const isHighVarianceTier =
-      activeRule.tier === 'INTERNATIONAL_FRIENDLY' ||
-      activeRule.tier === 'YOUTH_RESERVE' ||
-      activeRule.tier === 'NOVELTY_SMALL_SIDED' ||
-      (activeRule.tier === 'LOWER_NON_LEAGUE' && activeRule.source === 'TIER_PRIOR');
+    const failsCoinFlipFloor = p < (selectedIsGoalTotal ? 0.60 : 0.55);
 
     const isTotalsOrTeamUnder =
       mostLikelyMarket.key === 'OVER_15' ||
@@ -687,7 +730,13 @@ export function calculatePredictionMarkets(
     const hasNegativeEvAtShortOdds =
       mostLikelyMarket.marketOdds !== undefined &&
       mostLikelyMarket.marketOdds > 1.01 &&
-      mostLikelyMarket.marketOdds < 1.25 &&
+      mostLikelyMarket.marketOdds < 1.28 &&
+      p * mostLikelyMarket.marketOdds < 0.988;
+    const failsShortTotalsNegativeEv =
+      selectedIsGoalTotal &&
+      mostLikelyMarket.marketOdds !== undefined &&
+      mostLikelyMarket.marketOdds > 1.01 &&
+      mostLikelyMarket.marketOdds < 1.26 &&
       p * mostLikelyMarket.marketOdds < 0.985;
 
     const isFragileForElite =
@@ -695,25 +744,36 @@ export function calculatePredictionMarkets(
       hasNegativeEvAtShortOdds ||
       (mostLikelyMarket.marketOdds !== undefined &&
         mostLikelyMarket.marketOdds > 1.01 &&
-        mostLikelyMarket.marketOdds < (isTotalsOrTeamUnder ? 1.20 : 1.16));
+        mostLikelyMarket.marketOdds < (isTotalsOrTeamUnder ? 1.24 : 1.16));
 
     const passesMarketForElite =
       selectedDeviggedProb !== undefined
-        ? selectedDeviggedProb >= 0.72 && marketDivergenceGap <= 0.10
+        ? selectedDeviggedProb >= 0.72 && marketDivergenceGap <= (selectedIsGoalTotal ? 0.05 : 0.10)
         : p >= Math.max(0.80, minMediumProb + 0.12) && inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
     const passesMarketForHigh =
       selectedDeviggedProb === undefined ||
-      (selectedDeviggedProb >= 0.64 && marketDivergenceGap <= 0.12);
+      (selectedDeviggedProb >= 0.64 && marketDivergenceGap <= (selectedIsGoalTotal ? 0.065 : 0.12));
 
     let convictionTier: ConvictionTier;
     let selectionReason: string;
 
-    if (failsCoinFlipFloor || fails1X2Gate || failsDepthGate || failsMarketDivergenceGate) {
+    if (
+      failsCoinFlipFloor ||
+      fails1X2Gate ||
+      failsOuGate ||
+      failsDepthGate ||
+      failsMarketDivergenceGate ||
+      failsShortTotalsNegativeEv
+    ) {
       convictionTier = 'SKIP';
       selectionReason = failsCoinFlipFloor
-        ? `Coin-flip probability (${(p * 100).toFixed(1)}% < 55%); Skip advised`
+        ? `Low-confidence probability (${(p * 100).toFixed(1)}% < ${selectedIsGoalTotal ? 60 : 55}%); Skip advised`
         : failsMarketDivergenceGate
         ? `Extreme model vs Melbet divergence (${(p * 100).toFixed(1)}% vs ${(selectedDeviggedProb! * 100).toFixed(1)}% fair market); Skip advised`
+        : failsShortTotalsNegativeEv
+        ? `Short-odds Totals negative EV (${mostLikelyMarket.marketOdds?.toFixed(2)} @ ${(p * 100).toFixed(1)}%); Skip advised`
+        : failsOuGate
+        ? `O/U pick (${(p * 100).toFixed(1)}%) below ${activeRule.tierLabel} ${Math.round(leagueOuMinProb * 100)}% O/U gate; Skip advised`
         : fails1X2Gate
         ? `1X2 pick (${(p * 100).toFixed(1)}%) below ${activeRule.tierLabel} ${Math.round(activeRule.straight1X2MinProb * 100)}% 1X2 gate; Skip advised`
         : `Insufficient real match history (depth=${inferredMinDepth}, required >=${activeRule.minTeamDepth}); Skip advised`;

@@ -29,6 +29,7 @@ import {
   isDisallowedMarketKey,
   normalizeMarketKey,
   parseUpcomingMarketFilter,
+  scoreOverUnderCandidate,
 } from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import { DEFAULT_POPULAR_MARKET_KEYS } from '../core/marketActivity.js';
@@ -415,9 +416,18 @@ export function computePrecomputedFields(
   const bttsYesPct = round1(bttsY);
   const bttsNoPct = Number((100 - bttsYesPct).toFixed(1));
 
+  const over15Val = Number(pred.over15Prob ?? 0);
+  const under15Val = Number((1 - over15Val).toFixed(4));
+  const over35Val = Number(pred.over35Prob ?? 0);
+  const under35Val = Number((1 - over35Val).toFixed(4));
+
   const tipProbOverUnderCandidates: number[] = [];
+  if (over15Val > 0 && satisfiesOddsStandard('OVER_15', over15Val, oddsRef)) tipProbOverUnderCandidates.push(round1(over15Val));
+  if (over15Val > 0 && satisfiesOddsStandard('UNDER_15', under15Val, oddsRef)) tipProbOverUnderCandidates.push(round1(under15Val));
   if (satisfiesOddsStandard('OVER_25', o25, oddsRef)) tipProbOverUnderCandidates.push(over25Pct);
   if (satisfiesOddsStandard('UNDER_25', u25, oddsRef)) tipProbOverUnderCandidates.push(under25Pct);
+  if (over35Val > 0 && satisfiesOddsStandard('OVER_35', over35Val, oddsRef)) tipProbOverUnderCandidates.push(round1(over35Val));
+  if (over35Val > 0 && satisfiesOddsStandard('UNDER_35', under35Val, oddsRef)) tipProbOverUnderCandidates.push(round1(under35Val));
   const tipProbBttsCandidates: number[] = [];
   if (satisfiesOddsStandard('BTTS_YES', bttsY, oddsRef)) tipProbBttsCandidates.push(bttsYesPct);
   if (satisfiesOddsStandard('BTTS_NO', bttsN, oddsRef)) tipProbBttsCandidates.push(bttsNoPct);
@@ -505,8 +515,14 @@ export function buildSlimFixture(
           awayOdds: source.marketOdds.awayOdds,
           dc1XOdds: source.marketOdds.dc1XOdds,
           dcX2Odds: source.marketOdds.dcX2Odds,
+          over15Odds: source.marketOdds.over15Odds,
+          under15Odds: source.marketOdds.under15Odds,
           over25Odds: source.marketOdds.over25Odds,
           under25Odds: source.marketOdds.under25Odds,
+          over35Odds: source.marketOdds.over35Odds,
+          under35Odds: source.marketOdds.under35Odds,
+          over45Odds: source.marketOdds.over45Odds,
+          under45Odds: source.marketOdds.under45Odds,
           bttsYesOdds: source.marketOdds.bttsYesOdds,
           bttsNoOdds: source.marketOdds.bttsNoOdds,
           ...(source.marketOdds.marketOddsByKey
@@ -668,7 +684,17 @@ export function resolveMarketPickForMarkets(
       pool.length > 0
         ? pool
         : poolMarkets.filter((m) => getHistoryMarketCategory(m.key) === category);
-    matched = resolvedPool.slice().sort((a, b) => b.probability - a.probability)[0];
+    if (category === 'OVER_UNDER') {
+      matched = resolvedPool
+        .slice()
+        .sort(
+          (a, b) =>
+            scoreOverUnderCandidate(b.key, b.probability, b.marketOdds, marketOdds) -
+            scoreOverUnderCandidate(a.key, a.probability, a.marketOdds, marketOdds)
+        )[0];
+    } else {
+      matched = resolvedPool.slice().sort((a, b) => b.probability - a.probability)[0];
+    }
   }
 
   if (!matched) {

@@ -1273,6 +1273,10 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       min_team_depth INTEGER NOT NULL DEFAULT 3,
       min_actionable_prob REAL NOT NULL DEFAULT 0.65,
       straight_1x2_min_prob REAL NOT NULL DEFAULT 0.62,
+      over_under_hit_rate REAL,
+      over_under_goal_bias REAL DEFAULT 0.0,
+      over_under_penalty REAL DEFAULT 0.01,
+      over_under_min_prob REAL DEFAULT 0.62,
       historical_hit_rate REAL,
       dixon_coles_rho REAL NOT NULL DEFAULT -0.065,
       volatility_coefficient REAL NOT NULL DEFAULT 1.0,
@@ -1593,6 +1597,24 @@ export function initSqliteSchema(): void {
       const volCols = db.prepare("PRAGMA table_info(league_volatility)").all() as any[];
       if (!volCols.some((c) => c.name === 'dixon_coles_rho')) {
         db.exec("ALTER TABLE league_volatility ADD COLUMN dixon_coles_rho REAL;");
+      }
+    } catch {}
+
+    // Ensure league_rules has O/U rule telemetry & gate columns
+    try {
+      const ruleCols = db.prepare("PRAGMA table_info(league_rules)").all() as any[];
+      const ruleColSet = new Set(ruleCols.map((c) => String(c.name || '')));
+      if (!ruleColSet.has('over_under_hit_rate')) {
+        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_hit_rate REAL;");
+      }
+      if (!ruleColSet.has('over_under_goal_bias')) {
+        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_goal_bias REAL DEFAULT 0.0;");
+      }
+      if (!ruleColSet.has('over_under_penalty')) {
+        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_penalty REAL DEFAULT 0.01;");
+      }
+      if (!ruleColSet.has('over_under_min_prob')) {
+        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_min_prob REAL DEFAULT 0.62;");
       }
     } catch {}
 

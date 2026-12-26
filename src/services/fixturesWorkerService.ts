@@ -1660,9 +1660,19 @@ class FixturesWorkerService {
         }
 
         const normKey = normalizeMarketKey(market.key);
+        const marketCategory = getHistoryMarketCategory(normKey);
         const evEdge = Number((modelProb * melbetOdd - 1).toFixed(4));
         const fairOdds = Number(Math.max(1.01, 1 / modelProb).toFixed(2));
         const impliedProb = Number((1 / melbetOdd).toFixed(4));
+
+        // Guardrail: reject strongly negative-EV legs (overpriced vs Melbet, especially O1.5/U3.5 traps)
+        const minEvFloor = marketCategory === 'OVER_UNDER' ? -0.005 : -0.015;
+        if (evEdge < minEvFloor) {
+          continue;
+        }
+        if (marketCategory === 'OVER_UNDER' && modelProb - impliedProb > 0.085) {
+          continue;
+        }
 
         const pick: QualifiedPredictionPick = {
           market: {
@@ -1673,7 +1683,7 @@ class FixturesWorkerService {
             isPositiveEV: evEdge > 0,
           },
           marketKey: normKey,
-          marketCategory: getHistoryMarketCategory(normKey),
+          marketCategory,
           modelProb: Number(modelProb.toFixed(4)),
           melbetOdds: Number(melbetOdd.toFixed(2)),
           fairOdds,

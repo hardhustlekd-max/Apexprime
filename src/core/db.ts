@@ -3590,8 +3590,9 @@ export class FootballDB {
           league_id, league_name, tier, tier_label, source, sample_size, settled_predictions_count,
           goal_scale, home_adv_scale, avg_goals_per_match, empirical_draw_rate, empirical_home_win_rate,
           one_x2_penalty, safe_market_boost, min_team_depth, min_actionable_prob, straight_1x2_min_prob,
+          over_under_hit_rate, over_under_goal_bias, over_under_penalty, over_under_min_prob,
           historical_hit_rate, dixon_coles_rho, volatility_coefficient, rule_notes_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const now = new Date().toISOString();
       const saveTx = sqliteDb.transaction((rows: LeagueRuleProfile[]) => {
@@ -3614,6 +3615,14 @@ export class FootballDB {
             Math.max(1, Math.min(10, Math.round(r.min_team_depth ?? 3))),
             Number(Math.max(0.55, Math.min(0.85, r.min_actionable_prob ?? 0.65)).toFixed(4)),
             Number(Math.max(0.50, Math.min(0.85, r.straight_1x2_min_prob ?? 0.62)).toFixed(4)),
+            r.over_under_hit_rate !== undefined && r.over_under_hit_rate !== null && Number.isFinite(r.over_under_hit_rate)
+              ? Number(r.over_under_hit_rate.toFixed(4))
+              : null,
+            r.over_under_goal_bias !== undefined && r.over_under_goal_bias !== null && Number.isFinite(r.over_under_goal_bias)
+              ? Number(Math.max(-0.5, Math.min(0.5, r.over_under_goal_bias)).toFixed(4))
+              : 0,
+            Number(Math.max(0, Math.min(0.1, r.over_under_penalty ?? 0.01)).toFixed(4)),
+            Number(Math.max(0.58, Math.min(0.80, r.over_under_min_prob ?? 0.62)).toFixed(4)),
             r.historical_hit_rate !== undefined && r.historical_hit_rate !== null && Number.isFinite(r.historical_hit_rate)
               ? Number(r.historical_hit_rate.toFixed(4))
               : null,
