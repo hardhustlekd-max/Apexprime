@@ -80,12 +80,27 @@ export async function getPublicPerformanceSummary(): Promise<PublicPerformanceSu
     await db.init().catch(() => {});
     await predictionsDb.init().catch(() => {});
 
-    // 1. Real settled prediction audit across recent finished matches
+    // 1. Real settled prediction audit across recent finished matches (prioritize actionable non-SKIP picks)
     const audit = auditSettledPredictions({ limit: 400 });
-    const wonCount = audit.tipPerformance.overallWon || 0;
-    const lostCount = audit.tipPerformance.overallLost || 0;
+    const gated = audit.tipPerformance.gatedTipPerformance;
+    const hasActionable = (gated?.actionableCount || 0) > 0;
+    const nonSkipItems = (audit.tipPerformance.byConvictionTier || []).filter((t) => t.tier !== 'SKIP');
+    const nonSkipWon = nonSkipItems.reduce((s, t) => s + t.won, 0);
+    const nonSkipCount = nonSkipItems.reduce((s, t) => s + t.count, 0);
+    const useNonSkipDenominator = nonSkipCount > 0;
+
+    const wonCount = hasActionable
+      ? gated.actionableWon
+      : useNonSkipDenominator
+      ? nonSkipWon
+      : audit.tipPerformance.overallWon || 0;
+    const decidedTotal = hasActionable
+      ? gated.actionableCount
+      : useNonSkipDenominator
+      ? nonSkipCount
+      : (audit.tipPerformance.overallWon || 0) + (audit.tipPerformance.overallLost || 0);
+    const lostCount = Math.max(0, decidedTotal - wonCount);
     const voidCount = audit.tipPerformance.overallVoid || 0;
-    const decidedTotal = wonCount + lostCount;
     const winPct = decidedTotal > 0 ? round1((wonCount / decidedTotal) * 100) : 0;
     const lossPct = decidedTotal > 0 ? round1(100 - winPct) : 0;
 
@@ -172,6 +187,8 @@ export async function getPublicPerformanceSummary(): Promise<PublicPerformanceSu
         ) {
           continue;
         }
+        const tier = f.mostLikelyOutcome?.convictionTier || f.prediction?.mostLikelyOutcome?.convictionTier;
+        if (tier === 'SKIP') continue;
         const pickKey =
           f.authoritativePick?.key ||
           f.highestPick?.key ||

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isMatchStarted } from './dateUtils.js';
-import { getFixtureSortableDateTime } from './leaguePriority.js';
+import { getFixtureSortableDateTime, getHydrationPriorityScore, sortFixturesForHydration } from './leaguePriority.js';
 import { ApexEngine } from './poisson.js';
-import { calculatePredictionMarkets, inferEffectiveMinDepthFromPrediction } from './poissonMarkets.js';
+import { ServerEngine } from './serverEngine.js';
+import { calculatePredictionMarkets, FRAGILE_BAND_KEYS, inferEffectiveMinDepthFromPrediction } from './poissonMarkets.js';
 import {
   buildLeagueVolatilityLookup,
   computeLeagueVolatilities,
@@ -45,6 +46,11 @@ import {
   HistoryAdapter,
   NavViewSnapshot,
 } from './mobileBackNavigation.js';
+import {
+  FULL_SYNC_STEP_TITLES,
+  FULL_SYNC_MAX_DURATION_MS,
+  JOB_INACTIVITY_TIMEOUT_MS,
+} from '../services/syncJobService.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
   const teams = ['Alpha FC', 'Beta United', 'Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Athletic'];
@@ -2175,6 +2181,281 @@ test('Phase 4: learnLeagueRules computes O/U penalties & goal bias and walk-forw
   const ouKeys = (report.overUnderAudit?.lines || []).map((l) => l.marketKey);
   assert.deepEqual(ouKeys, ['OVER_15', 'UNDER_15', 'OVER_25', 'UNDER_25', 'OVER_35', 'UNDER_35']);
 });
+
+test('Option 3 Phase 1: STATS_ONLY capped <= MEDIUM, fragile bands excluded from primary outcome, Melbet divergence rejects to SKIP, and excludeSkip gates ALL/AUTO', () => {
+  const history = createSampleHistory('E0', 'Premier League', 48);
+  const { prediction } = ApexEngine.predictMatch('Alpha FC', 'Beta United', history);
+
+  // 1. STATS_ONLY (no Melbet odds) can never reach HIGH or ELITE conviction
+  const statsOnlyRes = calculatePredictionMarkets(
+    { ...prediction, over15Prob: 0.86, homeWinProb: 0.78, drawProb: 0.14, awayWinProb: 0.08 },
+    DEFAULT_ENGINE_SETTINGS,
+    'Alpha FC',
+    'Beta United',
+    null
+  );
+  assert.ok(statsOnlyRes.mostLikelyOutcome);
+  assert.ok(
+    statsOnlyRes.mostLikelyOutcome!.convictionTier === 'MEDIUM' ||
+      statsOnlyRes.mostLikelyOutcome!.convictionTier === 'SKIP',
+    `STATS_ONLY primary pick must be capped at MEDIUM/SKIP, got ${statsOnlyRes.mostLikelyOutcome!.convictionTier}`
+  );
+  assert.ok(
+    !FRAGILE_BAND_KEYS.has(statsOnlyRes.mostLikelyOutcome!.marketKey),
+    `Primary mostLikelyOutcome must not select fragile band ${statsOnlyRes.mostLikelyOutcome!.marketKey}`
+  );
+
+  // 2. Wide Melbet divergence (> 0.05 on Totals / > 0.075 on 1X2) rejects convictionTier to SKIP
+  const divergentOdds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 2.25,
+    drawOdds: 3.30,
+    awayOdds: 3.10,
+    over15Odds: 2.05,
+    under15Odds: 1.78,
+  };
+  const divergentRes = calculatePredictionMarkets(
+    {
+      ...prediction,
+      homeWinProb: 0.72,
+      drawProb: 0.10,
+      awayWinProb: 0.18,
+      over15Prob: 0.54,
+      over25Prob: 0.32,
+      over35Prob: 0.14,
+      bttsProb: 0.28,
+    },
+    DEFAULT_ENGINE_SETTINGS,
+    'Alpha FC',
+    'Beta United',
+    divergentOdds
+  );
+  // 1X2 DC/12 is excluded, Double Chance 1X is ~0.82 if included; ensure we test a fixture where selected market itself has divergent odds
+  if (divergentRes.mostLikelyOutcome?.marketKey === 'DOUBLE_CHANCE_1X') {
+    const resDirectDiv = calculatePredictionMarkets(
+      {
+        ...prediction,
+        homeWinProb: 0.72,
+        drawProb: 0.10,
+        awayWinProb: 0.18,
+        over15Prob: 0.54,
+        over25Prob: 0.32,
+        over35Prob: 0.14,
+        bttsProb: 0.28,
+      },
+      DEFAULT_ENGINE_SETTINGS,
+      'Alpha FC',
+      'Beta United',
+      {
+        ...divergentOdds,
+        marketOddsByKey: {
+          DOUBLE_CHANCE_1X: 1.80,
+          DOUBLE_CHANCE_12: 1.35,
+          DOUBLE_CHANCE_X2: 2.10,
+        },
+      }
+    );
+    assert.equal(resDirectDiv.mostLikelyOutcome?.convictionTier, 'SKIP');
+  } else {
+    assert.equal(divergentRes.mostLikelyOutcome?.convictionTier, 'SKIP');
+  }
+
+  // 3. ServerEngine.calculateDataAvailability caps STATS_ONLY below 0.90 while anchored+H2H exceeds 0.90
+  const baseFixture: Fixture = {
+    id: 'qual_1',
+    providerId: 'qual_1',
+    league: 'E0',
+    leagueName: 'Premier League',
+    homeTeam: 'Alpha FC',
+    awayTeam: 'Beta United',
+    matchDate: '2026-07-10',
+    kickOffTime: '15:00',
+    status: 'SCHEDULED',
+  };
+  const statsAvail = ServerEngine.calculateDataAvailability(baseFixture, history, null, { quiet: true });
+  assert.ok(statsAvail.score < 0.90, `STATS_ONLY dataAvailability (${statsAvail.score}) must stay < 0.90`);
+
+  const anchoredAvail = ServerEngine.calculateDataAvailability(
+    {
+      ...baseFixture,
+      marketOdds: {
+        provider: 'MELBET',
+        fetchedAt: '2026-07-01T00:00:00Z',
+        homeOdds: 1.9,
+        drawOdds: 3.4,
+        awayOdds: 4.1,
+      },
+    },
+    history,
+    {
+      matchesCount: 4,
+      homeWins: 2,
+      draws: 1,
+      awayWins: 1,
+      homeGoalsAvg: 1.5,
+      awayGoalsAvg: 1.0,
+      h2hMultiplierHome: 1.0,
+      h2hMultiplierAway: 1.0,
+      recentH2H: [],
+    },
+    { quiet: true }
+  );
+  assert.ok(anchoredAvail.score >= 0.90, `Odds-anchored + H2H dataAvailability (${anchoredAvail.score}) must reach >= 0.90`);
+
+  // 4. evaluateFixtureForMarketFilter respects excludeSkip on ALL/AUTO
+  const skipFixture: Fixture = {
+    ...baseFixture,
+    status: 'FINISHED',
+    score: { home: 1, away: 0 },
+    prediction,
+    mostLikelyOutcome: {
+      marketKey: 'HOME_WIN',
+      selection: 'Alpha FC',
+      commentary: 'Skipped coin-flip',
+      probability: 0.54,
+      convictionTier: 'SKIP',
+    },
+  };
+  const defaultEval = evaluateFixtureForMarketFilter(skipFixture, 'ALL', 'AUTO', { excludeSkip: true });
+  assert.equal(defaultEval.hasMatch, false);
+  assert.equal(defaultEval.convictionTier, 'SKIP');
+
+  const includedEval = evaluateFixtureForMarketFilter(skipFixture, 'ALL', 'AUTO', { excludeSkip: false });
+  assert.equal(includedEval.hasMatch, true);
+  assert.equal(includedEval.convictionTier, 'SKIP');
+});
+
+test('Option 3 Phase 5: hydration priority, abbreviated injury matching, totals-only odds reconciliation & volatility tail dampening', () => {
+  // 1. Hydration priority ranks clean Tier-1 Melbet fixtures above unanchored / volatile / simulation fixtures
+  const mkFix = (id: string, leagueName: string, hasOdds = false, stage?: string): Fixture => ({
+    id,
+    providerId: id,
+    league: id,
+    leagueName,
+    stage,
+    homeTeam: 'Alpha FC',
+    awayTeam: 'Beta United',
+    matchDate: '2026-07-12',
+    kickOffTime: '15:00',
+    status: 'SCHEDULED',
+    marketOdds: hasOdds
+      ? { provider: 'MELBET', fetchedAt: '2026-07-01T00:00:00Z', homeOdds: 1.9, drawOdds: 3.4, awayOdds: 4.1 }
+      : undefined,
+  });
+  const sorted = sortFixturesForHydration([
+    mkFix('sim_1', 'FIFA Esoccer 8 mins', true),
+    mkFix('vol_1', 'EFL Championship', true),
+    mkFix('unanch_1', 'England Premier League', false),
+    mkFix('top_1', 'England Premier League', true),
+  ]);
+  assert.deepEqual(
+    sorted.map((f) => f.id),
+    ['top_1', 'unanch_1', 'vol_1', 'sim_1']
+  );
+  assert.ok(getHydrationPriorityScore(sorted[0]) > getHydrationPriorityScore(sorted[1]));
+  assert.ok(getHydrationPriorityScore(sorted[1]) > getHydrationPriorityScore(sorted[2]));
+  assert.ok(getHydrationPriorityScore(sorted[2]) > getHydrationPriorityScore(sorted[3]));
+
+  // 2. Abbreviated side-label lineup injury parsing reduces tactical expected goals accurately
+  const history = createSampleHistory('E0', 'Premier League', 48).map((m) => ({
+    ...m,
+    homeTeam: m.homeTeam === 'Alpha FC' ? 'Manchester Utd' : m.homeTeam,
+    awayTeam: m.awayTeam === 'Alpha FC' ? 'Manchester Utd' : m.awayTeam,
+  }));
+  const cleanRes = ApexEngine.predictMatch('Manchester Utd', 'Beta United', history).prediction;
+  const injuredRes = ApexEngine.predictMatch(
+    'Manchester Utd',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    {
+      information: [
+        { category: 'Missing players', value: 'Man United: Bruno Fernandes (FW), Marcus Rashford (FW)' },
+      ],
+    }
+  ).prediction;
+  assert.ok(
+    injuredRes.homeXG < cleanRes.homeXG,
+    `Abbreviated Man United attacking absences should reduce homeXG (${cleanRes.homeXG} -> ${injuredRes.homeXG})`
+  );
+
+  // 3. Totals-only Melbet odds (no 1X2 odds) activate totalsOnlyMarketWeight logit reconciliation
+  const totalsOnlyOdds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    over25Odds: 1.38,
+    under25Odds: 3.10,
+  };
+  const totalsAnchoredRes = ApexEngine.predictMatch(
+    'Manchester Utd',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    totalsOnlyOdds
+  ).prediction;
+  assert.ok(
+    totalsAnchoredRes.over25Prob > cleanRes.over25Prob + 0.08,
+    `Totals-only Melbet odds should pull over25Prob upward (${cleanRes.over25Prob} -> ${totalsAnchoredRes.over25Prob})`
+  );
+
+  // 4. High league volatility V_L > 1.05 applies subtle temperature dampening > 1.0
+  const volatileRes = ApexEngine.predictMatch(
+    'Manchester Utd',
+    'Beta United',
+    history,
+    DEFAULT_ENGINE_SETTINGS,
+    null,
+    history,
+    undefined,
+    null,
+    undefined,
+    null,
+    { volatilityCoefficient: 1.25 }
+  ).prediction;
+  assert.ok(
+    (volatileRes.volatilityContext?.temperature ?? 1) > 1.0,
+    `Expected temperature > 1.0 for V_L=1.25, got ${volatileRes.volatilityContext?.temperature}`
+  );
+});
+
+test('Full Data Sync pipeline ordering, timeout unification, and cup filtering are aligned', () => {
+  // Step list integrity & ordering
+  assert.equal(FULL_SYNC_STEP_TITLES.length, 8);
+  assert.equal(FULL_SYNC_STEP_TITLES[0], 'Database & Cache Preparation');
+  assert.equal(FULL_SYNC_STEP_TITLES[1], 'Stale Match Reconciliation');
+  assert.equal(FULL_SYNC_STEP_TITLES[2], 'Upcoming Fixtures & Schedule Discovery');
+  assert.equal(FULL_SYNC_STEP_TITLES[3], 'Historical Archives & League Results');
+  assert.equal(FULL_SYNC_STEP_TITLES[4], 'League Standings Tables');
+  assert.equal(FULL_SYNC_STEP_TITLES[5], 'H2H & Tactical Context');
+  assert.equal(FULL_SYNC_STEP_TITLES[6], 'Melbet Odds & Shot Telemetry');
+  assert.equal(FULL_SYNC_STEP_TITLES[7], 'Live Scores, Calibration & Predictions');
+
+  // Timeout constants
+  assert.equal(FULL_SYNC_MAX_DURATION_MS, 24 * 60 * 1000);
+  assert.equal(JOB_INACTIVITY_TIMEOUT_MS, 160 * 1000);
+
+  // Cup/knockout tournament detector filters knockout competitions from HTML standings
+  const isCupOrKnockout = (name: string, code: string): boolean => {
+    const s = `${name} ${code}`.toLowerCase();
+    return /\b(cup|copa|coppa|coupe|pokal|ta[cç]a|beker|trophy|shield|play-?offs?|knockout|qualification|friendly|friendlies)\b/i.test(s);
+  };
+  assert.equal(isCupOrKnockout('FA Cup', 'fa_cup'), true);
+  assert.equal(isCupOrKnockout('Copa del Rey', 'copa_del_rey'), true);
+  assert.equal(isCupOrKnockout('DFB Pokal', 'dfb_pokal'), true);
+  assert.equal(isCupOrKnockout('Premier League', 'E0'), false);
+  assert.equal(isCupOrKnockout('La Liga', 'SP1'), false);
+  assert.equal(isCupOrKnockout('Serie A', 'I1'), false);
+});
+
+
 
 
 

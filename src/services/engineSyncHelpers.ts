@@ -302,6 +302,12 @@ export function waitForPollOrReconnect(delayMs: number, signal?: AbortSignal): P
   });
 }
 
+export const SYNC_POLL_DEFAULTS = {
+  INACTIVITY_TIMEOUT_MS: 160_000,
+  FULL_SYNC_MAX_DURATION_MS: 24 * 60 * 1000,
+  PREDICTIONS_MAX_DURATION_MS: 18 * 60 * 1000,
+};
+
 export async function pollBackgroundSyncJob(
   jobId: string,
   cancelSyncJobFn: (jobId: string) => Promise<boolean>,
@@ -315,8 +321,8 @@ export async function pollBackgroundSyncJob(
   }
 ): Promise<{ success: boolean; job?: any; error?: string; cancelled?: boolean }> {
   const pollIntervalMs = options?.pollIntervalMs ?? 800;
-  const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? 150_000;
-  const maxDurationMs = options?.maxDurationMs ?? 16 * 60 * 1000;
+  const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? SYNC_POLL_DEFAULTS.INACTIVITY_TIMEOUT_MS;
+  const maxDurationMs = options?.maxDurationMs ?? SYNC_POLL_DEFAULTS.FULL_SYNC_MAX_DURATION_MS;
 
   persistActiveJobId(jobId);
 

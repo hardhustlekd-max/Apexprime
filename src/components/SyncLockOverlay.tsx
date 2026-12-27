@@ -20,12 +20,12 @@ interface SyncLockOverlayProps {
 const DEFAULT_FULL_STEP_TITLES = [
   'Database & Cache Preparation',
   'Stale Match Reconciliation',
-  'Historical Archive Sync',
-  'Upcoming Fixtures & League Backfill',
+  'Upcoming Fixtures & Schedule Discovery',
+  'Historical Archives & League Results',
   'League Standings Tables',
   'H2H & Tactical Context',
   'Melbet Odds & Shot Telemetry',
-  'Live Scores & Post-Sync Calibration',
+  'Live Scores, Calibration & Predictions',
 ];
 
 const DEFAULT_PREDICTION_STEP_TITLES = [

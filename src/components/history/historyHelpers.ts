@@ -86,6 +86,7 @@ export interface EvaluatedRowModel {
   pickCategory: Exclude<HistoryMarketCategory, 'ALL'>;
   topProb: number;
   melbetOdds?: number;
+  convictionTier?: string;
   outcomeState: 'WON' | 'LOST' | 'VOID' | 'PENDING';
   allEvaluatedMarkets: EvaluatedMarketDetail[];
   hasPendingScore: boolean;

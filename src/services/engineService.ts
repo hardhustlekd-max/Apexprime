@@ -1204,6 +1204,8 @@ export class EngineService {
     options?: {
       resetDatabase?: boolean;
       resetRawFeeds?: boolean;
+      autoCalculatePredictions?: boolean;
+      startFromStep?: number;
     },
     signal?: AbortSignal
   ): Promise<{ success: boolean; jobId?: string; job?: any; error?: string }> {
@@ -1216,6 +1218,8 @@ export class EngineService {
       body: JSON.stringify({
         resetDatabase: options?.resetDatabase ?? true,
         resetRawFeeds: options?.resetRawFeeds ?? true,
+        autoCalculatePredictions: options?.autoCalculatePredictions ?? true,
+        startFromStep: options?.startFromStep,
       }),
       signal,
     });
@@ -1370,8 +1374,8 @@ export class EngineService {
       onProgress,
       signal,
       pollIntervalMs: 1000,
-      inactivityTimeoutMs: 135_000,
-      maxDurationMs: 21 * 60 * 1000,
+      inactivityTimeoutMs: 160_000,
+      maxDurationMs: 24 * 60 * 1000,
       initialJob: startRes.job,
     });
 

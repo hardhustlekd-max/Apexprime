@@ -4,7 +4,8 @@ import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanStr, findRegisteredMelbetLeague, isExcludedLeague, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
-import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
+import { getFixtureSortableDateTime, getLeaguePopularityScore, sortFixturesForHydration } from '../core/leaguePriority.js';
+import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 import { melbetOddsService } from './melbetOddsService.js';
 
@@ -2096,14 +2097,25 @@ export class FlashscoreScraperService {
     const remoteCandidates: Array<{ fixture: Fixture; fsId: string }> = [];
     const localOnlyCandidates: Fixture[] = [];
 
-    const sortedUpcoming = [...upcoming]
-      .filter((f) => f?.id && f.status !== 'FINISHED' && f.status !== 'CANCELLED' && f.status !== 'POSTPONED')
-      .sort((a, b) => {
-        const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);
-        const popB = getLeaguePopularityScore(b.league, b.leagueName, b.stage);
-        if (popA !== popB) return popB - popA;
-        return getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b);
-      });
+    const existingOdds = db.getAllMatchOddsCache();
+    const hasMelbetOddsFn = (f: Fixture) => {
+      const cid = cleanFixtureId(f.id);
+      const cachedOdd = existingOdds.get(cid) || existingOdds.get(f.id);
+      return Boolean(cachedOdd?.provider === 'MELBET' || f.marketOdds?.provider === 'MELBET');
+    };
+
+    const sortedUpcoming = sortFixturesForHydration(
+      upcoming.filter(
+        (f) =>
+          f?.id &&
+          f.status !== 'FINISHED' &&
+          f.status !== 'CANCELLED' &&
+          f.status !== 'POSTPONED' &&
+          !isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam) &&
+          !isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
+      ),
+      hasMelbetOddsFn
+    );
 
     for (const f of sortedUpcoming) {
       const cleanId = cleanFixtureId(f.id);
@@ -2242,21 +2254,27 @@ export class FlashscoreScraperService {
       return cats.has('missing players') || (cats.has('referee') && cats.has('venue'));
     };
 
-    const sortedCandidates = upcoming
-      .filter((f) => {
+    const existingOdds = db.getAllMatchOddsCache();
+    const hasMelbetOddsFn = (f: Fixture) => {
+      const cid = cleanFixtureId(f.id);
+      const cachedOdd = existingOdds.get(cid) || existingOdds.get(f.id);
+      return Boolean(cachedOdd?.provider === 'MELBET' || f.marketOdds?.provider === 'MELBET');
+    };
+
+    const sortedCandidates = sortFixturesForHydration(
+      upcoming.filter((f) => {
         if (!f?.id) return false;
         if (f.status === 'FINISHED' || f.status === 'CANCELLED' || f.status === 'POSTPONED') return false;
+        if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) return false;
+        if (isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) return false;
+        if (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName)) return false;
         if (hasTacticalMetadata(f.information)) return false;
         const dt = getFixtureSortableDateTime(f);
         if (Number.isFinite(dt) && dt > horizonMs) return false;
         return Boolean(this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate));
-      })
-      .sort((a, b) => {
-        const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);
-        const popB = getLeaguePopularityScore(b.league, b.leagueName, b.stage);
-        if (popA !== popB) return popB - popA;
-        return getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b);
-      });
+      }),
+      hasMelbetOddsFn
+    );
 
     const candidates = limit > 0 ? sortedCandidates.slice(0, limit) : sortedCandidates;
     if (candidates.length === 0) return 0;
@@ -2383,14 +2401,26 @@ export class FlashscoreScraperService {
         : 120;
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
-    const sortedUpcoming = upcoming
-      .filter((f) => f.status !== 'FINISHED' && f.status !== 'CANCELLED' && f.status !== 'POSTPONED')
-      .sort((a, b) => {
-        const popA = getLeaguePopularityScore(a.league, a.leagueName, a.stage);
-        const popB = getLeaguePopularityScore(b.league, b.leagueName, b.stage);
-        if (popA !== popB) return popB - popA;
-        return getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b);
-      });
+    const existingOdds = db.getAllMatchOddsCache();
+    const hasMelbetOddsFn = (f: Fixture) => {
+      const cid = cleanFixtureId(f.id);
+      const cachedOdd = existingOdds.get(cid) || existingOdds.get(f.id);
+      return Boolean(cachedOdd?.provider === 'MELBET' || f.marketOdds?.provider === 'MELBET');
+    };
+
+    const sortedUpcoming = sortFixturesForHydration(
+      upcoming.filter(
+        (f) =>
+          f.status !== 'FINISHED' &&
+          f.status !== 'CANCELLED' &&
+          f.status !== 'POSTPONED' &&
+          !isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam) &&
+          !isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam) &&
+          !isKnownVolatileLeague(f.league) &&
+          !isKnownVolatileLeague(f.leagueName)
+      ),
+      hasMelbetOddsFn
+    );
 
     const prioritizedUpcoming = fixtureWindowLimit > 0 ? sortedUpcoming.slice(0, fixtureWindowLimit) : sortedUpcoming;
 
@@ -3099,8 +3129,14 @@ export class FlashscoreScraperService {
 
     const targets = Array.from(dedupMap.values());
     // Direct ZE+ZC feed targets execute in <200ms each; HTML-only fallback targets run afterwards
+    const isCupOrKnockout = (name: string, code: string): boolean => {
+      const s = `${name} ${code}`.toLowerCase();
+      return /\b(cup|copa|coppa|coupe|pokal|ta[cç]a|beker|trophy|shield|play-?offs?|knockout|qualification|friendly|friendlies)\b/i.test(s);
+    };
     const directTargets = targets.filter((t) => Boolean(t.tournamentId && t.tournamentStageId));
-    const htmlTargets = targets.filter((t) => !(t.tournamentId && t.tournamentStageId));
+    const htmlTargets = targets.filter(
+      (t) => !(t.tournamentId && t.tournamentStageId) && !isCupOrKnockout(t.leagueName, t.leagueCode)
+    );
 
     const totalAttempted = targets.length;
     let processed = 0;

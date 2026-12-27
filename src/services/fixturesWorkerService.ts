@@ -36,8 +36,10 @@ import {
   TotalOddsCandidateFixture,
 } from '../core/featuredAccumulatorBuilder.js';
 import {
+  applyMarketCalibration,
   classifyFeaturedLeagueTier,
-  evaluateFeaturedLeagueEligibility,
+  FeaturedLeagueTier,
+  getEmpiricalMarketCalibration,
   passesFeaturedDataQualityGate,
 } from '../core/featuredCalibration.js';
 import { ApexEngine } from '../core/poisson.js';
@@ -1608,6 +1610,9 @@ class FixturesWorkerService {
 
     const todayFilter = resolveDateFilter('TODAY');
     const gateFunnel = emptyFunnel();
+    const empCalibration = getEmpiricalMarketCalibration();
+    const perfRankings = leaguePerformanceDb.getPersistedRankings(false);
+    const tierByCandidateId = new Map<string, FeaturedLeagueTier>();
     const candidates: TotalOddsCandidateFixture[] = [];
     let totalUpcomingWithMelbetOdds = 0;
 
@@ -1622,12 +1627,42 @@ class FixturesWorkerService {
       gateFunnel.todayUpcomingCount = (gateFunnel.todayUpcomingCount ?? 0) + 1;
       gateFunnel.evaluatedCount++;
 
-      // Gate 1: >90% data availability when predicted
+      // Gate 1: >90% data availability + non-SKIP conviction + non-volatile league
       const completenessScore =
         typeof f.completenessScore === 'number' && Number.isFinite(f.completenessScore)
           ? f.completenessScore
           : 0;
-      if (completenessScore <= TOTAL_ODDS_MIN_COMPLETENESS_SCORE) {
+      const ml = f.mostLikelyOutcome || f.prediction?.mostLikelyOutcome;
+      const volCoeff = f.prediction?.volatilityContext?.volatilityCoefficient ?? 1.0;
+      const isVolatileLeague = isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName);
+      const matchedPerf = perfRankings.find((p) =>
+        isFavoriteLeagueMatch(
+          { code: p.leagueCode, name: p.leagueName, country: p.country },
+          f.league,
+          f.leagueName || f.league
+        )
+      );
+      const leagueTier = classifyFeaturedLeagueTier({
+        isVolatile: isVolatileLeague,
+        isSimulation: isSim,
+        isMostLosing: matchedPerf?.isMostLosing,
+        perfSettled: matchedPerf?.settledCount,
+        perfWinRate: matchedPerf?.winRate,
+        perfIsTopWinning: matchedPerf?.isTopWinning,
+      });
+
+      const passesQuality =
+        completenessScore > TOTAL_ODDS_MIN_COMPLETENESS_SCORE &&
+        leagueTier !== 'REJECTED' &&
+        passesFeaturedDataQualityGate({
+          hasPrediction: true,
+          marketsCount: rec.fullMarkets.length,
+          convictionTier: ml?.convictionTier,
+          volatilityCoefficient: volCoeff,
+          completenessScore,
+          minCompleteness: TOTAL_ODDS_MIN_COMPLETENESS_SCORE,
+        });
+      if (!passesQuality) {
         gateFunnel.rejectedDataQuality++;
         continue;
       }
@@ -1640,15 +1675,24 @@ class FixturesWorkerService {
       }
       totalUpcomingWithMelbetOdds++;
 
-      // Gate 3: All market types, >70% engine prediction %, >=1.20 Melbet odd
+      // Gate 3: All market types, >70% calibrated prediction %, >=1.20 Melbet odd
       const picksByKey = new Map<string, QualifiedPredictionPick>();
       let sawOver70Prob = false;
 
       for (const market of rec.fullMarkets) {
         if (!market || isDisallowedMarketKey(market.key)) continue;
 
-        const rawProb = Number(market.probability ?? 0);
-        const modelProb = rawProb > 1 ? rawProb / 100 : rawProb;
+        const normKey = normalizeMarketKey(market.key);
+        const rawProbVal = Number(market.probability ?? 0);
+        const rawModelProb = rawProbVal > 1 ? rawProbVal / 100 : rawProbVal;
+        if (!Number.isFinite(rawModelProb) || rawModelProb <= 0 || rawModelProb >= 1.0) {
+          continue;
+        }
+        const modelProb =
+          empCalibration.totalFinishedMatches >= 25
+            ? applyMarketCalibration(rawModelProb, normKey, empCalibration)
+            : rawModelProb;
+
         if (!Number.isFinite(modelProb) || modelProb <= TOTAL_ODDS_MIN_PREDICTION_PROB || modelProb >= 1.0) {
           continue;
         }
@@ -1659,7 +1703,6 @@ class FixturesWorkerService {
           continue;
         }
 
-        const normKey = normalizeMarketKey(market.key);
         const marketCategory = getHistoryMarketCategory(normKey);
         const evEdge = Number((modelProb * melbetOdd - 1).toFixed(4));
         const fairOdds = Number(Math.max(1.01, 1 / modelProb).toFixed(2));
@@ -1718,6 +1761,7 @@ class FixturesWorkerService {
 
       gateFunnel.passedCount++;
       gateFunnel.qualifiedPickCount = (gateFunnel.qualifiedPickCount ?? 0) + qualifiedPicks.length;
+      tierByCandidateId.set(f.id, leagueTier);
 
       candidates.push({
         fixture: f,
@@ -1729,6 +1773,10 @@ class FixturesWorkerService {
 
     candidates.sort((a, b) => {
       const probDiff = b.primaryPick.modelProb - a.primaryPick.modelProb;
+      if (Math.abs(probDiff) > 0.03) return probDiff;
+      const tierA = tierByCandidateId.get(a.fixture.id) === 'PROVEN' ? 1 : 0;
+      const tierB = tierByCandidateId.get(b.fixture.id) === 'PROVEN' ? 1 : 0;
+      if (tierB !== tierA) return tierB - tierA;
       if (Math.abs(probDiff) > 1e-6) return probDiff;
       const compDiff = b.completenessScore - a.completenessScore;
       if (Math.abs(compDiff) > 1e-6) return compDiff;

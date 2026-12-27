@@ -107,7 +107,18 @@ providersRouter.post('/sync/start', requireAdmin, (req, res) => {
     }
     const resetDatabase = Boolean(req.body?.resetDatabase);
     const resetRawFeeds = Boolean(req.body?.resetRawFeeds);
-    const job = syncJobService.startJob({ resetDatabase, resetRawFeeds });
+    const autoCalculatePredictions =
+      req.body?.autoCalculatePredictions !== undefined
+        ? Boolean(req.body.autoCalculatePredictions)
+        : true;
+    const startFromStep =
+      typeof req.body?.startFromStep === 'number' ? req.body.startFromStep : undefined;
+    const job = syncJobService.startJob({
+      resetDatabase,
+      resetRawFeeds,
+      autoCalculatePredictions,
+      startFromStep,
+    });
     res.status(202).json({
       success: true,
       jobId: job.id,

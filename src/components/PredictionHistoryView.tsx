@@ -192,6 +192,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     'ALL'
   );
   const [sortMode, setSortMode] = usePersistedState<HistorySortMode>('history.sortMode', 'DATE_DESC');
+  const [excludeSkipPicks, setExcludeSkipPicks] = usePersistedState<boolean>('history.excludeSkipPicks', true);
   const [isFilterModalOpen, setIsFilterModalOpen] = useState<boolean>(false);
 
   // Bottom Pagination & Expanded Match Audit States
@@ -1284,7 +1285,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   ]);
 
   // Build evaluated rows across all markets (including combos) for DB or Imported dataset
-  const { allEvaluatedRows, categoryCounts } = useMemo(() => {
+  const { allEvaluatedRows, categoryCounts, skipGatedCount } = useMemo(() => {
     const counts: Record<HistoryMarketCategory, number> = {
       ALL: 0,
       COMBOS: 0,
@@ -1297,6 +1298,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     };
 
     const rows: EvaluatedRowModel[] = [];
+    let skipGatedCount = 0;
 
     if (importedEvaluation) {
       importedEvaluation.evaluated.forEach((item, idx) => {
@@ -1383,6 +1385,14 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         }
 
         if (!res.hasMatch) continue;
+        if (
+          res.convictionTier === 'SKIP' &&
+          marketCategory === 'ALL' &&
+          specificMarket === 'AUTO'
+        ) {
+          skipGatedCount += 1;
+          if (excludeSkipPicks) continue;
+        }
 
         rows.push({
           rowKey: f.id,
@@ -1405,6 +1415,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           pickCategory: res.pickCategory,
           topProb: res.topProb,
           ...(res.melbetOdds !== undefined ? { melbetOdds: res.melbetOdds } : {}),
+          ...(res.convictionTier ? { convictionTier: res.convictionTier } : {}),
           outcomeState: res.outcome,
           allEvaluatedMarkets: res.allEvaluatedMarkets,
           hasPendingScore: false,
@@ -1412,12 +1423,13 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       }
     }
 
-    return { allEvaluatedRows: rows, categoryCounts: counts };
+    return { allEvaluatedRows: rows, categoryCounts: counts, skipGatedCount };
   }, [
     history,
     importedEvaluation,
     marketCategory,
     specificMarket,
+    excludeSkipPicks,
     selectedLeague,
     selectedLeagueOption,
     favorites,
@@ -2092,6 +2104,29 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
               <span className="tabular-nums opacity-75">
                 {canonicalMostLosingCount}
               </span>
+            </button>
+          )}
+
+          {skipGatedCount > 0 && marketCategory === 'ALL' && specificMarket === 'AUTO' && (
+            <button
+              type="button"
+              onClick={() => setExcludeSkipPicks((prev) => !prev)}
+              aria-pressed={excludeSkipPicks}
+              title={
+                excludeSkipPicks
+                  ? `Excluded ${skipGatedCount} low-conviction SKIP picks from accuracy; click to include`
+                  : `Showing all ${skipGatedCount} low-conviction SKIP picks; click to exclude`
+              }
+              className={`h-[2.2rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                excludeSkipPicks
+                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
+                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">{excludeSkipPicks ? 'Excl. SKIP' : 'Incl. SKIP'}</span>
+              <span className="sm:hidden">SKIP</span>
+              <span className="tabular-nums opacity-75">{skipGatedCount}</span>
             </button>
           )}
 

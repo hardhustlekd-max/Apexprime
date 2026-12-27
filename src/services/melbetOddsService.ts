@@ -80,6 +80,7 @@ interface MelbetGameSummary {
   EC?: number;
   MIO?: { TSt?: string; Loc?: string };
   isLive?: boolean;
+  E?: MelbetRawEvent[];
 }
 
 interface MelbetChampSummary {
@@ -106,6 +107,7 @@ function slimGameSummary(item: MelbetGameSummary, isLive: boolean): MelbetGameSu
     TG: item.TG,
     EC: item.EC,
     isLive,
+    E: Array.isArray(item.E) ? item.E : undefined,
   };
 }
 
@@ -2136,22 +2138,14 @@ export class MelbetOddsService {
 
     if (candidates.length === 0 || isStopped()) return 0;
 
-    // Only preload search listing cache if any candidate lacks a direct mb_ game ID
-    const needsNameSearch = candidates.some((f) => this.extractDirectMelbetGameId(f.id) === null);
-    if (needsNameSearch) {
-      await this.getTopListingGames().catch(() => []);
-      if (isStopped()) return 0;
-    }
+    // 1. Preload top listing games summary (contains top 1000 games and base 1X2, Totals, DC odds in .E)
+    const topGames = await this.getTopListingGames().catch(() => []);
+    if (isStopped()) return 0;
 
     let fetchedCount = 0;
     let processedCount = 0;
-    let nextIndex = 0;
     const pendingBatch: Array<{ fixtureId: string; odds: ScrapedMarketOdds }> = [];
     const candidateByCleanId = new Map<string, Fixture>();
-    // Lightweight JSON API pool can run slightly wider than HTML/DOM scraping without memory pressure
-    const jsonConcurrencyCap = runtimeConstraints.isLowMemoryMode ? 5 : 8;
-    const safeConcurrency = Math.max(1, Math.min(jsonConcurrencyCap, Math.max(concurrency, jsonConcurrencyCap)));
-
     const batchThreshold = runtimeConstraints.isLowMemoryMode ? 32 : 24;
 
     const flushPendingBatch = () => {
@@ -2185,11 +2179,89 @@ export class MelbetOddsService {
       }
     };
 
+    // 2. Fast-ingest base odds from top listing games for matching candidates (avoids 100s of HTTP GetGameZip calls!)
+    const remainingCandidates: Fixture[] = [];
+    const topGameById = new Map<number, MelbetGameSummary>();
+    const topGameByTeams = new Map<string, MelbetGameSummary>();
+
+    for (const g of topGames) {
+      if (typeof g.I === 'number' && g.I > 0) {
+        topGameById.set(g.I, g);
+      }
+      const c1 = cleanStr(g.O1 || '');
+      const c2 = cleanStr(g.O2 || '');
+      if (c1 && c2) {
+        topGameByTeams.set(`${c1}:::${c2}`, g);
+      }
+    }
+
+    for (const f of candidates) {
+      const cleanId = cleanFixtureId(f.id);
+      const directId = this.extractDirectMelbetGameId(f.id);
+      let matchedGame = directId ? topGameById.get(directId) : undefined;
+      if (!matchedGame) {
+        const key = `${cleanStr(f.homeTeam)}:::${cleanStr(f.awayTeam)}`;
+        matchedGame = topGameByTeams.get(key);
+      }
+
+      let fastIngested = false;
+      if (matchedGame && matchedGame.I && Array.isArray(matchedGame.E) && matchedGame.E.length > 0) {
+        try {
+          const baseOdds = this.parseGameZipToOdds(
+            { E: matchedGame.E },
+            matchedGame.I,
+            {
+              matchId: f.id,
+              homeTeam: f.homeTeam,
+              awayTeam: f.awayTeam,
+              matchDate: f.matchDate,
+              kickOffTime: f.kickOffTime,
+              timestamp: f.timestamp,
+              leagueName: f.leagueName || f.league,
+              status: f.status,
+            }
+          );
+          if (baseOdds && baseOdds.marketOddsByKey && Object.keys(baseOdds.marketOddsByKey).length > 0) {
+            f.marketOdds = baseOdds;
+            candidateByCleanId.set(cleanId, f);
+            pendingBatch.push({ fixtureId: cleanId, odds: baseOdds });
+            fetchedCount++;
+            processedCount++;
+            fastIngested = true;
+          }
+        } catch {}
+      }
+
+      if (!fastIngested) {
+        remainingCandidates.push(f);
+      }
+    }
+
+    if (pendingBatch.length > 0) {
+      flushPendingBatch();
+      if (onProgress) {
+        try {
+          onProgress(processedCount, candidates.length, fetchedCount);
+        } catch {}
+      }
+    }
+
+    if (remainingCandidates.length === 0 || isStopped()) {
+      candidateByCleanId.clear();
+      return fetchedCount;
+    }
+
+    // 3. For remaining candidates without fast-ingested odds, fetch individual GetGameZip
+    let nextIndex = 0;
+    // Lightweight JSON API pool can run slightly wider than HTML/DOM scraping without memory pressure
+    const jsonConcurrencyCap = runtimeConstraints.isLowMemoryMode ? 5 : 8;
+    const safeConcurrency = Math.max(1, Math.min(jsonConcurrencyCap, Math.max(concurrency, jsonConcurrencyCap)));
+
     const worker = async () => {
       while (!isStopped()) {
         const idx = nextIndex++;
-        if (idx >= candidates.length) break;
-        const f = candidates[idx];
+        if (idx >= remainingCandidates.length) break;
+        const f = remainingCandidates[idx];
         const cleanId = cleanFixtureId(f.id);
         const odds = await this.fetchMatchOdds(f.id, {
           homeTeam: f.homeTeam,
@@ -2228,7 +2300,7 @@ export class MelbetOddsService {
       }
     };
 
-    const workerCount = Math.min(safeConcurrency, candidates.length);
+    const workerCount = Math.min(safeConcurrency, remainingCandidates.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
     // Flush any remaining matches even if stopped early by step budget

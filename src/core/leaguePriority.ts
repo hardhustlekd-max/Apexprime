@@ -1,5 +1,7 @@
 import { Fixture } from './types.js';
 import { normalizeDateStr, normalizeTimeStr } from './dateUtils.js';
+import { isExcludedLeague, isSimulationLeague } from './leagueMapper.js';
+import { isKnownVolatileLeague } from './volatileLeagues.js';
 
 const POPULARITY_SCORE_CACHE = new Map<string, number>();
 const POPULARITY_CACHE_MAX = 10000;
@@ -630,4 +632,44 @@ export function sortFixturesByPopularityInPlace(fixtures: Fixture[]): Fixture[] 
     fixtures[i] = keyed[i].f;
   }
   return fixtures;
+}
+
+/**
+ * Computes a hydration budget priority score for scarce remote H2H / Tactical / Shot caps:
+ *  1. Rejects simulation/excluded fixtures (-10_000)
+ *  2. Prioritizes matches with Melbet odds attached (+1_500)
+ *  3. Prioritizes clean non-volatile leagues (+leaguePopularityScore) and demotes volatile leagues (-2_000)
+ */
+export function getHydrationPriorityScore(
+  f: Pick<Fixture, 'league' | 'leagueName' | 'leagueUrl' | 'stage' | 'homeTeam' | 'awayTeam' | 'marketOdds'>,
+  options?: { hasMelbetOdds?: boolean }
+): number {
+  if (
+    isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam) ||
+    isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
+  ) {
+    return -10_000;
+  }
+  const hasMelbet = Boolean(options?.hasMelbetOdds || f.marketOdds?.provider === 'MELBET');
+  const isVolatile = isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName);
+  const pop = getLeaguePopularityScore(f.league, f.leagueName, f.stage);
+  return pop + (hasMelbet ? 1500 : 0) + (isVolatile ? -2000 : 0);
+}
+
+export function sortFixturesForHydration<T extends Fixture>(
+  fixtures: T[],
+  hasMelbetOddsFn?: (f: T) => boolean
+): T[] {
+  if (fixtures.length <= 1) return fixtures.slice();
+  return fixtures
+    .map((f) => ({
+      f,
+      prio: getHydrationPriorityScore(f, { hasMelbetOdds: hasMelbetOddsFn ? hasMelbetOddsFn(f) : false }),
+      dt: getFixtureSortableDateTime(f),
+    }))
+    .sort((a, b) => {
+      if (a.prio !== b.prio) return b.prio - a.prio;
+      return a.dt - b.dt;
+    })
+    .map((x) => x.f);
 }

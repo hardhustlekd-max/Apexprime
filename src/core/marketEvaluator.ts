@@ -54,6 +54,21 @@ export const MODEL_EXCLUDED_TIP_KEYS = new Set<string>([
   'HANDICAP_AWAY_MINUS_1',
 ]);
 
+export const FRAGILE_ALL_FALLBACK_KEYS = new Set<string>([
+  'MULTIGOALS_1_3',
+  'MULTIGOALS_2_4',
+  'MULTIGOALS_2_5',
+  'HOME_WIN_TO_NIL',
+  'AWAY_WIN_TO_NIL',
+  'HOME_UNDER_15',
+  'AWAY_UNDER_15',
+  'HOME_CLEAN_SHEET',
+  'AWAY_CLEAN_SHEET',
+  'COMBO_X_UNDER_25',
+  'COMBO_X_OVER_15',
+  'COMBO_X_BTTS',
+]);
+
 export function isZeroFiveGoalsKey(rawKey?: string | null): boolean {
   const k = String(rawKey || '').trim().toUpperCase();
   if (!k) return false;
@@ -653,6 +668,7 @@ export interface FixtureEvaluationResult {
   pickCategory: Exclude<HistoryMarketCategory, 'ALL'>;
   topProb: number;
   melbetOdds?: number;
+  convictionTier?: string;
   outcome: MarketOutcomeState | 'PENDING';
   isCorrect: boolean;
   allEvaluatedMarkets: EvaluatedMarketDetail[];
@@ -661,7 +677,8 @@ export interface FixtureEvaluationResult {
 export function evaluateFixtureForMarketFilter(
   f: Fixture,
   category: HistoryMarketCategory = 'ALL',
-  specificMarketKey = 'AUTO'
+  specificMarketKey = 'AUTO',
+  options?: { excludeSkip?: boolean }
 ): FixtureEvaluationResult {
   const hasScore =
     f.score?.home !== undefined &&
@@ -696,10 +713,36 @@ export function evaluateFixtureForMarketFilter(
 
   const isSettledRecord = hasScore && String(f.status || '').toUpperCase() === 'FINISHED';
   const authoritativeTip = f.mostLikelyOutcome || f.prediction?.mostLikelyOutcome;
+  const convictionTier = authoritativeTip?.convictionTier;
   const authKey = authoritativeTip?.marketKey ? normalizeMarketKey(authoritativeTip.marketKey) : '';
   const authProb = Number(authoritativeTip?.probability ?? 0);
   const authOdd = authKey ? resolveMelbetMarketOdds(f, authKey) : undefined;
   const passesAuthOdds = isSettledRecord || isAboveMinRecommendationOdds(authProb, authOdd);
+  const isSkipPrimary = convictionTier === 'SKIP';
+
+  if (
+    options?.excludeSkip &&
+    isSkipPrimary &&
+    category === 'ALL' &&
+    (!specificMarketKey || specificMarketKey === 'AUTO')
+  ) {
+    return {
+      hasMatch: false,
+      hasScore,
+      hG,
+      aG,
+      pickKey: authKey || 'SKIP',
+      predictedLabel: authoritativeTip?.selection || 'Skipped (Low Conviction)',
+      pickCategory: authKey ? getHistoryMarketCategory(authKey) : '1X2',
+      topProb: authProb,
+      ...(authOdd !== undefined ? { melbetOdds: authOdd } : {}),
+      convictionTier,
+      outcome: 'VOID',
+      isCorrect: false,
+      allEvaluatedMarkets,
+    };
+  }
+
   const canHonorAuthoritativeTip = Boolean(
     authKey &&
       !MODEL_EXCLUDED_TIP_KEYS.has(authKey) &&
@@ -731,6 +774,7 @@ export function evaluateFixtureForMarketFilter(
         pickCategory: detail.category,
         topProb: detail.probability,
         ...(authOdd !== undefined ? { melbetOdds: authOdd } : {}),
+        ...(convictionTier ? { convictionTier } : {}),
         outcome,
         isCorrect: outcome === 'WON',
         allEvaluatedMarkets: [detail],
@@ -746,6 +790,7 @@ export function evaluateFixtureForMarketFilter(
       predictedLabel: 'N/A',
       pickCategory: '1X2',
       topProb: 0,
+      ...(convictionTier ? { convictionTier } : {}),
       outcome: hasScore ? 'LOST' : 'PENDING',
       isCorrect: false,
       allEvaluatedMarkets: [],
@@ -783,6 +828,7 @@ export function evaluateFixtureForMarketFilter(
       let pool = allEvaluatedMarkets.filter(
         (m) =>
           !MODEL_EXCLUDED_TIP_KEYS.has(String(m.key)) &&
+          !FRAGILE_ALL_FALLBACK_KEYS.has(String(m.key)) &&
           !isDisallowedMarketKey(String(m.key)) &&
           isAboveMinRecommendationOdds(m.probability, m.marketOdds)
       );
@@ -790,6 +836,7 @@ export function evaluateFixtureForMarketFilter(
         pool = allEvaluatedMarkets.filter(
           (m) =>
             !TRIVIAL_EXTREME_LINES.has(String(m.key)) &&
+            !FRAGILE_ALL_FALLBACK_KEYS.has(String(m.key)) &&
             !isDisallowedMarketKey(String(m.key)) &&
             isAboveMinRecommendationOdds(m.probability, m.marketOdds)
         );
@@ -890,6 +937,7 @@ export function evaluateFixtureForMarketFilter(
     pickCategory: selected.category,
     topProb: selected.probability,
     ...(resolvedSelectedOdd !== undefined ? { melbetOdds: resolvedSelectedOdd } : {}),
+    ...(convictionTier ? { convictionTier } : {}),
     outcome: selected.outcome,
     isCorrect: selected.isCorrect,
     allEvaluatedMarkets,

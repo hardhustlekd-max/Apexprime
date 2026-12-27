@@ -26,7 +26,7 @@ const EXCLUDED_TIP_KEYS = new Set<MarketOption['key']>([
   'HANDICAP_AWAY_MINUS_1',
 ]);
 
-const FRAGILE_BAND_KEYS = new Set<MarketOption['key']>([
+export const FRAGILE_BAND_KEYS = new Set<MarketOption['key']>([
   'MULTIGOALS_1_3',
   'MULTIGOALS_2_4',
   'MULTIGOALS_2_5',
@@ -466,6 +466,7 @@ export function calculatePredictionMarkets(
   const outcomeCandidates = markets.filter(
     (m) =>
       !EXCLUDED_TIP_KEYS.has(m.key) &&
+      !FRAGILE_BAND_KEYS.has(m.key) &&
       !/(?:^|_)05(?:_|$)/.test(String(m.key).toUpperCase()) &&
       isAboveMinRecommendationOdds(m.probability, m.marketOdds)
   );
@@ -713,12 +714,12 @@ export function calculatePredictionMarkets(
     const selectedDeviggedProb = deviggedMarketProb(mostLikelyMarket.key);
     const marketDivergenceGap =
       selectedDeviggedProb !== undefined ? p - selectedDeviggedProb : 0;
-    const maxAllowedDivGap = selectedIsGoalTotal ? 0.075 : 0.13;
+    const maxAllowedDivGap = selectedIsGoalTotal ? 0.05 : 0.075;
     const failsMarketDivergenceGate =
       selectedDeviggedProb !== undefined &&
       (marketDivergenceGap > maxAllowedDivGap ||
-        (selectedDeviggedProb < (selectedIsGoalTotal ? 0.60 : 0.58) &&
-          p >= (selectedIsGoalTotal ? 0.67 : 0.68)));
+        (selectedDeviggedProb < (selectedIsGoalTotal ? 0.62 : 0.60) &&
+          p >= 0.66));
 
     const failsCoinFlipFloor = p < (selectedIsGoalTotal ? 0.60 : 0.55);
 
@@ -746,13 +747,17 @@ export function calculatePredictionMarkets(
         mostLikelyMarket.marketOdds > 1.01 &&
         mostLikelyMarket.marketOdds < (isTotalsOrTeamUnder ? 1.24 : 1.16));
 
+    // Unanchored STATS_ONLY predictions (no Melbet odds corroboration) cannot reach HIGH/ELITE conviction
     const passesMarketForElite =
-      selectedDeviggedProb !== undefined
-        ? selectedDeviggedProb >= 0.72 && marketDivergenceGap <= (selectedIsGoalTotal ? 0.05 : 0.10)
-        : p >= Math.max(0.80, minMediumProb + 0.12) && inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
+      selectedDeviggedProb !== undefined &&
+      selectedDeviggedProb >= 0.72 &&
+      marketDivergenceGap <= (selectedIsGoalTotal ? 0.04 : 0.065) &&
+      inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
     const passesMarketForHigh =
-      selectedDeviggedProb === undefined ||
-      (selectedDeviggedProb >= 0.64 && marketDivergenceGap <= (selectedIsGoalTotal ? 0.065 : 0.12));
+      selectedDeviggedProb !== undefined &&
+      selectedDeviggedProb >= 0.64 &&
+      marketDivergenceGap <= (selectedIsGoalTotal ? 0.05 : 0.075) &&
+      inferredMinDepth >= Math.max(4, activeRule.minTeamDepth);
 
     let convictionTier: ConvictionTier;
     let selectionReason: string;

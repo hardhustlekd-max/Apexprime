@@ -966,8 +966,9 @@ export class ServerEngine {
     const hasDate = Boolean(fixture.matchDate && fixture.matchDate.trim().length >= 4);
     const hasLeague = Boolean((fixture.league && fixture.league !== 'ALL') || fixture.leagueName);
 
+    // 1. Core Match Identification & Metadata (Weight: 15% = 0.15)
     if (hasHome && hasAway && hasDate && hasLeague) {
-      score += 0.20;
+      score += 0.15;
     } else {
       if (!hasHome) missingFields.push('homeTeam_info_unavailable');
       if (!hasAway) missingFields.push('awayTeam_info_unavailable');
@@ -1022,8 +1023,10 @@ export class ServerEngine {
     const hasValidHomeHistory = actualHomeDepth >= 2 || hasHomeStandingsDepth;
     if (hasValidHomeHistory && effectiveHomeDepth >= 6) {
       score += 0.25;
-    } else if (hasValidHomeHistory) {
+    } else if (hasValidHomeHistory && effectiveHomeDepth >= 3) {
       score += 0.20;
+    } else if (hasValidHomeHistory) {
+      score += 0.14;
     } else {
       missingFields.push('home_historical_depth');
     }
@@ -1031,13 +1034,15 @@ export class ServerEngine {
     const hasValidAwayHistory = actualAwayDepth >= 2 || hasAwayStandingsDepth;
     if (hasValidAwayHistory && effectiveAwayDepth >= 6) {
       score += 0.25;
-    } else if (hasValidAwayHistory) {
+    } else if (hasValidAwayHistory && effectiveAwayDepth >= 3) {
       score += 0.20;
+    } else if (hasValidAwayHistory) {
+      score += 0.14;
     } else {
       missingFields.push('away_historical_depth');
     }
 
-    // 4. League & Baseline Scoring Context (Weight: 15% = 0.15) - Memoized per league
+    // 4. League & Baseline Scoring Context (Weight: 12% = 0.12) - Memoized per league
     const leagueName = (fixture.league && fixture.league !== 'ALL' ? fixture.league : '') || fixture.leagueName || '';
     const leagueCacheKey = `${fixture.league || ''}::${fixture.leagueName || ''}`;
     let leagueMatchesCount: number;
@@ -1063,13 +1068,14 @@ export class ServerEngine {
     );
 
     if (leagueMatchesCount >= 1 || hasStandingsBaseline) {
-      score += 0.15;
+      score += 0.12;
     } else {
       missingFields.push('league_scoring_baselines');
     }
 
-    // 5. Market Odds / Context / H2H Data (Weight: 15% = 0.15)
-    // Tiered and invariant to engine-derived restDays so completeness never jumps post-prediction.
+    // 5. Market Odds / Context / H2H Data (Weight: 23% = 0.23)
+    // Ensures unanchored STATS_ONLY fixtures (no Melbet odds) cap <= 0.87 (< 0.90)
+    // while depth >= 6 + Melbet odds + H2H achieves 0.96 (> 0.90).
     const hasOdds = Boolean(fixture.marketOdds?.provider === 'MELBET' || fixture.marketOdds);
     const hasH2H = Boolean(
       (cachedH2H && (cachedH2H.matchesCount > 0 || (cachedH2H.homeRecentMatches?.length ?? 0) >= 4 || (cachedH2H.awayRecentMatches?.length ?? 0) >= 4)) ||
@@ -1087,10 +1093,10 @@ export class ServerEngine {
     const hasExternalTactical = Boolean(hasMeaningfulInfo || hasNonEmptyStats);
 
     let pillar5Score = 0;
-    if (hasOdds) pillar5Score += 0.09;
+    if (hasOdds) pillar5Score += 0.13;
     if (hasH2H) pillar5Score += 0.06;
-    if (hasExternalTactical) pillar5Score += 0.03;
-    pillar5Score = Math.min(0.15, pillar5Score);
+    if (hasExternalTactical) pillar5Score += 0.04;
+    pillar5Score = Math.min(0.23, pillar5Score);
 
     if (pillar5Score > 0) {
       score += pillar5Score;

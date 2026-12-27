@@ -140,15 +140,22 @@ export interface SyncJobState {
   connectionStatusMessage?: string;
 }
 
-const FULL_SYNC_STEP_TITLES = [
+export interface FullSyncJobOptions {
+  resetDatabase?: boolean;
+  resetRawFeeds?: boolean;
+  autoCalculatePredictions?: boolean;
+  startFromStep?: number;
+}
+
+export const FULL_SYNC_STEP_TITLES = [
   'Database & Cache Preparation',
   'Stale Match Reconciliation',
-  'Historical Archive Sync',
-  'Upcoming Fixtures & League Backfill',
+  'Upcoming Fixtures & Schedule Discovery',
+  'Historical Archives & League Results',
   'League Standings Tables',
   'H2H & Tactical Context',
   'Melbet Odds & Shot Telemetry',
-  'Live Scores & Post-Sync Calibration',
+  'Live Scores, Calibration & Predictions',
 ];
 
 function getPredictionStepTitles(resetData: boolean): string[] {
@@ -159,9 +166,9 @@ function getPredictionStepTitles(resetData: boolean): string[] {
   ];
 }
 
-const FULL_SYNC_MAX_DURATION_MS = 20 * 60 * 1000; // 20 minutes hard cap to accommodate full multi-league global syncs
-const PREDICTION_JOB_MAX_DURATION_MS = 15 * 60 * 1000; // 15 minutes hard cap for huge fixture lists
-const JOB_INACTIVITY_TIMEOUT_MS = 120 * 1000; // 120s without heartbeat/progress = stalled
+export const FULL_SYNC_MAX_DURATION_MS = 24 * 60 * 1000; // 24 minutes to accommodate full global sync + predictions
+export const PREDICTION_JOB_MAX_DURATION_MS = 16 * 60 * 1000; // 16 minutes hard cap for huge fixture lists
+export const JOB_INACTIVITY_TIMEOUT_MS = 160 * 1000; // 160s without heartbeat/progress = stalled
 const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 5000;
 const DB_PERSIST_HEARTBEAT_THROTTLE_MS = 2000;
@@ -299,8 +306,15 @@ export class SyncJobService {
               console.error(`[SyncJobService] Uncaught error resuming prediction job ${resumedJob.id}:`, err);
             });
           } else {
-            // Never wipe already-persisted data when resuming an interrupted Full Data Sync
-            this.executeJob(resumedJob.id, { resetDatabase: false, resetRawFeeds: false }).catch((err) => {
+            // Never wipe already-persisted data when resuming an interrupted Full Data Sync; resume from stage
+            const resumeStep =
+              saved.stepIndex && saved.stepIndex >= 1 && saved.stepIndex <= 8 ? saved.stepIndex : 1;
+            this.executeJob(resumedJob.id, {
+              resetDatabase: false,
+              resetRawFeeds: false,
+              autoCalculatePredictions: true,
+              startFromStep: resumeStep,
+            }).catch((err) => {
               console.error(`[SyncJobService] Uncaught error resuming sync job ${resumedJob.id}:`, err);
             });
           }
@@ -598,11 +612,17 @@ export class SyncJobService {
     this.persistJobState(job, forcePersist);
   }
 
-  public startJob(options?: { resetDatabase?: boolean; resetRawFeeds?: boolean }): SyncJobState {
+  public startJob(options?: FullSyncJobOptions): SyncJobState {
     if (!isSqliteEnabled() || !isScrapingEnabled()) {
       throw new Error('Load Data is switched off. Enable Load Data manually before starting Full Data Sync.');
     }
-    const opts = { resetDatabase: false, resetRawFeeds: false, ...options };
+    const opts: Required<FullSyncJobOptions> = {
+      resetDatabase: false,
+      resetRawFeeds: false,
+      autoCalculatePredictions: true,
+      startFromStep: 1,
+      ...options,
+    };
     const existing = this.getActiveJob();
     if (existing) {
       if (existing.jobType === 'FULL') {
@@ -816,21 +836,52 @@ export class SyncJobService {
 
   private async executeJob(
     jobId: string,
-    options: { resetDatabase: boolean; resetRawFeeds: boolean }
+    options: FullSyncJobOptions = {}
   ): Promise<void> {
     const job = this.jobs.get(jobId);
     if (!job) return;
+
+    const shouldSkipStep = (stepIdx: number): boolean => {
+      if (options.startFromStep && options.startFromStep > stepIdx) {
+        this.setStepStatus(jobId, stepIdx, 'done');
+        this.recordStepAction(
+          jobId,
+          stepIdx,
+          `resume-skip-${stepIdx}`,
+          `Step ${stepIdx} already completed before restart`,
+          'done',
+          true
+        );
+        return true;
+      }
+      return false;
+    };
+
+    const trimTransientMemory = () => {
+      try {
+        flashscoreScraperService.clearCaches();
+        melbetOddsService.trimIdleCaches();
+        if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
+          const mem = getRuntimeMemoryStats();
+          if (mem.rssMB > mem.ramBudgetMB * 0.65) {
+            global.gc();
+          }
+        }
+      } catch {}
+    };
 
     loggerService.addLog({
       level: 'INFO',
       category: 'DATABASE',
       source: 'SyncJobService',
-      message: `Initiating async Full Data Sync job ${jobId} (scraping historical, upcoming fixtures, H2H, odds, and live scores)`,
+      message: `Initiating async Full Data Sync job ${jobId} (discovery, historical, upcoming, H2H, odds, calibration & predictions)`,
     });
 
     try {
       // Step 1: Purge databases, raw feeds, and in-memory caches to zero (or retain in merge mode)
-      if (options.resetDatabase || options.resetRawFeeds) {
+      if (shouldSkipStep(1)) {
+        // Step 1 skipped during stage resumption
+      } else if (options.resetDatabase || options.resetRawFeeds) {
         this.updateProgress(jobId, {
           progress: 5,
           stepIndex: 1,
@@ -865,655 +916,785 @@ export class SyncJobService {
         );
         this.setStepStatus(jobId, 1, 'done');
       }
+      trimTransientMemory();
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 2: Reconcile stale matches and verify databases
-      this.updateProgress(jobId, {
-        progress: 12,
-        stepIndex: 2,
-        totalSteps: 8,
-        currentStep: 'Verifying clean database state and reconciling match records...',
-      });
-      this.recordStepAction(jobId, 2, 'reconcile', 'Reconciling finished/stale match statuses in SQLite', 'running', true);
-      await this.runStepWithTimeout(jobId, 'Stale match reconciliation', 25_000, () =>
-        predictionsDb.reconcileStaleMatches()
-      );
-      this.recordStepAction(jobId, 2, 'reconcile', 'Verified database state & reconciled stale matches', 'done', true);
-      this.setStepStatus(jobId, 2, 'done');
-
-      if (this.isTerminated(jobId)) return;
-
-      // Step 3: Scrape historical matches from feeds and tournament pages (non-fatal on partial timeouts)
-      this.updateProgress(jobId, {
-        progress: 24,
-        stepIndex: 3,
-        totalSteps: 8,
-        currentStep: 'Scraping historical match results and multi-year tournament feeds...',
-      });
-      this.recordStepAction(jobId, 3, 'hist-sync', 'Fetching 7-day results & multi-season historical tournament feeds', 'running', true);
-
-      let syncRes = { success: true, matchesCount: 0, message: '' };
-      try {
-        syncRes = await this.runStepWithTimeout(
+      // Step 2: Reconcile stale matches (skipped if clean DB wipe was performed)
+      if (shouldSkipStep(2)) {
+        // Step 2 skipped during stage resumption
+      } else if (options.resetDatabase) {
+        this.updateProgress(jobId, {
+          progress: 12,
+          stepIndex: 2,
+          totalSteps: 8,
+          currentStep: 'Clean database wipe active — skipping stale match reconciliation...',
+        });
+        this.recordStepAction(
           jobId,
-          'Historical archive sync',
-          180_000,
-          () =>
-            flashscoreScraperService.syncHistoricalData(7, false, {
-              skipUpcomingRefresh: true,
-              skipStandings: true,
-              shouldStop: () => this.isTerminated(jobId),
-            })
+          2,
+          'reconcile',
+          'Clean database wipe — stale match reconciliation skipped',
+          'skipped',
+          true
         );
+        this.setStepStatus(jobId, 2, 'skipped');
+      } else {
+        this.updateProgress(jobId, {
+          progress: 12,
+          stepIndex: 2,
+          totalSteps: 8,
+          currentStep: 'Verifying database state and reconciling match records...',
+        });
+        this.recordStepAction(jobId, 2, 'reconcile', 'Reconciling finished/stale match statuses in SQLite', 'running', true);
+        await this.runStepWithTimeout(jobId, 'Stale match reconciliation', 25_000, () =>
+          predictionsDb.reconcileStaleMatches()
+        );
+        this.recordStepAction(jobId, 2, 'reconcile', 'Verified database state & reconciled stale matches', 'done', true);
+        this.setStepStatus(jobId, 2, 'done');
+      }
+      trimTransientMemory();
+
+      if (this.isTerminated(jobId)) return;
+
+      let upcoming: Fixture[] = [];
+
+      // Step 3: Upcoming Fixtures & Schedule Discovery (Melbet & Flashscore)
+      if (shouldSkipStep(3)) {
+        upcoming = db.getUpcomingFixtures({ skipSort: true, limit: 4000 });
+      } else {
+        this.updateProgress(jobId, {
+          progress: 24,
+          stepIndex: 3,
+          totalSteps: 8,
+          currentStep: 'Discovering all available upcoming fixtures across football leagues...',
+        });
+        this.recordStepAction(jobId, 3, 'upcoming-fetch', 'Scraping Melbet & Flashscore upcoming fixture schedules', 'running', true);
+        upcoming = await this.runStepWithTimeout(
+          jobId,
+          'Upcoming fixtures scrape',
+          300_000,
+          async () => {
+            await melbetOddsService
+              .getActiveMelbetLeagues({
+                forceRefresh: true,
+                signal: this.abortControllers.get(jobId)?.signal,
+              })
+              .catch(() => []);
+            const [melbetFixtures] = await Promise.all([
+              melbetOddsService.scrapeUpcomingFixtures({
+                forceRefresh: true,
+                manualFullSync: true,
+                shouldStop: () => this.isTerminated(jobId),
+                signal: this.abortControllers.get(jobId)?.signal,
+              }),
+              flashscoreScraperService.syncUpcomingFlashscoreMatches({
+                shouldStop: () => this.isTerminated(jobId),
+              }),
+            ]);
+
+            if (isSqliteEnabled() && isScrapingEnabled() && !this.isTerminated(jobId)) {
+              flashscoreScraperService.seedAndSyncLeagueRegistry(melbetFixtures);
+              try {
+                const regByCode = new Map(
+                  db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r])
+                );
+                const leagueStats = new Map<
+                  string,
+                  { code: string; name: string; total: number; aligned: number; pop: number }
+                >();
+                for (const f of melbetFixtures) {
+                  const c = String(f.league || '').toLowerCase().trim();
+                  if (!c || c === 'all') continue;
+                  const hasFs = Boolean(
+                    f.flashscoreId ||
+                      flashscoreScraperService.resolveFlashscoreMatchId(
+                        f.id,
+                        f.homeTeam,
+                        f.awayTeam,
+                        f.matchDate
+                      )
+                  );
+                  const prev = leagueStats.get(c);
+                  if (prev) {
+                    prev.total++;
+                    if (hasFs) prev.aligned++;
+                  } else {
+                    leagueStats.set(c, {
+                      code: c,
+                      name: f.leagueName || c,
+                      total: 1,
+                      aligned: hasFs ? 1 : 0,
+                      pop: getLeaguePopularityScore(f.league, f.leagueName, f.stage),
+                    });
+                  }
+                }
+                const lowAlignmentLeagues = Array.from(leagueStats.values())
+                  .filter((l) => l.total > 0 && l.aligned / l.total < 0.35)
+                  .sort((a, b) => b.total - a.total || b.pop - a.pop)
+                  .slice(0, 35);
+
+                const deadlineMs = Date.now() + 45_000;
+                const alignBatchSize = 4;
+                for (let i = 0; i < lowAlignmentLeagues.length; i += alignBatchSize) {
+                  if (this.isTerminated(jobId) || Date.now() >= deadlineMs) break;
+                  const batch = lowAlignmentLeagues.slice(i, i + alignBatchSize);
+                  await Promise.allSettled(
+                    batch.map(async (item) => {
+                      if (this.isTerminated(jobId) || Date.now() >= deadlineMs) return;
+                      const reg = regByCode.get(item.code);
+                      let path = reg?.flashscoreUrl;
+                      if (!path) {
+                        path =
+                          (await flashscoreScraperService.discoverFlashscoreTournamentPath(
+                            reg?.country,
+                            reg?.leagueName || item.name,
+                            item.code
+                          )) || undefined;
+                      }
+                      if (path) {
+                        await flashscoreScraperService
+                          .scrapeLeagueUpcomingFixtures(path, item.code, reg?.leagueName || item.name, reg?.country)
+                          .catch(() => ({ scrapedCount: 0, scheduledMatchIds: [] }));
+                      }
+                    })
+                  );
+                }
+              } catch {}
+            }
+
+            return melbetFixtures;
+          }
+        );
+
+        if (this.isTerminated(jobId)) return;
         this.recordStepAction(
           jobId,
           3,
-          'hist-sync',
-          `Archive synced: ${syncRes.matchesCount.toLocaleString()} historical matches available`,
+          'upcoming-fetch',
+          `Loaded ${upcoming.length.toLocaleString()} upcoming fixtures & aligned league registry`,
           'done',
           true
         );
-      } catch (histErr: any) {
-        if (this.isTerminated(jobId)) return;
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'SCRAPER',
-          source: 'SyncJobService',
-          message: `Step 3 historical sync notice: ${histErr?.message || histErr}. Continuing to upcoming fixtures...`,
-        });
-        const currentHist = db.getAllHistoricalMatches(5000);
-        syncRes = {
-          success: true,
-          matchesCount: currentHist.length,
-          message: `Loaded ${currentHist.length} historical matches from database.`,
-        };
-        this.recordStepAction(
-          jobId,
-          3,
-          'hist-sync',
-          `Partial archive fallback: retained ${currentHist.length.toLocaleString()} stored historical matches`,
-          'warn',
-          true
-        );
+        this.updateProgress(jobId, { upcomingCount: upcoming.length });
+        this.setStepStatus(jobId, 3, 'done');
       }
-      this.setStepStatus(jobId, 3, 'done');
+      trimTransientMemory();
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 4: Scrape ALL available upcoming fixtures exclusively from Melbet (manual Full Sync only)
-      this.updateProgress(jobId, {
-        progress: 40,
-        stepIndex: 4,
-        totalSteps: 8,
-        matchesCount: syncRes.matchesCount,
-        currentStep: 'Scraping all available upcoming fixtures across Melbet football championships...',
-      });
-      this.recordStepAction(jobId, 4, 'upcoming-fetch', 'Scraping Melbet & Flashscore upcoming fixture schedules', 'running', true);
-      const upcoming = await this.runStepWithTimeout(
-        jobId,
-        'Upcoming fixtures scrape',
-        300_000,
-        async () => {
-          await melbetOddsService
-            .getActiveMelbetLeagues({
-              forceRefresh: true,
-              signal: this.abortControllers.get(jobId)?.signal,
-            })
-            .catch(() => []);
-          const [melbetFixtures] = await Promise.all([
-            melbetOddsService.scrapeUpcomingFixtures({
-              forceRefresh: true,
-              manualFullSync: true,
-              shouldStop: () => this.isTerminated(jobId),
-              signal: this.abortControllers.get(jobId)?.signal,
-            }),
-            flashscoreScraperService.syncUpcomingFlashscoreMatches({
-              shouldStop: () => this.isTerminated(jobId),
-            }),
-          ]);
+      // Step 4: Historical Archives & Multi-Season League Results
+      let syncRes = { success: true, matchesCount: 0, message: '' };
 
-          if (isSqliteEnabled() && isScrapingEnabled() && !this.isTerminated(jobId)) {
-            flashscoreScraperService.seedAndSyncLeagueRegistry(melbetFixtures);
-            try {
-              const regByCode = new Map(
-                db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r])
-              );
-              const leagueStats = new Map<
-                string,
-                { code: string; name: string; total: number; aligned: number; pop: number }
-              >();
-              for (const f of melbetFixtures) {
-                const c = String(f.league || '').toLowerCase().trim();
-                if (!c || c === 'all') continue;
-                const hasFs = Boolean(
-                  f.flashscoreId ||
-                    flashscoreScraperService.resolveFlashscoreMatchId(
-                      f.id,
-                      f.homeTeam,
-                      f.awayTeam,
-                      f.matchDate
-                    )
-                );
-                const prev = leagueStats.get(c);
-                if (prev) {
-                  prev.total++;
-                  if (hasFs) prev.aligned++;
-                } else {
-                  leagueStats.set(c, {
-                    code: c,
-                    name: f.leagueName || c,
-                    total: 1,
-                    aligned: hasFs ? 1 : 0,
-                    pop: getLeaguePopularityScore(f.league, f.leagueName, f.stage),
-                  });
-                }
-              }
-              const lowAlignmentLeagues = Array.from(leagueStats.values())
-                .filter((l) => l.total > 0 && l.aligned / l.total < 0.35)
-                .sort((a, b) => b.total - a.total || b.pop - a.pop)
-                .slice(0, 35);
-
-              const deadlineMs = Date.now() + 45_000;
-              const alignBatchSize = 4;
-              for (let i = 0; i < lowAlignmentLeagues.length; i += alignBatchSize) {
-                if (this.isTerminated(jobId) || Date.now() >= deadlineMs) break;
-                const batch = lowAlignmentLeagues.slice(i, i + alignBatchSize);
-                await Promise.allSettled(
-                  batch.map(async (item) => {
-                    if (this.isTerminated(jobId) || Date.now() >= deadlineMs) return;
-                    const reg = regByCode.get(item.code);
-                    let path = reg?.flashscoreUrl;
-                    if (!path) {
-                      path =
-                        (await flashscoreScraperService.discoverFlashscoreTournamentPath(
-                          reg?.country,
-                          reg?.leagueName || item.name,
-                          item.code
-                        )) || undefined;
-                    }
-                    if (path) {
-                      await flashscoreScraperService
-                        .scrapeLeagueUpcomingFixtures(path, item.code, reg?.leagueName || item.name, reg?.country)
-                        .catch(() => ({ scrapedCount: 0, scheduledMatchIds: [] }));
-                    }
-                  })
-                );
-              }
-            } catch {}
-          }
-
-          return melbetFixtures;
-        }
-      );
-
-      if (this.isTerminated(jobId)) return;
-      this.recordStepAction(
-        jobId,
-        4,
-        'upcoming-fetch',
-        `Loaded ${upcoming.length.toLocaleString()} upcoming fixtures & aligned league registry`,
-        'done',
-        true
-      );
-
-      // Step 4b: Backfill historical archives for under-covered upcoming leagues discovered in Step 4
-      // (fixes the reset-sync ordering gap where Step 3 runs before upcoming_fixtures are populated)
-      if (isSqliteEnabled() && isScrapingEnabled() && upcoming.length > 0 && !this.isTerminated(jobId)) {
+      if (shouldSkipStep(4)) {
+        syncRes.matchesCount = db.getStatsSummary().totalMatches;
+      } else {
         this.updateProgress(jobId, {
-          progress: 46,
+          progress: 38,
           stepIndex: 4,
           totalSteps: 8,
           upcomingCount: upcoming.length,
-          currentStep: 'Backfilling historical archives for newly discovered under-covered leagues...',
+          currentStep: 'Scraping historical match results and multi-year tournament feeds for active leagues...',
         });
-        this.recordStepAction(
-          jobId,
-          4,
-          'league-backfill',
-          'Backfilling historical matches for under-covered upcoming leagues',
-          'running',
-          true
-        );
-        const bfRes = await this.runStepWithTimeout(
-          jobId,
-          'Upcoming leagues archive backfill',
-          95_000,
-          () =>
-            flashscoreScraperService.syncHistoricalArchivesForUpcomingLeagues(upcoming, {
-              maxLeagues: 45,
-              minHistoricalThreshold: 50,
-              maxSeasons: 2,
-              deadlineMs: 90_000,
-              shouldStop: () => this.isTerminated(jobId),
-            })
-        ).catch((bfErr: any) => {
-          if (this.isTerminated(jobId)) return { leaguesAttempted: 0, matchesInserted: 0 };
+        this.recordStepAction(jobId, 4, 'hist-sync', 'Fetching 7-day results & multi-season historical tournament feeds', 'running', true);
+
+        try {
+          syncRes = await this.runStepWithTimeout(
+            jobId,
+            'Historical archive sync',
+            180_000,
+            () =>
+              flashscoreScraperService.syncHistoricalData(7, false, {
+                skipUpcomingRefresh: true,
+                skipStandings: true,
+                shouldStop: () => this.isTerminated(jobId),
+              })
+          );
+          this.recordStepAction(
+            jobId,
+            4,
+            'hist-sync',
+            `Archive synced: ${syncRes.matchesCount.toLocaleString()} historical matches available`,
+            'done',
+            true
+          );
+        } catch (histErr: any) {
+          if (this.isTerminated(jobId)) return;
           loggerService.addLog({
             level: 'WARN',
             category: 'SCRAPER',
             source: 'SyncJobService',
-            message: `Post-Step-4 archive backfill notice: ${bfErr?.message || bfErr}`,
+            message: `Step 4 historical sync notice: ${histErr?.message || histErr}. Continuing...`,
           });
-          return { leaguesAttempted: 0, matchesInserted: 0 };
+          const currentHist = db.getAllHistoricalMatches(5000);
+          syncRes = {
+            success: true,
+            matchesCount: currentHist.length,
+            message: `Loaded ${currentHist.length} historical matches from database.`,
+          };
+          this.recordStepAction(
+            jobId,
+            4,
+            'hist-sync',
+            `Partial archive fallback: retained ${currentHist.length.toLocaleString()} stored historical matches`,
+            'warn',
+            true
+          );
+        }
+
+        // Targeted archive backfill for active leagues discovered in Step 3
+        if (isSqliteEnabled() && isScrapingEnabled() && upcoming.length > 0 && !this.isTerminated(jobId)) {
+          this.recordStepAction(
+            jobId,
+            4,
+            'league-backfill',
+            'Synchronizing multi-season archives for under-covered active leagues',
+            'running',
+            true
+          );
+          const bfRes = await this.runStepWithTimeout(
+            jobId,
+            'Upcoming leagues archive backfill',
+            95_000,
+            () =>
+              flashscoreScraperService.syncHistoricalArchivesForUpcomingLeagues(upcoming, {
+                maxLeagues: 45,
+                minHistoricalThreshold: 50,
+                maxSeasons: 2,
+                deadlineMs: 90_000,
+                shouldStop: () => this.isTerminated(jobId),
+              })
+          ).catch((bfErr: any) => {
+            if (this.isTerminated(jobId)) return { leaguesAttempted: 0, matchesInserted: 0 };
+            loggerService.addLog({
+              level: 'WARN',
+              category: 'SCRAPER',
+              source: 'SyncJobService',
+              message: `Step 4 active league archive backfill notice: ${bfErr?.message || bfErr}`,
+            });
+            return { leaguesAttempted: 0, matchesInserted: 0 };
+          });
+          this.recordStepAction(
+            jobId,
+            4,
+            'league-backfill',
+            `Backfilled ${bfRes.matchesInserted.toLocaleString()} matches across ${bfRes.leaguesAttempted} active leagues`,
+            'done',
+            true
+          );
+          syncRes.matchesCount += bfRes.matchesInserted;
+        }
+
+        this.updateProgress(jobId, {
+          progress: 46,
+          matchesCount: syncRes.matchesCount,
         });
-        this.recordStepAction(
-          jobId,
-          4,
-          'league-backfill',
-          `Backfilled ${bfRes.matchesInserted.toLocaleString()} matches across ${bfRes.leaguesAttempted} leagues`,
-          'done',
-          true
-        );
+        this.setStepStatus(jobId, 4, 'done');
       }
-      this.setStepStatus(jobId, 4, 'done');
+      trimTransientMemory();
 
       if (this.isTerminated(jobId)) return;
 
       // Step 5: Scrape standings for all discovered & catalog leagues via official Flashscore endpoints
-      this.updateProgress(jobId, {
-        progress: 52,
-        stepIndex: 5,
-        totalSteps: 8,
-        upcomingCount: upcoming.length,
-        currentStep: 'Discovering and scraping standings tables for all catalog leagues...',
-      });
-      this.recordStepAction(jobId, 5, 'standings-scan', 'Discovering & syncing standings tables across catalog leagues', 'running', true);
-      const standRes = await this.runStepWithTimeout(
-        jobId,
-        'All-catalog standings sync',
-        180_000,
-        () =>
-          flashscoreScraperService.syncAllCatalogStandings(
-            (processed, total, saved) => {
-              if (this.isTerminated(jobId)) return;
-              const pct = total > 0 ? Math.min(68, Math.round(52 + (processed / total) * 16)) : 60;
-              this.recordStepAction(
-                jobId,
-                5,
-                'standings-scan',
-                `Standings progress: ${processed}/${total} leagues checked (${saved} tables saved)`,
-                'running'
-              );
-              this.updateProgress(jobId, {
-                progress: pct,
-                stepIndex: 5,
-                totalSteps: 8,
-                currentStep: `Scraping league standings (${processed}/${total} checked, ${saved} tables saved)...`,
-              });
-            },
-            { shouldStop: () => this.isTerminated(jobId) }
-          )
-      ).catch((standErr: any) => {
-        if (this.isTerminated(jobId)) return { totalAttempted: 0, savedCount: 0 };
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'SCRAPER',
-          source: 'SyncJobService',
-          message: `Full data sync standings notice: ${standErr?.message || standErr}`,
+      if (shouldSkipStep(5)) {
+        // Step 5 skipped during stage resumption
+      } else {
+        this.updateProgress(jobId, {
+          progress: 52,
+          stepIndex: 5,
+          totalSteps: 8,
+          upcomingCount: upcoming.length,
+          currentStep: 'Discovering and scraping standings tables for all catalog leagues...',
         });
-        return { totalAttempted: 0, savedCount: 0 };
-      });
-      this.recordStepAction(
-        jobId,
-        5,
-        'standings-scan',
-        `Standings sync complete: ${standRes.savedCount} saved (${standRes.totalAttempted} leagues checked)`,
-        'done',
-        true
-      );
-      this.setStepStatus(jobId, 5, 'done');
-
-      if (this.isTerminated(jobId)) return;
-
-      // Step 6: Hydrate H2H & recent form (SQLite historical for Melbet fixtures, Flashscore feeds where applicable)
-      this.updateProgress(jobId, {
-        progress: 70,
-        stepIndex: 6,
-        totalSteps: 8,
-        upcomingCount: upcoming.length,
-        currentStep: 'Building Head-to-Head (H2H) & recent form profiles for upcoming matches...',
-      });
-      this.recordStepAction(
-        jobId,
-        6,
-        'h2h-prefetch',
-        `Building H2H & recent form profiles (${Math.min(450, upcoming.length)} priority fixtures)`,
-        'running',
-        true
-      );
-      const h2hPrefetched = await this.runStepWithTimeout(
-        jobId,
-        'H2H prefetch',
-        100_000,
-        () =>
-          flashscoreScraperService.prefetchH2HForUpcomingFixtures(
-            upcoming,
-            450,
-            8,
-            () => this.isTerminated(jobId)
-          )
-      ).catch((h2hErr: any) => {
-        if (this.isTerminated(jobId)) return 0;
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'SCRAPER',
-          source: 'SyncJobService',
-          message: `Full data sync H2H prefetch notice: ${h2hErr?.message || h2hErr}`,
-        });
-        return 0;
-      });
-      this.recordStepAction(
-        jobId,
-        6,
-        'h2h-prefetch',
-        `H2H & recent form profiles updated (${h2hPrefetched} hydrated)`,
-        'done',
-        true
-      );
-
-      if (this.isTerminated(jobId)) return;
-
-      this.recordStepAction(
-        jobId,
-        6,
-        'tactical-prefetch',
-        'Fetching tactical match summaries & squad absences',
-        'running',
-        true
-      );
-      const tacPrefetched = await this.runStepWithTimeout(
-        jobId,
-        'Tactical summary prefetch',
-        45_000,
-        () =>
-          flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
-            upcoming,
-            80,
-            6,
-            () => this.isTerminated(jobId)
-          )
-      ).catch((tacErr: any) => {
-        if (this.isTerminated(jobId)) return 0;
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'SCRAPER',
-          source: 'SyncJobService',
-          message: `Full data sync tactical summary notice: ${tacErr?.message || tacErr}`,
-        });
-        return 0;
-      });
-      this.recordStepAction(
-        jobId,
-        6,
-        'tactical-prefetch',
-        `Tactical context captured for ${tacPrefetched} upcoming fixtures`,
-        'done',
-        true
-      );
-      this.setStepStatus(jobId, 6, 'done');
-
-      if (this.isTerminated(jobId)) return;
-
-      // Step 7: Scrape Melbet pre-match all-markets odds (unlimited upcoming matches) & enrich recent shot statistics
-      this.updateProgress(jobId, {
-        progress: 80,
-        stepIndex: 7,
-        totalSteps: 8,
-        currentStep: `Scraping Melbet market odds for all ${upcoming.length} upcoming matches across active leagues...`,
-      });
-      this.recordStepAction(
-        jobId,
-        7,
-        'melbet-odds',
-        `Scraping Melbet all-market odds for ${upcoming.length.toLocaleString()} upcoming matches`,
-        'running',
-        true
-      );
-
-      // Bound Step 7 within remaining job runtime budget (reserving >=105s for shot telemetry, live scores & finalization)
-      const maxJobEndAt = job.startTime + FULL_SYNC_MAX_DURATION_MS;
-      const reserveAfterMelbetMs = 105_000;
-      const remainingMelbetBudgetMs = Math.max(60_000, maxJobEndAt - Date.now() - reserveAfterMelbetMs);
-      const melbetPrefetchTimeout = Math.min(
-        Math.max(150_000, upcoming.length * 600),
-        remainingMelbetBudgetMs
-      );
-      const melbetSoftDeadlineMs = Date.now() + Math.max(45_000, melbetPrefetchTimeout - 6_000);
-
-      const jobController = this.abortControllers.get(jobId);
-      const melbetStepController = new AbortController();
-      const onJobAbortForMelbet = () => {
-        if (!melbetStepController.signal.aborted) {
-          melbetStepController.abort(new Error('Parent sync job aborted'));
-        }
-      };
-      if (jobController) {
-        if (jobController.signal.aborted) {
-          onJobAbortForMelbet();
-        } else {
-          jobController.signal.addEventListener('abort', onJobAbortForMelbet, { once: true });
-        }
-      }
-      const melbetDeadlineTimer = setTimeout(() => {
-        if (!melbetStepController.signal.aborted) {
-          melbetStepController.abort(new Error('Step 7 budget reached, flushing captured Melbet odds'));
-        }
-      }, Math.max(45_000, melbetPrefetchTimeout - 6_000));
-      if (typeof (melbetDeadlineTimer as any)?.unref === 'function') {
-        (melbetDeadlineTimer as any).unref();
-      }
-
-      let melbetFetchedLast = 0;
-      let melbetProcessedLast = 0;
-      try {
-        await this.runStepWithTimeout(
+        this.recordStepAction(jobId, 5, 'standings-scan', 'Discovering & syncing standings tables across catalog leagues', 'running', true);
+        const standRes = await this.runStepWithTimeout(
           jobId,
-          'Melbet market odds prefetch',
-          melbetPrefetchTimeout,
+          'All-catalog standings sync',
+          180_000,
           () =>
-            melbetOddsService.prefetchOddsForUpcomingFixtures(
-              upcoming,
-              0, // 0 = all upcoming matches across all active leagues without limit
-              runtimeConstraints.scraperMaxConcurrency,
-              (processed, total, fetchedCount) => {
+            flashscoreScraperService.syncAllCatalogStandings(
+              (processed, total, saved) => {
                 if (this.isTerminated(jobId)) return;
-                melbetProcessedLast = processed;
-                melbetFetchedLast = fetchedCount;
-                const pct = total > 0 ? Math.min(88, Math.round(80 + (processed / total) * 8)) : 84;
+                const pct = total > 0 ? Math.min(68, Math.round(52 + (processed / total) * 16)) : 60;
                 this.recordStepAction(
                   jobId,
-                  7,
-                  'melbet-odds',
-                  `Melbet odds capture: ${processed}/${total} matches (${fetchedCount} captured)`,
+                  5,
+                  'standings-scan',
+                  `Standings progress: ${processed}/${total} leagues checked (${saved} tables saved)`,
                   'running'
                 );
                 this.updateProgress(jobId, {
                   progress: pct,
-                  stepIndex: 7,
+                  stepIndex: 5,
                   totalSteps: 8,
-                  currentStep: `Scraping Melbet market odds (${processed}/${total} matches, ${fetchedCount} odds captured)...`,
+                  currentStep: `Scraping league standings (${processed}/${total} checked, ${saved} tables saved)...`,
                 });
               },
-              {
-                forceRefreshAll: Boolean(options.resetDatabase || options.resetRawFeeds),
-                shouldStop: () => this.isTerminated(jobId) || Date.now() >= melbetSoftDeadlineMs,
-                signal: melbetStepController.signal,
-              }
+              { shouldStop: () => this.isTerminated(jobId) }
             )
-        );
+        ).catch((standErr: any) => {
+          if (this.isTerminated(jobId)) return { totalAttempted: 0, savedCount: 0 };
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'SCRAPER',
+            source: 'SyncJobService',
+            message: `Full data sync standings notice: ${standErr?.message || standErr}`,
+          });
+          return { totalAttempted: 0, savedCount: 0 };
+        });
         this.recordStepAction(
           jobId,
-          7,
-          'melbet-odds',
-          `Melbet odds updated (${melbetFetchedLast.toLocaleString()} captured across ${melbetProcessedLast || upcoming.length} matches)`,
+          5,
+          'standings-scan',
+          `Standings sync complete: ${standRes.savedCount} saved (${standRes.totalAttempted} leagues checked)`,
           'done',
           true
         );
-      } catch (oddsErr: any) {
-        if (this.isTerminated(jobId)) return;
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'SCRAPER',
-          source: 'SyncJobService',
-          message: `Full data sync Melbet odds prefetch note: ${oddsErr?.message || oddsErr}`,
+        this.setStepStatus(jobId, 5, 'done');
+      }
+      trimTransientMemory();
+
+      if (this.isTerminated(jobId)) return;
+
+      // Step 6: Hydrate H2H & recent form (SQLite historical for Melbet fixtures, Flashscore feeds where applicable)
+      if (shouldSkipStep(6)) {
+        // Step 6 skipped during stage resumption
+      } else {
+        this.updateProgress(jobId, {
+          progress: 70,
+          stepIndex: 6,
+          totalSteps: 8,
+          upcomingCount: upcoming.length,
+          currentStep: 'Building Head-to-Head (H2H) & recent form profiles for upcoming matches...',
         });
         this.recordStepAction(
           jobId,
-          7,
-          'melbet-odds',
-          `Melbet odds partial pass (${melbetFetchedLast.toLocaleString()} captured before step cap)`,
-          'warn',
-          true
-        );
-      } finally {
-        clearTimeout(melbetDeadlineTimer);
-        if (jobController) {
-          jobController.signal.removeEventListener('abort', onJobAbortForMelbet);
-        }
-      }
-
-      if (this.isTerminated(jobId)) return;
-
-      this.updateProgress(jobId, {
-        progress: 88,
-        stepIndex: 7,
-        totalSteps: 8,
-        currentStep: 'Enriching recent shot telemetry into SQLite...',
-      });
-      this.recordStepAction(jobId, 7, 'shot-stats', 'Enriching recent match shot & corner telemetry into SQLite', 'running', true);
-
-      const shotCount = await this.runStepWithTimeout(
-        jobId,
-        'Shot statistics enrichment',
-        45_000,
-        () =>
-          flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(
-            upcoming,
-            70,
-            runtimeConstraints.scraperMaxConcurrency,
-            () => this.isTerminated(jobId)
-          )
-      ).catch((shotErr: any) => {
-        if (this.isTerminated(jobId)) return 0;
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'SCRAPER',
-          source: 'SyncJobService',
-          message: `Full data sync shot telemetry note: ${shotErr?.message || shotErr}`,
-        });
-        return 0;
-      });
-      this.recordStepAction(
-        jobId,
-        7,
-        'shot-stats',
-        `Shot telemetry enriched (${shotCount} team match feeds updated)`,
-        'done',
-        true
-      );
-      this.setStepStatus(jobId, 7, 'done');
-
-      if (this.isTerminated(jobId)) return;
-
-      const upcomingTotal = upcoming.length;
-
-      // Release large transient scraper/Melbet objects before Step 8 & worker index rebuild on Railway 512MB containers
-      melbetOddsService.trimIdleCaches();
-      upcoming.length = 0;
-      if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
-        const mem = getRuntimeMemoryStats();
-        if (mem.rssMB > mem.ramBudgetMB * 0.65) {
-          try {
-            global.gc();
-          } catch {}
-        }
-      }
-
-      // Step 8: Scrape active live scores (pure data scraping, no prediction calculation)
-      this.updateProgress(jobId, {
-        progress: 91,
-        stepIndex: 8,
-        totalSteps: 8,
-        currentStep: 'Scraping active live scores and updating database...',
-      });
-      this.recordStepAction(jobId, 8, 'live-scores', 'Fetching active live scores and attaching stored predictions', 'running', true);
-
-      const liveScores = await this.runStepWithTimeout(
-        jobId,
-        'Live scores scrape',
-        25_000,
-        () => flashscoreScraperService.getLiveScores()
-      ).catch(() => []);
-
-      if (this.isTerminated(jobId)) return;
-
-      let liveEnrichedCount = 0;
-
-      if (liveScores && liveScores.length > 0) {
-        const enrichedLive = attachPredictionsToLiveScores(liveScores);
-        await db.saveUpcomingFixtures(enrichedLive);
-        liveEnrichedCount = enrichedLive.length;
-      }
-      this.recordStepAction(
-        jobId,
-        8,
-        'live-scores',
-        `Live scores synced (${liveEnrichedCount} active matches updated)`,
-        'done',
-        true
-      );
-
-      if (this.isTerminated(jobId)) return;
-
-      if (isSqliteEnabled()) {
-        this.recordStepAction(
-          jobId,
-          8,
-          'post-sync-cal',
-          'Reconciling settled matches, refreshing league volatilities, rules & calibration profile',
+          6,
+          'h2h-prefetch',
+          `Building H2H & recent form profiles (${Math.min(450, upcoming.length)} priority fixtures)`,
           'running',
           true
         );
-        // Strict post-sync ordering: invalidate historical cache -> settle newly scraped finished results ->
-        // refresh Volatilities -> League Rules -> League Performance Rankings -> rebuild worker index
-        try {
-          ServerEngine.invalidateHistoricalUniverseCache();
-        } catch {}
-        try {
-          await predictionsDb.reconcileStaleMatches(true);
-        } catch {}
-        try {
-          const { allMatches } = ServerEngine.ensureVolatilitiesAndRulesFresh();
-          ServerEngine.ensureCalibrationProfileFresh(allMatches);
-        } catch {}
-        try {
-          leaguePerformanceDb.recomputeAndPersistRankings();
-        } catch {}
+        const h2hPrefetched = await this.runStepWithTimeout(
+          jobId,
+          'H2H prefetch',
+          100_000,
+          () =>
+            flashscoreScraperService.prefetchH2HForUpcomingFixtures(
+              upcoming,
+              450,
+              8,
+              () => this.isTerminated(jobId)
+            )
+        ).catch((h2hErr: any) => {
+          if (this.isTerminated(jobId)) return 0;
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'SCRAPER',
+            source: 'SyncJobService',
+            message: `Full data sync H2H prefetch notice: ${h2hErr?.message || h2hErr}`,
+          });
+          return 0;
+        });
         this.recordStepAction(
           jobId,
-          8,
-          'post-sync-cal',
-          'Updated league volatilities, learned rules, calibration profile & rankings',
+          6,
+          'h2h-prefetch',
+          `H2H & recent form profiles updated (${h2hPrefetched} hydrated)`,
           'done',
           true
         );
-        this.recordStepAction(jobId, 8, 'worker-index', 'Running storage optimization & warming feed index', 'running', true);
-        try {
-          if (getAutoOptimizeDbEnabled()) {
-            runSqliteStorageMaintenance({
-              preserveAllData: true,
-              vacuumIfTight: true,
-              quiet: true,
-            });
-          } else {
-            checkpointSqliteWal('PASSIVE');
-          }
-          fixturesWorkerService.invalidate('all');
-          await fixturesWorkerService.ensureIndexReady(true);
-        } catch {}
-        this.recordStepAction(jobId, 8, 'worker-index', 'Storage checkpointed & fixture index ready', 'done', true);
+
+        if (this.isTerminated(jobId)) return;
+
+        this.recordStepAction(
+          jobId,
+          6,
+          'tactical-prefetch',
+          'Fetching tactical match summaries & squad absences',
+          'running',
+          true
+        );
+        const tacPrefetched = await this.runStepWithTimeout(
+          jobId,
+          'Tactical summary prefetch',
+          45_000,
+          () =>
+            flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
+              upcoming,
+              80,
+              6,
+              () => this.isTerminated(jobId)
+            )
+        ).catch((tacErr: any) => {
+          if (this.isTerminated(jobId)) return 0;
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'SCRAPER',
+            source: 'SyncJobService',
+            message: `Full data sync tactical summary notice: ${tacErr?.message || tacErr}`,
+          });
+          return 0;
+        });
+        this.recordStepAction(
+          jobId,
+          6,
+          'tactical-prefetch',
+          `Tactical context captured for ${tacPrefetched} upcoming fixtures`,
+          'done',
+          true
+        );
+        this.setStepStatus(jobId, 6, 'done');
       }
+      trimTransientMemory();
+
+      if (this.isTerminated(jobId)) return;
+
+      // Step 7: Scrape Melbet pre-match all-markets odds & enrich recent shot statistics
+      if (shouldSkipStep(7)) {
+        // Step 7 skipped during stage resumption
+      } else {
+        this.updateProgress(jobId, {
+          progress: 80,
+          stepIndex: 7,
+          totalSteps: 8,
+          currentStep: `Scraping Melbet market odds for all ${upcoming.length} upcoming matches across active leagues...`,
+        });
+        this.recordStepAction(
+          jobId,
+          7,
+          'melbet-odds',
+          `Scraping Melbet all-market odds for ${upcoming.length.toLocaleString()} upcoming matches`,
+          'running',
+          true
+        );
+
+        // Bound Step 7 within remaining job runtime budget (reserving >=105s for shot telemetry, live scores & predictions)
+        const maxJobEndAt = job.startTime + FULL_SYNC_MAX_DURATION_MS;
+        const reserveAfterMelbetMs = 105_000;
+        const remainingMelbetBudgetMs = Math.max(60_000, maxJobEndAt - Date.now() - reserveAfterMelbetMs);
+        const melbetPrefetchTimeout = Math.min(
+          Math.max(150_000, upcoming.length * 600),
+          remainingMelbetBudgetMs
+        );
+        const melbetSoftDeadlineMs = Date.now() + Math.max(45_000, melbetPrefetchTimeout - 6_000);
+
+        const jobController = this.abortControllers.get(jobId);
+        const melbetStepController = new AbortController();
+        const onJobAbortForMelbet = () => {
+          if (!melbetStepController.signal.aborted) {
+            melbetStepController.abort(new Error('Parent sync job aborted'));
+          }
+        };
+        if (jobController) {
+          if (jobController.signal.aborted) {
+            onJobAbortForMelbet();
+          } else {
+            jobController.signal.addEventListener('abort', onJobAbortForMelbet, { once: true });
+          }
+        }
+        const melbetDeadlineTimer = setTimeout(() => {
+          if (!melbetStepController.signal.aborted) {
+            melbetStepController.abort(new Error('Step 7 budget reached, flushing captured Melbet odds'));
+          }
+        }, Math.max(45_000, melbetPrefetchTimeout - 6_000));
+        if (typeof (melbetDeadlineTimer as any)?.unref === 'function') {
+          (melbetDeadlineTimer as any).unref();
+        }
+
+        let melbetFetchedLast = 0;
+        let melbetProcessedLast = 0;
+        try {
+          await this.runStepWithTimeout(
+            jobId,
+            'Melbet market odds prefetch',
+            melbetPrefetchTimeout,
+            () =>
+              melbetOddsService.prefetchOddsForUpcomingFixtures(
+                upcoming,
+                0, // 0 = all upcoming matches across all active leagues without limit
+                runtimeConstraints.scraperMaxConcurrency,
+                (processed, total, fetchedCount) => {
+                  if (this.isTerminated(jobId)) return;
+                  melbetProcessedLast = processed;
+                  melbetFetchedLast = fetchedCount;
+                  const pct = total > 0 ? Math.min(88, Math.round(80 + (processed / total) * 8)) : 84;
+                  this.recordStepAction(
+                    jobId,
+                    7,
+                    'melbet-odds',
+                    `Melbet odds capture: ${processed}/${total} matches (${fetchedCount} captured)`,
+                    'running'
+                  );
+                  this.updateProgress(jobId, {
+                    progress: pct,
+                    stepIndex: 7,
+                    totalSteps: 8,
+                    currentStep: `Scraping Melbet market odds (${processed}/${total} matches, ${fetchedCount} odds captured)...`,
+                  });
+                },
+                {
+                  forceRefreshAll: Boolean(options.resetDatabase || options.resetRawFeeds),
+                  shouldStop: () => this.isTerminated(jobId) || Date.now() >= melbetSoftDeadlineMs,
+                  signal: melbetStepController.signal,
+                }
+              )
+          );
+          this.recordStepAction(
+            jobId,
+            7,
+            'melbet-odds',
+            `Melbet odds updated (${melbetFetchedLast.toLocaleString()} captured across ${melbetProcessedLast || upcoming.length} matches)`,
+            'done',
+            true
+          );
+        } catch (oddsErr: any) {
+          if (this.isTerminated(jobId)) return;
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'SCRAPER',
+            source: 'SyncJobService',
+            message: `Full data sync Melbet odds prefetch note: ${oddsErr?.message || oddsErr}`,
+          });
+          this.recordStepAction(
+            jobId,
+            7,
+            'melbet-odds',
+            `Melbet odds partial pass (${melbetFetchedLast.toLocaleString()} captured before step cap)`,
+            'warn',
+            true
+          );
+        } finally {
+          clearTimeout(melbetDeadlineTimer);
+          if (jobController) {
+            jobController.signal.removeEventListener('abort', onJobAbortForMelbet);
+          }
+        }
+
+        if (this.isTerminated(jobId)) return;
+
+        this.updateProgress(jobId, {
+          progress: 88,
+          stepIndex: 7,
+          totalSteps: 8,
+          currentStep: 'Enriching recent shot telemetry into SQLite...',
+        });
+        this.recordStepAction(jobId, 7, 'shot-stats', 'Enriching recent match shot & corner telemetry into SQLite', 'running', true);
+
+        const shotCount = await this.runStepWithTimeout(
+          jobId,
+          'Shot statistics enrichment',
+          45_000,
+          () =>
+            flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(
+              upcoming,
+              70,
+              runtimeConstraints.scraperMaxConcurrency,
+              () => this.isTerminated(jobId)
+            )
+        ).catch((shotErr: any) => {
+          if (this.isTerminated(jobId)) return 0;
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'SCRAPER',
+            source: 'SyncJobService',
+            message: `Full data sync shot telemetry note: ${shotErr?.message || shotErr}`,
+          });
+          return 0;
+        });
+        this.recordStepAction(
+          jobId,
+          7,
+          'shot-stats',
+          `Shot telemetry enriched (${shotCount} team match feeds updated)`,
+          'done',
+          true
+        );
+        this.setStepStatus(jobId, 7, 'done');
+      }
+      trimTransientMemory();
+
+      if (this.isTerminated(jobId)) return;
+
+      const upcomingTotal = upcoming.length || db.getUpcomingFixturesCount();
+      let liveEnrichedCount = 0;
+      let calculatedPredictionsCount = 0;
+
+      // Step 8: Live Scores, Calibration & Predictions
+      if (shouldSkipStep(8)) {
+        // Step 8 skipped during stage resumption
+      } else {
+        this.updateProgress(jobId, {
+          progress: 91,
+          stepIndex: 8,
+          totalSteps: 8,
+          currentStep: 'Scraping active live scores and updating database...',
+        });
+        this.recordStepAction(jobId, 8, 'live-scores', 'Fetching active live scores and attaching stored predictions', 'running', true);
+
+        const liveScores = await this.runStepWithTimeout(
+          jobId,
+          'Live scores scrape',
+          25_000,
+          () => flashscoreScraperService.getLiveScores()
+        ).catch(() => []);
+
+        if (this.isTerminated(jobId)) return;
+
+        if (liveScores && liveScores.length > 0) {
+          const enrichedLive = attachPredictionsToLiveScores(liveScores);
+          await db.saveUpcomingFixtures(enrichedLive);
+          liveEnrichedCount = enrichedLive.length;
+        }
+        this.recordStepAction(
+          jobId,
+          8,
+          'live-scores',
+          `Live scores synced (${liveEnrichedCount} active matches updated)`,
+          'done',
+          true
+        );
+
+        if (this.isTerminated(jobId)) return;
+
+        if (isSqliteEnabled()) {
+          this.recordStepAction(
+            jobId,
+            8,
+            'post-sync-cal',
+            'Reconciling settled matches, refreshing league volatilities, rules & calibration profile',
+            'running',
+            true
+          );
+          // Strict post-sync ordering: invalidate historical cache -> settle newly scraped finished results ->
+          // refresh Volatilities -> League Rules -> League Performance Rankings -> rebuild worker index
+          try {
+            ServerEngine.invalidateHistoricalUniverseCache();
+          } catch {}
+          try {
+            await predictionsDb.reconcileStaleMatches(true);
+          } catch {}
+          try {
+            const { allMatches } = ServerEngine.ensureVolatilitiesAndRulesFresh();
+            ServerEngine.ensureCalibrationProfileFresh(allMatches);
+          } catch {}
+          try {
+            leaguePerformanceDb.recomputeAndPersistRankings();
+          } catch {}
+          this.recordStepAction(
+            jobId,
+            8,
+            'post-sync-cal',
+            'Updated league volatilities, learned rules, calibration profile & rankings',
+            'done',
+            true
+          );
+          this.recordStepAction(jobId, 8, 'worker-index', 'Running storage optimization & warming feed index', 'running', true);
+          try {
+            if (getAutoOptimizeDbEnabled()) {
+              runSqliteStorageMaintenance({
+                preserveAllData: true,
+                vacuumIfTight: true,
+                quiet: true,
+              });
+            } else {
+              checkpointSqliteWal('PASSIVE');
+            }
+            fixturesWorkerService.invalidate('all');
+            await fixturesWorkerService.ensureIndexReady(true);
+          } catch {}
+          this.recordStepAction(jobId, 8, 'worker-index', 'Storage checkpointed & fixture index ready', 'done', true);
+        }
+
+        // Auto-calculate predictions for all unstarted upcoming fixtures so none remain unpredicted
+        if (options.autoCalculatePredictions !== false && isSqliteEnabled() && !this.isTerminated(jobId)) {
+          const unpredictedUpcoming = getUnstartedUpcomingFixturesForPrediction();
+          if (unpredictedUpcoming.length > 0) {
+            this.updateProgress(jobId, {
+              progress: 95,
+              stepIndex: 8,
+              totalSteps: 8,
+              currentStep: `Calculating Poisson predictions & market odds for ${unpredictedUpcoming.length} upcoming matches...`,
+            });
+            this.recordStepAction(
+              jobId,
+              8,
+              'auto-predictions',
+              `Calculating Poisson model & combo predictions for ${unpredictedUpcoming.length} upcoming matches`,
+              'running',
+              true
+            );
+            try {
+              const predResult = await this.runStepWithTimeout(
+                jobId,
+                'Full sync prediction calculation',
+                Math.min(300_000, unpredictedUpcoming.length * 600),
+                () =>
+                  ServerEngine.recalculateUpcomingFromDbInChunks(
+                    unpredictedUpcoming,
+                    150,
+                    (processed, total, predicted, skipped) => {
+                      if (this.isTerminated(jobId)) return;
+                      const pct = total > 0 ? Math.min(99, Math.round(95 + (processed / total) * 4)) : 98;
+                      this.recordStepAction(
+                        jobId,
+                        8,
+                        'auto-predictions',
+                        `Calculating predictions: ${processed}/${total} matches (${predicted} predicted, ${skipped} skipped)`,
+                        'running'
+                      );
+                      this.updateProgress(jobId, {
+                        progress: pct,
+                        matchesCount: predicted,
+                        skippedCount: skipped,
+                        predictionsCount: predicted,
+                      });
+                    },
+                    {
+                      skipRemoteH2H: true,
+                      alreadyClearedUpcoming: false,
+                      collectFixtures: false,
+                      shouldCancel: () => this.isTerminated(jobId),
+                    }
+                  )
+              );
+              calculatedPredictionsCount = predResult.predictedCount;
+              this.recordStepAction(
+                jobId,
+                8,
+                'auto-predictions',
+                `Prediction engine complete: ${predResult.predictedCount} matches calculated (${predResult.melbetOddsCount} with Melbet odds)`,
+                'done',
+                true
+              );
+              try {
+                checkpointSqliteWal('PASSIVE');
+                fixturesWorkerService.invalidate();
+                await fixturesWorkerService.ensureIndexReady(true);
+                await fixturesWorkerService.getFeaturedHighConfidenceTips(true).catch(() => null);
+              } catch {}
+            } catch (predErr: any) {
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'PREDICTION',
+                source: 'SyncJobService',
+                message: `Post-sync prediction calculation note: ${predErr?.message || predErr}`,
+              });
+              this.recordStepAction(
+                jobId,
+                8,
+                'auto-predictions',
+                'Completed prediction phase with partial cache retention',
+                'warn',
+                true
+              );
+            }
+          }
+        }
+        this.setStepStatus(jobId, 8, 'done');
+      }
+      trimTransientMemory();
+
       const histPredCount = predictionsDb.countHistoricalPredictions();
       invalidatePublicPerformanceCache();
 
@@ -1529,8 +1710,8 @@ export class SyncJobService {
       const totalStoredPredictions = updatedStats.predictionsCount;
 
       const finalMessage = options.resetDatabase || options.resetRawFeeds
-        ? `Full Data Sync complete (${syncRes.matchesCount} historical, ${upcomingTotal} upcoming, ${liveEnrichedCount} live)`
-        : `Full Data Sync complete (${upcomingTotal} upcoming refreshed, ${liveEnrichedCount} live)`;
+        ? `Full Data Sync complete (${syncRes.matchesCount} historical, ${upcomingTotal} upcoming, ${calculatedPredictionsCount || totalStoredPredictions} predicted, ${liveEnrichedCount} live)`
+        : `Full Data Sync complete (${upcomingTotal} upcoming refreshed, ${calculatedPredictionsCount || totalStoredPredictions} predicted, ${liveEnrichedCount} live)`;
 
       const now = Date.now();
       this.updateProgress(jobId, {
@@ -1810,11 +1991,11 @@ export class SyncJobService {
         const tacHydrated = await this.runStepWithTimeout(
           jobId,
           'Bounded tactical summary hydration',
-          20_000,
+          30_000,
           () =>
             flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
               upcoming,
-              45,
+              75,
               6,
               () => this.isTerminated(jobId)
             )

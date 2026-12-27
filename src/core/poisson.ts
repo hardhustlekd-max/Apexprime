@@ -1955,11 +1955,20 @@ export class ApexEngine {
         const valLower = val.toLowerCase();
 
         if (cat.includes('missing') || cat.includes('injury') || cat.includes('suspension')) {
-          const homeHit = valLower.includes(homeTeam.toLowerCase());
-          const awayHit = valLower.includes(awayTeam.toLowerCase());
+          const colonIdx = val.indexOf(':');
+          const sideLabel = colonIdx > 0 ? val.slice(0, colonIdx).trim() : '';
+          const playerListVal = colonIdx > 0 ? val.slice(colonIdx + 1).trim() : val;
+          const hSideScore = sideLabel ? teamMatchScore(sideLabel, homeTeam) : 0;
+          const aSideScore = sideLabel ? teamMatchScore(sideLabel, awayTeam) : 0;
+          const homeHit = sideLabel
+            ? (hSideScore >= 65 && hSideScore >= aSideScore)
+            : valLower.includes(homeTeam.toLowerCase());
+          const awayHit = sideLabel
+            ? (aSideScore >= 65 && aSideScore > hSideScore)
+            : valLower.includes(awayTeam.toLowerCase());
 
           if (homeHit) {
-            const { gkCount, dfCount, fwCount, mfCount, totalTokens } = parsePositionImpact(val);
+            const { gkCount, dfCount, fwCount, mfCount, totalTokens } = parsePositionImpact(playerListVal);
             if (gkCount > 0 || dfCount > 0 || fwCount > 0 || mfCount > 0) {
               homeInjuriesDetailed = true;
               if (gkCount > 0) {
@@ -1988,7 +1997,7 @@ export class ApexEngine {
           }
 
           if (awayHit) {
-            const { gkCount, dfCount, fwCount, mfCount, totalTokens } = parsePositionImpact(val);
+            const { gkCount, dfCount, fwCount, mfCount, totalTokens } = parsePositionImpact(playerListVal);
             if (gkCount > 0 || dfCount > 0 || fwCount > 0 || mfCount > 0) {
               awayInjuriesDetailed = true;
               if (gkCount > 0) {
@@ -3097,6 +3106,7 @@ export class ApexEngine {
     };
 
     let marketOddsWeight = 0;
+    let totalsOnlyMarketWeight = 0;
     let mktHomeProb = 0;
     let mktDrawProb = 0;
     let mktAwayProb = 0;
@@ -3191,6 +3201,14 @@ export class ApexEngine {
       mktOver35Prob = pO35 ?? estimateSingleSideOverProb(o35Odd, u35Odd, marketOdds.over35ImpliedProb);
       const mktOver45Prob = pO45;
       mktBttsYesProb = pBtts ?? (marketOdds.bttsYesImpliedProb ? marketOdds.bttsYesImpliedProb / 1.085 : undefined);
+      if (
+        mktOver15Prob !== undefined ||
+        mktOver25Prob !== undefined ||
+        mktOver35Prob !== undefined ||
+        mktBttsYesProb !== undefined
+      ) {
+        totalsOnlyMarketWeight = hasPairedOver25 || hasPairedBtts ? 0.44 : 0.34;
+      }
 
       if (
         rawH !== undefined &&
@@ -3423,10 +3441,17 @@ export class ApexEngine {
     }
 
     // Single-source-of-truth: Elo, Standings, Schedule, Tactical, and Market Odds are already embedded in (λ, μ).
-    // Do NOT double-count them with stacked 1X2 post-blends or double-smooth volatility via temperature scaling.
+    // Apply subtle tail temperature dampening ONLY on volatile competitions (V_L > 1.05) so extreme probabilities stay calibrated.
+    const volatilityTailTemp = vL > 1.05 ? Math.min(1.20, Math.pow(vL, 0.30 * alpha)) : 1.0;
     let finalHomeWin = homeWinProbRaw;
     let finalDraw = drawProbRaw;
     let finalAwayWin = awayWinProbRaw;
+    if (volatilityTailTemp > 1.001) {
+      const invT = 1 / volatilityTailTemp;
+      finalHomeWin = Math.pow(Math.max(1e-6, finalHomeWin), invT);
+      finalDraw = Math.pow(Math.max(1e-6, finalDraw), invT);
+      finalAwayWin = Math.pow(Math.max(1e-6, finalAwayWin), invT);
+    }
 
     const sum1X2 = finalHomeWin + finalDraw + finalAwayWin || 1.0;
     finalHomeWin /= sum1X2;
@@ -3448,7 +3473,7 @@ export class ApexEngine {
       leagueName: volatilityConfig?.leagueName || standings?.leagueName,
       volatilityCoefficient: Number(vL.toFixed(3)),
       temperatureAlpha: Number(alpha.toFixed(3)),
-      temperature: 1.0,
+      temperature: Number(volatilityTailTemp.toFixed(3)),
       effectiveEloKs: [Number((28 / vL).toFixed(2))],
       effectivePriorWeight: Number(effectiveGoalPriorWeight.toFixed(2)),
       monteCarloSigma: monteCarlo.sigmaEffective,
@@ -3494,8 +3519,9 @@ export class ApexEngine {
 
     // Apply out-of-sample Platt/logit calibration strictly matching the prediction's regime
     // (never warp Melbet-anchored predictions with STATS_ONLY Platt distortions).
+    const effectiveTotalsMarketWeight = marketOddsWeight > 0 ? marketOddsWeight : totalsOnlyMarketWeight;
     const predictionRegime: 'ODDS_ANCHORED' | 'STATS_ONLY' =
-      marketOddsWeight > 0 ? 'ODDS_ANCHORED' : 'STATS_ONLY';
+      effectiveTotalsMarketWeight > 0 ? 'ODDS_ANCHORED' : 'STATS_ONLY';
     const resolvedCalProfile = getCalibrationProfileForRegime(
       options?.calibrationProfile,
       predictionRegime
@@ -3522,9 +3548,21 @@ export class ApexEngine {
     let calibratedOver35 = over35ProbRaw;
     let calibratedBtts = Math.max(0.01, Math.min(0.99, bttsProbRaw));
 
+    if (volatilityTailTemp > 1.001) {
+      const temperBin = (p: number): number => {
+        const c = Math.max(0.01, Math.min(0.99, p));
+        const z = Math.log(c / (1 - c)) / volatilityTailTemp;
+        return Math.max(0.01, Math.min(0.99, 1 / (1 + Math.exp(-z))));
+      };
+      calibratedOver15 = temperBin(calibratedOver15);
+      calibratedOver25 = temperBin(calibratedOver25);
+      calibratedOver35 = temperBin(calibratedOver35);
+      calibratedBtts = temperBin(calibratedBtts);
+    }
+
     // Phase 3: Strong logit-space reconciliation against Melbet Totals & BTTS odds
-    // (paired lines use sharp bookmaker-anchored weights; unpaired single-side odds apply lighter fallback)
-    if (marketOddsWeight > 0) {
+    // (works even when only Totals/BTTS Melbet odds exist without full 1X2 odds).
+    if (effectiveTotalsMarketWeight > 0) {
       const clampP = (p: number) => Math.max(0.01, Math.min(0.99, p));
       const blendLogit = (pModel: number, pMarket: number, w: number) => {
         const pm = clampP(pModel);
@@ -3535,24 +3573,24 @@ export class ApexEngine {
 
       if (mktOver15Prob !== undefined) {
         const wO15 = hasPairedOver15
-          ? Math.min(0.58, Math.max(0.42, marketOddsWeight * 0.98))
-          : Math.min(0.34, marketOddsWeight * 0.58);
+          ? Math.min(0.58, Math.max(0.42, effectiveTotalsMarketWeight * 0.98))
+          : Math.min(0.34, effectiveTotalsMarketWeight * 0.58);
         calibratedOver15 = blendLogit(calibratedOver15, mktOver15Prob, wO15);
       }
       if (mktOver25Prob !== undefined) {
         const wO25 = hasPairedOver25
-          ? Math.min(0.68, Math.max(0.52, marketOddsWeight * 1.15))
-          : Math.min(0.38, marketOddsWeight * 0.65);
+          ? Math.min(0.68, Math.max(0.52, effectiveTotalsMarketWeight * 1.15))
+          : Math.min(0.38, effectiveTotalsMarketWeight * 0.65);
         calibratedOver25 = blendLogit(calibratedOver25, mktOver25Prob, wO25);
       }
       if (mktOver35Prob !== undefined) {
         const wO35 = hasPairedOver35
-          ? Math.min(0.64, Math.max(0.48, marketOddsWeight * 1.08))
-          : Math.min(0.36, marketOddsWeight * 0.62);
+          ? Math.min(0.64, Math.max(0.48, effectiveTotalsMarketWeight * 1.08))
+          : Math.min(0.36, effectiveTotalsMarketWeight * 0.62);
         calibratedOver35 = blendLogit(calibratedOver35, mktOver35Prob, wO35);
       }
       if (hasPairedBtts && mktBttsYesProb !== undefined) {
-        const wBtts = Math.min(0.76, Math.max(0.55, marketOddsWeight * 1.38));
+        const wBtts = Math.min(0.76, Math.max(0.55, effectiveTotalsMarketWeight * 1.38));
         calibratedBtts = blendLogit(calibratedBtts, mktBttsYesProb, wBtts);
       }
 
