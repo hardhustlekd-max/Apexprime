@@ -10,7 +10,6 @@ import {
   CheckCircle2,
   XCircle,
   Clock,
-  Coins,
   Trash2,
   MinusCircle,
   ChevronRight,
@@ -157,32 +156,6 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     { runOnVisible: false }
   );
 
-  const stats = useMemo(() => {
-    let pending = 0;
-    let won = 0;
-    let lost = 0;
-    let totalStaked = 0;
-    let totalWon = 0;
-    for (const b of bets) {
-      totalStaked += b.stake;
-      if (b.status === 'PENDING') pending++;
-      else if (b.status === 'WON') {
-        won++;
-        totalWon += b.potentialWin;
-      } else if (b.status === 'LOST') {
-        lost++;
-      }
-    }
-    return {
-      total: bets.length,
-      pending,
-      won,
-      lost,
-      totalStaked,
-      totalWon,
-    };
-  }, [bets]);
-
   return (
     <div className="max-w-4xl mx-auto w-full space-y-3 font-sans">
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -213,36 +186,6 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
           >
             <span>{isLoading || isLiveSyncing ? 'Refreshing...' : 'Refresh'}</span>
           </Button>
-        </div>
-      </div>
-
-      {/* Summary KPI Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
-          <span className="text-xs font-medium text-theme-dim">Total Bets</span>
-          <span className="text-xl font-bold text-theme-main tabular-nums mt-1.5">{stats.total}</span>
-        </div>
-        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
-          <span className="text-xs font-medium text-theme-dim">Pending</span>
-          <span className="text-xl font-bold text-theme-warning tabular-nums mt-1.5">{stats.pending}</span>
-        </div>
-        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
-          <span className="text-xs font-medium text-theme-dim">Won</span>
-          <div className="mt-1.5">
-            <span className="text-xl font-bold text-theme-success tabular-nums">{stats.won}</span>
-            {stats.totalWon > 0 && (
-              <span className="text-xs font-medium text-theme-success/90 block truncate mt-0.5">
-                {formatBirr(stats.totalWon, { short: true, trimZeroDecimals: true })}
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-between">
-          <span className="text-xs font-medium text-theme-dim">Total Staked</span>
-          <span className="text-xl font-bold text-theme-main tabular-nums mt-1.5 flex items-center gap-1.5">
-            <Coins className="w-4 h-4 text-theme-sub shrink-0" />
-            <span>{formatBirr(stats.totalStaked)}</span>
-          </span>
         </div>
       </div>
 
