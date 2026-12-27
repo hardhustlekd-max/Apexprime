@@ -59,7 +59,6 @@ import {
   resolveTierRuleFallback,
 } from '../core/leagueRules.js';
 import {
-  Badge,
   Button,
   EmptyState,
   FavoriteStarButton,
@@ -796,7 +795,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         isFavLeague: boolean;
         groupRanking: LeagueOptionDTO | null;
         ruleBadge: ReturnType<typeof formatLeagueRuleBadge>;
-        ruleBadgeVariant: Exclude<ReturnType<typeof formatLeagueRuleBadge>['variant'], 'neutral'> | 'default';
       }
     >();
     for (const group of paginatedCardsLeagues) {
@@ -806,12 +804,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
         resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
       const ruleBadge = formatLeagueRuleBadge(groupRule);
-      const ruleBadgeVariant = ruleBadge.variant === 'neutral' ? 'default' : ruleBadge.variant;
       meta.set(group.headerKey, {
         isFavLeague,
         groupRanking,
         ruleBadge,
-        ruleBadgeVariant,
       });
     }
     return meta;
@@ -923,9 +919,13 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       : 'No historical predictions found';
 
   return (
-    <div className="space-y-3 font-sans flex-1 flex flex-col pb-28 sm:pb-32">
+    <div className="space-y-3.5 font-sans flex-1 flex flex-col pb-28 sm:pb-32">
       {/* 7-Day Date Strip */}
-      <div className="grid grid-cols-7 gap-1 items-center w-full p-1 rounded-2xl bg-theme-card border border-theme-subdued">
+      <div
+        role="group"
+        aria-label="Select match date"
+        className="grid grid-cols-7 gap-1 items-stretch w-full p-1 rounded-2xl bg-theme-card border border-theme-subdued"
+      >
         {calendarDays.map((cd) => {
           const isSelected =
             resolvedDateFilter.kind === 'SINGLE' && resolvedDateFilter.dayIndex === cd.index;
@@ -933,6 +933,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             resolvedDateFilter.kind === 'RANGE' &&
             cd.dateStr >= resolvedDateFilter.startDate &&
             cd.dateStr <= resolvedDateFilter.endDate;
+          const isToday = cd.index === 0;
 
           return (
             <button
@@ -941,27 +942,31 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
               onClick={() => handleSelectDateFilter(cd.filterKey)}
               aria-pressed={isSelected || isInRange}
               title={cd.fullLabel}
-              className={`h-10 rounded-xl flex flex-col items-center justify-center transition-colors duration-150 cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent border ${
+              className={`min-h-[2.875rem] py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition-[background-color,color,box-shadow,transform] duration-150 cursor-pointer active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                 isSelected
-                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary'
+                  ? 'bg-theme-primary text-theme-primary-text shadow-theme-sm'
                   : isInRange
-                  ? 'bg-theme-subtle border-transparent text-theme-main'
-                  : 'bg-transparent border-transparent hover:bg-theme-subtle/70 text-theme-sub hover:text-theme-main'
+                  ? 'bg-theme-subtle text-theme-main'
+                  : 'bg-transparent hover:bg-theme-subtle/75 text-theme-sub hover:text-theme-main'
               }`}
             >
               <span
+                className={`text-2xs leading-none tracking-[0.02em] ${
+                  isSelected
+                    ? 'font-semibold text-theme-primary-text/85'
+                    : isToday
+                    ? 'font-semibold text-theme-primary'
+                    : 'font-medium text-theme-dim'
+                }`}
+              >
+                {isToday ? 'Today' : cd.dayTwoLetter}
+              </span>
+              <span
                 className={`text-sm tabular-nums leading-none tracking-[-0.01em] ${
-                  isSelected ? 'font-bold text-theme-primary' : 'font-semibold text-theme-main'
+                  isSelected ? 'font-bold text-theme-primary-text' : 'font-semibold text-theme-main'
                 }`}
               >
                 {cd.dayNum}
-              </span>
-              <span
-                className={`text-2xs leading-none mt-1 ${
-                  isSelected ? 'font-semibold text-theme-primary' : 'font-medium text-theme-dim'
-                }`}
-              >
-                {cd.dayTwoLetter}
               </span>
             </button>
           );
@@ -975,7 +980,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           value={activeScope}
           onChange={(val) => setActiveScope(val)}
           variant="card"
-          size="sm"
+          size="md"
           className="flex-1 min-w-0"
           ariaLabel="Match scope"
         />
@@ -984,7 +989,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           id="subtab-filters-btn"
           type="button"
           onClick={() => setIsFilterOpen(true)}
-          className={`h-[2.2rem] px-3 rounded-xl border text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+          className={`h-[2.45rem] px-3.5 rounded-xl border text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
             activeFilterCount > 0
               ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
               : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-subtle font-medium'
@@ -1126,13 +1131,12 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             const isFavLeague = cachedMeta.isFavLeague;
             const groupRanking = cachedMeta.groupRanking;
             const ruleBadge = cachedMeta.ruleBadge;
-            const ruleBadgeVariant = cachedMeta.ruleBadgeVariant;
 
             return (
               <div key={group.headerKey} className="bg-theme-card border border-theme-subdued rounded-2xl overflow-hidden">
                 <div
-                  className={`w-full min-h-[2.5rem] flex items-center justify-between gap-2 px-3.5 py-2 transition-colors select-none ${
-                    isCollapsed ? 'bg-transparent hover:bg-theme-subtle/50' : 'bg-theme-card border-b border-theme-subdued'
+                  className={`w-full min-h-[2.875rem] flex items-center justify-between gap-2.5 px-3.5 sm:px-4 py-2.5 transition-colors select-none ${
+                    isCollapsed ? 'bg-transparent hover:bg-theme-subtle/40' : 'bg-theme-subtle/40 border-b border-theme-subdued'
                   }`}
                 >
                   <FavoriteStarButton
@@ -1151,60 +1155,84 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                     onClick={() => toggleLeagueExpand(group.headerKey)}
                     aria-expanded={isExpanded}
                     aria-controls={panelId}
-                    className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                    className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                   >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center sm:gap-2">
                       <span
-                        className={`font-semibold text-xs leading-snug tracking-[-0.01em] text-theme-main ${
-                          isCollapsed ? 'truncate' : 'break-words'
-                        }`}
+                        className="font-semibold text-sm leading-snug tracking-[-0.015em] text-theme-main truncate"
                         title={group.leagueName}
                       >
                         {group.leagueName}
                       </span>
-                      {group.subDivision && group.subDivision !== group.leagueName && (
-                        <span className="text-2xs font-normal text-theme-sub truncate hidden sm:inline">
-                          · {group.subDivision}
+                      <div className="flex items-center gap-1.5 min-w-0 text-xs text-theme-dim tabular-nums">
+                        {group.subDivision && group.subDivision !== group.leagueName && (
+                          <span className="truncate hidden sm:inline">
+                            {group.subDivision}
+                          </span>
+                        )}
+                        {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined ? (
+                          <>
+                            {group.subDivision && group.subDivision !== group.leagueName && (
+                              <span aria-hidden="true" className="hidden sm:inline">·</span>
+                            )}
+                            <span
+                              className="text-theme-success font-medium whitespace-nowrap"
+                              title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Top #{groupRanking.topWinningRank} ({groupRanking.historyWinRate ?? 0}%)
+                            </span>
+                          </>
+                        ) : groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined ? (
+                          <>
+                            {group.subDivision && group.subDivision !== group.leagueName && (
+                              <span aria-hidden="true" className="hidden sm:inline">·</span>
+                            )}
+                            <span
+                              className="text-theme-danger font-medium whitespace-nowrap"
+                              title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Risk #{groupRanking.mostLosingRank} ({groupRanking.historyLossRate ?? 0}%)
+                            </span>
+                          </>
+                        ) : null}
+                        <span
+                          aria-hidden="true"
+                          className={
+                            groupRanking?.isTopWinning || groupRanking?.isMostLosing
+                              ? 'inline'
+                              : group.subDivision && group.subDivision !== group.leagueName
+                              ? 'hidden sm:inline'
+                              : 'hidden'
+                          }
+                        >
+                          ·
                         </span>
-                      )}
+                        <span
+                          className={`whitespace-nowrap truncate ${
+                            ruleBadge.variant === 'warning'
+                              ? 'text-theme-warning font-medium'
+                              : ruleBadge.variant === 'accent'
+                              ? 'text-theme-primary font-medium'
+                              : ruleBadge.variant === 'info'
+                              ? 'text-theme-info font-medium'
+                              : ruleBadge.variant === 'success'
+                              ? 'text-theme-success font-medium'
+                              : 'text-theme-dim'
+                          }`}
+                          title={ruleBadge.title}
+                        >
+                          <span className="sm:hidden">{ruleBadge.shortTag}</span>
+                          <span className="hidden sm:inline">{ruleBadge.label}</span>
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                      {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined ? (
-                        <Badge
-                          variant="success"
-                          size="xs"
-                          title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                        >
-                          <span className="sm:hidden">Top #{groupRanking.topWinningRank}</span>
-                          <span className="hidden sm:inline">
-                            Top #{groupRanking.topWinningRank} · {groupRanking.historyWinRate ?? 0}%
-                          </span>
-                        </Badge>
-                      ) : groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined ? (
-                        <Badge
-                          variant="danger"
-                          size="xs"
-                          title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                        >
-                          <span className="sm:hidden">Risk #{groupRanking.mostLosingRank}</span>
-                          <span className="hidden sm:inline">
-                            Losing #{groupRanking.mostLosingRank} · {groupRanking.historyLossRate ?? 0}%
-                          </span>
-                        </Badge>
-                      ) : null}
-                      <Badge variant={ruleBadgeVariant} size="xs" title={ruleBadge.title}>
-                        <span className="sm:hidden">{ruleBadge.shortTag}</span>
-                        <span className="hidden sm:inline">{ruleBadge.label}</span>
-                      </Badge>
-                      <span className="h-[1.25rem] min-w-[1.375rem] px-1.5 rounded-md bg-theme-subtle text-theme-sub text-2xs font-medium tabular-nums flex items-center justify-center">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-medium text-theme-dim tabular-nums">
                         {totalGroupMatches}
                       </span>
-                      <span className="text-2xs font-normal text-theme-sub hidden sm:inline">
-                        {isCollapsed ? 'Expand' : 'Collapse'}
-                      </span>
                       <ChevronDown
-                        className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${
-                          isCollapsed ? 'rotate-0 text-theme-sub' : 'rotate-180 text-theme-primary'
+                        className={`w-4 h-4 shrink-0 transition-transform duration-200 ${
+                          isCollapsed ? 'rotate-0 text-theme-dim' : 'rotate-180 text-theme-primary'
                         }`}
                         aria-hidden="true"
                       />

@@ -20,7 +20,7 @@ import {
   formatLeagueRuleBadge,
   resolveTierRuleFallback,
 } from '../core/leagueRules.js';
-import { Badge, FavoriteStarButton, PaginationBar, TeamAvatar, TeamName } from './ui/index.js';
+import { FavoriteStarButton, PaginationBar, TeamAvatar, TeamName } from './ui/index.js';
 
 interface SimplifiedPredictionsWireframeProps {
   fixtures: Fixture[];
@@ -247,6 +247,11 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
       ((marketFilter === 'BTTS' || marketFilter === 'DOUBLE_CHANCE') && pick!.probabilityPercent < 55));
   const isSkipPick = tier === 'SKIP' || isTwoWayCoinFlip;
 
+  const isFinished = fixture.status === 'FINISHED';
+  const hasScore = Boolean(fixture.score && fixture.score.home !== undefined && fixture.score.away !== undefined);
+  const homeWonScore = isFinished && hasScore && (fixture.score!.home ?? 0) > (fixture.score!.away ?? 0);
+  const awayWonScore = isFinished && hasScore && (fixture.score!.away ?? 0) > (fixture.score!.home ?? 0);
+
   return (
     <div
       role="button"
@@ -259,19 +264,40 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
           onSelectDetail(fixture);
         }
       }}
-      className={`list-item-contain group flex items-center justify-between min-h-[2.75rem] px-2.5 py-1 border-b border-theme-subdued last:border-b-0 transition-colors duration-150 cursor-pointer gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+      className={`list-item-contain group flex items-center justify-between min-h-[3.5rem] px-3 sm:px-4 py-2 border-b border-theme-subdued last:border-b-0 transition-colors duration-150 cursor-pointer gap-2 sm:gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
         isSelected
-          ? 'bg-theme-primary-subtle'
+          ? 'bg-theme-primary-subtle/80'
           : isLive
-          ? 'bg-rose-500/[0.06] hover:bg-rose-500/[0.10]'
-          : 'bg-transparent hover:bg-theme-subtle'
+          ? 'bg-rose-500/[0.045] hover:bg-rose-500/[0.085]'
+          : 'bg-transparent hover:bg-theme-subtle/55'
       }`}
     >
+      {/* Left Time / Status Gutter */}
+      <div className="w-[2.875rem] sm:w-[3.375rem] pr-2 sm:pr-2.5 border-r border-theme-subdued flex flex-col items-center justify-center text-center shrink-0 tabular-nums self-stretch">
+        {isLive ? (
+          <>
+            <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-live leading-tight">
+              <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse shrink-0" />
+              <span>Live</span>
+            </span>
+            {fixture.minute ? (
+              <span className="text-2xs font-semibold text-theme-live leading-tight mt-0.5">
+                {fixture.minute}&apos;
+              </span>
+            ) : null}
+          </>
+        ) : isFinished ? (
+          <span className="text-xs font-medium text-theme-dim leading-tight">FT</span>
+        ) : (
+          <span className="text-xs font-medium text-theme-sub leading-tight">{kickOff}</span>
+        )}
+      </div>
+
       {/* Match Info Column */}
-      <div className="flex-1 flex flex-col justify-center min-w-0 pr-1">
+      <div className="flex-1 flex flex-col justify-center gap-1 min-w-0">
         {/* Home Team */}
-        <div className="flex items-center justify-between gap-1.5 min-w-0">
-          <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="xs" />
             <TeamName
               name={fixture.homeTeam}
@@ -280,26 +306,30 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
               disabled
-              className="font-semibold text-sm truncate whitespace-nowrap text-theme-main"
+              className={`text-sm truncate whitespace-nowrap transition-colors group-hover:text-theme-primary ${
+                awayWonScore ? 'font-normal text-theme-sub' : 'font-semibold text-theme-main'
+              }`}
               title={fixture.homeTeam}
             />
           </div>
-          {fixture.score && fixture.score.home !== undefined && (
+          {hasScore && (
             <span
-              className={`tabular-nums text-sm shrink-0 font-bold ${
+              className={`tabular-nums text-sm shrink-0 min-w-[1.25rem] text-right ${
                 isLive
-                  ? 'min-w-[1.25rem] h-[1.125rem] inline-flex items-center justify-center px-1.5 rounded-sm bg-theme-live text-white text-xs leading-none'
-                  : 'min-w-[0.875rem] text-right text-theme-main'
+                  ? 'font-bold text-theme-live'
+                  : homeWonScore
+                  ? 'font-bold text-theme-main'
+                  : 'font-medium text-theme-sub'
               }`}
             >
-              {fixture.score.home}
+              {fixture.score!.home}
             </span>
           )}
         </div>
 
         {/* Away Team */}
-        <div className="flex items-center justify-between gap-1.5 min-w-0 mt-0.5">
-          <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="xs" />
             <TeamName
               name={fixture.awayTeam}
@@ -308,55 +338,40 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
               disabled
-              className="font-normal text-sm truncate whitespace-nowrap text-theme-sub"
+              className={`text-sm truncate whitespace-nowrap transition-colors group-hover:text-theme-primary ${
+                homeWonScore ? 'font-normal text-theme-sub' : 'font-medium text-theme-main'
+              }`}
               title={fixture.awayTeam}
             />
           </div>
-          {fixture.score && fixture.score.away !== undefined && (
+          {hasScore && (
             <span
-              className={`tabular-nums text-sm shrink-0 font-bold ${
+              className={`tabular-nums text-sm shrink-0 min-w-[1.25rem] text-right ${
                 isLive
-                  ? 'min-w-[1.25rem] h-[1.125rem] inline-flex items-center justify-center px-1.5 rounded-sm bg-theme-live text-white text-xs leading-none'
-                  : 'min-w-[0.875rem] text-right text-theme-main'
+                  ? 'font-bold text-theme-live'
+                  : awayWonScore
+                  ? 'font-bold text-theme-main'
+                  : 'font-medium text-theme-sub'
               }`}
             >
-              {fixture.score.away}
+              {fixture.score!.away}
             </span>
           )}
         </div>
 
-        {/* Subtext info: Kickoff time, Status, League */}
-        <div className="flex items-center gap-1.5 mt-0.5 text-xs font-normal tabular-nums whitespace-nowrap min-w-0 truncate">
-          {isLive ? (
-            <span className="h-[1rem] inline-flex items-center gap-1 px-2 rounded-sm bg-theme-live text-white font-bold text-2xs leading-none animate-pulse shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-white" />
-              <span>LIVE {fixture.minute ? `${fixture.minute}'` : ''}</span>
-            </span>
-          ) : null}
-          {showLeagueInRow && (
-            <>
-              <span
-                className="text-theme-sub truncate max-w-[5.625rem] font-normal"
-                title={fixture.leagueName || fixture.league}
-              >
-                {fixture.leagueName || fixture.league}
-              </span>
-              <span aria-hidden="true" className="text-theme-dim shrink-0">·</span>
-            </>
-          )}
-          {!isLive && (
-            <span className="text-theme-dim shrink-0 font-normal tabular-nums">
-              {kickOff}
-            </span>
-          )}
-        </div>
+        {/* Competition name only in flat percentage-sorted view */}
+        {showLeagueInRow && (
+          <div className="text-2xs font-normal text-theme-dim truncate leading-tight">
+            {fixture.leagueName || fixture.league}
+          </div>
+        )}
       </div>
 
       {/* Prediction Data Columns */}
-      <div className="flex items-center justify-end gap-1 sm:gap-2 shrink-0">
-        {/* Section 1: Highest Probability Pick */}
+      <div className="flex items-center justify-end gap-1.5 sm:gap-3 shrink-0">
+        {/* Section 1: Model Pick */}
         <div
-          className="w-[4rem] sm:w-[6.25rem] flex items-center justify-center shrink-0"
+          className="w-[3.75rem] sm:w-[5.75rem] flex items-center justify-center shrink-0"
           title={
             isSkipPick
               ? reason || 'Skipped — coin-flip / low-conviction match with no actionable edge'
@@ -367,8 +382,8 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         >
           {pick && hasPred ? (
             isSkipPick ? (
-              <span className="w-full h-[2.25rem] px-1.5 inline-flex items-center justify-center rounded-lg text-xs leading-none font-semibold bg-theme-subtle text-theme-dim whitespace-nowrap">
-                SKIP
+              <span className="text-xs font-medium text-theme-dim whitespace-nowrap">
+                Skip
               </span>
             ) : canBet ? (
               <button
@@ -376,21 +391,21 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                 aria-pressed={isPickSelected}
                 onClick={(e) => handleAddBet(e, pickKey, pick.label, pick.probabilityPercent / 100)}
                 title={`Tap to ${isPickSelected ? 'remove' : 'add'} ${pick.label} to Bet Builder`}
-                className={`w-full h-[2.25rem] min-h-[2.25rem] px-1.5 flex items-center justify-center gap-1 tabular-nums rounded-lg text-sm whitespace-nowrap cursor-pointer touch-manipulation transition-colors duration-150 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`w-full h-[2.125rem] px-1.5 sm:px-2 flex items-center justify-center gap-1 tabular-nums rounded-lg border text-xs whitespace-nowrap cursor-pointer touch-manipulation transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   isPickSelected
-                    ? 'bg-theme-primary text-theme-primary-text font-bold'
-                    : 'bg-theme-subtle hover:bg-theme-primary/15'
+                    ? 'bg-theme-primary border-theme-primary text-theme-primary-text font-bold'
+                    : 'bg-theme-primary-subtle/75 border-theme-accent/25 hover:bg-theme-primary-subtle hover:border-theme-accent/50'
                 }`}
               >
                 <span
-                  className={`truncate text-xs leading-none font-bold tabular-nums ${
+                  className={`truncate leading-none font-semibold tabular-nums ${
                     isPickSelected ? 'text-theme-primary-text' : 'text-theme-model-pick'
                   }`}
                 >
                   {pick.shortLabel || pick.type || '1'}
                 </span>
                 <span
-                  className={`hidden sm:inline-block shrink-0 text-xs font-semibold tabular-nums ${
+                  className={`hidden sm:inline-block shrink-0 font-semibold tabular-nums ${
                     isPickSelected ? 'text-theme-primary-text/90' : 'text-theme-main'
                   }`}
                 >
@@ -398,228 +413,253 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                 </span>
               </button>
             ) : (
-              <div className="w-full h-[2.25rem] px-1.5 flex items-center justify-center gap-1 rounded-lg bg-theme-subtle tabular-nums">
-                <span className="truncate text-xs leading-none font-bold text-theme-model-pick tabular-nums">
+              <div className="w-full h-[2.125rem] px-1.5 sm:px-2 flex items-center justify-center gap-1 rounded-lg bg-theme-primary-subtle/60 border border-theme-accent/20 tabular-nums text-xs">
+                <span className="truncate leading-none font-semibold text-theme-model-pick tabular-nums">
                   {pick.shortLabel || pick.type || '1'}
                 </span>
-                <span className="hidden sm:inline-block shrink-0 text-xs font-semibold text-theme-main tabular-nums">
+                <span className="hidden sm:inline-block shrink-0 font-semibold text-theme-main tabular-nums">
                   {(pick.probabilityPercent ?? 0).toFixed(0)}%
                 </span>
               </div>
             )
           ) : (
-            <span className="text-sm font-normal text-theme-dim">-</span>
+            <span className="text-xs font-normal text-theme-dim">—</span>
           )}
         </div>
 
-        {/* Section 2: Touch-Friendly Tabular Probabilities */}
-        <div className="flex items-center justify-end gap-1 tabular-nums text-sm shrink-0 whitespace-nowrap">
-          {marketFilter === 'OVER_UNDER' ? (
-            <>
-              {canBet && over25 !== null ? (
-                <button
-                  type="button"
-                  aria-pressed={isSel('OVER_25')}
-                  onClick={(e) => handleAddBet(e, 'OVER_25', 'Over 2.5 Goals', over25 / 100)}
-                  title="Tap to add Over 2.5 Goals to Bet Builder"
-                  className={`min-w-[2.375rem] sm:min-w-[2.5rem] min-h-[2.25rem] px-1 flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isSel('OVER_25')
-                      ? 'bg-theme-primary text-theme-primary-text font-bold'
-                      : over25 >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold hover:bg-theme-primary/20'
-                      : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
-                  }`}
-                >
-                  {(over25 ?? 0).toFixed(0)}
-                </button>
-              ) : (
-                <span
-                  className={`w-[2.375rem] sm:w-[2.5rem] h-[2.25rem] flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 transition-colors tabular-nums ${
-                    over25 && over25 >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
-                      : 'text-theme-sub font-normal'
-                  }`}
-                >
-                  {over25 !== null ? (over25 ?? 0).toFixed(0) : '-'}
-                </span>
-              )}
-              {canBet && under25 !== null ? (
-                <button
-                  type="button"
-                  aria-pressed={isSel('UNDER_25')}
-                  onClick={(e) => handleAddBet(e, 'UNDER_25', 'Under 2.5 Goals', under25 / 100)}
-                  title="Tap to add Under 2.5 Goals to Bet Builder"
-                  className={`min-w-[2.375rem] sm:min-w-[2.5rem] min-h-[2.25rem] px-1 flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isSel('UNDER_25')
-                      ? 'bg-theme-primary text-theme-primary-text font-bold'
-                      : under25 >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold hover:bg-theme-primary/20'
-                      : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
-                  }`}
-                >
-                  {(under25 ?? 0).toFixed(0)}
-                </button>
-              ) : (
-                <span
-                  className={`w-[2.375rem] sm:w-[2.5rem] h-[2.25rem] flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 transition-colors tabular-nums ${
-                    under25 && under25 >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
-                      : 'text-theme-sub font-normal'
-                  }`}
-                >
-                  {under25 !== null ? (under25 ?? 0).toFixed(0) : '-'}
-                </span>
-              )}
-            </>
-          ) : marketFilter === 'BTTS' ? (
-            <>
-              {canBet && bttsYes !== null ? (
-                <button
-                  type="button"
-                  aria-pressed={isSel('BTTS_YES')}
-                  onClick={(e) => handleAddBet(e, 'BTTS_YES', 'Both Teams To Score (Yes)', bttsYes / 100)}
-                  title="Tap to add BTTS Yes to Bet Builder"
-                  className={`min-w-[2.375rem] sm:min-w-[2.5rem] min-h-[2.25rem] px-1 flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isSel('BTTS_YES')
-                      ? 'bg-theme-primary text-theme-primary-text font-bold'
-                      : bttsYes >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold hover:bg-theme-primary/20'
-                      : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
-                  }`}
-                >
-                  {(bttsYes ?? 0).toFixed(0)}
-                </button>
-              ) : (
-                <span
-                  className={`w-[2.375rem] sm:w-[2.5rem] h-[2.25rem] flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 transition-colors tabular-nums ${
-                    bttsYes && bttsYes >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
-                      : 'text-theme-sub font-normal'
-                  }`}
-                >
-                  {bttsYes !== null ? (bttsYes ?? 0).toFixed(0) : '-'}
-                </span>
-              )}
-              {canBet && bttsNo !== null ? (
-                <button
-                  type="button"
-                  aria-pressed={isSel('BTTS_NO')}
-                  onClick={(e) => handleAddBet(e, 'BTTS_NO', 'Both Teams To Score (No)', bttsNo / 100)}
-                  title="Tap to add BTTS No to Bet Builder"
-                  className={`min-w-[2.375rem] sm:min-w-[2.5rem] min-h-[2.25rem] px-1 flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isSel('BTTS_NO')
-                      ? 'bg-theme-primary text-theme-primary-text font-bold'
-                      : bttsNo >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold hover:bg-theme-primary/20'
-                      : 'bg-theme-subtle text-theme-sub font-medium hover:bg-theme-primary/15'
-                  }`}
-                >
-                  {(bttsNo ?? 0).toFixed(0)}
-                </button>
-              ) : (
-                <span
-                  className={`w-[2.375rem] sm:w-[2.5rem] h-[2.25rem] flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 transition-colors tabular-nums ${
-                    bttsNo && bttsNo >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
-                      : 'text-theme-sub font-normal'
-                  }`}
-                >
-                  {bttsNo !== null ? (bttsNo ?? 0).toFixed(0) : '-'}
-                </span>
-              )}
-            </>
-          ) : (
-            <>
-              {canBet && homeProb !== null ? (
-                <button
-                  type="button"
-                  aria-pressed={isSel('HOME_WIN')}
-                  onClick={(e) => handleAddBet(e, 'HOME_WIN', `${fixture.homeTeam} Win`, homeProb / 100)}
-                  title="Tap to add Home Win (1) to Bet Builder"
-                  className={`min-w-[2rem] sm:min-w-[2.25rem] min-h-[2.25rem] px-1 flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isSel('HOME_WIN')
-                      ? 'bg-theme-primary text-theme-primary-text font-bold'
-                      : homeProb >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold hover:bg-theme-primary/20'
-                      : homeProb >= 35
-                      ? 'bg-theme-subtle text-theme-main font-medium hover:bg-theme-primary/15'
-                      : 'bg-theme-subtle text-theme-sub font-normal hover:bg-theme-primary/15'
-                  }`}
-                >
-                  {(homeProb ?? 0).toFixed(0)}
-                </button>
-              ) : (
-                <span
-                  className={`w-[2rem] sm:w-[2.25rem] h-[2.25rem] flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 transition-colors tabular-nums ${
-                    homeProb && homeProb >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
-                      : homeProb && homeProb >= 35
-                      ? 'text-theme-main font-medium'
-                      : 'text-theme-sub font-normal'
-                  }`}
-                >
-                  {homeProb !== null ? (homeProb ?? 0).toFixed(0) : '-'}
-                </span>
-              )}
-              {canBet && drawProb !== null ? (
-                <button
-                  type="button"
-                  aria-pressed={isSel('DRAW')}
-                  onClick={(e) => handleAddBet(e, 'DRAW', 'Draw', drawProb / 100)}
-                  title="Tap to add Draw (X) to Bet Builder"
-                  className={`min-w-[2rem] sm:min-w-[2.25rem] min-h-[2.25rem] px-1 flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isSel('DRAW')
-                      ? 'bg-theme-primary text-theme-primary-text font-bold'
-                      : drawProb >= 35
-                      ? 'bg-amber-500/12 text-theme-warning font-semibold hover:bg-theme-primary/15'
-                      : 'bg-theme-subtle text-theme-sub font-normal hover:bg-theme-primary/15'
-                  }`}
-                >
-                  {(drawProb ?? 0).toFixed(0)}
-                </button>
-              ) : (
-                <span
-                  className={`w-[2rem] sm:w-[2.25rem] h-[2.25rem] flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 transition-colors tabular-nums ${
-                    drawProb && drawProb >= 35
-                      ? 'bg-amber-500/12 text-theme-warning font-semibold'
-                      : 'text-theme-sub font-normal'
-                  }`}
-                >
-                  {drawProb !== null ? (drawProb ?? 0).toFixed(0) : '-'}
-                </span>
-              )}
-              {canBet && awayProb !== null ? (
-                <button
-                  type="button"
-                  aria-pressed={isSel('AWAY_WIN')}
-                  onClick={(e) => handleAddBet(e, 'AWAY_WIN', `${fixture.awayTeam} Win`, awayProb / 100)}
-                  title="Tap to add Away Win (2) to Bet Builder"
-                  className={`min-w-[2rem] sm:min-w-[2.25rem] min-h-[2.25rem] px-1 flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                    isSel('AWAY_WIN')
-                      ? 'bg-theme-primary text-theme-primary-text font-bold'
-                      : awayProb >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold hover:bg-theme-primary/20'
-                      : awayProb >= 35
-                      ? 'bg-theme-subtle text-theme-main font-medium hover:bg-theme-primary/15'
-                      : 'bg-theme-subtle text-theme-sub font-normal hover:bg-theme-primary/15'
-                  }`}
-                >
-                  {(awayProb ?? 0).toFixed(0)}
-                </button>
-              ) : (
-                <span
-                  className={`w-[2rem] sm:w-[2.25rem] h-[2.25rem] flex items-center justify-center rounded-lg text-sm whitespace-nowrap shrink-0 transition-colors tabular-nums ${
-                    awayProb && awayProb >= 50
-                      ? 'bg-theme-primary-subtle text-theme-primary font-semibold'
-                      : awayProb && awayProb >= 35
-                      ? 'text-theme-main font-medium'
-                      : 'text-theme-sub font-normal'
-                  }`}
-                >
-                  {awayProb !== null ? (awayProb ?? 0).toFixed(0) : '-'}
-                </span>
-              )}
-            </>
+        {/* Section 2: Clean De-Boxed Probabilities + Proportional Balance Bar */}
+        <div className="flex flex-col gap-1 shrink-0">
+          <div className="flex items-center justify-end gap-0.5 sm:gap-1 tabular-nums text-xs sm:text-sm whitespace-nowrap">
+            {marketFilter === 'OVER_UNDER' ? (
+              <>
+                {canBet && over25 !== null ? (
+                  <button
+                    type="button"
+                    aria-pressed={isSel('OVER_25')}
+                    onClick={(e) => handleAddBet(e, 'OVER_25', 'Over 2.5 Goals', over25 / 100)}
+                    title="Tap to add Over 2.5 Goals to Bet Builder"
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      isSel('OVER_25')
+                        ? 'bg-theme-primary text-theme-primary-text font-bold'
+                        : over25 >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold hover:bg-theme-primary/20'
+                        : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
+                    }`}
+                  >
+                    {(over25 ?? 0).toFixed(0)}
+                  </button>
+                ) : (
+                  <span
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                      over25 && over25 >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
+                        : 'text-theme-sub font-normal'
+                    }`}
+                  >
+                    {over25 !== null ? (over25 ?? 0).toFixed(0) : '—'}
+                  </span>
+                )}
+                {canBet && under25 !== null ? (
+                  <button
+                    type="button"
+                    aria-pressed={isSel('UNDER_25')}
+                    onClick={(e) => handleAddBet(e, 'UNDER_25', 'Under 2.5 Goals', under25 / 100)}
+                    title="Tap to add Under 2.5 Goals to Bet Builder"
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      isSel('UNDER_25')
+                        ? 'bg-theme-primary text-theme-primary-text font-bold'
+                        : under25 >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold hover:bg-theme-primary/20'
+                        : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
+                    }`}
+                  >
+                    {(under25 ?? 0).toFixed(0)}
+                  </button>
+                ) : (
+                  <span
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                      under25 && under25 >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
+                        : 'text-theme-sub font-normal'
+                    }`}
+                  >
+                    {under25 !== null ? (under25 ?? 0).toFixed(0) : '—'}
+                  </span>
+                )}
+              </>
+            ) : marketFilter === 'BTTS' ? (
+              <>
+                {canBet && bttsYes !== null ? (
+                  <button
+                    type="button"
+                    aria-pressed={isSel('BTTS_YES')}
+                    onClick={(e) => handleAddBet(e, 'BTTS_YES', 'Both Teams To Score (Yes)', bttsYes / 100)}
+                    title="Tap to add BTTS Yes to Bet Builder"
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      isSel('BTTS_YES')
+                        ? 'bg-theme-primary text-theme-primary-text font-bold'
+                        : bttsYes >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold hover:bg-theme-primary/20'
+                        : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
+                    }`}
+                  >
+                    {(bttsYes ?? 0).toFixed(0)}
+                  </button>
+                ) : (
+                  <span
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                      bttsYes && bttsYes >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
+                        : 'text-theme-sub font-normal'
+                    }`}
+                  >
+                    {bttsYes !== null ? (bttsYes ?? 0).toFixed(0) : '—'}
+                  </span>
+                )}
+                {canBet && bttsNo !== null ? (
+                  <button
+                    type="button"
+                    aria-pressed={isSel('BTTS_NO')}
+                    onClick={(e) => handleAddBet(e, 'BTTS_NO', 'Both Teams To Score (No)', bttsNo / 100)}
+                    title="Tap to add BTTS No to Bet Builder"
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      isSel('BTTS_NO')
+                        ? 'bg-theme-primary text-theme-primary-text font-bold'
+                        : bttsNo >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold hover:bg-theme-primary/20'
+                        : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
+                    }`}
+                  >
+                    {(bttsNo ?? 0).toFixed(0)}
+                  </button>
+                ) : (
+                  <span
+                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                      bttsNo && bttsNo >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
+                        : 'text-theme-sub font-normal'
+                    }`}
+                  >
+                    {bttsNo !== null ? (bttsNo ?? 0).toFixed(0) : '—'}
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                {canBet && homeProb !== null ? (
+                  <button
+                    type="button"
+                    aria-pressed={isSel('HOME_WIN')}
+                    onClick={(e) => handleAddBet(e, 'HOME_WIN', `${fixture.homeTeam} Win`, homeProb / 100)}
+                    title="Tap to add Home Win (1) to Bet Builder"
+                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      isSel('HOME_WIN')
+                        ? 'bg-theme-primary text-theme-primary-text font-bold'
+                        : homeProb >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold hover:bg-theme-primary/20'
+                        : homeProb >= 35
+                        ? 'bg-transparent text-theme-main font-semibold hover:bg-theme-subtle'
+                        : 'bg-transparent text-theme-sub font-normal hover:bg-theme-subtle hover:text-theme-main'
+                    }`}
+                  >
+                    {(homeProb ?? 0).toFixed(0)}
+                  </button>
+                ) : (
+                  <span
+                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                      homeProb && homeProb >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
+                        : homeProb && homeProb >= 35
+                        ? 'text-theme-main font-semibold'
+                        : 'text-theme-sub font-normal'
+                    }`}
+                  >
+                    {homeProb !== null ? (homeProb ?? 0).toFixed(0) : '—'}
+                  </span>
+                )}
+                {canBet && drawProb !== null ? (
+                  <button
+                    type="button"
+                    aria-pressed={isSel('DRAW')}
+                    onClick={(e) => handleAddBet(e, 'DRAW', 'Draw', drawProb / 100)}
+                    title="Tap to add Draw (X) to Bet Builder"
+                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      isSel('DRAW')
+                        ? 'bg-theme-primary text-theme-primary-text font-bold'
+                        : drawProb >= 35
+                        ? 'bg-amber-500/12 text-theme-warning font-semibold hover:bg-amber-500/20'
+                        : 'bg-transparent text-theme-sub font-normal hover:bg-theme-subtle hover:text-theme-main'
+                    }`}
+                  >
+                    {(drawProb ?? 0).toFixed(0)}
+                  </button>
+                ) : (
+                  <span
+                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                      drawProb && drawProb >= 35
+                        ? 'bg-amber-500/12 text-theme-warning font-semibold'
+                        : 'text-theme-sub font-normal'
+                    }`}
+                  >
+                    {drawProb !== null ? (drawProb ?? 0).toFixed(0) : '—'}
+                  </span>
+                )}
+                {canBet && awayProb !== null ? (
+                  <button
+                    type="button"
+                    aria-pressed={isSel('AWAY_WIN')}
+                    onClick={(e) => handleAddBet(e, 'AWAY_WIN', `${fixture.awayTeam} Win`, awayProb / 100)}
+                    title="Tap to add Away Win (2) to Bet Builder"
+                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      isSel('AWAY_WIN')
+                        ? 'bg-theme-primary text-theme-primary-text font-bold'
+                        : awayProb >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold hover:bg-theme-primary/20'
+                        : awayProb >= 35
+                        ? 'bg-transparent text-theme-main font-semibold hover:bg-theme-subtle'
+                        : 'bg-transparent text-theme-sub font-normal hover:bg-theme-subtle hover:text-theme-main'
+                    }`}
+                  >
+                    {(awayProb ?? 0).toFixed(0)}
+                  </button>
+                ) : (
+                  <span
+                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                      awayProb && awayProb >= 50
+                        ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
+                        : awayProb && awayProb >= 35
+                        ? 'text-theme-main font-semibold'
+                        : 'text-theme-sub font-normal'
+                    }`}
+                  >
+                    {awayProb !== null ? (awayProb ?? 0).toFixed(0) : '—'}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Whisper-thin Probability Balance Bar */}
+          {hasPred && (
+            <div className="h-[2px] w-full bg-theme-subtle/80 rounded-full flex overflow-hidden gap-px px-0.5" aria-hidden="true">
+              {marketFilter === 'OVER_UNDER' && over25 !== null && under25 !== null ? (
+                <>
+                  <div style={{ width: `${over25}%` }} className="bg-theme-primary/80 rounded-full" />
+                  <div style={{ width: `${under25}%` }} className="bg-theme-dim/40 rounded-full" />
+                </>
+              ) : marketFilter === 'BTTS' && bttsYes !== null && bttsNo !== null ? (
+                <>
+                  <div style={{ width: `${bttsYes}%` }} className="bg-theme-primary/80 rounded-full" />
+                  <div style={{ width: `${bttsNo}%` }} className="bg-theme-dim/40 rounded-full" />
+                </>
+              ) : homeProb !== null && drawProb !== null && awayProb !== null ? (
+                <>
+                  <div style={{ width: `${homeProb}%` }} className="bg-theme-primary/85 rounded-full" />
+                  <div style={{ width: `${drawProb}%` }} className="bg-theme-dim/35 rounded-full" />
+                  <div style={{ width: `${awayProb}%` }} className="bg-theme-main/55 rounded-full" />
+                </>
+              ) : null}
+            </div>
           )}
         </div>
       </div>
@@ -856,7 +896,6 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         isFavLeague: boolean;
         groupRanking: LeagueOptionDTO | null;
         ruleBadge: ReturnType<typeof formatLeagueRuleBadge>;
-        ruleBadgeVariant: Exclude<ReturnType<typeof formatLeagueRuleBadge>['variant'], 'neutral'> | 'default';
       }
     >();
     for (const group of paginatedLeagues) {
@@ -866,12 +905,10 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
         resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
       const ruleBadge = formatLeagueRuleBadge(groupRule);
-      const ruleBadgeVariant = ruleBadge.variant === 'neutral' ? 'default' : ruleBadge.variant;
       meta.set(group.headerKey, {
         isFavLeague,
         groupRanking,
         ruleBadge,
-        ruleBadgeVariant,
       });
     }
     return meta;
@@ -905,34 +942,37 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         </div>
       ) : isPercentageSortActive ? (
         <div className="rounded-2xl overflow-hidden bg-theme-card border border-theme-subdued transition-colors">
-          <div className="bg-theme-card border-b border-theme-subdued flex items-center justify-between px-3.5 py-2 gap-1.5 select-none min-h-[2.5rem]">
-            <div className="flex-1 flex items-center gap-1.5 min-w-0 pr-1">
-              <span className="truncate whitespace-nowrap font-semibold text-base tracking-[-0.01em] text-theme-main">Matches</span>
+          <div className="bg-theme-subtle/45 border-b border-theme-subdued flex items-center justify-between px-3 sm:px-4 py-2 gap-2 sm:gap-3 select-none min-h-[2.5rem]">
+            <div className="w-[2.875rem] sm:w-[3.375rem] text-center text-2xs font-medium text-theme-dim shrink-0">
+              Time
             </div>
-            <div className="flex items-center justify-end gap-1 sm:gap-2 shrink-0">
-              <div className="w-[4rem] sm:w-[6.25rem] flex items-center justify-center shrink-0">
+            <div className="flex-1 flex items-center min-w-0">
+              <span className="truncate whitespace-nowrap font-medium text-2xs text-theme-dim">Match</span>
+            </div>
+            <div className="flex items-center justify-end gap-1.5 sm:gap-3 shrink-0">
+              <div className="w-[3.75rem] sm:w-[5.75rem] flex items-center justify-center shrink-0">
                 <button
                   type="button"
                   onClick={() =>
                     onSelectSortBy?.(sortBy === 'PROB_DESC' ? 'PROB_ASC' : 'PROB_DESC')
                   }
-                  className="h-[1.5rem] flex items-center justify-center gap-1 tabular-nums text-2xs font-medium text-theme-sub hover:text-theme-primary cursor-pointer rounded-lg px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                  className="h-[1.5rem] flex items-center justify-center tabular-nums text-2xs font-medium text-theme-dim hover:text-theme-primary cursor-pointer rounded-md px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                   title="Sort by Model Pick Probability"
                   aria-label="Sort by Model Pick Probability"
                 >
-                  <span>PICK</span>
+                  <span>Pick</span>
                 </button>
               </div>
-              <div className="flex items-center justify-end gap-1 tabular-nums text-2xs font-medium text-theme-sub shrink-0">
+              <div className="flex items-center justify-end gap-0.5 sm:gap-1 tabular-nums text-2xs font-medium text-theme-dim shrink-0">
                 {marketFilter === 'OVER_UNDER' ? (
                   <>
-                    <span className="w-[2.375rem] sm:w-[2.5rem] h-[1.5rem] flex items-center justify-center text-center">O2.5</span>
-                    <span className="w-[2.375rem] sm:w-[2.5rem] h-[1.5rem] flex items-center justify-center text-center">U2.5</span>
+                    <span className="w-[2.5rem] sm:w-[2.75rem] h-[1.5rem] flex items-center justify-center text-center">O2.5</span>
+                    <span className="w-[2.5rem] sm:w-[2.75rem] h-[1.5rem] flex items-center justify-center text-center">U2.5</span>
                   </>
                 ) : marketFilter === 'BTTS' ? (
                   <>
-                    <span className="w-[2.375rem] sm:w-[2.5rem] h-[1.5rem] flex items-center justify-center text-center">YES</span>
-                    <span className="w-[2.375rem] sm:w-[2.5rem] h-[1.5rem] flex items-center justify-center text-center">NO</span>
+                    <span className="w-[2.5rem] sm:w-[2.75rem] h-[1.5rem] flex items-center justify-center text-center">Yes</span>
+                    <span className="w-[2.5rem] sm:w-[2.75rem] h-[1.5rem] flex items-center justify-center text-center">No</span>
                   </>
                 ) : (
                   <>
@@ -941,7 +981,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                       onClick={() =>
                         onSelectSortBy?.(sortBy === 'HOME_DESC' ? 'DEFAULT' : 'HOME_DESC')
                       }
-                      className={`h-[1.5rem] w-[2rem] sm:w-[2.25rem] flex items-center justify-center rounded-md cursor-pointer hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      className={`h-[1.5rem] w-[2.125rem] sm:w-[2.5rem] flex items-center justify-center rounded-md cursor-pointer hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                         sortBy === 'HOME_DESC' ? 'text-theme-primary font-semibold' : ''
                       }`}
                       title="Sort by Home Win %"
@@ -954,7 +994,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                       onClick={() =>
                         onSelectSortBy?.(sortBy === 'DRAW_DESC' ? 'DEFAULT' : 'DRAW_DESC')
                       }
-                      className={`h-[1.5rem] w-[2rem] sm:w-[2.25rem] flex items-center justify-center rounded-md cursor-pointer hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      className={`h-[1.5rem] w-[2.125rem] sm:w-[2.5rem] flex items-center justify-center rounded-md cursor-pointer hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                         sortBy === 'DRAW_DESC' ? 'text-theme-primary font-semibold' : ''
                       }`}
                       title="Sort by Draw %"
@@ -967,7 +1007,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                       onClick={() =>
                         onSelectSortBy?.(sortBy === 'AWAY_DESC' ? 'DEFAULT' : 'AWAY_DESC')
                       }
-                      className={`h-[1.5rem] w-[2rem] sm:w-[2.25rem] flex items-center justify-center rounded-md cursor-pointer hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                      className={`h-[1.5rem] w-[2.125rem] sm:w-[2.5rem] flex items-center justify-center rounded-md cursor-pointer hover:text-theme-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                         sortBy === 'AWAY_DESC' ? 'text-theme-primary font-semibold' : ''
                       }`}
                       title="Sort by Away Win %"
@@ -1035,7 +1075,6 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
             const isFavLeague = cachedMeta.isFavLeague;
             const groupRanking = cachedMeta.groupRanking;
             const ruleBadge = cachedMeta.ruleBadge;
-            const ruleBadgeVariant = cachedMeta.ruleBadgeVariant;
 
             return (
               <div
@@ -1043,10 +1082,10 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                 className="rounded-2xl overflow-hidden bg-theme-card border border-theme-subdued transition-colors"
               >
                 <div
-                  className={`w-full min-h-[2.5rem] flex items-center gap-2 px-3.5 py-2 transition-colors select-none ${
+                  className={`w-full min-h-[2.875rem] flex items-center gap-2.5 px-3.5 sm:px-4 py-2.5 transition-colors select-none ${
                     isCollapsed
-                      ? 'bg-transparent hover:bg-theme-subtle/50'
-                      : 'bg-theme-card border-b border-theme-subdued'
+                      ? 'bg-transparent hover:bg-theme-subtle/40'
+                      : 'bg-theme-subtle/45 border-b border-theme-subdued'
                   }`}
                 >
                   <FavoriteStarButton
@@ -1065,52 +1104,63 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                     onClick={() => toggleLeagueExpand(group.headerKey)}
                     aria-expanded={isExpanded}
                     aria-controls={panelId}
-                    className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                    className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                   >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center sm:gap-2">
                       <span
-                        className={`font-semibold text-theme-main text-xs leading-snug tracking-[-0.01em] ${
-                          isCollapsed ? 'truncate' : 'break-words'
-                        }`}
+                        className="font-semibold text-theme-main text-sm leading-snug tracking-[-0.015em] truncate"
                         title={group.subDivision || group.leagueName}
                       >
                         {group.subDivision || group.leagueName}
                       </span>
+                      <div className="flex items-center gap-1.5 min-w-0 text-xs text-theme-dim tabular-nums">
+                        {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined ? (
+                          <>
+                            <span
+                              className="text-theme-success font-medium whitespace-nowrap"
+                              title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Top #{groupRanking.topWinningRank} ({groupRanking.historyWinRate ?? 0}%)
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        ) : groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined ? (
+                          <>
+                            <span
+                              className="text-theme-danger font-medium whitespace-nowrap"
+                              title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Risk #{groupRanking.mostLosingRank} ({groupRanking.historyLossRate ?? 0}%)
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        ) : null}
+                        <span
+                          className={`whitespace-nowrap truncate ${
+                            ruleBadge.variant === 'warning'
+                              ? 'text-theme-warning font-medium'
+                              : ruleBadge.variant === 'accent'
+                              ? 'text-theme-primary font-medium'
+                              : ruleBadge.variant === 'info'
+                              ? 'text-theme-info font-medium'
+                              : ruleBadge.variant === 'success'
+                              ? 'text-theme-success font-medium'
+                              : 'text-theme-dim'
+                          }`}
+                          title={ruleBadge.title}
+                        >
+                          <span className="sm:hidden">{ruleBadge.shortTag}</span>
+                          <span className="hidden sm:inline">{ruleBadge.label}</span>
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined ? (
-                        <Badge
-                          variant="success"
-                          size="xs"
-                          title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                        >
-                          <span className="sm:hidden">Top #{groupRanking.topWinningRank}</span>
-                          <span className="hidden sm:inline">
-                            Top #{groupRanking.topWinningRank} · {groupRanking.historyWinRate ?? 0}%
-                          </span>
-                        </Badge>
-                      ) : groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined ? (
-                        <Badge
-                          variant="danger"
-                          size="xs"
-                          title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                        >
-                          <span className="sm:hidden">Risk #{groupRanking.mostLosingRank}</span>
-                          <span className="hidden sm:inline">
-                            Losing #{groupRanking.mostLosingRank} · {groupRanking.historyLossRate ?? 0}%
-                          </span>
-                        </Badge>
-                      ) : null}
-                      <Badge variant={ruleBadgeVariant} size="xs" title={ruleBadge.title}>
-                        <span className="sm:hidden">{ruleBadge.shortTag}</span>
-                        <span className="hidden sm:inline">{ruleBadge.label}</span>
-                      </Badge>
-                      <span className="h-[1.25rem] min-w-[1.375rem] px-1.5 rounded-md bg-theme-subtle text-theme-sub text-2xs font-medium tabular-nums flex items-center justify-center shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-medium text-theme-dim tabular-nums shrink-0">
                         {totalGroupMatches}
                       </span>
                       <ChevronDown
-                        className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${
-                          isCollapsed ? 'rotate-0 text-theme-sub' : 'rotate-180 text-theme-primary'
+                        className={`w-4 h-4 shrink-0 transition-transform duration-200 ${
+                          isCollapsed ? 'rotate-0 text-theme-dim' : 'rotate-180 text-theme-primary'
                         }`}
                         aria-hidden="true"
                       />
@@ -1127,6 +1177,34 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                   <div className="accordion-inner">
                     {isExpanded && (
                       <>
+                        {/* Quiet aligned column labels */}
+                        <div className="flex items-center justify-between px-3 sm:px-4 py-1.5 border-b border-theme-subdued/70 text-2xs font-medium text-theme-dim select-none gap-2 sm:gap-3">
+                          <span className="w-[2.875rem] sm:w-[3.375rem] text-center shrink-0">Time</span>
+                          <span className="flex-1 min-w-0">Match</span>
+                          <div className="flex items-center justify-end gap-1.5 sm:gap-3 shrink-0">
+                            <span className="w-[3.75rem] sm:w-[5.75rem] text-center shrink-0">Pick</span>
+                            <div className="flex items-center justify-end gap-0.5 sm:gap-1 tabular-nums shrink-0">
+                              {marketFilter === 'OVER_UNDER' ? (
+                                <>
+                                  <span className="w-[2.5rem] sm:w-[2.75rem] text-center">O2.5</span>
+                                  <span className="w-[2.5rem] sm:w-[2.75rem] text-center">U2.5</span>
+                                </>
+                              ) : marketFilter === 'BTTS' ? (
+                                <>
+                                  <span className="w-[2.5rem] sm:w-[2.75rem] text-center">Yes</span>
+                                  <span className="w-[2.5rem] sm:w-[2.75rem] text-center">No</span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="w-[2.125rem] sm:w-[2.5rem] text-center">1</span>
+                                  <span className="w-[2.125rem] sm:w-[2.5rem] text-center">X</span>
+                                  <span className="w-[2.125rem] sm:w-[2.5rem] text-center">2</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
                         {visibleGroupFixtures.map((fixture, idx) => (
                           <FixtureRow
                             key={`${fixture.id}_${idx}`}
