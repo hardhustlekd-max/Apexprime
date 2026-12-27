@@ -171,3 +171,68 @@ test('predictMatch reconciles Melbet odds consistently via power-devigged joint 
   assert.ok(prediction.homeWinProb < 0.65 && prediction.homeWinProb > 0.30, `got ${prediction.homeWinProb}`);
   assert.ok(prediction.over15Prob >= prediction.over25Prob && prediction.over25Prob >= prediction.over35Prob);
 });
+
+test('predictMatch with zero-copy causalFilter & eloIsAlreadyCausal matches explicit filtered history slice', () => {
+  const fullHistory = buildBalancedLeagueHistory();
+  const cutoffDate = '2026-04-10';
+  const excludeId = 'bal_5';
+
+  // Explicit causal filter reference slice
+  const filteredSlice = fullHistory.filter((m) => m.matchDate < cutoffDate && m.id !== excludeId);
+  const causalElo = ApexEngine.computeAugmentedEloRatings(filteredSlice);
+
+  const refResult = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    filteredSlice,
+    undefined,
+    null,
+    filteredSlice,
+    undefined,
+    null,
+    causalElo,
+    null,
+    undefined,
+    null,
+    { calibrationProfile: null, beforeDate: cutoffDate, excludeFixtureId: excludeId }
+  );
+
+  // Zero-copy causalFilter + precomputed causal Elo on the full universe
+  const optResult = ApexEngine.predictMatch(
+    'Alpha FC',
+    'Beta United',
+    fullHistory,
+    undefined,
+    null,
+    fullHistory,
+    undefined,
+    null,
+    causalElo,
+    null,
+    undefined,
+    null,
+    {
+      calibrationProfile: null,
+      beforeDate: cutoffDate,
+      excludeFixtureId: excludeId,
+      eloIsAlreadyCausal: true,
+    }
+  );
+
+  assert.equal(optResult.prediction.homeWinProb, refResult.prediction.homeWinProb);
+  assert.equal(optResult.prediction.drawProb, refResult.prediction.drawProb);
+  assert.equal(optResult.prediction.awayWinProb, refResult.prediction.awayWinProb);
+  assert.equal(optResult.prediction.over25Prob, refResult.prediction.over25Prob);
+  assert.equal(optResult.prediction.bttsProb, refResult.prediction.bttsProb);
+  assert.equal(optResult.prediction.homeXG, refResult.prediction.homeXG);
+  assert.equal(optResult.prediction.awayXG, refResult.prediction.awayXG);
+
+  const baseSlice = ApexEngine.getCleanTierBaselineAverages(filteredSlice, 'SENIOR_11V11');
+  const baseCausal = ApexEngine.getCleanTierBaselineAverages(fullHistory, 'SENIOR_11V11', {
+    beforeDateStr: cutoffDate,
+    excludeCleanId: excludeId,
+  });
+  assert.ok(Math.abs(baseCausal.homeAvg - baseSlice.homeAvg) < 1e-12);
+  assert.ok(Math.abs(baseCausal.awayAvg - baseSlice.awayAvg) < 1e-12);
+});
+

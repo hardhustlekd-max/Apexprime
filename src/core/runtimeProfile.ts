@@ -1,3 +1,4 @@
+import fs from 'fs';
 import os from 'os';
 
 const isRailwayRuntime = Boolean(
@@ -8,38 +9,68 @@ const isRailwayRuntime = Boolean(
     process.env.RAILWAY_PUBLIC_DOMAIN
 );
 
+function detectContainerMemoryLimitMB(): number | null {
+  const envLimit = Number.parseInt(process.env.MEMORY_LIMIT_MB || '', 10);
+  if (Number.isFinite(envLimit) && envLimit >= 128 && envLimit <= 65536) {
+    return envLimit;
+  }
+  const cgroupPaths = [
+    '/sys/fs/cgroup/memory.max', // cgroup v2
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes', // cgroup v1
+  ];
+  for (const p of cgroupPaths) {
+    try {
+      if (!fs.existsSync(p)) continue;
+      const raw = fs.readFileSync(p, 'utf8').trim();
+      if (!raw || raw === 'max') continue;
+      const bytes = Number(raw);
+      // Ignore sentinel "unlimited" values (e.g. >= 64 TiB)
+      if (Number.isFinite(bytes) && bytes >= 128 * 1024 * 1024 && bytes < 64 * 1024 * 1024 * 1024 * 1024) {
+        return Math.round(bytes / (1024 * 1024));
+      }
+    } catch {}
+  }
+  return null;
+}
+
 const totalSystemRamMB = Math.round(os.totalmem() / (1024 * 1024));
+const containerLimitMB = detectContainerMemoryLimitMB();
+const effectiveRamMB = containerLimitMB ? Math.min(totalSystemRamMB, containerLimitMB) : totalSystemRamMB;
+
 const envLowMem = process.env.LOW_MEMORY_MODE;
 const isLowMemoryMode =
   envLowMem === '1' ||
   envLowMem === 'true' ||
-  (envLowMem !== '0' && envLowMem !== 'false' && (isRailwayRuntime || totalSystemRamMB <= 1024));
+  (envLowMem !== '0' && envLowMem !== 'false' && (isRailwayRuntime || effectiveRamMB <= 1024));
 
-const ramBudgetMB = isLowMemoryMode ? 512 : Math.max(512, Math.min(2048, totalSystemRamMB));
+const ramBudgetMB = isLowMemoryMode
+  ? Math.max(256, Math.min(512, effectiveRamMB))
+  : Math.max(512, Math.min(2048, effectiveRamMB));
 
 export const runtimeConstraints = {
   isRailwayRuntime,
   isLowMemoryMode,
   ramBudgetMB,
-  loggerMaxEntries: isLowMemoryMode ? 100 : 300,
-  idleCacheTrimMs: 3 * 60 * 1000,
+  loggerMaxEntries: isLowMemoryMode ? 80 : 300,
+  idleCacheTrimMs: isLowMemoryMode ? 2 * 60 * 1000 : 3 * 60 * 1000,
+  idlePauseBackgroundMs: isLowMemoryMode ? 5 * 60 * 1000 : 15 * 60 * 1000,
   pressureCheckIntervalMs: 45_000,
-  softTrimRssRatio: 0.65,
-  hardTrimRssRatio: 0.78,
-  workerQueryCacheMax: isLowMemoryMode ? 8 : 32,
-  workerHistoryQueryCacheMax: isLowMemoryMode ? 4 : 12,
-  workerLiveQueryCacheMax: isLowMemoryMode ? 4 : 16,
-  workerResponseCacheMaxBytes: isLowMemoryMode ? 6 * 1024 * 1024 : 24 * 1024 * 1024,
-  workerMaxSingleEntryBytes: isLowMemoryMode ? 2 * 1024 * 1024 : 8 * 1024 * 1024,
-  historicalUniverseTtlMs: isLowMemoryMode ? 2 * 60 * 1000 : 10 * 60 * 1000,
-  scraperMaxConcurrency: isLowMemoryMode ? 2 : 6,
-  hydrationBatchLimit: isLowMemoryMode ? 2 : 6,
-  sqlitePageCacheKB: isLowMemoryMode ? 12288 : 49152,
+  softTrimRssRatio: isLowMemoryMode ? 0.6 : 0.65,
+  hardTrimRssRatio: isLowMemoryMode ? 0.72 : 0.78,
+  workerQueryCacheMax: isLowMemoryMode ? 6 : 32,
+  workerHistoryQueryCacheMax: isLowMemoryMode ? 3 : 12,
+  workerLiveQueryCacheMax: isLowMemoryMode ? 3 : 16,
+  workerResponseCacheMaxBytes: isLowMemoryMode ? 4 * 1024 * 1024 : 24 * 1024 * 1024,
+  workerMaxSingleEntryBytes: isLowMemoryMode ? 1.5 * 1024 * 1024 : 8 * 1024 * 1024,
+  historicalUniverseTtlMs: isLowMemoryMode ? 60 * 1000 : 10 * 60 * 1000,
+  scraperMaxConcurrency: isLowMemoryMode ? 1 : 6,
+  hydrationBatchLimit: isLowMemoryMode ? 1 : 6,
+  sqlitePageCacheKB: isLowMemoryMode ? 6144 : 49152,
   sqliteMmapBytes: isLowMemoryMode ? 0 : 64 * 1024 * 1024,
   sqliteTempStore: isLowMemoryMode ? 'FILE' : 'MEMORY',
-  authSqlitePageCacheKB: isLowMemoryMode ? 1024 : 2048,
-  workerChunkSize: isLowMemoryMode ? 40 : 100,
-  zlibMemLevel: isLowMemoryMode ? 4 : 7,
+  authSqlitePageCacheKB: isLowMemoryMode ? 512 : 2048,
+  workerChunkSize: isLowMemoryMode ? 30 : 100,
+  zlibMemLevel: isLowMemoryMode ? 3 : 7,
   zlibLevel: isLowMemoryMode ? 4 : 6,
 } as const;
 

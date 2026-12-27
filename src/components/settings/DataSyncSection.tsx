@@ -270,7 +270,7 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
             description={
               !isLoadDataActive
                 ? 'Enable Load Data above before running a sync.'
-                : 'Fetches schedules, odds, and results across active leagues.'
+                : 'Runs the 4-stage parallel sync: prepare, discover, enrich, and calibrate.'
             }
             control={
               <Button
@@ -467,8 +467,27 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
         confirmIcon={<RefreshCw className="w-3.5 h-3.5 shrink-0" />}
         confirmLabel={resetFullSyncData ? 'Reset & Start Sync' : 'Start Full Sync'}
         confirmDisabled={isOperating}
-        message="Choose how this full data sync handles existing stored matches and predictions:"
+        message="Runs 4 parallelized stages with isolated origin limits, incremental history, and automatic prediction calibration:"
       >
+        <div className="mb-3 grid grid-cols-2 sm:grid-cols-4 border border-theme-subdued rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subdued)] text-[11px] bg-theme-subtle/30">
+          <div className="px-2.5 py-2">
+            <div className="font-semibold text-theme-main">01. Prepare</div>
+            <div className="text-theme-dim mt-0.5">Reconcile or reset</div>
+          </div>
+          <div className="px-2.5 py-2">
+            <div className="font-semibold text-theme-main">02. Discover</div>
+            <div className="text-theme-dim mt-0.5">Schedules &amp; 7d history</div>
+          </div>
+          <div className="px-2.5 py-2">
+            <div className="font-semibold text-theme-main">03. Enrich</div>
+            <div className="text-theme-dim mt-0.5">Odds, tables &amp; context</div>
+          </div>
+          <div className="px-2.5 py-2">
+            <div className="font-semibold text-theme-main">04. Calibrate</div>
+            <div className="text-theme-dim mt-0.5">Predict &amp; index</div>
+          </div>
+        </div>
+
         <fieldset className="space-y-2">
           <legend className="sr-only">Full Data Sync mode</legend>
 
@@ -494,7 +513,7 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
                 Merge &amp; retain existing data
               </span>
               <span className="text-theme-sub block mt-0.5">
-                Fetches schedules, odds, and results across active leagues while keeping settled history.
+                Incremental sync that fetches missing schedules, 7-day results, odds, and standings while preserving history.
               </span>
             </span>
           </label>
@@ -522,7 +541,7 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
                 <AlertTriangle className="w-3 h-3 text-theme-danger shrink-0" />
               </span>
               <span className="text-theme-sub block mt-0.5">
-                Permanently erases stored SQLite tables and local caches first, then runs a clean sync.
+                Erases stored SQLite tables and local caches first, then runs a clean 4-stage parallel sync.
               </span>
             </span>
           </label>

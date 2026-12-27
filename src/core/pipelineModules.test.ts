@@ -2429,20 +2429,16 @@ test('Option 3 Phase 5: hydration priority, abbreviated injury matching, totals-
 });
 
 test('Full Data Sync pipeline ordering, timeout unification, and cup filtering are aligned', () => {
-  // Step list integrity & ordering
-  assert.equal(FULL_SYNC_STEP_TITLES.length, 8);
-  assert.equal(FULL_SYNC_STEP_TITLES[0], 'Database & Cache Preparation');
-  assert.equal(FULL_SYNC_STEP_TITLES[1], 'Stale Match Reconciliation');
-  assert.equal(FULL_SYNC_STEP_TITLES[2], 'Upcoming Fixtures & Schedule Discovery');
-  assert.equal(FULL_SYNC_STEP_TITLES[3], 'Historical Archives & League Results');
-  assert.equal(FULL_SYNC_STEP_TITLES[4], 'League Standings Tables');
-  assert.equal(FULL_SYNC_STEP_TITLES[5], 'H2H & Tactical Context');
-  assert.equal(FULL_SYNC_STEP_TITLES[6], 'Melbet Odds & Shot Telemetry');
-  assert.equal(FULL_SYNC_STEP_TITLES[7], 'Live Scores, Calibration & Predictions');
+  // 4-stage parallel DAG contract
+  assert.equal(FULL_SYNC_STEP_TITLES.length, 4);
+  assert.equal(FULL_SYNC_STEP_TITLES[0], 'Prepare & Reconcile');
+  assert.equal(FULL_SYNC_STEP_TITLES[1], 'Discover Schedules & History');
+  assert.equal(FULL_SYNC_STEP_TITLES[2], 'Enrich Odds, Context & Standings');
+  assert.equal(FULL_SYNC_STEP_TITLES[3], 'Calibrate, Predict & Index');
 
-  // Timeout constants
-  assert.equal(FULL_SYNC_MAX_DURATION_MS, 24 * 60 * 1000);
-  assert.equal(JOB_INACTIVITY_TIMEOUT_MS, 160 * 1000);
+  // Unified timeout constants
+  assert.equal(FULL_SYNC_MAX_DURATION_MS, 16 * 60 * 1000);
+  assert.equal(JOB_INACTIVITY_TIMEOUT_MS, 120 * 1000);
 
   // Cup/knockout tournament detector filters knockout competitions from HTML standings
   const isCupOrKnockout = (name: string, code: string): boolean => {

@@ -26,7 +26,7 @@ import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { getLeaguePriority } from '../core/leaguePriority.js';
 import { powerDevig2Way, powerDevig3Way, powerDevigOdds } from '../core/oddsMath.js';
-import { loggerService } from './loggerService.js';
+import { formatErrorDetails, loggerService } from './loggerService.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 
 const ALLOWLISTED_MELBET_ORIGINS = [
@@ -562,6 +562,11 @@ export class MelbetOddsService {
     return this.originHardBlockUntil.every((until) => until > now + minBufferMs);
   }
 
+  private areAllOriginsCooling(minBufferMs = 15_000): boolean {
+    const now = Date.now();
+    return this.originCooldownUntil.every((until) => until > now + minBufferMs);
+  }
+
   private getOrderedOriginIndices(): number[] {
     const now = Date.now();
     const indices = ALLOWLISTED_MELBET_ORIGINS.map((_, idx) => idx);
@@ -668,19 +673,53 @@ export class MelbetOddsService {
                 const hardCooldown = headerCooldownMs || ORIGIN_BLOCK_COOLDOWN_MS;
                 this.originCooldownUntil[idx] = now + hardCooldown;
                 this.originHardBlockUntil[idx] = now + hardCooldown;
+                loggerService.addLog({
+                  level: 'ERROR',
+                  category: 'SCRAPER',
+                  source: 'MelbetOrigin',
+                  message: `Melbet origin ${origin} hard-blocked (HTTP ${res.status}, cooldown ${Math.round(hardCooldown / 1000)}s)`,
+                  details: { origin, status: res.status, pathAndQuery, consecutiveBlocks: this.originConsecutiveBlocks[idx] },
+                });
               } else {
                 const softCooldown =
                   headerCooldownMs ||
                   ORIGIN_SOFT_RATE_LIMIT_COOLDOWN_MS + Math.floor(Math.random() * 2000);
                 this.originCooldownUntil[idx] = now + softCooldown;
+                if (loggerService.isSyncVerboseMode()) {
+                  loggerService.addLog({
+                    level: 'WARN',
+                    category: 'SCRAPER',
+                    source: 'MelbetOrigin',
+                    message: `Melbet origin ${origin} rate-limited (HTTP ${res.status}, cooldown ${Math.round(softCooldown / 1000)}s)`,
+                    details: { origin, status: res.status, pathAndQuery, consecutiveBlocks: this.originConsecutiveBlocks[idx] },
+                  });
+                }
               }
             }
           } else if (res.status === 406) {
+            if (loggerService.isSyncVerboseMode()) {
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'SCRAPER',
+                source: 'MelbetOrigin',
+                message: `Melbet HTTP 406 rejection on ${origin}${pathAndQuery}`,
+                details: { origin, status: 406, pathAndQuery },
+              });
+            }
             // Query-string / WAF rejection is non-transient; do not cool down the origin.
             return { data: null, ok: false, status: 406, rateLimited: false, transient: false };
           } else if (res.status >= 500) {
             sawTransient = true;
             this.originCooldownUntil[idx] = now + ORIGIN_TRANSIENT_COOLDOWN_MS;
+            if (loggerService.isSyncVerboseMode()) {
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'SCRAPER',
+                source: 'MelbetOrigin',
+                message: `Melbet upstream HTTP ${res.status} on ${origin}${pathAndQuery}`,
+                details: { origin, status: res.status, pathAndQuery },
+              });
+            }
           }
           continue;
         }
@@ -689,6 +728,15 @@ export class MelbetOddsService {
           lastStatus = res.status;
           sawTransient = true;
           this.originCooldownUntil[idx] = Date.now() + ORIGIN_TRANSIENT_COOLDOWN_MS;
+          if (loggerService.isSyncVerboseMode()) {
+            loggerService.addLog({
+              level: 'WARN',
+              category: 'SCRAPER',
+              source: 'MelbetOrigin',
+              message: `Melbet non-JSON response (${contentType || 'unknown'}) on ${origin}${pathAndQuery}`,
+              details: { origin, status: res.status, contentType, pathAndQuery },
+            });
+          }
           continue;
         }
         const json = (await res.json()) as T;
@@ -701,10 +749,20 @@ export class MelbetOddsService {
         }
         lastStatus = res.status;
         sawTransient = true;
-      } catch {
+      } catch (fetchErr: any) {
         if (!externalSignal?.aborted) {
           sawTransient = true;
           this.originCooldownUntil[idx] = Date.now() + ORIGIN_TRANSIENT_COOLDOWN_MS;
+          if (loggerService.isSyncVerboseMode()) {
+            const isTimeout = fetchErr?.name === 'AbortError' || String(fetchErr?.message || '').includes('aborted');
+            loggerService.addLog({
+              level: 'WARN',
+              category: 'SCRAPER',
+              source: 'MelbetOrigin',
+              message: `Melbet request ${isTimeout ? 'timed out' : 'failed'} on ${origin}${pathAndQuery}: ${fetchErr?.message || fetchErr}`,
+              details: formatErrorDetails(fetchErr, { origin, pathAndQuery, isTimeout }),
+            });
+          }
         }
       } finally {
         if (timer) {
@@ -730,14 +788,26 @@ export class MelbetOddsService {
     return res.data;
   }
 
-  private async getTopListingGames(): Promise<MelbetGameSummary[]> {
-    if (!isScrapingEnabled()) return [];
+  private async getTopListingGames(signal?: AbortSignal): Promise<MelbetGameSummary[]> {
+    if (!isScrapingEnabled() || signal?.aborted) return [];
     const now = Date.now();
     if (this.listingCache && now - this.listingCache.fetchedAt < LISTING_CACHE_TTL_MS) {
       return this.listingCache.games;
     }
+    const awaitWithSignal = async (promise: Promise<MelbetGameSummary[]>): Promise<MelbetGameSummary[]> => {
+      if (!signal) return promise;
+      if (signal.aborted) return [];
+      return await new Promise<MelbetGameSummary[]>((resolve) => {
+        const onAbort = () => resolve([]);
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise
+          .then((res) => resolve(res))
+          .catch(() => resolve([]))
+          .finally(() => signal.removeEventListener('abort', onAbort));
+      });
+    };
     if (this.listingPromise) {
-      return this.listingPromise;
+      return awaitWithSignal(this.listingPromise);
     }
 
     this.listingPromise = (async () => {
@@ -776,7 +846,7 @@ export class MelbetOddsService {
       }
     })();
 
-    return this.listingPromise;
+    return awaitWithSignal(this.listingPromise);
   }
 
   private async searchMelbetGames(
@@ -1247,12 +1317,23 @@ export class MelbetOddsService {
         expectedTotalGames,
         championships: champs,
         rawList,
-      } = await this.fetchAllChampionships(options?.signal).catch(() => ({
-        totalRaw: 0,
-        expectedTotalGames: 0,
-        championships: [] as MelbetChampSummary[],
-        rawList: [] as MelbetChampSummary[],
-      }));
+      } = await this.fetchAllChampionships(options?.signal).catch((champErr: any) => {
+        if (loggerService.isSyncVerboseMode()) {
+          loggerService.addLog({
+            level: 'ERROR',
+            category: 'SCRAPER',
+            source: 'MelbetScraper',
+            message: `Melbet fetchAllChampionships failed: ${champErr?.message || champErr}`,
+            details: formatErrorDetails(champErr),
+          });
+        }
+        return {
+          totalRaw: 0,
+          expectedTotalGames: 0,
+          championships: [] as MelbetChampSummary[],
+          rawList: [] as MelbetChampSummary[],
+        };
+      });
 
       // Hydrate activeLeaguesCache directly from the single discovery call (zero redundant requests).
       if (rawList.length > 0) {
@@ -1296,7 +1377,16 @@ export class MelbetOddsService {
               ingestGame(g, champ);
             }
             return true;
-          } catch {
+          } catch (champFetchErr: any) {
+            if (loggerService.isSyncVerboseMode() && attempt === maxAttempts - 1 && !isStopped()) {
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'SCRAPER',
+                source: 'MelbetScraper',
+                message: `Championship ${champ.LI} (${champ.L || 'unknown'}) failed after ${maxAttempts} attempts: ${champFetchErr?.message || champFetchErr}`,
+                details: formatErrorDetails(champFetchErr, { champId: champ.LI, league: champ.L, expectedGames: champ.GC }),
+              });
+            }
             if (attempt < maxAttempts - 1 && !isStopped()) {
               await this.sleepWithSignal(
                 350 * (attempt + 1) + Math.floor(Math.random() * 200),
@@ -1405,14 +1495,14 @@ export class MelbetOddsService {
             : null;
 
         loggerService.addLog({
-          level: failedChamps > 0 || truncatedChamps > 0 ? 'WARN' : 'SUCCESS',
+          level: failedChamps > 0 ? 'WARN' : 'SUCCESS',
           category: 'DATA_FETCH',
           source: 'MelbetScraper',
           message: `Scraped ${scrapedFixtures.length} upcoming fixtures across ${champs.length - failedChamps}/${champs.length} eligible Melbet championships (${totalRawChamps} total, ${expectedEligibleGames} raw eligible items, ${minDate} to ${maxDate}, ${beyond7DaysCount} beyond 7 days${pass2Recovered > 0 ? `, ${pass2Recovered} recovered` : ''}${failedChamps > 0 ? `, ${failedChamps} failed` : ''})`,
           details: {
             count: scrapedFixtures.length,
             championshipsQueried: champs.length,
-            championshipsFailed: failedChamps,
+            ...(failedChamps > 0 ? { championshipsFailed: failedChamps } : {}),
             championshipsTotalRaw: totalRawChamps,
             expectedTotalGames,
             expectedEligibleGames,
@@ -1485,7 +1575,7 @@ export class MelbetOddsService {
       Boolean(targetTsSec && Math.abs(Math.floor(Date.now() / 1000) - targetTsSec) <= 3 * 3600);
 
     // Step 1: Fast path against cached Get1x2_VZip top games
-    const topGames = await this.getTopListingGames();
+    const topGames = await this.getTopListingGames(signal);
     let matched = this.pickBestMatch(lookup, topGames, targetTsSec);
 
     // Step 2: Query Web_SearchZip with up to 3 deduplicated high-signal queries
@@ -2262,7 +2352,7 @@ export class MelbetOddsService {
   ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
 
-    const existingOddsMap = db.getAllMatchOddsCache();
+    const existingOddsMap = db.getBatchMatchOddsCache(upcoming.map((f) => f.id));
     const nowMs = Date.now();
     const forceRefreshAll = options?.forceRefreshAll ?? false;
     const isStopped = () =>
@@ -2334,7 +2424,18 @@ export class MelbetOddsService {
     if (candidates.length === 0 || isStopped()) return 0;
 
     // 1. Preload top listing games summary (contains top 1000 games and base 1X2, Totals, DC odds in .E)
-    const topGames = await this.getTopListingGames().catch(() => []);
+    const topGames = await this.getTopListingGames(options?.signal).catch((topErr: any) => {
+      if (loggerService.isSyncVerboseMode()) {
+        loggerService.addLog({
+          level: 'WARN',
+          category: 'SCRAPER',
+          source: 'MelbetOdds',
+          message: `Melbet top-listing games preload failed: ${topErr?.message || topErr}`,
+          details: formatErrorDetails(topErr),
+        });
+      }
+      return [];
+    });
     if (isStopped()) return 0;
 
     let fetchedCount = 0;
@@ -2366,7 +2467,13 @@ export class MelbetOddsService {
         }
         this.syncUpdatedOddsToPredictions(entries);
       } catch (err: any) {
-        console.warn('[MelbetOddsService] Non-fatal batch save notice:', err?.message);
+        loggerService.addLog({
+          level: 'WARN',
+          category: 'DATABASE',
+          source: 'MelbetOdds',
+          message: `Melbet odds batch save warning: ${err?.message || err}`,
+          details: formatErrorDetails(err, { batchSize: batchToSave.length }),
+        });
       } finally {
         for (const item of batchToSave) {
           candidateByCleanId.delete(item.fixtureId);
@@ -2448,12 +2555,18 @@ export class MelbetOddsService {
 
     // 3. For remaining candidates without fast-ingested odds, fetch individual GetGameZip
     let nextIndex = 0;
-    // Lightweight JSON API pool can run slightly wider than HTML/DOM scraping without memory pressure
-    const jsonConcurrencyCap = runtimeConstraints.isLowMemoryMode ? 5 : 8;
-    const safeConcurrency = Math.max(1, Math.min(jsonConcurrencyCap, Math.max(concurrency, jsonConcurrencyCap)));
+    let consecutiveFailures = 0;
+    let totalFailures = 0;
+    let breakerTripped = false;
+    const maxConsecutiveFailures = runtimeConstraints.isLowMemoryMode ? 8 : 12;
+    const jsonConcurrencyCap = runtimeConstraints.isLowMemoryMode ? 2 : 4;
+    const safeConcurrency = Math.max(1, Math.min(jsonConcurrencyCap, concurrency || jsonConcurrencyCap));
+    let lastProgressReportAt = Date.now();
+
+    const shouldAbortWorkers = () => isStopped() || breakerTripped || this.areAllOriginsCooling(3_000);
 
     const worker = async () => {
-      while (!isStopped()) {
+      while (!shouldAbortWorkers()) {
         const idx = nextIndex++;
         if (idx >= remainingCandidates.length) break;
         const f = remainingCandidates[idx];
@@ -2469,21 +2582,41 @@ export class MelbetOddsService {
           forceRefresh: true,
           skipDbSave: true,
           signal: options?.signal,
-        }).catch(() => null);
+        }).catch((oddsFetchErr: any) => {
+          if (loggerService.isSyncVerboseMode() && (totalFailures < 12 || totalFailures % 15 === 0)) {
+            loggerService.addLog({
+              level: 'WARN',
+              category: 'SCRAPER',
+              source: 'MelbetOdds',
+              message: `Melbet GetGameZip exception for ${f.homeTeam} vs ${f.awayTeam} (${cleanId}): ${oddsFetchErr?.message || oddsFetchErr}`,
+              details: formatErrorDetails(oddsFetchErr, { fixtureId: f.id, league: f.league }),
+            });
+          }
+          return null;
+        });
 
         processedCount++;
         if (odds) {
+          consecutiveFailures = 0;
           f.marketOdds = odds;
           candidateByCleanId.set(cleanId, f);
           pendingBatch.push({ fixtureId: cleanId, odds });
           fetchedCount++;
+        } else if (!options?.signal?.aborted) {
+          consecutiveFailures++;
+          totalFailures++;
+          if (consecutiveFailures >= maxConsecutiveFailures || this.areAllOriginsCooling(3_000)) {
+            breakerTripped = true;
+          }
         }
 
         if (pendingBatch.length >= batchThreshold) {
           flushPendingBatch();
         }
 
-        if (onProgress && (processedCount % 3 === 0 || processedCount === candidates.length)) {
+        const nowMs = Date.now();
+        if (onProgress && (processedCount % 2 === 0 || nowMs - lastProgressReportAt >= 1500 || processedCount === candidates.length)) {
+          lastProgressReportAt = nowMs;
           try {
             onProgress(processedCount, candidates.length, fetchedCount);
           } catch {}
@@ -2498,7 +2631,7 @@ export class MelbetOddsService {
     const workerCount = Math.min(safeConcurrency, remainingCandidates.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-    // Flush any remaining matches even if stopped early by step budget
+    // Flush any remaining matches even if stopped early by step budget or breaker
     flushPendingBatch();
     candidateByCleanId.clear();
     if (onProgress) {
@@ -2507,13 +2640,23 @@ export class MelbetOddsService {
       } catch {}
     }
 
-    loggerService.addLog({
-      level: 'SUCCESS',
-      category: 'SCRAPER',
-      source: 'MelbetOdds',
-      message: `Scraped & persisted Melbet all-markets odds for ${fetchedCount}/${processedCount} upcoming fixtures (${candidates.length} total candidates) into SQLite`,
-      details: { fetchedCount, processedCount, totalCandidates: candidates.length, totalCached: existingOddsMap.size + fetchedCount },
-    });
+    if (breakerTripped || this.areAllOriginsCooling(3_000)) {
+      loggerService.addLog({
+        level: 'WARN',
+        category: 'SCRAPER',
+        source: 'MelbetOdds',
+        message: `Stopped Melbet odds prefetch early to prevent rate-limit stall (${fetchedCount} captured, ${totalFailures} failed attempts, ${candidates.length - processedCount} deferred)`,
+        details: { fetchedCount, processedCount, totalFailures, consecutiveFailures, totalCandidates: candidates.length },
+      });
+    } else {
+      loggerService.addLog({
+        level: 'SUCCESS',
+        category: 'SCRAPER',
+        source: 'MelbetOdds',
+        message: `Scraped & persisted Melbet all-markets odds for ${fetchedCount}/${processedCount} upcoming fixtures (${candidates.length} total candidates) into SQLite`,
+        details: { fetchedCount, processedCount, totalFailures, totalCandidates: candidates.length, totalCached: existingOddsMap.size + fetchedCount },
+      });
+    }
 
     return fetchedCount;
   }

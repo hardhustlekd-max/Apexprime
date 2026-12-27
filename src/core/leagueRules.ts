@@ -16,33 +16,21 @@ import {
 
 export const DEFAULT_DIXON_COLES_RHO = -0.065;
 
-export function estimateEmpiricalDixonColesRho(
-  leagueMatches: Array<{ fthg: number; ftag: number }>,
+export interface DixonColesRhoCounters {
+  n: number;
+  sumH: number;
+  sumA: number;
+  c00: number;
+  c10: number;
+  c01: number;
+  c11: number;
+}
+
+export function estimateEmpiricalDixonColesRhoFromCounters(
+  counters: DixonColesRhoCounters,
   priorRho = DEFAULT_DIXON_COLES_RHO
 ): number {
-  if (!leagueMatches || leagueMatches.length < 30) {
-    return priorRho;
-  }
-
-  let n = 0;
-  let sumH = 0;
-  let sumA = 0;
-  let c00 = 0;
-  let c10 = 0;
-  let c01 = 0;
-  let c11 = 0;
-
-  for (const m of leagueMatches) {
-    if (!Number.isFinite(m.fthg) || !Number.isFinite(m.ftag)) continue;
-    n++;
-    sumH += m.fthg;
-    sumA += m.ftag;
-    if (m.fthg === 0 && m.ftag === 0) c00++;
-    else if (m.fthg === 1 && m.ftag === 0) c10++;
-    else if (m.fthg === 0 && m.ftag === 1) c01++;
-    else if (m.fthg === 1 && m.ftag === 1) c11++;
-  }
-
+  const { n, sumH, sumA, c00, c10, c01, c11 } = counters;
   if (n < 30) return priorRho;
 
   const lam = Math.max(0.5, Math.min(3.2, sumH / n));
@@ -86,6 +74,38 @@ export function estimateEmpiricalDixonColesRho(
 
   const shrunk = (n * bestRho + 120 * priorRho) / (n + 120);
   return Number(Math.max(-0.18, Math.min(0.06, shrunk)).toFixed(4));
+}
+
+export function estimateEmpiricalDixonColesRho(
+  leagueMatches: Array<{ fthg: number; ftag: number }>,
+  priorRho = DEFAULT_DIXON_COLES_RHO
+): number {
+  if (!leagueMatches || leagueMatches.length < 30) {
+    return priorRho;
+  }
+
+  const counters: DixonColesRhoCounters = {
+    n: 0,
+    sumH: 0,
+    sumA: 0,
+    c00: 0,
+    c10: 0,
+    c01: 0,
+    c11: 0,
+  };
+
+  for (const m of leagueMatches) {
+    if (!Number.isFinite(m.fthg) || !Number.isFinite(m.ftag)) continue;
+    counters.n++;
+    counters.sumH += m.fthg;
+    counters.sumA += m.ftag;
+    if (m.fthg === 0 && m.ftag === 0) counters.c00++;
+    else if (m.fthg === 1 && m.ftag === 0) counters.c10++;
+    else if (m.fthg === 0 && m.ftag === 1) counters.c01++;
+    else if (m.fthg === 1 && m.ftag === 1) counters.c11++;
+  }
+
+  return estimateEmpiricalDixonColesRhoFromCounters(counters, priorRho);
 }
 
 export interface TierRulePrior {

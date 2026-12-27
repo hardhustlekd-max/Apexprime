@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
-import { Transform } from 'stream';
+import { Readable, Transform } from 'stream';
 import express, { Router } from 'express';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../core/auth.js';
 import { pruneAndCheckpointAuthDb, resetAuthDbToDefaults, saveUserPreferences } from '../core/authDb.js';
@@ -197,7 +197,7 @@ settingsRouter.get('/browser-db-export', async (req, res) => {
 });
 
 const MAX_DB_RESTORE_BYTES = 100 * 1024 * 1024;
-const restoreLegacyJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '24mb' : '48mb' });
+const restoreLegacyJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '10mb' : '24mb' });
 
 function streamRequestToTempSqliteFile(
   req: express.Request,
@@ -365,9 +365,50 @@ settingsRouter.post(
           });
         }
         if (fileBuffer[0] === 0x1f && fileBuffer[1] === 0x8b) {
-          fileBuffer = zlib.gunzipSync(fileBuffer, { maxOutputLength: MAX_DB_RESTORE_BYTES });
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            let outBytes = 0;
+            const fail = (err: Error & { statusCode?: number }) => {
+              if (settled) return;
+              settled = true;
+              try { gunzip.destroy(); } catch {}
+              try { writeStream.destroy(); } catch {}
+              reject(err);
+            };
+            const src = Readable.from([fileBuffer!]);
+            const gunzip = zlib.createGunzip();
+            const limiter = new Transform({
+              transform(chunk, _enc, cb) {
+                outBytes += chunk.length;
+                if (outBytes > MAX_DB_RESTORE_BYTES) {
+                  const err = new Error('Uploaded database exceeds maximum allowed size (100 MB).') as Error & {
+                    statusCode?: number;
+                  };
+                  err.statusCode = 413;
+                  return cb(err);
+                }
+                return cb(null, chunk);
+              },
+            });
+            const writeStream = fs.createWriteStream(tempRestorePath);
+            gunzip.on('error', () => {
+              const err = new Error('Invalid gzip-compressed database upload.') as Error & { statusCode?: number };
+              err.statusCode = 400;
+              fail(err);
+            });
+            limiter.on('error', fail);
+            writeStream.on('error', fail);
+            writeStream.on('finish', () => {
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            });
+            src.pipe(gunzip).pipe(limiter).pipe(writeStream);
+          });
+        } else {
+          fs.writeFileSync(tempRestorePath, fileBuffer);
         }
-        fs.writeFileSync(tempRestorePath, fileBuffer);
         fileBuffer = null;
       } else {
         const forceGzip = contentType.includes('application/gzip');

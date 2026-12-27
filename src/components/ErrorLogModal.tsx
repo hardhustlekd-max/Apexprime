@@ -15,11 +15,28 @@ interface ErrorLogModalProps {
 
 const ErrorLogRow = React.memo<{ err: TerminalLogEntry }>(({ err }) => {
   const time = err.timestamp ? err.timestamp.slice(11, 19) : '';
-  const detailsText = err.details
-    ? typeof err.details === 'string'
-      ? err.details
-      : err.details?.stack || JSON.stringify(err.details, null, 2)
-    : null;
+  const stackText =
+    err.details && typeof err.details === 'object' && typeof err.details.stack === 'string'
+      ? err.details.stack
+      : null;
+  const detailsText = useMemo(() => {
+    if (!err.details) return null;
+    if (typeof err.details === 'string') return err.details;
+    if (typeof err.details === 'object' && !Array.isArray(err.details)) {
+      const rest = Object.fromEntries(
+        Object.entries(err.details).filter(([k, v]) => k !== 'stack' && v !== undefined)
+      );
+      const parts: string[] = [];
+      if (Object.keys(rest).length > 0) {
+        parts.push(JSON.stringify(rest, null, 2));
+      }
+      if (stackText) {
+        parts.push(stackText);
+      }
+      return parts.length > 0 ? parts.join('\n\n') : null;
+    }
+    return JSON.stringify(err.details, null, 2);
+  }, [err.details, stackText]);
 
   return (
     <div className="list-item-contain p-3.5 space-y-1.5">
@@ -44,7 +61,7 @@ const ErrorLogRow = React.memo<{ err: TerminalLogEntry }>(({ err }) => {
       </p>
 
       {detailsText && (
-        <pre className="p-2.5 rounded-lg bg-theme-card text-xs font-normal text-theme-sub overflow-x-auto max-h-32 whitespace-pre-wrap break-words tabular-nums">
+        <pre className="p-2.5 rounded-lg bg-theme-card text-xs font-normal text-theme-sub overflow-x-auto max-h-40 whitespace-pre-wrap break-words tabular-nums">
           {detailsText}
         </pre>
       )}

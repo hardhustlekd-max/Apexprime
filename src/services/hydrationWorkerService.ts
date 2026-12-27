@@ -7,7 +7,7 @@ import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/le
 import { H2H_PARSER_VERSION, isPopulatedH2HMeasurement } from '../core/feedParser.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { completenessService, DetailedCompletenessSummary } from '../core/completenessService.js';
-import { runtimeConstraints } from '../core/runtimeProfile.js';
+import { getIdleMs, getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
 import { flashscoreScraperService, scraperCircuitBreaker } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
 import { fixturesWorkerService } from './fixturesWorkerService.js';
@@ -70,6 +70,7 @@ export class HydrationWorkerService {
   private processedInSession = 0;
   private repredictedInSession = 0;
   private ticksSinceCompletenessSync = 0;
+  private lastVolatilityRefreshAt = 0;
 
   public setPauseCheck(fn: () => boolean): void {
     this.pauseCheck = fn;
@@ -125,9 +126,6 @@ export class HydrationWorkerService {
     const histCountMap = db.getLeagueRegistryMatchCountMap();
     const standingsTables = db.getAllLeagueStandingsTables();
     const standingsLookup = ServerEngine.buildStandingsLookup(standingsTables);
-    const cachedH2HMap = db.getAllPredictionMeasurements();
-    const cachedOddsMap = db.getAllMatchOddsCache();
-
     const nowMs = Date.now();
     const tasksToEnqueue: Array<{
       fixtureId: string;
@@ -154,109 +152,130 @@ export class HydrationWorkerService {
       }
     >();
 
-    for (const f of upcoming) {
-      const cleanCode = String(f.league || '').toLowerCase().trim();
-      if (!cleanCode || cleanCode === 'all') continue;
-
-      const reg = registryByCode.get(cleanCode);
-      const fsId =
-        f.flashscoreId ||
-        flashscoreScraperService.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate) ||
-        undefined;
-      const pop = getLeaguePopularityScore(f.league, f.leagueName, f.stage);
-
-      let leagueEntry = activeLeaguesMap.get(cleanCode);
-      if (!leagueEntry) {
-        const resolvedStandings = ServerEngine.resolveStandingsForFixture(
-          { ...f, leagueUrl: f.leagueUrl || reg?.flashscoreUrl },
-          standingsLookup
-        );
-        leagueEntry = {
-          leagueCode: cleanCode,
-          leagueName: reg?.leagueName || f.leagueName || cleanCode,
-          country: reg?.country,
-          leagueUrl: f.leagueUrl || reg?.flashscoreUrl,
-          tournamentId: reg?.flashscoreTournamentId,
-          stageId: reg?.flashscoreStageId,
-          popularity: pop,
-          fixtures: [],
-          unalignedCount: 0,
-          hasStandings: Boolean(resolvedStandings && resolvedStandings.table?.some((r) => r.played > 0)),
-        };
-        activeLeaguesMap.set(cleanCode, leagueEntry);
-      }
-      leagueEntry.fixtures.push(f);
-      if (!fsId) leagueEntry.unalignedCount++;
-      if (pop > leagueEntry.popularity) leagueEntry.popularity = pop;
-
-      const cleanId = cleanFixtureId(f.id);
-      if (!cleanId) continue;
-
-      const kickoffMs = getFixtureKickoffMs(f);
-      const msUntilKickoff = kickoffMs ? kickoffMs - nowMs : 48 * 3600_000;
-      const isImminent48h = msUntilKickoff >= -15 * 60_000 && msUntilKickoff <= 48 * 3600_000;
-      const isWithin72h = msUntilKickoff >= -15 * 60_000 && msUntilKickoff <= SEVENTY_TWO_HOURS_MS;
-      const imminenceBoost = isImminent48h ? 120 : isWithin72h ? 60 : 0;
-      const popBoost = Math.round(pop / 10);
-      const completenessBoost = (f.completenessScore ?? 0) < 0.7 ? 90 : (f.completenessScore ?? 0) < 0.9 ? 45 : 0;
-
-      // Per-fixture H2H hydration
-      const cachedH2H =
-        cachedH2HMap.get(cleanId) ||
-        cachedH2HMap.get(f.id) ||
-        (fsId ? cachedH2HMap.get(fsId) : undefined);
-      const h2hNeedsHydration =
-        !cachedH2H ||
-        !isPopulatedH2HMeasurement(cachedH2H) ||
-        (cachedH2H.parserVersion ?? 0) < H2H_PARSER_VERSION ||
-        ((cachedH2H.homeRecentMatches?.length ?? 0) < 6 && Boolean(fsId)) ||
-        ((cachedH2H.awayRecentMatches?.length ?? 0) < 6 && Boolean(fsId));
-
-      if (h2hNeedsHydration) {
-        tasksToEnqueue.push({
-          fixtureId: f.id,
-          taskType: 'H2H',
-          targetKey: cleanId,
-          priority: 520 + imminenceBoost + popBoost + completenessBoost,
-          payload: { cleanId, fsId },
-          forceRequeue: options?.forceRequeue,
-        });
+    const CHUNK = 150;
+    for (let cIdx = 0; cIdx < upcoming.length; cIdx += CHUNK) {
+      const slice = upcoming.slice(cIdx, cIdx + CHUNK);
+      const sliceIds: string[] = [];
+      const sliceFsIds: Array<string | undefined> = new Array(slice.length);
+      for (let i = 0; i < slice.length; i++) {
+        const f = slice[i];
+        const fsId =
+          f.flashscoreId ||
+          flashscoreScraperService.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate) ||
+          undefined;
+        sliceFsIds[i] = fsId;
+        sliceIds.push(f.id);
+        if (fsId) sliceIds.push(fsId);
       }
 
-      // Per-fixture Melbet Odds hydration
-      const cachedOdds = cachedOddsMap.get(cleanId) || cachedOddsMap.get(f.id) || f.marketOdds;
-      const oddsNeedsHydration =
-        !cachedOdds ||
-        cachedOdds.provider !== 'MELBET' ||
-        melbetOddsService.isCachedOddsExpired(cachedOdds, {
-          matchDate: f.matchDate,
-          kickOffTime: f.kickOffTime,
-          timestamp: f.timestamp,
-          status: f.status,
-        });
+      const cachedH2HMap = db.getBatchPredictionMeasurements(sliceIds);
+      const cachedOddsMap = db.getBatchMatchOddsCache(sliceIds);
 
-      if (oddsNeedsHydration) {
-        tasksToEnqueue.push({
-          fixtureId: f.id,
-          taskType: 'ODDS',
-          targetKey: cleanId,
-          priority: 510 + imminenceBoost + popBoost + completenessBoost,
-          payload: { cleanId },
-          forceRequeue: options?.forceRequeue,
-        });
+      for (let i = 0; i < slice.length; i++) {
+        const f = slice[i];
+        const cleanCode = String(f.league || '').toLowerCase().trim();
+        if (!cleanCode || cleanCode === 'all') continue;
+
+        const reg = registryByCode.get(cleanCode);
+        const fsId = sliceFsIds[i];
+        const pop = getLeaguePopularityScore(f.league, f.leagueName, f.stage);
+
+        let leagueEntry = activeLeaguesMap.get(cleanCode);
+        if (!leagueEntry) {
+          const resolvedStandings = ServerEngine.resolveStandingsForFixture(
+            { ...f, leagueUrl: f.leagueUrl || reg?.flashscoreUrl },
+            standingsLookup
+          );
+          leagueEntry = {
+            leagueCode: cleanCode,
+            leagueName: reg?.leagueName || f.leagueName || cleanCode,
+            country: reg?.country,
+            leagueUrl: f.leagueUrl || reg?.flashscoreUrl,
+            tournamentId: reg?.flashscoreTournamentId,
+            stageId: reg?.flashscoreStageId,
+            popularity: pop,
+            fixtures: [],
+            unalignedCount: 0,
+            hasStandings: Boolean(resolvedStandings && resolvedStandings.table?.some((r) => r.played > 0)),
+          };
+          activeLeaguesMap.set(cleanCode, leagueEntry);
+        }
+        leagueEntry.fixtures.push(f);
+        if (!fsId) leagueEntry.unalignedCount++;
+        if (pop > leagueEntry.popularity) leagueEntry.popularity = pop;
+
+        const cleanId = cleanFixtureId(f.id);
+        if (!cleanId) continue;
+
+        const kickoffMs = getFixtureKickoffMs(f);
+        const msUntilKickoff = kickoffMs ? kickoffMs - nowMs : 48 * 3600_000;
+        const isImminent48h = msUntilKickoff >= -15 * 60_000 && msUntilKickoff <= 48 * 3600_000;
+        const isWithin72h = msUntilKickoff >= -15 * 60_000 && msUntilKickoff <= SEVENTY_TWO_HOURS_MS;
+        const imminenceBoost = isImminent48h ? 120 : isWithin72h ? 60 : 0;
+        const popBoost = Math.round(pop / 10);
+        const completenessBoost = (f.completenessScore ?? 0) < 0.7 ? 90 : (f.completenessScore ?? 0) < 0.9 ? 45 : 0;
+
+        // Per-fixture H2H hydration
+        const cachedH2H =
+          cachedH2HMap.get(cleanId) ||
+          cachedH2HMap.get(f.id) ||
+          (fsId ? cachedH2HMap.get(fsId) : undefined);
+        const h2hNeedsHydration =
+          !cachedH2H ||
+          !isPopulatedH2HMeasurement(cachedH2H) ||
+          (cachedH2H.parserVersion ?? 0) < H2H_PARSER_VERSION ||
+          ((cachedH2H.homeRecentMatches?.length ?? 0) < 6 && Boolean(fsId)) ||
+          ((cachedH2H.awayRecentMatches?.length ?? 0) < 6 && Boolean(fsId));
+
+        if (h2hNeedsHydration) {
+          tasksToEnqueue.push({
+            fixtureId: f.id,
+            taskType: 'H2H',
+            targetKey: cleanId,
+            priority: 520 + imminenceBoost + popBoost + completenessBoost,
+            payload: { cleanId, fsId },
+            forceRequeue: options?.forceRequeue,
+          });
+        }
+
+        // Per-fixture Melbet Odds hydration
+        const cachedOdds = cachedOddsMap.get(cleanId) || cachedOddsMap.get(f.id) || f.marketOdds;
+        const oddsNeedsHydration =
+          !cachedOdds ||
+          cachedOdds.provider !== 'MELBET' ||
+          melbetOddsService.isCachedOddsExpired(cachedOdds, {
+            matchDate: f.matchDate,
+            kickOffTime: f.kickOffTime,
+            timestamp: f.timestamp,
+            status: f.status,
+          });
+
+        if (oddsNeedsHydration) {
+          tasksToEnqueue.push({
+            fixtureId: f.id,
+            taskType: 'ODDS',
+            targetKey: cleanId,
+            priority: 510 + imminenceBoost + popBoost + completenessBoost,
+            payload: { cleanId },
+            forceRequeue: options?.forceRequeue,
+          });
+        }
+
+        // Per-fixture Tactical Summary hydration (aligned fixtures within 72h missing metadata)
+        if (fsId && isWithin72h && !hasTacticalMetadata(f.information)) {
+          tasksToEnqueue.push({
+            fixtureId: f.id,
+            taskType: 'TACTICAL',
+            targetKey: cleanId,
+            priority: 440 + imminenceBoost + Math.round(pop / 15),
+            payload: { cleanId, fsId },
+            forceRequeue: options?.forceRequeue,
+          });
+        }
       }
 
-      // Per-fixture Tactical Summary hydration (aligned fixtures within 72h missing metadata)
-      if (fsId && isWithin72h && !hasTacticalMetadata(f.information)) {
-        tasksToEnqueue.push({
-          fixtureId: f.id,
-          taskType: 'TACTICAL',
-          targetKey: cleanId,
-          priority: 440 + imminenceBoost + Math.round(pop / 15),
-          payload: { cleanId, fsId },
-          forceRequeue: options?.forceRequeue,
-        });
-      }
+      cachedH2HMap.clear();
+      cachedOddsMap.clear();
     }
 
     // League-level structural tasks (ARCHIVE, FIXTURES, STANDINGS, SHOTS)
@@ -358,6 +377,11 @@ export class HydrationWorkerService {
         this.start();
         return;
       }
+      // On constrained Railway/low-memory containers, do not scan & enqueue the entire upcoming fleet
+      // automatically on every cold boot; wait for an explicit sync job or user-triggered action.
+      if (runtimeConstraints.isLowMemoryMode) {
+        return;
+      }
       const upcomingCount = db.getUpcomingFixturesCount();
       if (upcomingCount > 0) {
         const summary = completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
@@ -423,12 +447,32 @@ export class HydrationWorkerService {
     this.pausedForSyncJob = false;
 
     if (scraperCircuitBreaker.getStatus().state === 'OPEN') {
-      this.scheduleNextTick(10_000);
+      this.scheduleNextTick(15_000);
+      return;
+    }
+
+    if (runtimeConstraints.isLowMemoryMode && getIdleMs() >= runtimeConstraints.idlePauseBackgroundMs) {
+      // Yield cleanly while app has no user traffic so Railway can stabilize or sleep without burning CPU/network.
+      this.scheduleNextTick(60_000);
+      return;
+    }
+
+    const memBefore = getRuntimeMemoryStats();
+    if (memBefore.rssMB >= memBefore.ramBudgetMB * runtimeConstraints.softTrimRssRatio) {
+      fixturesWorkerService.trimIdleMemory();
+      melbetOddsService.trimIdleCaches(true);
+      ServerEngine.invalidateHistoricalUniverseCache();
+      if (typeof global.gc === 'function') {
+        try {
+          global.gc();
+        } catch {}
+      }
+      this.scheduleNextTick(15_000);
       return;
     }
 
     this.tickInFlight = true;
-    let nextDelayMs = runtimeConstraints.isLowMemoryMode ? 2400 : 1400;
+    let nextDelayMs = runtimeConstraints.isLowMemoryMode ? 5000 : 1400;
 
     try {
       const batchLimit = runtimeConstraints.hydrationBatchLimit;
@@ -488,7 +532,11 @@ export class HydrationWorkerService {
       if (touchedLeagueCodes.size > 0) {
         try {
           ServerEngine.invalidateHistoricalUniverseCache();
-          ServerEngine.ensureVolatilitiesAndRulesFresh();
+          const now = Date.now();
+          if (!runtimeConstraints.isLowMemoryMode || now - this.lastVolatilityRefreshAt >= 15 * 60_000) {
+            this.lastVolatilityRefreshAt = now;
+            ServerEngine.ensureVolatilitiesAndRulesFresh();
+          }
         } catch {}
       }
 
@@ -497,7 +545,8 @@ export class HydrationWorkerService {
       }
 
       this.ticksSinceCompletenessSync++;
-      if (this.ticksSinceCompletenessSync >= 6) {
+      const completenessSyncInterval = runtimeConstraints.isLowMemoryMode ? 12 : 6;
+      if (this.ticksSinceCompletenessSync >= completenessSyncInterval) {
         this.ticksSinceCompletenessSync = 0;
         completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
       }
@@ -697,14 +746,21 @@ export class HydrationWorkerService {
         return Boolean(lCode && touchedLeagueCodes.has(lCode));
       })
       .sort((a, b) => getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b))
-      .slice(0, 80);
+      .slice(0, runtimeConstraints.isLowMemoryMode ? 25 : 80);
 
     if (candidateFixtures.length === 0) return;
 
-    const cachedH2HMap = db.getAllPredictionMeasurements();
-    const cachedOddsMap = db.getAllMatchOddsCache();
-    const scrapedMatches = db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
-    const allMatches = ServerEngine.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
+    const candidateIds: string[] = [];
+    for (const f of candidateFixtures) {
+      candidateIds.push(f.id);
+      const fsId =
+        f.flashscoreId ||
+        flashscoreScraperService.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate);
+      if (fsId) candidateIds.push(fsId);
+    }
+    const cachedH2HMap = db.getBatchPredictionMeasurements(candidateIds);
+    const cachedOddsMap = db.getBatchMatchOddsCache(candidateIds);
+    const allMatches = ServerEngine.getUnifiedHistoricalUniverse();
     const standingsLookup = ServerEngine.buildStandingsLookup(db.getAllLeagueStandingsTables());
 
     const leagueCountCache = new Map<string, number>();

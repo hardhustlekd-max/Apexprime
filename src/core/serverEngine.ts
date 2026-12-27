@@ -26,7 +26,8 @@ import {
   getTeamHistoricalMatches,
   teamMatchScore,
   isPopulatedH2HMeasurement,
-  projectH2HMeasurementsToHistorical,
+  buildH2HProjectionKey,
+  projectSingleH2HMeasurementToHistorical,
 } from './feedParser.js';
 import { checkpointSqliteWal, isSqliteEnabled, sqliteDb } from './sqliteClient.js';
 import { runtimeConstraints } from './runtimeProfile.js';
@@ -133,12 +134,15 @@ export class ServerEngine {
       return this.universeCache.matches;
     }
 
-    const rawHist = db.getAllHistoricalMatches();
-    const scrapedMatches = scrapedMatchesOverride ?? db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
-    const scrapedShotsMap = scrapedMatchesOverride ? null : db.getScrapedMatchShotsMap();
+    const universe: HistoricalMatch[] = db.getAllHistoricalMatches();
+    let scrapedMatches: any[] | null =
+      scrapedMatchesOverride ?? db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
+    let scrapedShotsMap: Map<string, any> | null = scrapedMatchesOverride ? null : db.getScrapedMatchShotsMap();
     const seenIds = new Set<string>();
     const seenKeys = new Set<string>();
-    for (const m of rawHist) {
+    const h2hSeenKeys = new Set<string>();
+    for (let i = 0; i < universe.length; i++) {
+      const m = universe[i];
       if (m.id) {
         seenIds.add(m.id.replace(/^fs_hist_/, '').replace(/^fs_/, '').replace(/^hist_/, ''));
       }
@@ -147,10 +151,10 @@ export class ServerEngine {
       const ak = m.awayTeam.toLowerCase().trim();
       if (d && hk && ak) {
         seenKeys.add(`${d}__${hk}__${ak}`);
+        h2hSeenKeys.add(buildH2HProjectionKey(m.homeTeam, m.awayTeam, m.matchDate, { div: m.div, leagueName: m.leagueName }));
       }
     }
 
-    const scrapedAsHistorical: HistoricalMatch[] = [];
     for (let idx = 0; idx < scrapedMatches.length; idx++) {
       const sm = scrapedMatches[idx];
       if (sm.status !== 'FINISHED') continue;
@@ -252,7 +256,7 @@ export class ServerEngine {
         }
       }
 
-      scrapedAsHistorical.push({
+      const item: HistoricalMatch = {
         id: sm.matchId || `scraped_${idx}`,
         div: canonicalDiv,
         season: sm.season || getSeasonForDateStr(dateStr),
@@ -271,15 +275,28 @@ export class ServerEngine {
         ...(shotStats?.cornersAway !== undefined ? { cornersAway: shotStats.cornersAway } : {}),
         ...(shotStats?.possessionHome !== undefined ? { possessionHome: shotStats.possessionHome } : {}),
         ...(shotStats?.possessionAway !== undefined ? { possessionAway: shotStats.possessionAway } : {}),
-      });
+      };
+      universe.push(item);
+      h2hSeenKeys.add(buildH2HProjectionKey(item.homeTeam, item.awayTeam, item.matchDate, { div: item.div, leagueName: item.leagueName }));
     }
-    const baseUniverse = [...rawHist, ...scrapedAsHistorical];
-    const cachedH2HMap = h2hMapOverride ?? (isSqliteEnabled() ? db.getAllPredictionMeasurements() : new Map<string, HeadToHeadMeasurement>());
-    const h2hProjected =
-      cachedH2HMap && cachedH2HMap.size > 0
-        ? projectH2HMeasurementsToHistorical(cachedH2HMap, baseUniverse)
-        : [];
-    const universe = h2hProjected.length > 0 ? [...baseUniverse, ...h2hProjected] : baseUniverse;
+
+    // Release temporary scraped arrays/maps before streaming H2H history
+    scrapedMatches = null;
+    scrapedShotsMap = null;
+    seenIds.clear();
+    seenKeys.clear();
+
+    if (h2hMapOverride) {
+      const counter = { count: 0 };
+      for (const h2h of h2hMapOverride.values()) {
+        if (h2h) projectSingleH2HMeasurementToHistorical(h2h, h2hSeenKeys, universe, counter);
+      }
+    } else if (isSqliteEnabled()) {
+      db.projectH2HMeasurementsToHistoricalInto(universe, h2hSeenKeys);
+    }
+    h2hSeenKeys.clear();
+
+    const totalBeforeFilter = universe.length;
     const currentSeason = getCurrentSeason();
     const parts = currentSeason.split('/');
     const prevStart = parseInt(parts[0], 10) - 1;
@@ -287,29 +304,38 @@ export class ServerEngine {
     const prevSeason = `${prevStart}/${prevEnd}`;
     const twoYearsAgoMs = Date.now() - 2 * 365 * 24 * 60 * 60 * 1000;
 
-    const filteredUniverse = universe.filter((m) => {
+    let writeIdx = 0;
+    for (let i = 0; i < universe.length; i++) {
+      const m = universe[i];
       if (isSimulationLeague(m.div, m.leagueName, undefined, undefined, undefined, m.homeTeam, m.awayTeam)) {
-        return false;
+        continue;
       }
       const s = m.season;
-      if (s && (s === currentSeason || s === prevSeason)) return true;
-      if (m.matchDate) {
+      let keep = false;
+      if (s && (s === currentSeason || s === prevSeason)) {
+        keep = true;
+      } else if (m.matchDate) {
         const d = parseDateMsNoon(m.matchDate);
-        if (!isNaN(d) && d >= twoYearsAgoMs) return true;
+        if (!isNaN(d) && d >= twoYearsAgoMs) keep = true;
+      } else if (!s) {
+        keep = true;
       }
-      return !s;
-    });
+      if (keep) {
+        universe[writeIdx++] = m;
+      }
+    }
+    universe.length = writeIdx;
 
     loggerService.addLog({
       level: 'INFO',
       category: 'ENGINE',
       source: 'ServerEngine',
-      message: `Retrieved unified historical universe (last 2 seasons strictly enforced): ${filteredUniverse.length} matches (from ${universe.length} total)`,
+      message: `Retrieved unified historical universe (last 2 seasons strictly enforced): ${universe.length} matches (from ${totalBeforeFilter} total)`,
     });
     if (canUseCache && signature) {
-      this.universeCache = { signature, matches: filteredUniverse, builtAt: Date.now() };
+      this.universeCache = { signature, matches: universe, builtAt: Date.now() };
     }
-    return filteredUniverse;
+    return universe;
   }
 
   /**
@@ -551,6 +577,9 @@ export class ServerEngine {
       if (isSqliteEnabled() && volatilityRecords.length > 0) {
         db.saveLeagueVolatilitiesBatch(volatilityRecords);
       }
+      if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
+        global.gc();
+      }
     }
 
     const leagueRules = this.refreshAndPersistLeagueRules(allMatches, volatilityRecords);
@@ -567,7 +596,11 @@ export class ServerEngine {
     let settledPredictions: Fixture[] = [];
     if (isSqliteEnabled()) {
       try {
-        settledPredictions = predictionsDb.getPredictions({ state: 'completed', skipSort: true });
+        settledPredictions = predictionsDb.getPredictions({
+          state: 'completed',
+          skipSort: true,
+          skipFullFixtureJson: true,
+        });
       } catch {}
     }
     const rules = learnLeagueRules(allMatches, {
@@ -608,6 +641,9 @@ export class ServerEngine {
             }
           }
         } catch {}
+        if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
+          global.gc();
+        }
       }
     }
 
@@ -636,6 +672,9 @@ export class ServerEngine {
           }
         }
       } catch {}
+      if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
+        global.gc();
+      }
     }
 
     if (oddsCalProfile) {
@@ -664,6 +703,7 @@ export class ServerEngine {
       excludeFixtureId?: string;
       leagueRuleLookup?: LeagueRuleLookup | null;
       leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
+      eloIsAlreadyCausal?: boolean;
     }
   ): Fixture {
     // Standardize date/time for the incoming fixture
@@ -833,26 +873,27 @@ export class ServerEngine {
         : null);
 
     let effectiveEloMap = eloRatingsMap;
+    let eloIsAlreadyCausal = Boolean(options?.eloIsAlreadyCausal);
     if (!effectiveEloMap && sharedSingleCaches) {
       const dateCacheKey = effectiveBeforeDate || '__ALL__';
       effectiveEloMap = sharedSingleCaches.eloByDateCache.get(dateCacheKey);
       if (!effectiveEloMap) {
-        const cachedH2HMap = isSqliteEnabled() ? db.getAllPredictionMeasurements() : new Map<string, HeadToHeadMeasurement>();
-        const fullEloUniverse = ApexEngine.augmentHistoricalMatchesWithH2H(allMatches, cachedH2HMap.values());
-        const filteredForDate = effectiveBeforeDate
-          ? fullEloUniverse.filter((m) => !m.matchDate || normalizeDateStr(m.matchDate) < effectiveBeforeDate)
-          : fullEloUniverse;
         const refMs = effectiveBeforeDate ? parseDateMsNoon(effectiveBeforeDate) : undefined;
         effectiveEloMap = ApexEngine.computeAugmentedEloRatings(
-          filteredForDate,
+          allMatches,
           (div, lName) =>
             effectiveVolLookup
               ? resolveLeagueVolatility(effectiveVolLookup, div, lName).volatilityCoefficient
               : 1.0,
-          Number.isFinite(refMs) ? refMs : undefined
+          Number.isFinite(refMs) ? refMs : undefined,
+          effectiveBeforeDate ? { beforeDateStr: effectiveBeforeDate } : undefined
         );
+        if (runtimeConstraints.isLowMemoryMode && sharedSingleCaches.eloByDateCache.size >= 3) {
+          sharedSingleCaches.eloByDateCache.clear();
+        }
         sharedSingleCaches.eloByDateCache.set(dateCacheKey, effectiveEloMap);
       }
+      eloIsAlreadyCausal = true;
     }
 
     const { prediction, homeStats, awayStats } = ApexEngine.predictMatch(
@@ -876,6 +917,7 @@ export class ServerEngine {
         leagueRule: resolvedLeagueRule,
         beforeDate: options?.beforeDate ?? f.matchDate,
         excludeFixtureId: options?.excludeFixtureId ?? f.id,
+        eloIsAlreadyCausal,
       }
     );
 
@@ -1165,36 +1207,27 @@ export class ServerEngine {
       this.lastMelbetOddsPurgeAt = Date.now();
       db.purgeNonMelbetOddsCache();
     }
-    const useScopedBatchLoads = validFixtures.length > 0 && validFixtures.length <= 250;
-    const validIds = useScopedBatchLoads ? validFixtures.map((f) => f.id) : [];
-    const cachedH2HMap = useScopedBatchLoads
-      ? db.getBatchPredictionMeasurements(validIds)
-      : db.getAllPredictionMeasurements();
-    const cachedOddsMap = useScopedBatchLoads
-      ? db.getBatchMatchOddsCache(validIds)
-      : db.getAllMatchOddsCache();
-    const scrapedMatches = db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
-    const allMatches = useScopedBatchLoads
-      ? this.getUnifiedHistoricalUniverse()
-      : this.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
 
+    // Sort fixtures by (matchDate ASC, league ASC) so only 1 causal Elo map and 1 league context
+    // slice need to stay resident at any point during chunked batch recalculation.
+    validFixtures.sort((a, b) => {
+      const da = normalizeDateStr(a.matchDate || '');
+      const dbStr = normalizeDateStr(b.matchDate || '');
+      if (da !== dbStr) return da < dbStr ? -1 : 1;
+      const la = `${a.league || ''}::${a.leagueName || ''}`;
+      const lb = `${b.league || ''}::${b.leagueName || ''}`;
+      if (la !== lb) return la < lb ? -1 : 1;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    const allMatches = this.getUnifiedHistoricalUniverse();
     console.log(`[ServerEngine] Recalculating ${validFixtures.length} upcoming fixtures with ${allMatches.length} historical matches in universe.`);
 
-    const scrapedMap = new Map<string, any>();
-    for (const sm of scrapedMatches) {
-      if (sm.matchId) {
-        scrapedMap.set(sm.matchId, sm);
-        scrapedMap.set(`fs_${sm.matchId}`, sm);
-      }
-      if (sm.home?.name && sm.away?.name) {
-        scrapedMap.set(`${sm.home.name.toLowerCase()}__${sm.away.name.toLowerCase()}`, sm);
-      }
-    }
-
     const rawFeedPaths = db.getRawFeedPathsSet();
-    const allStandingsTables = db.getAllLeagueStandingsTables();
-    const standingsLookup = this.buildStandingsLookup(allStandingsTables);
-    const standingsStrengthIndex = ApexEngine.buildStandingsStrengthIndex(allStandingsTables);
+    let allStandingsTables: LeagueStandingTable[] | null = db.getAllLeagueStandingsTables();
+    let standingsLookup: StandingsLookupIndex | null = this.buildStandingsLookup(allStandingsTables);
+    let standingsStrengthIndex: StandingsStrengthIndex | null = ApexEngine.buildStandingsStrengthIndex(allStandingsTables);
+    allStandingsTables = null;
 
     // Enforce strict Volatility -> League Rules -> Platt Calibration -> Prediction ordering
     const {
@@ -1207,53 +1240,64 @@ export class ServerEngine {
     // Ensure an out-of-sample CalibrationProfile exists & stays fresh (<72h) for calibrated probabilities
     const activeCalProfile = this.ensureCalibrationProfileFresh(allMatches, { quiet: false });
 
-    // Build augmented match graph (base historical universe + cached H2H form feeds) and memoize Elo
-    // per fixture matchDate so same-day finished matches never force per-fixture O(N log N) rebuilds.
-    const eloUniverse = ApexEngine.augmentHistoricalMatchesWithH2H(allMatches, cachedH2HMap.values());
+    // Single-slot causal Elo & league context caches (eliminates holding multiple 30k copies or 120+ league slices)
     const volForElo = (div?: string, lName?: string) =>
       resolveLeagueVolatility(volatilityLookup, div, lName).volatilityCoefficient;
-    const eloRatingsMap = ApexEngine.computeAugmentedEloRatings(eloUniverse, volForElo);
-    const eloByDateCache = new Map<string, Map<string, number>>();
+    let maxHistDateStr = '';
+    for (let i = 0; i < allMatches.length; i++) {
+      const d = allMatches[i].matchDate ? normalizeDateStr(allMatches[i].matchDate) : '';
+      if (d && d > maxHistDateStr) maxHistDateStr = d;
+    }
+
+    let postHistoryEloMap: Map<string, number> | null = null;
+    let activeEloDateKey = '';
+    let activeEloMap: Map<string, number> | null = null;
     const getCausalEloForDate = (targetDate?: string): Map<string, number> => {
       const norm = targetDate ? normalizeDateStr(targetDate) : '';
-      if (!norm) return eloRatingsMap;
-      const existing = eloByDateCache.get(norm);
-      if (existing) return existing;
-      const hasFutureOrSame = eloUniverse.some((m) => m.matchDate && normalizeDateStr(m.matchDate) >= norm);
-      if (!hasFutureOrSame) {
-        eloByDateCache.set(norm, eloRatingsMap);
-        return eloRatingsMap;
+      if (!norm || !maxHistDateStr || norm > maxHistDateStr) {
+        if (!postHistoryEloMap) {
+          activeEloMap = null;
+          activeEloDateKey = '';
+          postHistoryEloMap = ApexEngine.computeAugmentedEloRatings(allMatches, volForElo);
+        }
+        return postHistoryEloMap;
       }
-      const filtered = eloUniverse.filter((m) => !m.matchDate || normalizeDateStr(m.matchDate) < norm);
+      if (activeEloMap && activeEloDateKey === norm) {
+        return activeEloMap;
+      }
+      // Drop previous day's Elo map immediately before building the new one
+      activeEloMap = null;
       const refMs = parseDateMsNoon(norm);
-      const built = ApexEngine.computeAugmentedEloRatings(
-        filtered,
+      activeEloMap = ApexEngine.computeAugmentedEloRatings(
+        allMatches,
         volForElo,
-        Number.isFinite(refMs) ? refMs : undefined
+        Number.isFinite(refMs) ? refMs : undefined,
+        { beforeDateStr: norm }
       );
-      eloByDateCache.set(norm, built);
-      return built;
+      activeEloDateKey = norm;
+      return activeEloMap;
     };
-    const leagueContextCache = new Map<string, HistoricalMatch[]>();
+
     const leagueCountCache = new Map<string, number>();
-    const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
+    let activeLeagueKey = '';
+    let activeLeagueContext: HistoricalMatch[] = [];
     const getLeagueContext = (league?: string, leagueName?: string): HistoricalMatch[] => {
       const key = `${league || ''}::${leagueName || ''}`;
-      const cached = leagueContextCache.get(key);
-      if (cached !== undefined) return cached;
+      if (key === activeLeagueKey) return activeLeagueContext;
       const targetLeague = league && league !== 'ALL' ? league : '';
       const targetLeagueName = leagueName && leagueName !== 'ALL' ? leagueName : '';
-      const filtered = (targetLeague || targetLeagueName)
+      activeLeagueContext = (targetLeague || targetLeagueName)
         ? allMatches.filter((m) =>
             (targetLeague && matchesLeague(m.div, (m as any).leagueName, targetLeague)) ||
             (targetLeagueName && matchesLeague(m.div, (m as any).leagueName, targetLeagueName))
           )
         : [];
-      leagueCountCache.set(key, filtered.length);
-      // Pass strictly league-specific matches so ApexEngine.predictMatch shrinks cleanly toward clean tier baseline priors
-      leagueContextCache.set(key, filtered);
-      return filtered;
+      activeLeagueKey = key;
+      leagueCountCache.set(key, activeLeagueContext.length);
+      return activeLeagueContext;
     };
+
+    const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
 
     let predictedCount = 0;
     let skippedCount = 0;
@@ -1275,284 +1319,320 @@ export class ServerEngine {
 
     await predictionsDb.init().catch(() => {});
 
-    for (let i = 0; i < validFixtures.length; i += effectiveChunkSize) {
-      if (options?.shouldCancel?.()) {
-        loggerService.addLog({
-          level: 'WARN',
-          category: 'PREDICTION',
-          source: 'ServerEngine',
-          message: `Aborted chunked prediction calculation at ${processed}/${validFixtures.length} matches`,
-        });
-        break;
-      }
-
-      const chunk = validFixtures.slice(i, i + effectiveChunkSize);
-      const predictedChunk: Fixture[] = [];
-      const unpredictedToUpdate: Fixture[] = [];
-      const clearUpcomingPredictionIds: string[] = [];
-      const skippedIds: string[] = [];
-      const newMeasurementsBatch: Array<{ fixtureId: string; h2h: HeadToHeadMeasurement }> = [];
-
-      let sliceStartMs = Date.now();
-
-      for (let j = 0; j < chunk.length; j++) {
-        if (options?.shouldCancel?.()) break;
-        const f = chunk[j];
-        const cleanId = cleanFixtureId(f.id);
-        const hasExistingPred = Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined;
-
-        try {
-          const predH2H = f.prediction?.measurements?.h2h;
-          let cachedH2H =
-            cachedH2HMap.get(cleanId) ||
-            cachedH2HMap.get(f.id) ||
-            (isPopulatedH2HMeasurement(predH2H) ? predH2H! : null);
-
-          const loopCompCtx: CompetitionContext = {
-            div: f.league,
-            leagueName: f.leagueName,
-            stage: f.stage,
-          };
-
-          if (!cachedH2H) {
-            const pairedH2H = db.getPredictionMeasurement(f.id, f.homeTeam, f.awayTeam, loopCompCtx);
-            if (isPopulatedH2HMeasurement(pairedH2H)) {
-              cachedH2H = pairedH2H;
-              cachedH2HMap.set(cleanId, pairedH2H!);
-            }
-          }
-
-          if (!cachedH2H) {
-            const fsPairedId =
-              f.providerId === 'FLASHSCORE' || f.id.startsWith('fs_')
-                ? cleanId
-                : db.findFlashscoreMatchIdByTeams(f.homeTeam, f.awayTeam, f.matchDate, loopCompCtx);
-            const rawCandidates = [cleanId, ...(fsPairedId && fsPairedId !== cleanId ? [fsPairedId] : [])];
-            const hasRaw = rawCandidates.some(
-              (cid) => rawFeedPaths.has(cid) || rawFeedPaths.has(`df_hh_1_${cid}`)
-            );
-            if (hasRaw) {
-              const rawStored = db.getRawFeed(cleanId, true, fsPairedId ? [fsPairedId] : undefined);
-              if (rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))) {
-                const parsedLocal = parseHeadToHeadFeedText(
-                  rawStored.rawText,
-                  fsPairedId || cleanId,
-                  f.homeTeam,
-                  f.awayTeam,
-                  { div: f.league, leagueName: f.leagueName, stage: f.stage }
-                );
-                if (isPopulatedH2HMeasurement(parsedLocal)) {
-                  cachedH2H = parsedLocal;
-                  newMeasurementsBatch.push({ fixtureId: cleanId, h2h: parsedLocal! });
-                  if (fsPairedId && fsPairedId !== cleanId) {
-                    newMeasurementsBatch.push({ fixtureId: fsPairedId, h2h: parsedLocal! });
-                  }
-                  cachedH2HMap.set(cleanId, parsedLocal!);
-                }
-              }
-            }
-          }
-
-          if (!cachedH2H && !skipRemoteH2H) {
-            try {
-              cachedH2H = await flashscoreScraperService.getMatchHeadToHead(
-                f.id,
-                f.homeTeam,
-                f.awayTeam,
-                { div: f.league, leagueName: f.leagueName, stage: f.stage }
-              );
-              if (isPopulatedH2HMeasurement(cachedH2H)) {
-                cachedH2HMap.set(cleanId, cachedH2H!);
-              } else {
-                cachedH2H = null;
-              }
-            } catch {}
-          }
-
-          const tacticalInput = {
-            information: f.information,
-            restDaysHome: f.restDaysHome,
-            restDaysAway: f.restDaysAway,
-            stage: f.stage,
-          };
-
-          const cachedMapOdds = cachedOddsMap.get(cleanId) || cachedOddsMap.get(f.id);
-          const cachedOdds =
-            cachedMapOdds?.provider === 'MELBET'
-              ? cachedMapOdds
-              : f.marketOdds?.provider === 'MELBET'
-              ? f.marketOdds
-              : undefined;
-          const fWithOdds = cachedOdds ? { ...f, marketOdds: cachedOdds } : { ...f, marketOdds: undefined };
-
-          const leagueHistoricalContext = getLeagueContext(f.league, f.leagueName);
-          const todayBatchStr = getRelativeDateStr(0);
-          const normMatchDate = f.matchDate ? normalizeDateStr(f.matchDate) : '';
-          const isPastEvalDate = Boolean(normMatchDate && todayBatchStr && normMatchDate < todayBatchStr);
-          const standingsCacheKey = `${f.league || ''}::${f.leagueUrl || ''}::${f.homeTeam}::${f.awayTeam}`;
-          let fixtureStandings = isPastEvalDate ? null : fixtureStandingsCache.get(standingsCacheKey);
-          if (fixtureStandings === undefined) {
-            fixtureStandings = this.resolveStandingsForFixture(fWithOdds, standingsLookup);
-            fixtureStandingsCache.set(standingsCacheKey, fixtureStandings);
-          }
-          const availability = this.calculateDataAvailability(fWithOdds, allMatches, cachedH2H, {
-            leagueCountCache,
-            standingsTable: fixtureStandings,
-            quiet: true,
-          });
-
-          if (availability.isEligible) {
-            const enriched = this.predictFixtureUnified(
-              fWithOdds,
-              allMatches,
-              settings,
-              cachedH2H,
-              tacticalInput,
-              scrapedMap,
-              leagueHistoricalContext,
-              getCausalEloForDate(f.matchDate),
-              fixtureStandings,
-              volatilityLookup,
-              isPastEvalDate ? null : standingsStrengthIndex,
-              {
-                effectiveMinDepth: availability.effectiveMinDepth,
-                calibrationProfile: activeCalProfile,
-                leagueRuleLookup,
-                beforeDate: f.matchDate,
-                excludeFixtureId: f.id,
-              }
-            );
-            if (enriched.prediction) {
-              const pSum =
-                enriched.prediction.homeWinProb +
-                enriched.prediction.drawProb +
-                enriched.prediction.awayWinProb;
-              if (!Number.isFinite(pSum) || pSum <= 0) {
-                enriched.prediction.homeWinProb = 0.34;
-                enriched.prediction.drawProb = 0.33;
-                enriched.prediction.awayWinProb = 0.33;
-                simplexNormalizedCount++;
-              } else if (Math.abs(pSum - 1) > 0.02) {
-                enriched.prediction.homeWinProb = Number((enriched.prediction.homeWinProb / pSum).toFixed(4));
-                enriched.prediction.drawProb = Number((enriched.prediction.drawProb / pSum).toFixed(4));
-                enriched.prediction.awayWinProb = Number(
-                  Math.max(0, 1 - enriched.prediction.homeWinProb - enriched.prediction.drawProb).toFixed(4)
-                );
-                simplexNormalizedCount++;
-              }
-            }
-            if (cachedOdds) {
-              enriched.marketOdds = cachedOdds;
-              if (enriched.prediction) {
-                enriched.prediction.marketOdds = cachedOdds;
-              }
-            }
-            if (cachedOdds || enriched.marketOdds?.provider === 'MELBET') {
-              melbetOddsCount++;
-            }
-            if (typeof availability.score === 'number' && Number.isFinite(availability.score)) {
-              enriched.completenessScore = availability.score;
-              enriched.missingPillars = availability.missingFields;
-              if (availability.score >= 0.9) {
-                highData90Count++;
-              }
-            }
-            predictedChunk.push(enriched);
-            if (collectFixtures) allEnriched.push(enriched);
-            predictedCount++;
-          } else {
-            if (hasExistingPred) {
-              clearUpcomingPredictionIds.push(f.id);
-            } else if (cachedOdds && !f.marketOdds) {
-              unpredictedToUpdate.push({ ...fWithOdds, prediction: undefined });
-            }
-            if (collectFixtures) {
-              allEnriched.push({ ...fWithOdds, prediction: undefined });
-            }
-            const missingSet = new Set(availability.missingFields);
-            if (missingSet.has('home_historical_depth') || missingSet.has('away_historical_depth') || missingSet.has('team_info_or_league_standing_missing')) {
-              skipReasons.missingTeamHistory++;
-            } else if (availability.score < 0.70) {
-              skipReasons.below70Score++;
-            } else {
-              skipReasons.missingMetadata++;
-            }
-            skippedIds.push(f.id);
-            skippedCount++;
-          }
-        } catch (fixtureErr: any) {
+    try {
+      for (let i = 0; i < validFixtures.length; i += effectiveChunkSize) {
+        if (options?.shouldCancel?.()) {
           loggerService.addLog({
             level: 'WARN',
             category: 'PREDICTION',
             source: 'ServerEngine',
-            message: `Skipped fixture ${f.id} (${f.homeTeam} vs ${f.awayTeam}) during prediction calculation: ${fixtureErr?.message || fixtureErr}`,
+            message: `Aborted chunked prediction calculation at ${processed}/${validFixtures.length} matches`,
           });
-          if (hasExistingPred) {
-            clearUpcomingPredictionIds.push(f.id);
-          }
-          if (collectFixtures) {
-            allEnriched.push({ ...f, prediction: undefined });
-          }
-          skipReasons.errors++;
-          skippedIds.push(f.id);
-          skippedCount++;
+          break;
         }
 
-        // Yield cooperatively during heavy CPU chunks so HTTP polling & healthchecks never stall on 1 vCPU
-        if ((j & 7) === 7 && Date.now() - sliceStartMs >= yieldEveryMs) {
-          await new Promise<void>((resolve) => setImmediate(resolve));
-          sliceStartMs = Date.now();
-        }
-      }
+        const chunk = validFixtures.slice(i, i + effectiveChunkSize);
+        const chunkIds = chunk.map((f) => f.id);
+        let chunkH2HMap = db.getBatchPredictionMeasurements(chunkIds);
+        let chunkOddsMap = db.getBatchMatchOddsCache(chunkIds);
+        let chunkScrapedMap = db.getBatchFlashscoreScrapedMatches(chunk, { includeJsonBlobs: false });
 
-      if (
-        newMeasurementsBatch.length > 0 ||
-        predictedChunk.length > 0 ||
-        clearUpcomingPredictionIds.length > 0 ||
-        unpredictedToUpdate.length > 0 ||
-        (skippedIds.length > 0 && !options?.alreadyClearedUpcoming)
-      ) {
-        try {
-          const persistChunkTx = sqliteDb.transaction(() => {
-            if (newMeasurementsBatch.length > 0) {
-              db.savePredictionMeasurementsBatch(newMeasurementsBatch);
+        const predictedChunk: Fixture[] = [];
+        const unpredictedToUpdate: Fixture[] = [];
+        const clearUpcomingPredictionIds: string[] = [];
+        const skippedIds: string[] = [];
+        const newMeasurementsBatch: Array<{ fixtureId: string; h2h: HeadToHeadMeasurement }> = [];
+
+        let sliceStartMs = Date.now();
+        const todayBatchStr = getRelativeDateStr(0);
+
+        for (let j = 0; j < chunk.length; j++) {
+          if (options?.shouldCancel?.()) break;
+          const f = chunk[j];
+          const cleanId = cleanFixtureId(f.id);
+          const hasExistingPred = Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined;
+
+          try {
+            const predH2H = f.prediction?.measurements?.h2h;
+            let cachedH2H =
+              chunkH2HMap.get(cleanId) ||
+              chunkH2HMap.get(f.id) ||
+              (isPopulatedH2HMeasurement(predH2H) ? predH2H! : null);
+
+            const loopCompCtx: CompetitionContext = {
+              div: f.league,
+              leagueName: f.leagueName,
+              stage: f.stage,
+            };
+
+            if (!cachedH2H) {
+              const pairedH2H = db.getPredictionMeasurement(f.id, f.homeTeam, f.awayTeam, loopCompCtx);
+              if (isPopulatedH2HMeasurement(pairedH2H)) {
+                cachedH2H = pairedH2H;
+                chunkH2HMap.set(cleanId, pairedH2H!);
+              }
             }
+
+            if (!cachedH2H) {
+              const fsPairedId =
+                f.providerId === 'FLASHSCORE' || f.id.startsWith('fs_')
+                  ? cleanId
+                  : db.findFlashscoreMatchIdByTeams(f.homeTeam, f.awayTeam, f.matchDate, loopCompCtx);
+              const rawCandidates = [cleanId, ...(fsPairedId && fsPairedId !== cleanId ? [fsPairedId] : [])];
+              const hasRaw = rawCandidates.some(
+                (cid) => rawFeedPaths.has(cid) || rawFeedPaths.has(`df_hh_1_${cid}`)
+              );
+              if (hasRaw) {
+                const rawStored = db.getRawFeed(cleanId, true, fsPairedId ? [fsPairedId] : undefined);
+                if (rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))) {
+                  const parsedLocal = parseHeadToHeadFeedText(
+                    rawStored.rawText,
+                    fsPairedId || cleanId,
+                    f.homeTeam,
+                    f.awayTeam,
+                    { div: f.league, leagueName: f.leagueName, stage: f.stage }
+                  );
+                  if (isPopulatedH2HMeasurement(parsedLocal)) {
+                    cachedH2H = parsedLocal;
+                    newMeasurementsBatch.push({ fixtureId: cleanId, h2h: parsedLocal! });
+                    if (fsPairedId && fsPairedId !== cleanId) {
+                      newMeasurementsBatch.push({ fixtureId: fsPairedId, h2h: parsedLocal! });
+                    }
+                    chunkH2HMap.set(cleanId, parsedLocal!);
+                  }
+                }
+              }
+            }
+
+            if (!cachedH2H && !skipRemoteH2H) {
+              try {
+                cachedH2H = await flashscoreScraperService.getMatchHeadToHead(
+                  f.id,
+                  f.homeTeam,
+                  f.awayTeam,
+                  { div: f.league, leagueName: f.leagueName, stage: f.stage }
+                );
+                if (isPopulatedH2HMeasurement(cachedH2H)) {
+                  chunkH2HMap.set(cleanId, cachedH2H!);
+                } else {
+                  cachedH2H = null;
+                }
+              } catch {}
+            }
+
+            const tacticalInput = {
+              information: f.information,
+              restDaysHome: f.restDaysHome,
+              restDaysAway: f.restDaysAway,
+              stage: f.stage,
+            };
+
+            const cachedMapOdds = chunkOddsMap.get(cleanId) || chunkOddsMap.get(f.id);
+            const cachedOdds =
+              cachedMapOdds?.provider === 'MELBET'
+                ? cachedMapOdds
+                : f.marketOdds?.provider === 'MELBET'
+                ? f.marketOdds
+                : undefined;
+            const fWithOdds = cachedOdds ? { ...f, marketOdds: cachedOdds } : { ...f, marketOdds: undefined };
+
+            const leagueHistoricalContext = getLeagueContext(f.league, f.leagueName);
+            const normMatchDate = f.matchDate ? normalizeDateStr(f.matchDate) : '';
+            const isPastEvalDate = Boolean(normMatchDate && todayBatchStr && normMatchDate < todayBatchStr);
+            const standingsCacheKey = `${f.league || ''}::${f.leagueUrl || ''}::${f.homeTeam}::${f.awayTeam}`;
+            let fixtureStandings = isPastEvalDate ? null : fixtureStandingsCache.get(standingsCacheKey);
+            if (fixtureStandings === undefined && standingsLookup) {
+              fixtureStandings = this.resolveStandingsForFixture(fWithOdds, standingsLookup);
+              if (fixtureStandingsCache.size > 200) {
+                fixtureStandingsCache.clear();
+              }
+              fixtureStandingsCache.set(standingsCacheKey, fixtureStandings);
+            }
+            const availability = this.calculateDataAvailability(fWithOdds, allMatches, cachedH2H, {
+              leagueCountCache,
+              standingsTable: fixtureStandings,
+              quiet: true,
+            });
+
+            if (availability.isEligible) {
+              const causalEloMap = getCausalEloForDate(f.matchDate);
+              const enriched = this.predictFixtureUnified(
+                fWithOdds,
+                allMatches,
+                settings,
+                cachedH2H,
+                tacticalInput,
+                chunkScrapedMap,
+                leagueHistoricalContext,
+                causalEloMap,
+                fixtureStandings,
+                volatilityLookup,
+                isPastEvalDate ? null : standingsStrengthIndex,
+                {
+                  effectiveMinDepth: availability.effectiveMinDepth,
+                  calibrationProfile: activeCalProfile,
+                  leagueRuleLookup,
+                  beforeDate: f.matchDate,
+                  excludeFixtureId: f.id,
+                  eloIsAlreadyCausal: true,
+                }
+              );
+              if (enriched.prediction) {
+                const pSum =
+                  enriched.prediction.homeWinProb +
+                  enriched.prediction.drawProb +
+                  enriched.prediction.awayWinProb;
+                if (!Number.isFinite(pSum) || pSum <= 0) {
+                  enriched.prediction.homeWinProb = 0.34;
+                  enriched.prediction.drawProb = 0.33;
+                  enriched.prediction.awayWinProb = 0.33;
+                  simplexNormalizedCount++;
+                } else if (Math.abs(pSum - 1) > 0.02) {
+                  enriched.prediction.homeWinProb = Number((enriched.prediction.homeWinProb / pSum).toFixed(4));
+                  enriched.prediction.drawProb = Number((enriched.prediction.drawProb / pSum).toFixed(4));
+                  enriched.prediction.awayWinProb = Number(
+                    Math.max(0, 1 - enriched.prediction.homeWinProb - enriched.prediction.drawProb).toFixed(4)
+                  );
+                  simplexNormalizedCount++;
+                }
+              }
+              if (cachedOdds) {
+                enriched.marketOdds = cachedOdds;
+                if (enriched.prediction) {
+                  enriched.prediction.marketOdds = cachedOdds;
+                }
+              }
+              if (cachedOdds || enriched.marketOdds?.provider === 'MELBET') {
+                melbetOddsCount++;
+              }
+              if (typeof availability.score === 'number' && Number.isFinite(availability.score)) {
+                enriched.completenessScore = availability.score;
+                enriched.missingPillars = availability.missingFields;
+                if (availability.score >= 0.9) {
+                  highData90Count++;
+                }
+              }
+              predictedChunk.push(enriched);
+              if (collectFixtures) allEnriched.push(enriched);
+              predictedCount++;
+            } else {
+              if (hasExistingPred) {
+                clearUpcomingPredictionIds.push(f.id);
+              } else if (cachedOdds && !f.marketOdds) {
+                unpredictedToUpdate.push({ ...fWithOdds, prediction: undefined });
+              }
+              if (collectFixtures) {
+                allEnriched.push({ ...fWithOdds, prediction: undefined });
+              }
+              const missingSet = new Set(availability.missingFields);
+              if (missingSet.has('home_historical_depth') || missingSet.has('away_historical_depth') || missingSet.has('team_info_or_league_standing_missing')) {
+                skipReasons.missingTeamHistory++;
+              } else if (availability.score < 0.70) {
+                skipReasons.below70Score++;
+              } else {
+                skipReasons.missingMetadata++;
+              }
+              skippedIds.push(f.id);
+              skippedCount++;
+            }
+          } catch (fixtureErr: any) {
+            loggerService.addLog({
+              level: 'WARN',
+              category: 'PREDICTION',
+              source: 'ServerEngine',
+              message: `Skipped fixture ${f.id} (${f.homeTeam} vs ${f.awayTeam}) during prediction calculation: ${fixtureErr?.message || fixtureErr}`,
+            });
+            if (hasExistingPred) {
+              clearUpcomingPredictionIds.push(f.id);
+            }
+            if (collectFixtures) {
+              allEnriched.push({ ...f, prediction: undefined });
+            }
+            skipReasons.errors++;
+            skippedIds.push(f.id);
+            skippedCount++;
+          }
+
+          // Yield cooperatively during heavy CPU chunks so HTTP polling & healthchecks never stall on 1 vCPU
+          if ((j & 7) === 7 && Date.now() - sliceStartMs >= yieldEveryMs) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sliceStartMs = Date.now();
+          }
+        }
+
+        if (
+          newMeasurementsBatch.length > 0 ||
+          predictedChunk.length > 0 ||
+          clearUpcomingPredictionIds.length > 0 ||
+          unpredictedToUpdate.length > 0 ||
+          (skippedIds.length > 0 && !options?.alreadyClearedUpcoming)
+        ) {
+          try {
+            const persistChunkTx = sqliteDb.transaction(() => {
+              if (newMeasurementsBatch.length > 0) {
+                db.savePredictionMeasurementsBatch(newMeasurementsBatch);
+              }
+              if (predictedChunk.length > 0) {
+                db.saveUpcomingFixturesSync(predictedChunk, { skipPredictionRecovery: true });
+                predictionsDb.savePredictionsSync(predictedChunk, { quiet: true });
+              }
+              if (clearUpcomingPredictionIds.length > 0) {
+                db.clearPredictionsOnUpcomingFixtures(clearUpcomingPredictionIds);
+              }
+              if (unpredictedToUpdate.length > 0) {
+                db.saveUpcomingFixturesSync(unpredictedToUpdate, { skipPredictionRecovery: true });
+              }
+              if (skippedIds.length > 0 && !options?.alreadyClearedUpcoming) {
+                predictionsDb.removePredictionsSync(skippedIds);
+              }
+            });
+            persistChunkTx();
             if (predictedChunk.length > 0) {
-              db.saveUpcomingFixturesSync(predictedChunk);
-              predictionsDb.savePredictionsSync(predictedChunk, { quiet: true });
+              valueEdgeDb.saveValueEdgeRecommendations(predictedChunk);
             }
-            if (clearUpcomingPredictionIds.length > 0) {
-              db.clearPredictionsOnUpcomingFixtures(clearUpcomingPredictionIds);
-            }
-            if (unpredictedToUpdate.length > 0) {
-              db.saveUpcomingFixturesSync(unpredictedToUpdate);
-            }
-            if (skippedIds.length > 0 && !options?.alreadyClearedUpcoming) {
-              predictionsDb.removePredictionsSync(skippedIds);
-            }
-          });
-          persistChunkTx();
-          if (predictedChunk.length > 0) {
-            valueEdgeDb.saveValueEdgeRecommendations(predictedChunk);
+          } catch (saveErr: any) {
+            loggerService.addLog({
+              level: 'ERROR',
+              category: 'DATABASE',
+              source: 'ServerEngine',
+              message: `Failed to save prediction chunk (${predictedChunk.length} predicted): ${saveErr?.message}`,
+            });
+            console.error('[ServerEngine] Prediction chunk save error:', saveErr);
           }
-        } catch (saveErr: any) {
-          loggerService.addLog({
-            level: 'ERROR',
-            category: 'DATABASE',
-            source: 'ServerEngine',
-            message: `Failed to save prediction chunk (${predictedChunk.length} predicted): ${saveErr?.message}`,
-          });
-          console.error('[ServerEngine] Prediction chunk save error:', saveErr);
+        }
+
+        chunkH2HMap.clear();
+        chunkOddsMap.clear();
+        chunkScrapedMap.clear();
+        predictedChunk.length = 0;
+        unpredictedToUpdate.length = 0;
+        newMeasurementsBatch.length = 0;
+
+        processed += chunk.length;
+        if (onProgress) {
+          onProgress(processed, validFixtures.length, predictedCount, skippedCount);
+        }
+
+        if (runtimeConstraints.isLowMemoryMode && (i / effectiveChunkSize) % 4 === 3 && typeof global.gc === 'function') {
+          global.gc();
+        }
+
+        // Yield to the Node.js event loop between chunks so HTTP polls remain instant
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    } finally {
+      activeEloMap = null;
+      postHistoryEloMap = null;
+      activeLeagueContext = [];
+      fixtureStandingsCache.clear();
+      standingsLookup = null;
+      standingsStrengthIndex = null;
+      if (!collectFixtures || runtimeConstraints.isLowMemoryMode) {
+        this.invalidateHistoricalUniverseCache();
+        if (typeof global.gc === 'function') {
+          global.gc();
         }
       }
-
-      processed += chunk.length;
-      if (onProgress) {
-        onProgress(processed, validFixtures.length, predictedCount, skippedCount);
-      }
-
-      // Yield to the Node.js event loop between chunks so HTTP polls remain instant
-      await new Promise<void>((resolve) => setImmediate(resolve));
     }
 
     checkpointSqliteWal('PASSIVE');

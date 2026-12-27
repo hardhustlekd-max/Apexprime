@@ -28,8 +28,8 @@ import {
 export const fixturesRouter = Router();
 fixturesRouter.use(requireAuth);
 
-const largeJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '16mb' : '32mb' });
-const backtestJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '24mb' : '32mb' });
+const largeJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '6mb' : '16mb' });
+const backtestJsonParser = express.json({ limit: runtimeConstraints.isLowMemoryMode ? '8mb' : '20mb' });
 
 function isEtagMatch(clientEtag: string | undefined, serverEtag: string): boolean {
   if (!clientEtag) return false;

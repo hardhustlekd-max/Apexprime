@@ -4,6 +4,7 @@ import { cleanStr, isSimulationLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getUtcDateStr, isMatchStarted, normalizeDateStr, normalizeTimeStr, resolveDateFilter } from './dateUtils.js';
 import { sqliteDb, notifyDbMutation, isSqliteEnabled, registerSqliteCloseHook } from './sqliteClient.js';
 import { isScrapingEnabled } from './scrapingGate.js';
+import { getIdleMs, getRuntimeMemoryStats, runtimeConstraints } from './runtimeProfile.js';
 import { loggerService } from '../services/loggerService.js';
 import { evaluateFixtureForMarketFilter, evaluateMarketOutcome, extractMelbetOddFromScraped, hasMinOddsFloorViolation, normalizeMarketKey } from './marketEvaluator.js';
 import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from './feedParser.js';
@@ -68,22 +69,12 @@ export class PredictionsDB {
   public syncMissingUpcomingPredictionsFromUpcomingTable(): number {
     if (!isSqliteEnabled()) return 0;
     try {
-      const upcomingRows = sqliteDb
-        .prepare(
-          `SELECT * FROM upcoming_fixtures
-           WHERE prediction_json IS NOT NULL
-             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`
-        )
-        .all() as any[];
-
-      if (upcomingRows.length === 0) return 0;
-
-      const existingRows = sqliteDb
+      const existingIter = sqliteDb
         .prepare(
           `SELECT fixture_id, match_date, home_team, away_team
            FROM predictions`
         )
-        .all() as Array<{ fixture_id: string; match_date: string; home_team: string; away_team: string }>;
+        .iterate() as IterableIterator<{ fixture_id: string; match_date: string; home_team: string; away_team: string }>;
 
       const existingIds = new Set<string>();
       const existingPairKeys = new Set<string>();
@@ -92,7 +83,7 @@ export class PredictionsDB {
           .toLowerCase()
           .replace(/[^a-z0-9]/g, '');
 
-      for (const er of existingRows) {
+      for (const er of existingIter) {
         const fid = String(er.fixture_id || '').trim();
         if (fid) {
           existingIds.add(fid);
@@ -107,8 +98,16 @@ export class PredictionsDB {
         }
       }
 
+      const upcomingIter = sqliteDb
+        .prepare(
+          `SELECT * FROM upcoming_fixtures
+           WHERE prediction_json IS NOT NULL
+             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`
+        )
+        .iterate() as IterableIterator<any>;
+
       const fixturesToSave: Fixture[] = [];
-      for (const r of upcomingRows) {
+      for (const r of upcomingIter) {
         try {
           const parsedPred = r.prediction_json ? JSON.parse(r.prediction_json) : null;
           if (!parsedPred) continue;
@@ -251,163 +250,182 @@ export class PredictionsDB {
     let updatedCount = 0;
     try {
       const activeSettings = getPersistedEngineSettings();
-      const predRows = sqliteDb
+      const predIter = sqliteDb
         .prepare(`
-          SELECT fixture_id, home_team, away_team, status, tip_key, tip_prob, full_fixture_json
+          SELECT fixture_id, home_team, away_team, league, league_name, status, tip_key, tip_prob, full_fixture_json
           FROM predictions
           WHERE (match_state IS NULL OR LOWER(match_state) != 'completed')
             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'POSTPONED', 'CANCELLED', 'CANCELED')
         `)
-        .all() as any[];
+        .iterate() as IterableIterator<any>;
 
-      const updatePredStmt = sqliteDb.prepare(`
-        UPDATE predictions
-        SET tip_key = ?, tip_name = ?, tip_prob = ?, full_fixture_json = ?
-        WHERE fixture_id = ?
-      `);
+      const predUpdates: Array<{
+        tipKey: string;
+        tipName: string;
+        tipProb: number;
+        json: string;
+        fixtureId: string;
+        fixture: Fixture;
+      }> = [];
+
+      for (const r of predIter) {
+        if (!r.full_fixture_json) continue;
+        let f: Fixture;
+        try {
+          f = JSON.parse(r.full_fixture_json);
+        } catch {
+          continue;
+        }
+        const pred = f.prediction;
+        if (!pred) continue;
+
+        const oddsRef = f.marketOdds || pred.marketOdds;
+        const mlo = f.mostLikelyOutcome || pred.mostLikelyOutcome;
+        if (
+          !hasMinOddsFloorViolation({
+            mostLikelyOutcome: mlo,
+            bestValueBet: pred.bestValueBet,
+            markets: f.markets,
+            oddsRef,
+            fallbackTipKey: r.tip_key,
+            fallbackTipProb: r.tip_prob,
+          })
+        ) {
+          continue;
+        }
+
+        const calc = ApexEngine.calculateMarkets(
+          pred,
+          activeSettings,
+          f.homeTeam || r.home_team,
+          f.awayTeam || r.away_team,
+          oddsRef,
+          {
+            effectiveMinDepth: inferEffectiveMinDepthFromPrediction(pred, mlo),
+            leagueRule:
+              pred.leagueRuleContext ||
+              db.getLeagueRule(f.league || r.league, f.leagueName || r.league_name) ||
+              resolveTierRuleFallback(f.league || r.league, f.leagueName || r.league_name, f.stage),
+          }
+        );
+        const nextTip = calc.mostLikelyOutcome;
+        const nextFixture: Fixture = {
+          ...f,
+          markets: calc.markets,
+          mostLikelyOutcome: nextTip,
+          prediction: {
+            ...pred,
+            mostLikelyOutcome: nextTip,
+            bestValueBet: calc.bestValueBet,
+          },
+        };
+        predUpdates.push({
+          tipKey: nextTip?.marketKey || '',
+          tipName: nextTip?.selection || 'No Bet (>1.20)',
+          tipProb: Number(nextTip?.probability ?? 0),
+          json: this.sanitizeFixtureForStorage(nextFixture),
+          fixtureId: r.fixture_id,
+          fixture: nextFixture,
+        });
+      }
 
       const updatedFixturesForVe: Fixture[] = [];
-      const applyPredUpdates = sqliteDb.transaction(() => {
-        for (const r of predRows) {
-          if (!r.full_fixture_json) continue;
-          let f: Fixture;
-          try {
-            f = JSON.parse(r.full_fixture_json);
-          } catch {
-            continue;
+      if (predUpdates.length > 0) {
+        const updatePredStmt = sqliteDb.prepare(`
+          UPDATE predictions
+          SET tip_key = ?, tip_name = ?, tip_prob = ?, full_fixture_json = ?
+          WHERE fixture_id = ?
+        `);
+        const applyPredUpdates = sqliteDb.transaction(() => {
+          for (const u of predUpdates) {
+            updatePredStmt.run(u.tipKey, u.tipName, u.tipProb, u.json, u.fixtureId);
+            updatedFixturesForVe.push(u.fixture);
+            updatedCount++;
           }
-          const pred = f.prediction;
-          if (!pred) continue;
+        });
+        applyPredUpdates();
+      }
+      predUpdates.length = 0;
 
-          const oddsRef = f.marketOdds || pred.marketOdds;
-          const mlo = f.mostLikelyOutcome || pred.mostLikelyOutcome;
-          if (
-            !hasMinOddsFloorViolation({
-              mostLikelyOutcome: mlo,
-              bestValueBet: pred.bestValueBet,
-              markets: f.markets,
-              oddsRef,
-              fallbackTipKey: r.tip_key,
-              fallbackTipProb: r.tip_prob,
-            })
-          ) {
-            continue;
-          }
-
-          const calc = ApexEngine.calculateMarkets(
-            pred,
-            activeSettings,
-            f.homeTeam || r.home_team,
-            f.awayTeam || r.away_team,
-            oddsRef,
-            {
-              effectiveMinDepth: inferEffectiveMinDepthFromPrediction(pred, mlo),
-              leagueRule:
-                pred.leagueRuleContext ||
-                db.getLeagueRule(f.league || r.league, f.leagueName || r.league_name) ||
-                resolveTierRuleFallback(f.league || r.league, f.leagueName || r.league_name, f.stage),
-            }
-          );
-          const nextTip = calc.mostLikelyOutcome;
-          const nextFixture: Fixture = {
-            ...f,
-            markets: calc.markets,
-            mostLikelyOutcome: nextTip,
-            prediction: {
-              ...pred,
-              mostLikelyOutcome: nextTip,
-              bestValueBet: calc.bestValueBet,
-            },
-          };
-          const nextTipKey = nextTip?.marketKey || '';
-          const nextTipName = nextTip?.selection || 'No Bet (>1.20)';
-          const nextTipProb = Number(nextTip?.probability ?? 0);
-
-          updatePredStmt.run(
-            nextTipKey,
-            nextTipName,
-            nextTipProb,
-            this.sanitizeFixtureForStorage(nextFixture),
-            r.fixture_id
-          );
-          updatedFixturesForVe.push(nextFixture);
-          updatedCount++;
-        }
-      });
-      applyPredUpdates();
-
-      const upcomingRows = sqliteDb
+      const upcomingIter = sqliteDb
         .prepare(`
           SELECT id, league, league_name, stage, home_team, away_team, status, prediction_json, markets_json, best_value_market_json, market_odds_json
           FROM upcoming_fixtures
           WHERE prediction_json IS NOT NULL
             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'POSTPONED', 'CANCELLED', 'CANCELED')
         `)
-        .all() as any[];
+        .iterate() as IterableIterator<any>;
 
-      const updateUpcomingStmt = sqliteDb.prepare(`
-        UPDATE upcoming_fixtures
-        SET prediction_json = ?, markets_json = ?, best_value_market_json = ?
-        WHERE id = ?
-      `);
-
-      const applyUpcomingUpdates = sqliteDb.transaction(() => {
-        for (const ur of upcomingRows) {
-          let pred: any;
-          let markets: MarketOption[] | undefined;
-          let bestMarket: any;
-          let marketOdds: ScrapedMarketOdds | undefined;
-          try {
-            pred = ur.prediction_json ? JSON.parse(ur.prediction_json) : null;
-            markets = ur.markets_json ? JSON.parse(ur.markets_json) : undefined;
-            bestMarket = ur.best_value_market_json ? JSON.parse(ur.best_value_market_json) : undefined;
-            marketOdds = ur.market_odds_json ? JSON.parse(ur.market_odds_json) : undefined;
-          } catch {
-            continue;
-          }
-          if (!pred) continue;
-
-          const oddsRef = marketOdds || pred.marketOdds;
-          const mlo = bestMarket || pred.mostLikelyOutcome;
-          if (
-            !hasMinOddsFloorViolation({
-              mostLikelyOutcome: mlo,
-              bestValueBet: pred.bestValueBet,
-              markets,
-              oddsRef,
-            })
-          ) {
-            continue;
-          }
-
-          const calc = ApexEngine.calculateMarkets(
-            pred,
-            activeSettings,
-            ur.home_team,
-            ur.away_team,
-            oddsRef,
-            {
-              effectiveMinDepth: inferEffectiveMinDepthFromPrediction(pred, mlo),
-              leagueRule:
-                pred.leagueRuleContext ||
-                db.getLeagueRule(ur.league, ur.league_name) ||
-                resolveTierRuleFallback(ur.league, ur.league_name, ur.stage),
-            }
-          );
-          const { measurements: _pm, marketOdds: _pmo, mostLikelyOutcome: _pml, ...restPred } = {
-            ...pred,
-            bestValueBet: calc.bestValueBet,
-          };
-          updateUpcomingStmt.run(
-            JSON.stringify(restPred),
-            JSON.stringify(calc.markets),
-            calc.mostLikelyOutcome ? JSON.stringify(calc.mostLikelyOutcome) : null,
-            ur.id
-          );
-          updatedCount++;
+      const upcomingUpdates: Array<{ predJson: string; marketsJson: string; bestJson: string | null; id: string }> = [];
+      for (const ur of upcomingIter) {
+        let pred: any;
+        let markets: MarketOption[] | undefined;
+        let bestMarket: any;
+        let marketOdds: ScrapedMarketOdds | undefined;
+        try {
+          pred = ur.prediction_json ? JSON.parse(ur.prediction_json) : null;
+          markets = ur.markets_json ? JSON.parse(ur.markets_json) : undefined;
+          bestMarket = ur.best_value_market_json ? JSON.parse(ur.best_value_market_json) : undefined;
+          marketOdds = ur.market_odds_json ? JSON.parse(ur.market_odds_json) : undefined;
+        } catch {
+          continue;
         }
-      });
-      applyUpcomingUpdates();
+        if (!pred) continue;
+
+        const oddsRef = marketOdds || pred.marketOdds;
+        const mlo = bestMarket || pred.mostLikelyOutcome;
+        if (
+          !hasMinOddsFloorViolation({
+            mostLikelyOutcome: mlo,
+            bestValueBet: pred.bestValueBet,
+            markets,
+            oddsRef,
+          })
+        ) {
+          continue;
+        }
+
+        const calc = ApexEngine.calculateMarkets(
+          pred,
+          activeSettings,
+          ur.home_team,
+          ur.away_team,
+          oddsRef,
+          {
+            effectiveMinDepth: inferEffectiveMinDepthFromPrediction(pred, mlo),
+            leagueRule:
+              pred.leagueRuleContext ||
+              db.getLeagueRule(ur.league, ur.league_name) ||
+              resolveTierRuleFallback(ur.league, ur.league_name, ur.stage),
+          }
+        );
+        const { measurements: _pm, marketOdds: _pmo, mostLikelyOutcome: _pml, ...restPred } = {
+          ...pred,
+          bestValueBet: calc.bestValueBet,
+        };
+        upcomingUpdates.push({
+          predJson: JSON.stringify(restPred),
+          marketsJson: JSON.stringify(calc.markets),
+          bestJson: calc.mostLikelyOutcome ? JSON.stringify(calc.mostLikelyOutcome) : null,
+          id: ur.id,
+        });
+      }
+
+      if (upcomingUpdates.length > 0) {
+        const updateUpcomingStmt = sqliteDb.prepare(`
+          UPDATE upcoming_fixtures
+          SET prediction_json = ?, markets_json = ?, best_value_market_json = ?
+          WHERE id = ?
+        `);
+        const applyUpcomingUpdates = sqliteDb.transaction(() => {
+          for (const u of upcomingUpdates) {
+            updateUpcomingStmt.run(u.predJson, u.marketsJson, u.bestJson, u.id);
+            updatedCount++;
+          }
+        });
+        applyUpcomingUpdates();
+      }
+      upcomingUpdates.length = 0;
 
       if (updatedFixturesForVe.length > 0) {
         try {
@@ -445,7 +463,7 @@ export class PredictionsDB {
     }
   }
 
-  public startAutoReconciliationScheduler(intervalMs = 5 * 60 * 1000): void {
+  public startAutoReconciliationScheduler(intervalMs = runtimeConstraints.isLowMemoryMode ? 15 * 60 * 1000 : 5 * 60 * 1000): void {
     if (this.autoReconcileTimer) return;
 
     if (!this.unregisterCloseHook) {
@@ -457,6 +475,9 @@ export class PredictionsDB {
     const safeInterval = Math.max(30_000, intervalMs);
     this.autoReconcileTimer = setInterval(() => {
       if (!isSqliteEnabled() || !isScrapingEnabled()) return;
+      if (runtimeConstraints.isLowMemoryMode && getIdleMs() >= runtimeConstraints.idlePauseBackgroundMs) return;
+      const mem = getRuntimeMemoryStats();
+      if (mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio) return;
       if (!this.hasPendingReconciliationCandidates()) return;
       void this.syncPendingPredictionResultsFromRemote(false).catch((err: any) => {
         console.warn('[PredictionsDB] Scheduled background FT reconciliation notice:', err?.message);
@@ -2013,7 +2034,7 @@ export class PredictionsDB {
   private applyMatchOutcomeToDb(
     row: {
       fixture_id: string;
-      full_fixture_json: string;
+      full_fixture_json?: string | null;
       home_team?: string;
       away_team?: string;
       match_date?: string;
@@ -2027,9 +2048,21 @@ export class PredictionsDB {
   ): void {
     if (!isSqliteEnabled()) return;
     const cleanId = cleanFixtureId(row.fixture_id);
+    let rawJson = row.full_fixture_json;
+    if (rawJson === undefined) {
+      try {
+        const fetched = sqliteDb
+          .prepare('SELECT full_fixture_json FROM predictions WHERE fixture_id = ? LIMIT 1')
+          .get(row.fixture_id) as { full_fixture_json?: string | null } | undefined;
+        rawJson = fetched?.full_fixture_json ?? null;
+      } catch {
+        rawJson = null;
+      }
+    }
     let fixture: Fixture;
     try {
-      fixture = JSON.parse(row.full_fixture_json) as Fixture;
+      if (!rawJson) throw new Error('Empty fixture payload');
+      fixture = JSON.parse(rawJson) as Fixture;
       if (!fixture || typeof fixture !== 'object') {
         throw new Error('Invalid fixture payload');
       }
@@ -2220,7 +2253,7 @@ export class PredictionsDB {
       try {
         // 1. Repair rows that already have finished scores so match_state, status, kick_off_time, and full_fixture_json stay consistent
         const repairRows = sqliteDb.prepare(`
-          SELECT fixture_id, status, match_state, kick_off_time, home_score, away_score, full_fixture_json
+          SELECT fixture_id, status, match_state, kick_off_time, home_score, away_score
           FROM predictions
           WHERE home_score IS NOT NULL AND away_score IS NOT NULL
             AND UPPER(status) = 'FINISHED'
@@ -2240,7 +2273,7 @@ export class PredictionsDB {
         // 2. Reconcile predictions within the active/past date window (or marked live/finished/FT) against local DB tables
         const tomorrowStr = getRelativeDateStr(1);
         const pendingRows = sqliteDb.prepare(`
-          SELECT fixture_id, home_team, away_team, match_date, kick_off_time, status, match_state, home_score, away_score, full_fixture_json
+          SELECT fixture_id, home_team, away_team, match_date, kick_off_time, status, match_state, home_score, away_score
           FROM predictions
           WHERE (home_score IS NULL OR away_score IS NULL OR UPPER(status) != 'FINISHED' OR match_state != 'completed')
             AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED')
@@ -2429,6 +2462,9 @@ export class PredictionsDB {
           updatedCount++;
         }
       }
+
+      scrapedWindowCache.clear();
+      histWindowCache.clear();
 
       if (updatedCount > 0) {
         console.log(`[PredictionsDB] Local reconciliation updated ${updatedCount} prediction record(s).`);

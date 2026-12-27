@@ -220,7 +220,21 @@ export function getPersistentStorageInfo(): {
   };
 }
 
-export function getPersistentVolumeUsage(): {
+let cachedVolumeUsage: {
+  measuredAt: number;
+  value: {
+    dataDir: string;
+    totalBytes: number;
+    totalMB: number;
+    volumeLimitMB: number;
+    usagePct: number;
+    nearLimit: boolean;
+    filesCount: number;
+  };
+} | null = null;
+const VOLUME_USAGE_CACHE_TTL_MS = 60_000;
+
+export function getPersistentVolumeUsage(options?: { forceFresh?: boolean }): {
   dataDir: string;
   totalBytes: number;
   totalMB: number;
@@ -229,6 +243,11 @@ export function getPersistentVolumeUsage(): {
   nearLimit: boolean;
   filesCount: number;
 } {
+  const now = Date.now();
+  if (!options?.forceFresh && cachedVolumeUsage && now - cachedVolumeUsage.measuredAt < VOLUME_USAGE_CACHE_TTL_MS) {
+    return cachedVolumeUsage.value;
+  }
+
   const volumeLimitMB = 500;
   let totalBytes = 0;
   let filesCount = 0;
@@ -248,7 +267,7 @@ export function getPersistentVolumeUsage(): {
 
   const totalMB = Number((totalBytes / (1024 * 1024)).toFixed(2));
   const usagePct = Number(Math.min(100, (totalMB / volumeLimitMB) * 100).toFixed(1));
-  return {
+  const value = {
     dataDir: PERSISTENT_DATA_DIR,
     totalBytes,
     totalMB,
@@ -257,5 +276,7 @@ export function getPersistentVolumeUsage(): {
     nearLimit: usagePct >= 75,
     filesCount,
   };
+  cachedVolumeUsage = { measuredAt: now, value };
+  return value;
 }
 

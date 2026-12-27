@@ -63,6 +63,9 @@ export const auth = betterAuth({
     protocol: 'auto',
   },
   database: authDb,
+  telemetry: {
+    enabled: false,
+  },
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 8,

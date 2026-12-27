@@ -124,10 +124,7 @@ export class CompletenessService {
       return emptySummary;
     }
 
-    const cachedH2HMap = db.getAllPredictionMeasurements();
-    const cachedOddsMap = db.getAllMatchOddsCache();
-    const scrapedMatches = db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
-    const allMatches = ServerEngine.getUnifiedHistoricalUniverse(scrapedMatches, cachedH2HMap);
+    const allMatches = ServerEngine.getUnifiedHistoricalUniverse();
     const allStandingsTables = db.getAllLeagueStandingsTables();
     const standingsLookup = ServerEngine.buildStandingsLookup(allStandingsTables);
     const registryList = db.getLeagueRegistryAll();
@@ -165,49 +162,69 @@ export class CompletenessService {
     const leagueImpactMap = new Map<string, MissingLeagueImpact>();
     const ninetyDaysAgoStr = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
 
-    for (const f of unstarted) {
-      const cleanId = cleanFixtureId(f.id);
-      const fsId =
-        f.flashscoreId ||
-        flashscoreScraperService.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate) ||
-        undefined;
-
-      const regEntry = f.league ? registryByCode.get(f.league.toLowerCase().trim()) : undefined;
-      const resolvedLeagueUrl = f.leagueUrl || regEntry?.flashscoreUrl;
-
-      const cachedOdds =
-        cachedOddsMap.get(cleanId) ||
-        cachedOddsMap.get(f.id) ||
-        (f.marketOdds?.provider === 'MELBET' ? f.marketOdds : undefined);
-      const cachedH2H: HeadToHeadMeasurement | null =
-        cachedH2HMap.get(cleanId) ||
-        cachedH2HMap.get(f.id) ||
-        (fsId ? cachedH2HMap.get(fsId) : undefined) ||
-        null;
-
-      const fEval: Fixture = {
-        ...f,
-        leagueUrl: resolvedLeagueUrl,
-        marketOdds: cachedOdds,
-      };
-
-      const standingsKey = `${fEval.league || ''}::${fEval.leagueUrl || ''}::${fEval.homeTeam}::${fEval.awayTeam}`;
-      let fixtureStandings = fixtureStandingsCache.get(standingsKey);
-      if (fixtureStandings === undefined) {
-        fixtureStandings = ServerEngine.resolveStandingsForFixture(fEval, standingsLookup);
-        fixtureStandingsCache.set(standingsKey, fixtureStandings);
+    const CHUNK_SIZE = 150;
+    for (let cStart = 0; cStart < unstarted.length; cStart += CHUNK_SIZE) {
+      const chunk = unstarted.slice(cStart, cStart + CHUNK_SIZE);
+      const chunkIds: string[] = [];
+      const resolvedFsIds = new Array<string | undefined>(chunk.length);
+      for (let idx = 0; idx < chunk.length; idx++) {
+        const f = chunk[idx];
+        const fsId =
+          f.flashscoreId ||
+          flashscoreScraperService.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate) ||
+          undefined;
+        resolvedFsIds[idx] = fsId;
+        chunkIds.push(f.id);
+        if (fsId) chunkIds.push(fsId);
       }
 
-      const availability = ServerEngine.calculateDataAvailability(
-        fEval,
-        allMatches,
-        cachedH2H,
-        {
-          leagueCountCache,
-          standingsTable: fixtureStandings,
-          quiet: true,
+      const cachedH2HMap = db.getBatchPredictionMeasurements(chunkIds);
+      const cachedOddsMap = db.getBatchMatchOddsCache(chunkIds);
+
+      for (let idx = 0; idx < chunk.length; idx++) {
+        const f = chunk[idx];
+        const cleanId = cleanFixtureId(f.id);
+        const fsId = resolvedFsIds[idx];
+
+        const regEntry = f.league ? registryByCode.get(f.league.toLowerCase().trim()) : undefined;
+        const resolvedLeagueUrl = f.leagueUrl || regEntry?.flashscoreUrl;
+
+        const cachedOdds =
+          cachedOddsMap.get(cleanId) ||
+          cachedOddsMap.get(f.id) ||
+          (f.marketOdds?.provider === 'MELBET' ? f.marketOdds : undefined);
+        const cachedH2H: HeadToHeadMeasurement | null =
+          cachedH2HMap.get(cleanId) ||
+          cachedH2HMap.get(f.id) ||
+          (fsId ? cachedH2HMap.get(fsId) : undefined) ||
+          null;
+
+        const fEval: Fixture = {
+          ...f,
+          leagueUrl: resolvedLeagueUrl,
+          marketOdds: cachedOdds,
+        };
+
+        const standingsKey = `${fEval.league || ''}::${fEval.leagueUrl || ''}::${fEval.homeTeam}::${fEval.awayTeam}`;
+        let fixtureStandings = fixtureStandingsCache.get(standingsKey);
+        if (fixtureStandings === undefined) {
+          fixtureStandings = ServerEngine.resolveStandingsForFixture(fEval, standingsLookup);
+          if (fixtureStandingsCache.size > 250) {
+            fixtureStandingsCache.clear();
+          }
+          fixtureStandingsCache.set(standingsKey, fixtureStandings);
         }
-      );
+
+        const availability = ServerEngine.calculateDataAvailability(
+          fEval,
+          allMatches,
+          cachedH2H,
+          {
+            leagueCountCache,
+            standingsTable: fixtureStandings,
+            quiet: true,
+          }
+        );
 
       const missing = new Set(availability.missingFields);
       const hasMeta =
@@ -299,18 +316,22 @@ export class CompletenessService {
         if (!existingImpact.flashscoreUrl && resolvedLeagueUrl) {
           existingImpact.flashscoreUrl = resolvedLeagueUrl;
         }
-      } else {
-        leagueImpactMap.set(lCode, {
-          leagueCode: lCode,
-          leagueName: f.leagueName || regEntry?.leagueName || f.league || lCode,
-          upcomingCount: 1,
-          below70Count: availability.isEligible ? 0 : 1,
-          below90Count: availability.score < 0.9 ? 1 : 0,
-          missingArchive: lHistCount < 25,
-          missingStandings: !hasStandings,
-          flashscoreUrl: resolvedLeagueUrl,
-        });
+          } else {
+            leagueImpactMap.set(lCode, {
+              leagueCode: lCode,
+              leagueName: f.leagueName || regEntry?.leagueName || f.league || lCode,
+              upcomingCount: 1,
+              below70Count: availability.isEligible ? 0 : 1,
+              below90Count: availability.score < 0.9 ? 1 : 0,
+              missingArchive: lHistCount < 25,
+              missingStandings: !hasStandings,
+              flashscoreUrl: resolvedLeagueUrl,
+            });
+          }
       }
+
+      cachedH2HMap.clear();
+      cachedOddsMap.clear();
     }
 
     if (options?.persist !== false && dbUpdates.length > 0) {

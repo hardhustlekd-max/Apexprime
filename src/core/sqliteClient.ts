@@ -193,12 +193,16 @@ export function restoreLoadDataGateIfPersisted(options?: {
   deferSchemaInit?: boolean;
 }): LoadDataGateState {
   const persisted = readPersistedLoadDataGateFile();
-  const shouldEnable = persisted ? Boolean(persisted.enabled) : true;
+  const envAutoLoad = process.env.AUTO_ENABLE_LOAD_DATA;
+  const envAutoScrape = process.env.AUTO_ENABLE_SCRAPING;
+  const defaultEnable = envAutoLoad !== '0' && envAutoLoad !== 'false';
+  const defaultScrape = envAutoScrape !== '0' && envAutoScrape !== 'false';
+  const shouldEnable = persisted ? Boolean(persisted.enabled) : defaultEnable;
   if (shouldEnable) {
     sqliteManualEnabled = true;
-    setScrapingGateEnabled(persisted ? persisted.scrapingEnabled !== false : true);
+    setScrapingGateEnabled(persisted ? persisted.scrapingEnabled !== false : defaultScrape);
     if (!persisted) {
-      persistLoadDataGateFile(true, true);
+      persistLoadDataGateFile(true, defaultScrape);
     }
     if (!options?.deferSchemaInit) {
       initSqliteSchema();
@@ -296,11 +300,14 @@ function cleanupOldCorruptBackups(): void {
     const keepCount = isConstrained ? 0 : 1;
     const keepSet = new Set(corruptMainDbs.slice(0, keepCount));
     for (const f of files) {
-      if (f.includes('.corrupt.') || f.includes('.pre_restore.') || f.includes('.repaired.')) {
+      const isBackupArtifact = f.includes('.corrupt.') || f.includes('.pre_restore.') || f.includes('.repaired.');
+      const isStaleTransferTemp = f.startsWith('.browser_export_') || f.startsWith('.browser_restore_');
+      if (isBackupArtifact || isStaleTransferTemp) {
         const fullPath = path.join(DATA_DIR, f);
         try {
           const st = fs.statSync(fullPath);
-          if (!keepSet.has(f) || now - st.mtimeMs > maxAgeMs || isConstrained) {
+          const staleTemp = isStaleTransferTemp && now - st.mtimeMs > 30 * 60 * 1000;
+          if (staleTemp || (isBackupArtifact && (!keepSet.has(f) || now - st.mtimeMs > maxAgeMs || isConstrained))) {
             fs.unlinkSync(fullPath);
           }
         } catch {}
@@ -433,6 +440,8 @@ export function runSqliteStorageMaintenance(options?: {
   forceVacuum?: boolean;
   preserveAllData?: boolean;
   quiet?: boolean;
+  skipAnalyze?: boolean;
+  minWalBytesForCheckpoint?: number;
 }): {
   prunedRawFeeds: number;
   prunedOddsCache: number;
@@ -459,6 +468,7 @@ export function runSqliteStorageMaintenance(options?: {
   let vacuumed = false;
   let analyzed = false;
   const before = measureDbAndWalBytes();
+  const minWalBytes = typeof options?.minWalBytesForCheckpoint === 'number' ? options.minWalBytesForCheckpoint : 0;
 
   if (sqliteManualEnabled && rawDbInstance) {
     if (!preserveAllData) {
@@ -502,32 +512,38 @@ export function runSqliteStorageMaintenance(options?: {
       } catch {}
     }
 
-    try {
-      ensurePerformanceIndexes(rawDbInstance);
-      rawDbInstance.exec('ANALYZE;');
-      rawDbInstance.pragma('optimize');
-      analyzed = true;
-    } catch {}
+    if (!options?.skipAnalyze) {
+      try {
+        ensurePerformanceIndexes(rawDbInstance);
+        rawDbInstance.exec('ANALYZE;');
+        rawDbInstance.pragma('optimize');
+        analyzed = true;
+      } catch {}
+    }
 
-    try {
-      rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
-    } catch {}
-
-    try {
-      const freePages = Number(rawDbInstance.pragma('freelist_count', { simple: true }) || 0);
-      const pageSize = Number(rawDbInstance.pragma('page_size', { simple: true }) || 4096);
-      const reclaimableMB = (freePages * pageSize) / (1024 * 1024);
-      const volBefore = getPersistentVolumeUsage();
-      const shouldVacuum =
-        Boolean(options?.forceVacuum) ||
-        (Boolean(options?.vacuumIfTight) && (reclaimableMB >= 8 || volBefore.nearLimit || volBefore.totalMB >= 320) && reclaimableMB >= 2);
-      if (shouldVacuum) {
-        rawDbInstance.exec('VACUUM;');
+    if (before.walBytes >= minWalBytes) {
+      try {
         rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
-        vacuumed = true;
+      } catch {}
+    }
+
+    if (options?.forceVacuum || options?.vacuumIfTight) {
+      try {
+        const freePages = Number(rawDbInstance.pragma('freelist_count', { simple: true }) || 0);
+        const pageSize = Number(rawDbInstance.pragma('page_size', { simple: true }) || 4096);
+        const reclaimableMB = (freePages * pageSize) / (1024 * 1024);
+        const volBefore = getPersistentVolumeUsage({ forceFresh: true });
+        const shouldVacuum =
+          Boolean(options?.forceVacuum) ||
+          (Boolean(options?.vacuumIfTight) && (reclaimableMB >= 8 || volBefore.nearLimit || volBefore.totalMB >= 320) && reclaimableMB >= 2);
+        if (shouldVacuum) {
+          rawDbInstance.exec('VACUUM;');
+          rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
+          vacuumed = true;
+        }
+      } catch (vacErr: any) {
+        console.warn('[SQLite] Storage maintenance vacuum notice:', vacErr?.message);
       }
-    } catch (vacErr: any) {
-      console.warn('[SQLite] Storage maintenance vacuum notice:', vacErr?.message);
     }
   }
 
@@ -549,7 +565,7 @@ export function runSqliteStorageMaintenance(options?: {
   const durationMs = Math.max(0, Date.now() - startMs);
   const mode: 'non_destructive' | 'prune_caches' = preserveAllData ? 'non_destructive' : 'prune_caches';
 
-  if (sqliteManualEnabled && rawDbInstance) {
+  if (sqliteManualEnabled && rawDbInstance && (analyzed || vacuumed || rowsDeleted > 0 || before.walBytes >= Math.max(1024 * 1024, minWalBytes))) {
     const snapshot: DbMaintenanceSnapshot = {
       ranAt: new Date().toISOString(),
       mode,
@@ -598,7 +614,7 @@ export function runSqliteStorageMaintenance(options?: {
     walAfterMB,
     mode,
     durationMs,
-    volumeUsage: getPersistentVolumeUsage(),
+    volumeUsage: getPersistentVolumeUsage({ forceFresh: Boolean(vacuumed || rowsDeleted > 0) }),
   };
 }
 
@@ -1926,19 +1942,22 @@ export async function createConsistentSqliteSnapshot(destPath: string): Promise<
     throw new Error('No SQLite database file exists on server to snapshot.');
   }
 
-  // Strategy 1: VACUUM INTO (atomically creates pristine consistent copy)
-  try {
-    if (sqliteManualEnabled && rawDbInstance) {
-      try {
-        rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
-      } catch {}
-      rawDbInstance.prepare('VACUUM INTO ?').run(destPath);
-      if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
-        return;
+  // Strategy 1: VACUUM INTO (atomically creates pristine consistent copy; skip when volume is already near limit to avoid extra temp journal overhead)
+  const volUsage = getPersistentVolumeUsage();
+  if (!volUsage.nearLimit) {
+    try {
+      if (sqliteManualEnabled && rawDbInstance) {
+        try {
+          rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
+        } catch {}
+        rawDbInstance.prepare('VACUUM INTO ?').run(destPath);
+        if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
+          return;
+        }
       }
+    } catch (vacuumErr) {
+      console.warn('[SQLite] VACUUM INTO snapshot notice, falling back to backup/copy:', vacuumErr);
     }
-  } catch (vacuumErr) {
-    console.warn('[SQLite] VACUUM INTO snapshot notice, falling back to backup/copy:', vacuumErr);
   }
 
   // Strategy 2: Online backup API

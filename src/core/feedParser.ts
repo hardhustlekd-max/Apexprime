@@ -1861,28 +1861,24 @@ function resolveProjectedCompetition(rawComp?: string): { div: string; leagueNam
   return { div: trimmed, leagueName: trimmed };
 }
 
-/**
- * Projects cached Flashscore df_hh_1_ team recent matches into HistoricalMatch records,
- * deduplicated against existing historical matches so team form depth & league baselines
- * immediately benefit from scraped H2H feeds without duplicate counting.
- */
-export function projectH2HMeasurementsToHistorical(
-  measurements: Iterable<HeadToHeadMeasurement> | Map<string, HeadToHeadMeasurement>,
-  existingMatches?: HistoricalMatch[]
-): HistoricalMatch[] {
-  const seenKeys = new Set<string>();
-  if (existingMatches && existingMatches.length > 0) {
-    for (const m of existingMatches) {
-      if (!m?.homeTeam || !m?.awayTeam || !m?.matchDate) continue;
-      const normDate = normalizeDateStr(m.matchDate);
-      seenKeys.add(
-        `${resolveTeamCohort(m.homeTeam, { div: m.div, leagueName: m.leagueName })}::${normDate}__${m.homeTeam.toLowerCase().trim()}__${m.awayTeam.toLowerCase().trim()}`
-      );
-    }
-  }
+export function buildH2HProjectionKey(
+  homeTeam: string,
+  awayTeam: string,
+  matchDate: string,
+  competition?: CompetitionContext | string | null
+): string {
+  const normDate = normalizeDateStr(matchDate);
+  return `${resolveTeamCohort(homeTeam, competition)}::${normDate}__${homeTeam.toLowerCase().trim()}__${awayTeam.toLowerCase().trim()}`;
+}
 
-  const projected: HistoricalMatch[] = [];
-  const iter = measurements instanceof Map ? measurements.values() : measurements;
+export function projectSingleH2HMeasurementToHistorical(
+  m: HeadToHeadMeasurement | null | undefined,
+  seenKeys: Set<string>,
+  target: HistoricalMatch[],
+  idCounterRef?: { count: number }
+): number {
+  if (!m) return 0;
+  let added = 0;
 
   const ingestRecentList = (clubName: string | undefined, items: TeamFormMatch[] | undefined) => {
     const club = String(clubName || '').trim();
@@ -1924,9 +1920,10 @@ export function projectH2HMeasurementsToHistorical(
       const idSlug = `${normDate}_${homeTeam.slice(0, 12)}_${awayTeam.slice(0, 12)}`
         .toLowerCase()
         .replace(/[^a-z0-9_]/g, '');
+      const seq = idCounterRef ? idCounterRef.count++ : target.length;
 
-      projected.push({
-        id: `h2h_proj_${idSlug}_${projected.length}`,
+      target.push({
+        id: `h2h_proj_${idSlug}_${seq}`,
         div,
         leagueName,
         season: inferSeasonFromIsoDate(normDate),
@@ -1949,13 +1946,39 @@ export function projectH2HMeasurementsToHistorical(
             }
           : {}),
       });
+      added++;
     }
   };
 
+  ingestRecentList(m.homeClub, m.homeRecentMatches);
+  ingestRecentList(m.awayClub, m.awayRecentMatches);
+  return added;
+}
+
+/**
+ * Projects cached Flashscore df_hh_1_ team recent matches into HistoricalMatch records,
+ * deduplicated against existing historical matches so team form depth & league baselines
+ * immediately benefit from scraped H2H feeds without duplicate counting.
+ */
+export function projectH2HMeasurementsToHistorical(
+  measurements: Iterable<HeadToHeadMeasurement> | Map<string, HeadToHeadMeasurement>,
+  existingMatches?: HistoricalMatch[]
+): HistoricalMatch[] {
+  const seenKeys = new Set<string>();
+  if (existingMatches && existingMatches.length > 0) {
+    for (const m of existingMatches) {
+      if (!m?.homeTeam || !m?.awayTeam || !m?.matchDate) continue;
+      seenKeys.add(buildH2HProjectionKey(m.homeTeam, m.awayTeam, m.matchDate, { div: m.div, leagueName: m.leagueName }));
+    }
+  }
+
+  const projected: HistoricalMatch[] = [];
+  const iter = measurements instanceof Map ? measurements.values() : measurements;
+  const counter = { count: 0 };
+
   for (const m of iter) {
     if (!m) continue;
-    ingestRecentList(m.homeClub, m.homeRecentMatches);
-    ingestRecentList(m.awayClub, m.awayRecentMatches);
+    projectSingleH2HMeasurementToHistorical(m, seenKeys, projected, counter);
   }
 
   return projected;

@@ -1478,7 +1478,7 @@ export default function App() {
     () => {
       void fetchLiveScores();
     },
-    activeScope === 'LIVE' ? 15000 : 30000,
+    activeScope === 'LIVE' ? 15000 : 45000,
     isAuthenticated && isDataInteractive,
     { runOnVisible: false }
   );
@@ -1659,7 +1659,7 @@ export default function App() {
     () => {
       void checkForNewErrorLogs(true);
     },
-    10000,
+    30000,
     isAuthenticated && isAdmin,
     { runOnVisible: false }
   );

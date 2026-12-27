@@ -69,6 +69,7 @@ export function parseMatchStatisticsFeedText(rawText: string): {
   }
   const sections = rawText.split('~');
   const statistics: Array<{ category: string; homeValue: string; awayValue: string }> = [];
+  const seenCategories = new Set<string>();
   let currentPeriod: 'MATCH' | 'OTHER' | null = null;
 
   for (const sec of sections) {
@@ -101,7 +102,9 @@ export function parseMatchStatisticsFeedText(rawText: string): {
 
     if (currentPeriod === 'OTHER') continue;
     if (category && (homeValue !== '' || awayValue !== '')) {
-      if (!statistics.some((s) => s.category.toLowerCase() === category.toLowerCase())) {
+      const catKey = category.toLowerCase();
+      if (!seenCategories.has(catKey)) {
+        seenCategories.add(catKey);
         statistics.push({ category, homeValue, awayValue });
       }
     }

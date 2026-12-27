@@ -1,5 +1,10 @@
 import { cleanStr, classifyLeagueTier, getCompetitionHomeAdvantageScale, getLeagueAliases } from './leagueMapper.js';
-import { DEFAULT_DIXON_COLES_RHO, estimateEmpiricalDixonColesRho } from './leagueRules.js';
+import {
+  DEFAULT_DIXON_COLES_RHO,
+  DixonColesRhoCounters,
+  estimateEmpiricalDixonColesRho,
+  estimateEmpiricalDixonColesRhoFromCounters,
+} from './leagueRules.js';
 import { ApexEngine } from './poisson.js';
 import { HistoricalMatch, LeagueVolatilityRecord } from './types.js';
 
@@ -430,7 +435,7 @@ function runChronologicalWalkForward(
 /**
  * Computes offline League Volatility Coefficients V_L across all leagues in historical matches:
  *   V_L = clip(LL_league / LL_global, 0.75, 1.35)
- * Enforces strict fallback V_L = 1.00 when matches_evaluated < 100.
+ * Streams scalar log-loss and Dixon-Coles counters directly without allocating 30k evaluation sample objects.
  */
 export function computeLeagueVolatilities(
   matches: HistoricalMatch[],
@@ -449,94 +454,264 @@ export function computeLeagueVolatilities(
 
   const minMatches = options?.minMatchesForCalibration ?? MIN_MATCHES_FOR_CALIBRATION;
   const alpha = Math.max(0.5, Math.min(1.5, options?.temperatureAlpha ?? 1.0));
+  const useEloOverride = Boolean(options?.eloRatingsOverride);
 
-  const { samples, finalEloByLeague } = runChronologicalWalkForward(matches, {
-    usePipelineCalibration: false,
-  });
+  const globalRhoCounters: DixonColesRhoCounters = {
+    n: 0,
+    sumH: 0,
+    sumA: 0,
+    c00: 0,
+    c10: 0,
+    c01: 0,
+    c11: 0,
+  };
 
-  // Skip the earliest 10 warm-up matches per league when estimating league log-loss if league >= minMatches
-  const byLeague = new Map<
-    string,
-    {
-      leagueName: string;
-      allSamples: VolatilityEvaluationSample[];
-      evalSamples: VolatilityEvaluationSample[];
-      teams: Set<string>;
+  interface LeagueAccum {
+    leagueName: string;
+    totalMatches: number;
+    seenMatches: number;
+    warmup: number;
+    evalCount: number;
+    sumNegLogP: number;
+    teams: Set<string>;
+    rhoCounters: DixonColesRhoCounters;
+    teamElos: Map<string, number> | null;
+    lCount: number;
+    lHomeGoals: number;
+    lAwayGoals: number;
+  }
+
+  const leagueAccums = new Map<string, LeagueAccum>();
+  const datesMs = new Float64Array(matches.length);
+  const order = new Int32Array(matches.length);
+
+  for (let i = 0; i < matches.length; i++) {
+    order[i] = i;
+    const m = matches[i];
+    datesMs[i] = parseMatchMs(m.matchDate);
+
+    if (Number.isFinite(m.fthg) && Number.isFinite(m.ftag)) {
+      globalRhoCounters.n++;
+      globalRhoCounters.sumH += m.fthg;
+      globalRhoCounters.sumA += m.ftag;
+      if (m.fthg === 0 && m.ftag === 0) globalRhoCounters.c00++;
+      else if (m.fthg === 1 && m.ftag === 0) globalRhoCounters.c10++;
+      else if (m.fthg === 0 && m.ftag === 1) globalRhoCounters.c01++;
+      else if (m.fthg === 1 && m.ftag === 1) globalRhoCounters.c11++;
     }
-  >();
 
-  const leagueTeamSets = new Map<string, Set<string>>();
-  const leagueRawMatches = new Map<string, HistoricalMatch[]>();
-  for (const m of matches) {
     const lid = String(m.div || m.leagueName || 'DEFAULT').trim() || 'DEFAULT';
-    if (!leagueTeamSets.has(lid)) leagueTeamSets.set(lid, new Set());
-    leagueTeamSets.get(lid)!.add(m.homeTeam.toLowerCase().trim());
-    leagueTeamSets.get(lid)!.add(m.awayTeam.toLowerCase().trim());
-    if (!leagueRawMatches.has(lid)) leagueRawMatches.set(lid, []);
-    leagueRawMatches.get(lid)!.push(m);
-  }
-  const globalRhoPrior = estimateEmpiricalDixonColesRho(matches, DEFAULT_DIXON_COLES_RHO);
-
-  for (const s of samples) {
-    if (!byLeague.has(s.leagueId)) {
-      byLeague.set(s.leagueId, {
-        leagueName: s.leagueName,
-        allSamples: [],
-        evalSamples: [],
-        teams: leagueTeamSets.get(s.leagueId) || new Set(),
-      });
+    const hKey = m.homeTeam.toLowerCase().trim();
+    const aKey = m.awayTeam.toLowerCase().trim();
+    let acc = leagueAccums.get(lid);
+    if (!acc) {
+      const lName = String(m.leagueName || lid).trim() || lid;
+      acc = {
+        leagueName: lName,
+        totalMatches: 0,
+        seenMatches: 0,
+        warmup: 0,
+        evalCount: 0,
+        sumNegLogP: 0,
+        teams: new Set<string>(),
+        rhoCounters: { n: 0, sumH: 0, sumA: 0, c00: 0, c10: 0, c01: 0, c11: 0 },
+        teamElos: useEloOverride ? null : new Map<string, number>(),
+        lCount: 0,
+        lHomeGoals: 0,
+        lAwayGoals: 0,
+      };
+      leagueAccums.set(lid, acc);
     }
-    const bucket = byLeague.get(s.leagueId)!;
-    bucket.allSamples.push(s);
+    acc.teams.add(hKey);
+    acc.teams.add(aKey);
+    if (Number.isFinite(m.fthg) && Number.isFinite(m.ftag)) {
+      acc.rhoCounters.n++;
+      acc.rhoCounters.sumH += m.fthg;
+      acc.rhoCounters.sumA += m.ftag;
+      if (m.fthg === 0 && m.ftag === 0) acc.rhoCounters.c00++;
+      else if (m.fthg === 1 && m.ftag === 0) acc.rhoCounters.c10++;
+      else if (m.fthg === 0 && m.ftag === 1) acc.rhoCounters.c01++;
+      else if (m.fthg === 1 && m.ftag === 1) acc.rhoCounters.c11++;
+    }
+    if (hKey && aKey) {
+      acc.totalMatches++;
+    }
   }
 
-  const globalPool: VolatilityEvaluationSample[] = [];
-  const eligibleLogLosses = new Map<string, number>();
+  for (const acc of leagueAccums.values()) {
+    acc.warmup = acc.totalMatches >= minMatches ? Math.min(12, Math.floor(acc.totalMatches * 0.2)) : 0;
+  }
 
-  for (const [lid, bucket] of byLeague.entries()) {
-    const warmup = bucket.allSamples.length >= minMatches ? Math.min(12, Math.floor(bucket.allSamples.length * 0.2)) : 0;
-    bucket.evalSamples = bucket.allSamples.slice(warmup);
-    const ll = computeMulticlassLogLoss(bucket.evalSamples);
-    const tier = classifyLeagueTier(lid, bucket.leagueName);
-    if (bucket.allSamples.length >= minMatches && tier !== 'NOVELTY_SMALL_SIDED') {
-      eligibleLogLosses.set(lid, ll);
-      globalPool.push(...bucket.evalSamples);
+  const globalRhoPrior = estimateEmpiricalDixonColesRhoFromCounters(globalRhoCounters, DEFAULT_DIXON_COLES_RHO);
+  order.sort((a, b) => datesMs[a] - datesMs[b]);
+
+  const teamElo = new Map<string, number>();
+  const teamStats = new Map<string, { wN: number; wGfSum: number; wGaSum: number; count: number }>();
+  const DECAY = 0.90;
+  const RHO = -0.105;
+  const lPriorW = 12;
+
+  let allSumNegLogP = 0;
+  let allCount = 0;
+
+  for (let idx = 0; idx < order.length; idx++) {
+    const m = matches[order[idx]];
+    const leagueId = String(m.div || m.leagueName || 'DEFAULT').trim() || 'DEFAULT';
+    const hKey = m.homeTeam.toLowerCase().trim();
+    const aKey = m.awayTeam.toLowerCase().trim();
+    if (!hKey || !aKey) continue;
+
+    const acc = leagueAccums.get(leagueId)!;
+    const leaguePrior = ApexEngine.getLeagueEloPrior(m.div, m.leagueName);
+    const haScale = getCompetitionHomeAdvantageScale(m.div, m.leagueName);
+    const compWeight = ApexEngine.getEloCompetitionWeight(m.div, m.leagueName);
+    const matchHA = 40 * haScale;
+
+    const hElo = teamElo.get(hKey) ?? leaguePrior;
+    const aElo = teamElo.get(aKey) ?? leaguePrior;
+
+    let hSt = teamStats.get(hKey);
+    let aSt = teamStats.get(aKey);
+    const hWn = hSt ? hSt.wN : 0;
+    const hGf = hSt ? hSt.wGfSum : 0;
+    const hGa = hSt ? hSt.wGaSum : 0;
+    const hCnt = hSt ? hSt.count : 0;
+    const aWn = aSt ? aSt.wN : 0;
+    const aGf = aSt ? aSt.wGfSum : 0;
+    const aGa = aSt ? aSt.wGaSum : 0;
+    const aCnt = aSt ? aSt.count : 0;
+
+    const wPrior = 5;
+    const adjAvgHome = (acc.lHomeGoals + lPriorW * 1.56) / (acc.lCount + lPriorW);
+    const adjAvgAway = (acc.lAwayGoals + lPriorW * 1.24) / (acc.lCount + lPriorW);
+    const avgLeaguePerTeam = (adjAvgHome + adjAvgAway) / 2;
+    const hAttackAdj = ((hGf + wPrior * avgLeaguePerTeam) / (hWn + wPrior)) / avgLeaguePerTeam;
+    const hDefenseAdj = ((hGa + wPrior * avgLeaguePerTeam) / (hWn + wPrior)) / avgLeaguePerTeam;
+    const aAttackAdj = ((aGf + wPrior * avgLeaguePerTeam) / (aWn + wPrior)) / avgLeaguePerTeam;
+    const aDefenseAdj = ((aGa + wPrior * avgLeaguePerTeam) / (aWn + wPrior)) / avgLeaguePerTeam;
+
+    const eloPureDiff = hElo - aElo;
+    const minSampleCount = hCnt < aCnt ? hCnt : aCnt;
+    const eloResidualW = Math.max(0.25, 1.0 - minSampleCount / 18);
+    const eloMultH = Math.max(0.84, Math.min(1.20, Math.pow(10, (eloPureDiff * eloResidualW) / 1800)));
+    const eloMultA = Math.max(0.84, Math.min(1.20, Math.pow(10, (-eloPureDiff * eloResidualW) / 1800)));
+
+    const lambda = Math.max(0.22, Math.min(4.0, adjAvgHome * Math.pow(hAttackAdj * aDefenseAdj, 0.90) * eloMultH));
+    const mu = Math.max(0.22, Math.min(4.0, adjAvgAway * Math.pow(aAttackAdj * hDefenseAdj, 0.90) * eloMultA));
+
+    let pH = 0;
+    let pD = 0;
+    let pA = 0;
+    let totalP = 0;
+    for (let hg = 0; hg <= 6; hg++) {
+      const phg = ApexEngine.poissonProb(hg, lambda);
+      for (let ag = 0; ag <= 6; ag++) {
+        const p = phg * ApexEngine.poissonProb(ag, mu) * ApexEngine.dixonColesTau(hg, ag, lambda, mu, RHO);
+        totalP += p;
+        if (hg > ag) pH += p;
+        else if (hg === ag) pD += p;
+        else pA += p;
+      }
+    }
+    const invTotal = 1 / (totalP || 1);
+    const [nH, nD, nA] = normalizeProbs(pH * invTotal, pD * invTotal, pA * invTotal);
+    const pActual = m.ftr === 'H' ? nH : m.ftr === 'D' ? nD : nA;
+    const nll = -Math.log(Math.max(1e-7, pActual));
+
+    allSumNegLogP += nll;
+    allCount++;
+    acc.seenMatches++;
+    if (acc.seenMatches > acc.warmup) {
+      acc.sumNegLogP += nll;
+      acc.evalCount++;
+    }
+
+    const gd = Math.abs(m.fthg - m.ftag);
+    const marginMult = Math.min(1.65, 1.0 + 0.35 * Math.log1p(gd));
+    const actualHomeScore = m.ftr === 'H' ? 1.0 : m.ftr === 'D' ? 0.5 : 0.0;
+    const expHome = 1 / (1 + Math.pow(10, (aElo - (hElo + matchHA)) / 400));
+    const eloDelta = 28 * compWeight * marginMult * (actualHomeScore - expHome);
+    const nextHElo = hElo + eloDelta;
+    const nextAElo = aElo - eloDelta;
+
+    teamElo.set(hKey, nextHElo);
+    teamElo.set(aKey, nextAElo);
+
+    if (hSt) {
+      hSt.wN = hSt.wN * DECAY + 1;
+      hSt.wGfSum = hSt.wGfSum * DECAY + m.fthg;
+      hSt.wGaSum = hSt.wGaSum * DECAY + m.ftag;
+      hSt.count++;
+    } else {
+      teamStats.set(hKey, { wN: 1, wGfSum: m.fthg, wGaSum: m.ftag, count: 1 });
+    }
+    if (aSt) {
+      aSt.wN = aSt.wN * DECAY + 1;
+      aSt.wGfSum = aSt.wGfSum * DECAY + m.ftag;
+      aSt.wGaSum = aSt.wGaSum * DECAY + m.fthg;
+      aSt.count++;
+    } else {
+      teamStats.set(aKey, { wN: 1, wGfSum: m.ftag, wGaSum: m.fthg, count: 1 });
+    }
+
+    acc.lCount++;
+    acc.lHomeGoals += m.fthg;
+    acc.lAwayGoals += m.ftag;
+    if (acc.teamElos) {
+      acc.teamElos.set(hKey, nextHElo);
+      acc.teamElos.set(aKey, nextAElo);
+    }
+  }
+
+  teamElo.clear();
+  teamStats.clear();
+
+  let poolSumNegLogP = 0;
+  let poolEvalCount = 0;
+  for (const [lid, acc] of leagueAccums.entries()) {
+    const tier = classifyLeagueTier(lid, acc.leagueName);
+    if (acc.totalMatches >= minMatches && tier !== 'NOVELTY_SMALL_SIDED') {
+      poolSumNegLogP += acc.sumNegLogP;
+      poolEvalCount += acc.evalCount;
     }
   }
 
   const globalLogLoss =
-    globalPool.length > 0
-      ? computeMulticlassLogLoss(globalPool)
-      : computeMulticlassLogLoss(samples) || 1.0;
+    poolEvalCount > 0
+      ? Number((poolSumNegLogP / poolEvalCount).toFixed(4))
+      : allCount > 0
+        ? Number((allSumNegLogP / allCount).toFixed(4))
+        : 1.0;
 
   const updatedAt = new Date().toISOString();
   const records: LeagueVolatilityRecord[] = [];
 
-  for (const [lid, bucket] of byLeague.entries()) {
-    const matchesEvaluated = bucket.allSamples.length;
+  for (const [lid, acc] of leagueAccums.entries()) {
+    const matchesEvaluated = acc.totalMatches;
     const isFallback = matchesEvaluated < minMatches;
-    const histLl = computeMulticlassLogLoss(bucket.evalSamples);
+    const evalN = acc.evalCount;
+    const histLl = evalN > 0 ? Number((acc.sumNegLogP / evalN).toFixed(4)) : 0;
     const rawRatio = histLl / Math.max(0.25, globalLogLoss);
-    const evalN = bucket.evalSamples.length;
     const shrunkRatio = (evalN * rawRatio + 35 * 1.0) / Math.max(1, evalN + 35);
     const vL = isFallback ? 1.0 : clipVolatility(shrunkRatio);
 
     let eloIqr = 0;
-    const leagueEloMap = finalEloByLeague.get(lid);
-    if (options?.eloRatingsOverride && bucket.teams.size >= 2) {
-      const vals = Array.from(bucket.teams).map((t) => options.eloRatingsOverride!.get(t) ?? 1500);
+    if (options?.eloRatingsOverride && acc.teams.size >= 2) {
+      const vals = Array.from(acc.teams).map((t) => options.eloRatingsOverride!.get(t) ?? 1500);
       eloIqr = computeIqr(vals);
-    } else if (leagueEloMap && leagueEloMap.size >= 2) {
-      eloIqr = computeIqr(Array.from(leagueEloMap.values()));
+    } else if (acc.teamElos && acc.teamElos.size >= 2) {
+      eloIqr = computeIqr(Array.from(acc.teamElos.values()));
     }
+    acc.teams.clear();
+    acc.teamElos?.clear();
 
     const leagueRho = isFallback
       ? DEFAULT_DIXON_COLES_RHO
-      : estimateEmpiricalDixonColesRho(leagueRawMatches.get(lid) || [], globalRhoPrior);
+      : estimateEmpiricalDixonColesRhoFromCounters(acc.rhoCounters, globalRhoPrior);
 
     records.push({
       league_id: lid,
-      league_name: bucket.leagueName,
+      league_name: acc.leagueName,
       volatility_coefficient: vL,
       historical_log_loss: histLl,
       elo_spread_iqr: eloIqr,

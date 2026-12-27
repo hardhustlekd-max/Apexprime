@@ -179,6 +179,27 @@ class FixturesWorkerService {
     return val;
   }
 
+  private getTotalResponseCacheBytes(): number {
+    let total = 0;
+    const maps = [this.queryCache, this.historyQueryCache, this.liveQueryCache, this.featuredTipsByRangeCache];
+    for (const m of maps) {
+      for (const entry of m.values()) {
+        total += entry.jsonPayload.length * 2;
+      }
+    }
+    const singletons = [
+      this.featuredTipsCache,
+      this.featuredEvaluationCache,
+      this.valueEdgeEvaluationCache,
+      this.leaguesCatalogCache,
+      this.standingsCatalogCache,
+    ];
+    for (const s of singletons) {
+      if (s) total += s.jsonPayload.length * 2;
+    }
+    return total;
+  }
+
   private lruSet(map: Map<string, CachedSerializedResponse>, key: string, value: CachedSerializedResponse, maxSize: number): void {
     const entryBytes = value.jsonPayload.length * 2; // UTF-16 JS string footprint estimate
     if (entryBytes > this.MAX_SINGLE_CACHE_ENTRY_BYTES) {
@@ -191,12 +212,9 @@ class FixturesWorkerService {
       map.delete(key);
     }
 
-    let totalBytes = entryBytes;
-    for (const entry of map.values()) {
-      totalBytes += entry.jsonPayload.length * 2;
-    }
+    let totalBytes = entryBytes + this.getTotalResponseCacheBytes();
 
-    while (map.size > 0 && (map.size >= maxSize || totalBytes > this.RESPONSE_CACHE_MAX_BYTES)) {
+    while (map.size > 0 && map.size >= maxSize) {
       const oldestKey = map.keys().next().value;
       if (oldestKey === undefined) break;
       const oldestVal = map.get(oldestKey);
@@ -204,6 +222,42 @@ class FixturesWorkerService {
         totalBytes -= oldestVal.jsonPayload.length * 2;
       }
       map.delete(oldestKey);
+    }
+
+    if (totalBytes > this.RESPONSE_CACHE_MAX_BYTES) {
+      const evictionOrder = [this.liveQueryCache, this.historyQueryCache, this.featuredTipsByRangeCache, this.queryCache];
+      for (const targetMap of evictionOrder) {
+        while (totalBytes > this.RESPONSE_CACHE_MAX_BYTES && targetMap.size > 0) {
+          const oldestKey = targetMap.keys().next().value;
+          if (oldestKey === undefined) break;
+          const oldestVal = targetMap.get(oldestKey);
+          if (oldestVal) {
+            totalBytes -= oldestVal.jsonPayload.length * 2;
+          }
+          targetMap.delete(oldestKey);
+        }
+        if (totalBytes <= this.RESPONSE_CACHE_MAX_BYTES) break;
+      }
+      if (totalBytes > this.RESPONSE_CACHE_MAX_BYTES && this.standingsCatalogCache) {
+        totalBytes -= this.standingsCatalogCache.jsonPayload.length * 2;
+        this.standingsCatalogCache = null;
+      }
+      if (totalBytes > this.RESPONSE_CACHE_MAX_BYTES && this.leaguesCatalogCache) {
+        totalBytes -= this.leaguesCatalogCache.jsonPayload.length * 2;
+        this.leaguesCatalogCache = null;
+      }
+      if (totalBytes > this.RESPONSE_CACHE_MAX_BYTES && this.valueEdgeEvaluationCache) {
+        totalBytes -= this.valueEdgeEvaluationCache.jsonPayload.length * 2;
+        this.valueEdgeEvaluationCache = null;
+      }
+      if (totalBytes > this.RESPONSE_CACHE_MAX_BYTES && this.featuredEvaluationCache) {
+        totalBytes -= this.featuredEvaluationCache.jsonPayload.length * 2;
+        this.featuredEvaluationCache = null;
+      }
+      if (totalBytes > this.RESPONSE_CACHE_MAX_BYTES && this.featuredTipsCache) {
+        totalBytes -= this.featuredTipsCache.jsonPayload.length * 2;
+        this.featuredTipsCache = null;
+      }
     }
 
     map.set(key, value);
@@ -251,7 +305,7 @@ class FixturesWorkerService {
     // 'upcoming', 'predictions', 'all'
     this.indexBuiltAt = 0;
     this.indexVersion++;
-    if (!isSqliteEnabled()) {
+    if (!isSqliteEnabled() || runtimeConstraints.isLowMemoryMode) {
       this.records = [];
       this.byCleanId.clear();
       this.byTeamPair.clear();

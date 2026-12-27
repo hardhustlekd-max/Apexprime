@@ -261,32 +261,41 @@ class LeaguePerformanceDatabase {
     const toFavRef = (item: DbGroupItem) => ({ code: item.code || item.name, name: item.name, country: item.country });
 
     try {
-      const rows = sqliteDb
+      const iter = sqliteDb
         .prepare(
-          `SELECT league, league_name, tip_key, home_score, away_score, full_fixture_json
+          `SELECT fixture_id, league, league_name, tip_key, home_score, away_score
            FROM predictions
            WHERE UPPER(status) = 'FINISHED'
              AND home_score IS NOT NULL
              AND away_score IS NOT NULL`
         )
-        .all() as any[];
+        .iterate() as IterableIterator<any>;
 
-      for (const r of rows) {
+      const jsonFallbackStmt = sqliteDb.prepare(
+        `SELECT full_fixture_json FROM predictions WHERE fixture_id = ? LIMIT 1`
+      );
+
+      for (const r of iter) {
         if (isSimulationLeague(r.league, r.league_name)) continue;
 
         let tipKey = String(r.tip_key || '').trim();
         let leagueCode = String(r.league || '').trim();
         let rawLeagueName = String(r.league_name || leagueCode || '').trim();
 
-        if (!tipKey && r.full_fixture_json) {
+        if (!tipKey && r.fixture_id) {
           try {
-            const parsed = JSON.parse(r.full_fixture_json);
-            tipKey =
-              parsed?.mostLikelyOutcome?.marketKey ||
-              parsed?.prediction?.mostLikelyOutcome?.marketKey ||
-              'HOME_WIN';
-            if (!leagueCode && parsed?.league) leagueCode = String(parsed.league);
-            if (!rawLeagueName && parsed?.leagueName) rawLeagueName = String(parsed.leagueName);
+            const jRow = jsonFallbackStmt.get(r.fixture_id) as { full_fixture_json?: string } | undefined;
+            if (jRow?.full_fixture_json) {
+              const parsed = JSON.parse(jRow.full_fixture_json);
+              tipKey =
+                parsed?.mostLikelyOutcome?.marketKey ||
+                parsed?.prediction?.mostLikelyOutcome?.marketKey ||
+                'HOME_WIN';
+              if (!leagueCode && parsed?.league) leagueCode = String(parsed.league);
+              if (!rawLeagueName && parsed?.leagueName) rawLeagueName = String(parsed.leagueName);
+            } else {
+              tipKey = 'HOME_WIN';
+            }
           } catch {
             tipKey = 'HOME_WIN';
           }

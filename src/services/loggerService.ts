@@ -11,9 +11,59 @@ export interface TerminalLogEntry {
   details?: any;
 }
 
+export function formatErrorDetails(
+  err: unknown,
+  extra?: Record<string, any>
+): Record<string, any> {
+  const details: Record<string, any> = { ...(extra || {}) };
+  if (err === undefined || err === null) return details;
+  if (typeof err === 'string') {
+    details.error = err;
+    return details;
+  }
+  if (err instanceof Error) {
+    details.name = err.name;
+    details.error = err.message;
+    const anyErr = err as any;
+    if (anyErr.code !== undefined) details.code = anyErr.code;
+    if (anyErr.status !== undefined) details.status = anyErr.status;
+    if (anyErr.cause) {
+      const c = anyErr.cause;
+      details.cause =
+        c instanceof Error
+          ? {
+              name: c.name,
+              message: c.message,
+              code: (c as any).code,
+              errno: (c as any).errno,
+              syscall: (c as any).syscall,
+            }
+          : String(c);
+    }
+    if (err.stack) {
+      details.stack = err.stack.split('\n').slice(0, 8).join('\n');
+    }
+    return details;
+  }
+  if (typeof err === 'object') {
+    try {
+      const obj = err as Record<string, any>;
+      details.error = String(obj.message || obj.error || JSON.stringify(obj));
+      if (obj.code !== undefined) details.code = obj.code;
+      if (obj.status !== undefined) details.status = obj.status;
+    } catch {
+      details.error = String(err);
+    }
+    return details;
+  }
+  details.error = String(err);
+  return details;
+}
+
 class LoggerService {
   private logs: TerminalLogEntry[] = [];
-  private maxLogs = 250;
+  private maxLogs = 600;
+  private syncVerboseDepth = 0;
 
   constructor() {
     this.addLog({
@@ -24,11 +74,33 @@ class LoggerService {
     });
   }
 
+  public setSyncVerboseMode(enabled: boolean): void {
+    if (enabled) {
+      this.syncVerboseDepth++;
+    } else {
+      this.syncVerboseDepth = Math.max(0, this.syncVerboseDepth - 1);
+    }
+  }
+
+  public isSyncVerboseMode(): boolean {
+    return this.syncVerboseDepth > 0;
+  }
+
   public setMaxLogs(limit: number): void {
-    const normalized = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 250;
+    const normalized = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 600;
     this.maxLogs = normalized;
     if (this.logs.length > this.maxLogs) {
       this.logs = this.logs.slice(0, this.maxLogs);
+    }
+  }
+
+  private formatConsoleDetails(details: unknown): string {
+    if (details === undefined || details === null || details === '') return '';
+    if (typeof details === 'string') return details;
+    try {
+      return JSON.stringify(details);
+    } catch {
+      return String(details);
     }
   }
 
@@ -50,14 +122,20 @@ class LoggerService {
       this.logs = this.logs.slice(0, this.maxLogs);
     }
 
-    // Also output to console in development
+    const verboseProd = process.env.DEBUG_VERBOSE_LOGS === '1' || this.syncVerboseDepth > 0;
+    const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.RAILWAY_ENVIRONMENT);
     const prefix = `[${fullEntry.timestamp.slice(11, 19)}] [${fullEntry.category}] [${fullEntry.source}]`;
     if (fullEntry.level === 'ERROR') {
-      console.error(prefix, fullEntry.message, fullEntry.details || '');
+      console.error(prefix, fullEntry.message, this.formatConsoleDetails(fullEntry.details));
     } else if (fullEntry.level === 'WARN') {
-      console.warn(prefix, fullEntry.message, fullEntry.details || '');
-    } else {
-      console.log(prefix, fullEntry.message);
+      console.warn(prefix, fullEntry.message, this.formatConsoleDetails(fullEntry.details));
+    } else if (!isProd || verboseProd) {
+      const includeDetailsInStdout = process.env.DEBUG_VERBOSE_LOGS === '1';
+      console.log(
+        prefix,
+        fullEntry.message,
+        includeDetailsInStdout ? this.formatConsoleDetails(fullEntry.details) : ''
+      );
     }
 
     return fullEntry;
@@ -81,12 +159,24 @@ class LoggerService {
 
     if (filter?.search) {
       const q = filter.search.toLowerCase();
-      result = result.filter(
-        (l) =>
+      result = result.filter((l) => {
+        if (
           l.message.toLowerCase().includes(q) ||
           l.source.toLowerCase().includes(q) ||
           l.category.toLowerCase().includes(q)
-      );
+        ) {
+          return true;
+        }
+        if (l.details) {
+          try {
+            const raw = typeof l.details === 'string' ? l.details : JSON.stringify(l.details);
+            return raw.toLowerCase().includes(q);
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      });
     }
 
     const limit = filter?.limit || 200;

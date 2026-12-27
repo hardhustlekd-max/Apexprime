@@ -51,6 +51,16 @@ const TerminalLogRow = React.memo<{ log: TerminalLogEntry }>(({ log }) => {
     () => (log.details ? parseStackFrames(stack || log.details) : []),
     [log.details, stack]
   );
+  const metadataDetails = useMemo(() => {
+    if (!log.details || typeof log.details !== 'object' || Array.isArray(log.details)) {
+      return null;
+    }
+    const entries = Object.entries(log.details).filter(
+      ([k, v]) => k !== 'stack' && v !== undefined
+    );
+    if (entries.length === 0) return null;
+    return Object.fromEntries(entries);
+  }, [log.details]);
 
   return (
     <div
@@ -96,7 +106,12 @@ const TerminalLogRow = React.memo<{ log: TerminalLogEntry }>(({ log }) => {
         <p className="text-sm font-normal leading-snug break-words text-zinc-100">{log.message}</p>
 
         {log.details && (
-          <div className="mt-1.5 p-2.5 rounded-lg bg-white/[0.04] text-xs text-zinc-300 overflow-x-auto space-y-0.5">
+          <div className="mt-1.5 p-2.5 rounded-lg bg-white/[0.04] text-xs text-zinc-300 overflow-x-auto space-y-1.5">
+            {metadataDetails && (
+              <pre className="text-zinc-300 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
+                {JSON.stringify(metadataDetails, null, 2)}
+              </pre>
+            )}
             {frames.length > 0 ? (
               <div>
                 <div className="font-semibold text-rose-400 mb-0.5">
@@ -114,13 +129,13 @@ const TerminalLogRow = React.memo<{ log: TerminalLogEntry }>(({ log }) => {
                   ))}
                 </div>
               </div>
-            ) : (
+            ) : !metadataDetails ? (
               <pre className="text-zinc-400 whitespace-pre-wrap break-words font-sans font-normal">
                 {typeof log.details === 'object'
                   ? JSON.stringify(log.details, null, 2)
                   : String(log.details)}
               </pre>
-            )}
+            ) : null}
           </div>
         )}
       </div>
@@ -150,7 +165,7 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
   const fetchLogs = useCallback(async (silent = false) => {
     try {
       if (!silent) setIsLoading(true);
-      const data = await EngineService.getTerminalLogs({ limit: 300 });
+      const data = await EngineService.getTerminalLogs({ limit: 500 });
       const list = Array.isArray(data) ? data : [];
       const sig = `${list.length}:${list[0]?.id || ''}:${list[list.length - 1]?.id || ''}`;
       if (sig !== logsSigRef.current) {
@@ -209,10 +224,21 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
         return false;
       }
       if (q) {
+        let detailsMatch = false;
+        if (log.details) {
+          try {
+            const rawDetails =
+              typeof log.details === 'string' ? log.details : JSON.stringify(log.details);
+            detailsMatch = rawDetails.toLowerCase().includes(q);
+          } catch {
+            detailsMatch = false;
+          }
+        }
         return (
           log.message.toLowerCase().includes(q) ||
           log.source.toLowerCase().includes(q) ||
-          log.category.toLowerCase().includes(q)
+          log.category.toLowerCase().includes(q) ||
+          detailsMatch
         );
       }
       return true;

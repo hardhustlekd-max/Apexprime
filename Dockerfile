@@ -52,9 +52,12 @@ RUN node -e '\
 
 COPY . .
 RUN mkdir -p data \
-  && NODE_OPTIONS="--max-old-space-size=1024" npm run lint \
   && NODE_OPTIONS="--max-old-space-size=1024" npm run build \
-  && npm prune --omit=dev --no-audit --no-fund
+  && rm -rf dist/server.cjs.map dist/assets/aistudio \
+  && npm prune --omit=dev --no-audit --no-fund \
+  && rm -rf node_modules/lucide-react node_modules/react-dom node_modules/scheduler node_modules/framer-motion node_modules/motion node_modules/motion-dom node_modules/motion-utils node_modules/tslib node_modules/html-to-image \
+  && rm -rf node_modules/better-sqlite3/deps node_modules/better-sqlite3/src node_modules/better-sqlite3/build/Release/obj.target \
+  && rm -rf /root/.npm /tmp/*
 
 FROM node:22-bookworm-slim AS runner
 
@@ -62,7 +65,8 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
-ENV NODE_OPTIONS="--max-old-space-size=448 --expose-gc"
+ENV NODE_OPTIONS="--max-old-space-size=320 --expose-gc"
+ENV LOW_MEMORY_MODE=1
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules

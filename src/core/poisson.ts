@@ -106,9 +106,23 @@ export interface HybridStrengthResolution {
  * 5. Bivariate Dixon-Coles Goal Model with low-scoring correlation correction
  * 6. Value Betting: distinguishing most likely outcome from profitable (+EV) bet
  */
+interface CausalFilterSpec {
+  beforeDateStr?: string;
+  excludeCleanId?: string;
+}
+
+interface TierSeriesIndex {
+  dates: string[];
+  cumH: Float64Array;
+  cumA: Float64Array;
+  byId: Map<string, number[]>;
+  count: number;
+}
+
 export class ApexEngine {
   private static universeGoalAvgCache = new WeakMap<HistoricalMatch[], { homeAvg: number; awayAvg: number }>();
   private static tierGoalAvgCache = new WeakMap<HistoricalMatch[], Map<LeagueScoringTier, { homeAvg: number; awayAvg: number }>>();
+  private static tierSeriesCache = new WeakMap<HistoricalMatch[], Map<LeagueScoringTier, TierSeriesIndex>>();
   private static teamSortedHistoryCache = new WeakMap<HistoricalMatch[], Map<string, HistoricalMatch[]>>();
   private static dateMsCache = new Map<string, number>();
 
@@ -118,6 +132,22 @@ export class ApexEngine {
     YOUTH_ACADEMY: { homeAvg: 1.66, awayAvg: 1.34 },
     NOVELTY_SMALL_SIDED: { homeAvg: 3.10, awayAvg: 2.75 },
   };
+
+  private static cleanHistId(id?: string): string {
+    return id ? String(id).replace(/^(?:fs_|fs_hist_|hist_)/, '') : '';
+  }
+
+  private static isMatchStrictlyPrior(m: HistoricalMatch, causal?: CausalFilterSpec): boolean {
+    if (!causal) return true;
+    if (causal.excludeCleanId && m.id && this.cleanHistId(m.id) === causal.excludeCleanId) {
+      return false;
+    }
+    if (causal.beforeDateStr && m.matchDate) {
+      const mDate = normalizeDateStr(m.matchDate);
+      if (mDate && mDate >= causal.beforeDateStr) return false;
+    }
+    return true;
+  }
 
   private static getDateMs(dateStr?: string): number {
     if (!dateStr) return 0;
@@ -147,7 +177,8 @@ export class ApexEngine {
   private static getTeamSortedHistoricalMatches(
     teamName: string,
     allMatches: HistoricalMatch[],
-    competitionContext?: CompetitionContext | string | null
+    competitionContext?: CompetitionContext | string | null,
+    causalFilter?: CausalFilterSpec
   ): HistoricalMatch[] {
     if (!teamName || !allMatches || allMatches.length === 0) return [];
     let map = this.teamSortedHistoryCache.get(allMatches);
@@ -156,14 +187,28 @@ export class ApexEngine {
       this.teamSortedHistoryCache.set(allMatches, map);
     }
     const cacheKey = `${resolveTeamCohort(teamName, competitionContext)}::${teamName}`;
-    const cached = map.get(cacheKey);
-    if (cached) return cached;
+    let sorted = map.get(cacheKey);
+    if (!sorted) {
+      sorted = [...getTeamHistoricalMatches(teamName, allMatches, competitionContext)].sort(
+        (a, b) => this.getDateMs(b.matchDate) - this.getDateMs(a.matchDate)
+      );
+      map.set(cacheKey, sorted);
+    }
 
-    const sorted = [...getTeamHistoricalMatches(teamName, allMatches, competitionContext)].sort(
-      (a, b) => this.getDateMs(b.matchDate) - this.getDateMs(a.matchDate)
-    );
-    map.set(cacheKey, sorted);
-    return sorted;
+    if (!causalFilter || (!causalFilter.beforeDateStr && !causalFilter.excludeCleanId) || sorted.length === 0) {
+      return sorted;
+    }
+
+    let needsFilter = false;
+    for (let i = 0; i < sorted.length; i++) {
+      if (!this.isMatchStrictlyPrior(sorted[i], causalFilter)) {
+        needsFilter = true;
+        break;
+      }
+    }
+    if (!needsFilter) return sorted;
+
+    return sorted.filter((m) => this.isMatchStrictlyPrior(m, causalFilter));
   }
 
   private static getUniverseGoalAverages(matches: HistoricalMatch[]): { homeAvg: number; awayAvg: number } {
@@ -184,16 +229,125 @@ export class ApexEngine {
     return cached;
   }
 
+  private static getOrBuildTierSeriesMap(matches: HistoricalMatch[]): Map<LeagueScoringTier, TierSeriesIndex> {
+    let tierMap = this.tierSeriesCache.get(matches);
+    if (tierMap) return tierMap;
+
+    const buckets: Record<LeagueScoringTier, Array<{ date: string; idClean: string; hg: number; ag: number }>> = {
+      SENIOR_11V11: [],
+      WOMEN_SENIOR: [],
+      YOUTH_ACADEMY: [],
+      NOVELTY_SMALL_SIDED: [],
+    };
+
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i];
+      const mTier = classifyLeagueTier(m.div, m.leagueName);
+      const hg = m.fthg || 0;
+      const ag = m.ftag || 0;
+      if (mTier !== 'NOVELTY_SMALL_SIDED' && hg + ag >= 9) continue;
+      const date = m.matchDate ? normalizeDateStr(m.matchDate) : '';
+      const idClean = this.cleanHistId(m.id);
+      buckets[mTier].push({ date, idClean, hg, ag });
+    }
+
+    tierMap = new Map<LeagueScoringTier, TierSeriesIndex>();
+    const tiers: LeagueScoringTier[] = ['SENIOR_11V11', 'WOMEN_SENIOR', 'YOUTH_ACADEMY', 'NOVELTY_SMALL_SIDED'];
+    for (const t of tiers) {
+      const list = buckets[t];
+      list.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      const count = list.length;
+      const dates = new Array<string>(count);
+      const cumH = new Float64Array(count);
+      const cumA = new Float64Array(count);
+      const byId = new Map<string, number[]>();
+      let runH = 0;
+      let runA = 0;
+      for (let i = 0; i < count; i++) {
+        const item = list[i];
+        dates[i] = item.date;
+        runH += item.hg;
+        runA += item.ag;
+        cumH[i] = runH;
+        cumA[i] = runA;
+        if (item.idClean) {
+          const arr = byId.get(item.idClean);
+          if (arr) arr.push(i);
+          else byId.set(item.idClean, [i]);
+        }
+      }
+      tierMap.set(t, { dates, cumH, cumA, byId, count });
+    }
+
+    this.tierSeriesCache.set(matches, tierMap);
+    return tierMap;
+  }
+
   /**
    * Computes tier-isolated scoring averages excluding extreme outlier blowouts and novelty leagues,
    * shrunk smoothly toward domain-calibrated senior/women/youth priors.
    */
   public static getCleanTierBaselineAverages(
     matches: HistoricalMatch[],
-    tier: LeagueScoringTier = 'SENIOR_11V11'
+    tier: LeagueScoringTier = 'SENIOR_11V11',
+    causalFilter?: CausalFilterSpec
   ): { homeAvg: number; awayAvg: number } {
     const canonical = this.CANONICAL_TIER_BASELINES[tier] || this.CANONICAL_TIER_BASELINES.SENIOR_11V11;
     if (!matches || matches.length === 0) return canonical;
+
+    const finalizeTierAvgs = (totH: number, totA: number, cnt: number): { homeAvg: number; awayAvg: number } => {
+      if (cnt <= 0) return canonical;
+      const empH = totH / cnt;
+      const empA = totA / cnt;
+      const empWeight = tier === 'NOVELTY_SMALL_SIDED'
+        ? Math.min(0.88, cnt / (cnt + 15))
+        : Math.min(0.68, cnt / (cnt + 320));
+      return {
+        homeAvg: Number(((1 - empWeight) * canonical.homeAvg + empWeight * empH).toFixed(3)),
+        awayAvg: Number(((1 - empWeight) * canonical.awayAvg + empWeight * empA).toFixed(3)),
+      };
+    };
+
+    if (causalFilter && (causalFilter.beforeDateStr || causalFilter.excludeCleanId)) {
+      const seriesMap = this.getOrBuildTierSeriesMap(matches);
+      const series = seriesMap.get(tier);
+      if (!series || series.count === 0) return canonical;
+
+      let endCount = series.count;
+      if (causalFilter.beforeDateStr) {
+        const cutoff = causalFilter.beforeDateStr;
+        let lo = 0;
+        let hi = series.count;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (series.dates[mid] < cutoff) lo = mid + 1;
+          else hi = mid;
+        }
+        endCount = lo;
+      }
+
+      if (endCount <= 0) return canonical;
+      let totH = series.cumH[endCount - 1];
+      let totA = series.cumA[endCount - 1];
+      let cnt = endCount;
+
+      if (causalFilter.excludeCleanId) {
+        const indices = series.byId.get(causalFilter.excludeCleanId);
+        if (indices && indices.length > 0) {
+          for (const idx of indices) {
+            if (idx < endCount) {
+              const prevH = idx > 0 ? series.cumH[idx - 1] : 0;
+              const prevA = idx > 0 ? series.cumA[idx - 1] : 0;
+              totH -= series.cumH[idx] - prevH;
+              totA -= series.cumA[idx] - prevA;
+              cnt -= 1;
+            }
+          }
+        }
+      }
+
+      return finalizeTierAvgs(totH, totA, cnt);
+    }
 
     let tierMap = this.tierGoalAvgCache.get(matches);
     if (!tierMap) {
@@ -217,20 +371,7 @@ export class ApexEngine {
       cnt++;
     }
 
-    let resolved = canonical;
-    if (cnt > 0) {
-      const empH = totH / cnt;
-      const empA = totA / cnt;
-      // Blend empirical tier baseline with canonical prior (stronger weight as dataset grows)
-      const empWeight = tier === 'NOVELTY_SMALL_SIDED'
-        ? Math.min(0.88, cnt / (cnt + 15))
-        : Math.min(0.68, cnt / (cnt + 320));
-      resolved = {
-        homeAvg: Number(((1 - empWeight) * canonical.homeAvg + empWeight * empH).toFixed(3)),
-        awayAvg: Number(((1 - empWeight) * canonical.awayAvg + empWeight * empA).toFixed(3)),
-      };
-    }
-
+    const resolved = finalizeTierAvgs(totH, totA, cnt);
     tierMap.set(tier, resolved);
     return resolved;
   }
@@ -290,7 +431,8 @@ export class ApexEngine {
     teamName: string,
     allMatches: HistoricalMatch[],
     windowSize = 15,
-    scrapedRecent?: TeamFormMatch[]
+    scrapedRecent?: TeamFormMatch[],
+    causalFilter?: CausalFilterSpec
   ): TeamFormMatch[] {
     const limit = Math.min(20, Math.max(8, windowSize));
     const currentSeason = getCurrentSeason();
@@ -299,7 +441,7 @@ export class ApexEngine {
     const prevSeason = `${prevYear}/${prevYear + 1}`;
     const cutoffMs = Date.now() - 480 * 86400000;
 
-    const allTeamSorted = this.getTeamSortedHistoricalMatches(teamName, allMatches);
+    const allTeamSorted = this.getTeamSortedHistoricalMatches(teamName, allMatches, undefined, causalFilter);
     const dbRecentPool = allTeamSorted.filter((m) => {
       if (m.season === currentSeason || m.season === prevSeason) return true;
       const ms = this.getDateMs(m.matchDate);
@@ -727,6 +869,7 @@ export class ApexEngine {
       opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
       volatilityCoefficient?: number;
       competitionContext?: CompetitionContext | string | null;
+      causalFilter?: CausalFilterSpec;
     }
   ): { formScore: number; reliability: number; sampleSize: number } {
     const vL = Math.max(0.75, Math.min(1.35, options?.volatilityCoefficient ?? 1.0));
@@ -744,7 +887,8 @@ export class ApexEngine {
         const sorted = this.getTeamSortedHistoricalMatches(
           teamName,
           options.historyMatches,
-          options.competitionContext
+          options.competitionContext,
+          options.causalFilter
         );
         const take = Math.min(6, sorted.length);
         let weightedPerf = 0;
@@ -813,6 +957,7 @@ export class ApexEngine {
       competitionContext?: CompetitionContext | string | null;
       volatilityCoefficient?: number;
       defaultElo?: number;
+      causalFilter?: CausalFilterSpec;
     }
   ): HybridStrengthResolution {
     const vL = Math.max(0.75, Math.min(1.35, options?.volatilityCoefficient ?? 1.0));
@@ -836,6 +981,7 @@ export class ApexEngine {
       opponentFormCache: options?.opponentFormCache,
       volatilityCoefficient: vL,
       competitionContext: options?.competitionContext,
+      causalFilter: options?.causalFilter,
     });
 
     // Dynamic 3-pillar target weighting when all signals are mature: ~40% Elo / ~35% Table / ~25% Recent Form
@@ -982,6 +1128,7 @@ export class ApexEngine {
       leagueBaselineElo?: number;
       opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
       competitionContext?: CompetitionContext | string | null;
+      causalFilter?: CausalFilterSpec;
     }
   ): {
     strengthRating: number;
@@ -1000,7 +1147,7 @@ export class ApexEngine {
     const vL = Math.max(0.75, Math.min(1.35, volatilityCoefficient || 1.0));
     const recentMatchesList =
       preResolvedRecent ??
-      this.resolveSeasonRecentMatches(teamName, allMatches, windowSize, scrapedRecent);
+      this.resolveSeasonRecentMatches(teamName, allMatches, windowSize, scrapedRecent, scheduleContext?.causalFilter);
 
     // 1. Decayed Multi-Factor Opponent-Adjusted Form, Quality Residual & Goal Dominance
     let weightedFormSum = 0;
@@ -1041,6 +1188,7 @@ export class ApexEngine {
         competitionContext: scheduleContext?.competitionContext,
         volatilityCoefficient: vL,
         defaultElo: scheduleContext?.leagueBaselineElo,
+        causalFilter: scheduleContext?.causalFilter,
       });
       const oppStrength = oppResolved.hybridStrength;
       const oppFormValue = oppResolved.formScore ?? oppStrength;
@@ -1396,12 +1544,18 @@ export class ApexEngine {
   public static computeAugmentedEloRatings(
     allMatches: HistoricalMatch[],
     getVolatility?: (div?: string, leagueName?: string) => number,
-    referenceDateMs?: number
+    referenceDateMs?: number,
+    causalFilter?: CausalFilterSpec
   ): Map<string, number> {
     const ratings = new Map<string, number>();
-    const sorted = [...allMatches].sort(
-      (a, b) => this.getDateMs(a.matchDate) - this.getDateMs(b.matchDate)
-    );
+    const sorted: HistoricalMatch[] = [];
+    for (let i = 0; i < allMatches.length; i++) {
+      const m = allMatches[i];
+      if (!causalFilter || this.isMatchStrictlyPrior(m, causalFilter)) {
+        sorted.push(m);
+      }
+    }
+    sorted.sort((a, b) => this.getDateMs(a.matchDate) - this.getDateMs(b.matchDate));
     const now = referenceDateMs && Number.isFinite(referenceDateMs) && referenceDateMs > 0 ? referenceDateMs : Date.now();
     const BASE_K = 28;
 
@@ -1437,11 +1591,10 @@ export class ApexEngine {
       ratings.set(aKey, aElo - delta);
     }
 
-    const rounded = new Map<string, number>();
     for (const [k, v] of ratings.entries()) {
-      rounded.set(k, Math.round(v));
+      ratings.set(k, Math.round(v));
     }
-    return rounded;
+    return ratings;
   }
 
   private static eloLookupCache = new WeakMap<Map<string, number>, Map<string, number>>();
@@ -1546,6 +1699,7 @@ export class ApexEngine {
       leagueTeamAvgGoals?: number;
       opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
       competitionContext?: CompetitionContext | string | null;
+      causalFilter?: CausalFilterSpec;
     }
   ): {
     rawXG: number;
@@ -1574,7 +1728,7 @@ export class ApexEngine {
     const leagueTeamAvgGoals = Math.max(0.85, Math.min(3.5, scheduleContext?.leagueTeamAvgGoals ?? 1.35));
     const recentMatchesList =
       preResolvedRecent ??
-      this.resolveSeasonRecentMatches(teamName, allMatches, windowSize, scrapedRecent);
+      this.resolveSeasonRecentMatches(teamName, allMatches, windowSize, scrapedRecent, scheduleContext?.causalFilter);
 
     if (recentMatchesList.length === 0) {
       return {
@@ -1630,7 +1784,7 @@ export class ApexEngine {
       const hit = oppGoalProfileCache.get(ck);
       if (hit) return hit;
 
-      const oppMatches = this.getTeamSortedHistoricalMatches(oppName, allMatches, scheduleContext?.competitionContext).slice(0, 12);
+      const oppMatches = this.getTeamSortedHistoricalMatches(oppName, allMatches, scheduleContext?.competitionContext, scheduleContext?.causalFilter).slice(0, 12);
       const count = oppMatches.length;
       if (count < 2) {
         const neutral = { attRatio: 1.0, defRatio: 1.0, reliability: 0 };
@@ -1717,6 +1871,7 @@ export class ApexEngine {
         competitionContext: scheduleContext?.competitionContext,
         volatilityCoefficient: vL,
         defaultElo: baselineElo,
+        causalFilter: scheduleContext?.causalFilter,
       });
       const oppEffectiveElo = oppResolved.effectiveElo;
       const oppStrength = oppResolved.hybridStrength;
@@ -2125,42 +2280,24 @@ export class ApexEngine {
       beforeDate?: string;
       excludeFixtureId?: string;
       leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
+      eloIsAlreadyCausal?: boolean;
     }
   ): { prediction: PoissonPrediction; homeStats: TeamStatsSummary; awayStats: TeamStatsSummary } {
     const beforeDateStr = options?.beforeDate ? normalizeDateStr(options.beforeDate) : '';
     const beforeMs = beforeDateStr ? this.getDateMs(beforeDateStr) : 0;
-    const excludeCleanId = options?.excludeFixtureId
-      ? String(options.excludeFixtureId).replace(/^(?:fs_|fs_hist_|hist_)/, '')
-      : '';
-
-    const isMatchStrictlyPrior = (m: HistoricalMatch): boolean => {
-      if (excludeCleanId && m.id) {
-        const cleanM = String(m.id).replace(/^(?:fs_|fs_hist_|hist_)/, '');
-        if (cleanM === excludeCleanId) return false;
-      }
-      if (beforeDateStr && m.matchDate) {
-        const mDate = normalizeDateStr(m.matchDate);
-        if (mDate && mDate >= beforeDateStr) return false;
-      }
-      return true;
-    };
+    const excludeCleanId = options?.excludeFixtureId ? this.cleanHistId(options.excludeFixtureId) : '';
+    const causalFilter: CausalFilterSpec | undefined =
+      beforeDateStr || excludeCleanId
+        ? {
+            ...(beforeDateStr ? { beforeDateStr } : {}),
+            ...(excludeCleanId ? { excludeCleanId } : {}),
+          }
+        : undefined;
 
     const rawHistoricalUniverse =
       allHistoricalMatches && allHistoricalMatches.length > 0
         ? allHistoricalMatches
         : leagueHistoricalMatches;
-
-    let universeWasFiltered = false;
-    let historicalUniverse = rawHistoricalUniverse;
-    if ((beforeDateStr || excludeCleanId) && rawHistoricalUniverse.some((m) => !isMatchStrictlyPrior(m))) {
-      historicalUniverse = rawHistoricalUniverse.filter(isMatchStrictlyPrior);
-      universeWasFiltered = true;
-    }
-
-    let causalLeagueMatches = leagueHistoricalMatches;
-    if ((beforeDateStr || excludeCleanId) && leagueHistoricalMatches.some((m) => !isMatchStrictlyPrior(m))) {
-      causalLeagueMatches = leagueHistoricalMatches.filter(isMatchStrictlyPrior);
-    }
 
     let causalH2H = realScrapedH2H;
     if (beforeDateStr && realScrapedH2H) {
@@ -2228,22 +2365,27 @@ export class ApexEngine {
       return 1.0;
     };
 
-    // 1. Augmented Elo Ratings (avoid O(N log N) rebuild per fixture when precomputed eloRatingsMapOverride is valid)
+    // 1. Augmented Elo Ratings (avoid O(N log N) rebuild per fixture when precomputed eloRatingsMapOverride is valid/causal)
     const eloRefMs = beforeMs > 0 ? beforeMs : undefined;
-    let eloRatingsMap =
-      !universeWasFiltered && eloRatingsMapOverride
-        ? eloRatingsMapOverride
-        : this.computeAugmentedEloRatings(historicalUniverse, historicalVolLookup, eloRefMs);
+    const eloOverrideIsCausal = Boolean(
+      eloRatingsMapOverride &&
+        (options?.eloIsAlreadyCausal ||
+          !causalFilter ||
+          !rawHistoricalUniverse.some((m) => !this.isMatchStrictlyPrior(m, causalFilter)))
+    );
+    let eloRatingsMap = eloOverrideIsCausal
+      ? eloRatingsMapOverride!
+      : this.computeAugmentedEloRatings(rawHistoricalUniverse, historicalVolLookup, eloRefMs, causalFilter);
     let homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
     let awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
     const missingEloTeam = !eloRatingsMap.has(homeEloJoinKey) || !eloRatingsMap.has(awayEloJoinKey);
     if (
       causalH2H &&
-      (universeWasFiltered || !eloRatingsMapOverride || missingEloTeam) &&
+      (!eloOverrideIsCausal || !eloRatingsMapOverride || missingEloTeam) &&
       ((causalH2H.homeRecentMatches && causalH2H.homeRecentMatches.length > 0) ||
         (causalH2H.awayRecentMatches && causalH2H.awayRecentMatches.length > 0))
     ) {
-      if (!universeWasFiltered && eloRatingsMapOverride && missingEloTeam) {
+      if (eloOverrideIsCausal && eloRatingsMapOverride && missingEloTeam) {
         // Compute incremental Elo only on the fixture's causal H2H slice instead of re-sorting the full historical universe
         const localH2HMatches = this.augmentHistoricalMatchesWithH2H([], [
           { ...causalH2H, homeClub: causalH2H.homeClub || homeTeam, awayClub: causalH2H.awayClub || awayTeam },
@@ -2258,7 +2400,10 @@ export class ApexEngine {
           }
         }
       } else {
-        const augmented = this.augmentHistoricalMatchesWithH2H(historicalUniverse, [
+        const causalUniverseSlice = causalFilter
+          ? rawHistoricalUniverse.filter((m) => this.isMatchStrictlyPrior(m, causalFilter))
+          : rawHistoricalUniverse;
+        const augmented = this.augmentHistoricalMatchesWithH2H(causalUniverseSlice, [
           { ...causalH2H, homeClub: causalH2H.homeClub || homeTeam, awayClub: causalH2H.awayClub || awayTeam },
         ]);
         eloRatingsMap = this.computeAugmentedEloRatings(augmented, historicalVolLookup, eloRefMs);
@@ -2302,7 +2447,7 @@ export class ApexEngine {
 
     const rollingWindow = settings?.rollingMatchWindow || 15;
     const formDecay = settings?.formDecayRate || 0.88;
-    const csfUniverse = historicalUniverse.length > 0 ? historicalUniverse : causalLeagueMatches;
+    const csfUniverse = rawHistoricalUniverse.length > 0 ? rawHistoricalUniverse : leagueHistoricalMatches;
 
     // Ephemeral per-prediction-pass memo map for opponent recent form (zero resting RAM overhead)
     const opponentFormCache = new Map<string, { score: number; sampleSize: number }>();
@@ -2317,6 +2462,7 @@ export class ApexEngine {
       competitionContext: matchCompCtx,
       volatilityCoefficient: vL,
       defaultElo: leagueEloPrior,
+      causalFilter,
     });
     const awayTeamHybrid = this.resolveOpponentHybridStrength(awayTeam, {
       eloRatings: eloRatingsMap,
@@ -2327,19 +2473,22 @@ export class ApexEngine {
       competitionContext: matchCompCtx,
       volatilityCoefficient: vL,
       defaultElo: leagueEloPrior,
+      causalFilter,
     });
 
     const homeSeasonRecent = this.resolveSeasonRecentMatches(
       homeTeam,
       csfUniverse,
       rollingWindow,
-      causalH2H?.homeRecentMatches
+      causalH2H?.homeRecentMatches,
+      causalFilter
     );
     const awaySeasonRecent = this.resolveSeasonRecentMatches(
       awayTeam,
       csfUniverse,
       rollingWindow,
-      causalH2H?.awayRecentMatches
+      causalH2H?.awayRecentMatches,
+      causalFilter
     );
 
     const homeCSF = this.computeTeamStrengthProfile(
@@ -2359,6 +2508,7 @@ export class ApexEngine {
         leagueBaselineElo: leagueEloPrior,
         opponentFormCache,
         competitionContext: matchCompCtx,
+        causalFilter,
       }
     );
 
@@ -2379,6 +2529,7 @@ export class ApexEngine {
         leagueBaselineElo: leagueEloPrior,
         opponentFormCache,
         competitionContext: matchCompCtx,
+        causalFilter,
       }
     );
 
@@ -2395,7 +2546,7 @@ export class ApexEngine {
     // 2. Multi-Factor Opponent-Adjusted xG over 8-20 recent matches (aligned decay rate + unbiased league mean)
     const homeXGProfile = this.computeOpponentAdjustedXG(
       homeTeam,
-      historicalUniverse,
+      rawHistoricalUniverse,
       eloRatingsMap,
       rollingWindow,
       formDecay,
@@ -2410,12 +2561,13 @@ export class ApexEngine {
         leagueTeamAvgGoals: priorLeagueAvgForXG,
         opponentFormCache,
         competitionContext: matchCompCtx,
+        causalFilter,
       }
     );
 
     const awayXGProfile = this.computeOpponentAdjustedXG(
       awayTeam,
-      historicalUniverse,
+      rawHistoricalUniverse,
       eloRatingsMap,
       rollingWindow,
       formDecay,
@@ -2430,6 +2582,7 @@ export class ApexEngine {
         leagueTeamAvgGoals: priorLeagueAvgForXG,
         opponentFormCache,
         competitionContext: matchCompCtx,
+        causalFilter,
       }
     );
 
@@ -2554,7 +2707,7 @@ export class ApexEngine {
       : undefined;
 
     const computeHtDominanceMultiplier = (teamName: string): number => {
-      const sorted = this.getTeamSortedHistoricalMatches(teamName, historicalUniverse, matchCompCtx);
+      const sorted = this.getTeamSortedHistoricalMatches(teamName, rawHistoricalUniverse, matchCompCtx, causalFilter);
       let htDiffSum = 0;
       let htCount = 0;
       for (const m of sorted) {
@@ -2630,10 +2783,10 @@ export class ApexEngine {
         (causalH2H.awayRecentMatches && causalH2H.awayRecentMatches.length > 0) ||
         (causalH2H.recentH2H && causalH2H.recentH2H.length > 0))
     );
-    const h2hSourceMatches = historicalUniverse.length > 0 ? historicalUniverse : causalLeagueMatches;
+    const h2hSourceMatches = rawHistoricalUniverse.length > 0 ? rawHistoricalUniverse : leagueHistoricalMatches;
     let h2h = hasRealScrapedH2H
       ? causalH2H!
-      : this.computeHeadToHead(homeTeam, awayTeam, h2hSourceMatches, matchCompCtx);
+      : this.computeHeadToHead(homeTeam, awayTeam, h2hSourceMatches, matchCompCtx, causalFilter);
 
     const refNowMs = beforeMs > 0 ? beforeMs : Date.now();
     // Compute recency-weighted H2H multipliers with Bayesian sample shrinkage capped at [0.96, 1.04]
@@ -2681,6 +2834,7 @@ export class ApexEngine {
       {
         referenceMs: refNowMs,
         beforeDate: beforeDateStr || undefined,
+        excludeCleanId: excludeCleanId || undefined,
         competitionContext: matchCompCtx,
       }
     );
@@ -2696,32 +2850,35 @@ export class ApexEngine {
     };
 
     // Tier-isolated clean league baseline scoring averages with Empirical Bayes shrinkage
-    const tierPrior = this.getCleanTierBaselineAverages(historicalUniverse, leagueTier);
-    let leagueMatchesOnly = causalLeagueMatches;
-    if (
+    const tierPrior = this.getCleanTierBaselineAverages(rawHistoricalUniverse, leagueTier, causalFilter);
+    const needsLeagueFilter = Boolean(
       volatilityConfig?.leagueId &&
-      causalLeagueMatches.length > 250 &&
-      historicalUniverse.length > 0 &&
-      causalLeagueMatches === historicalUniverse
-    ) {
-      leagueMatchesOnly = causalLeagueMatches.filter(
-        (m) =>
-          matchesLeague(m.div, (m as any).leagueName, volatilityConfig.leagueId) ||
-          (volatilityConfig.leagueName && matchesLeague(m.div, (m as any).leagueName, volatilityConfig.leagueName))
-      );
-    }
-    const cleanLeagueSample = leagueTier === 'NOVELTY_SMALL_SIDED'
-      ? leagueMatchesOnly
-      : leagueMatchesOnly.filter((m) => (m.fthg || 0) + (m.ftag || 0) < 9);
+      leagueHistoricalMatches.length > 250 &&
+      rawHistoricalUniverse.length > 0 &&
+      leagueHistoricalMatches === rawHistoricalUniverse
+    );
 
     const LEAGUE_PRIOR_WEIGHT = 12 * vL;
     let sumLeagueH = 0;
     let sumLeagueA = 0;
-    for (const m of cleanLeagueSample) {
-      sumLeagueH += m.fthg || 0;
-      sumLeagueA += m.ftag || 0;
+    let mLeague = 0;
+    for (let i = 0; i < leagueHistoricalMatches.length; i++) {
+      const m = leagueHistoricalMatches[i];
+      if (causalFilter && !this.isMatchStrictlyPrior(m, causalFilter)) continue;
+      if (
+        needsLeagueFilter &&
+        !matchesLeague(m.div, (m as any).leagueName, volatilityConfig!.leagueId!) &&
+        !(volatilityConfig!.leagueName && matchesLeague(m.div, (m as any).leagueName, volatilityConfig!.leagueName))
+      ) {
+        continue;
+      }
+      const hg = m.fthg || 0;
+      const ag = m.ftag || 0;
+      if (leagueTier !== 'NOVELTY_SMALL_SIDED' && hg + ag >= 9) continue;
+      sumLeagueH += hg;
+      sumLeagueA += ag;
+      mLeague++;
     }
-    const mLeague = cleanLeagueSample.length;
     let leagueHomeAvg = (sumLeagueH + LEAGUE_PRIOR_WEIGHT * tierPrior.homeAvg) / (mLeague + LEAGUE_PRIOR_WEIGHT);
     let leagueAwayAvg = (sumLeagueA + LEAGUE_PRIOR_WEIGHT * tierPrior.awayAvg) / (mLeague + LEAGUE_PRIOR_WEIGHT);
 
@@ -3495,10 +3652,11 @@ export class ApexEngine {
 
     const homeStats = this.computeTeamStats(
       homeTeam,
-      historicalUniverse,
+      rawHistoricalUniverse,
       settings?.rollingMatchWindow || 15,
       settings?.formDecayRate || 0.85,
-      homeCSF.recentMatches.length > 0 ? homeCSF.recentMatches : realScrapedH2H?.homeRecentMatches
+      homeCSF.recentMatches.length > 0 ? homeCSF.recentMatches : realScrapedH2H?.homeRecentMatches,
+      causalFilter
     );
     homeStats.teamStrengthRating = homeCSF.strengthRating;
     homeStats.eloRating = homeElo;
@@ -3507,10 +3665,11 @@ export class ApexEngine {
 
     const awayStats = this.computeTeamStats(
       awayTeam,
-      historicalUniverse,
+      rawHistoricalUniverse,
       settings?.rollingMatchWindow || 15,
       settings?.formDecayRate || 0.85,
-      awayCSF.recentMatches.length > 0 ? awayCSF.recentMatches : realScrapedH2H?.awayRecentMatches
+      awayCSF.recentMatches.length > 0 ? awayCSF.recentMatches : realScrapedH2H?.awayRecentMatches,
+      causalFilter
     );
     awayStats.teamStrengthRating = awayCSF.strengthRating;
     awayStats.eloRating = awayElo;
@@ -3884,7 +4043,8 @@ export class ApexEngine {
     allMatches: HistoricalMatch[],
     windowLimit = 8,
     formDecayRate = 0.88,
-    scrapedRecentMatches?: TeamFormMatch[]
+    scrapedRecentMatches?: TeamFormMatch[],
+    causalFilter?: CausalFilterSpec
   ): TeamStatsSummary {
     let formList: ('W' | 'D' | 'L')[] = [];
     let formattedRecent: TeamFormMatch[] = [];
@@ -3912,7 +4072,7 @@ export class ApexEngine {
         }
       }
     } else {
-      const teamMatches = this.getTeamSortedHistoricalMatches(teamName, allMatches)
+      const teamMatches = this.getTeamSortedHistoricalMatches(teamName, allMatches, undefined, causalFilter)
         .slice(0, Math.min(10, Math.max(5, windowLimit)));
 
       for (const m of teamMatches) {
@@ -4001,7 +4161,8 @@ export class ApexEngine {
     homeTeam: string,
     awayTeam: string,
     allMatches: HistoricalMatch[],
-    competitionContext?: CompetitionContext | string | null
+    competitionContext?: CompetitionContext | string | null,
+    causalFilter?: CausalFilterSpec
   ): HeadToHeadMeasurement {
     const twoYearsAgoTime = Date.now() - (730 * 24 * 60 * 60 * 1000);
     const homeCohort = resolveTeamCohort(homeTeam, competitionContext);
@@ -4009,6 +4170,7 @@ export class ApexEngine {
 
     const h2hMatches = getTeamHistoricalMatches(homeTeam, allMatches, competitionContext)
       .filter((m) => {
+        if (causalFilter && !this.isMatchStrictlyPrior(m, causalFilter)) return false;
         const alignment = resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam);
         if (!alignment.matched) return false;
         const mHome = alignment.isHomeFixture ? m.homeTeam : m.awayTeam;
@@ -4112,6 +4274,7 @@ export class ApexEngine {
     options?: {
       referenceMs?: number;
       beforeDate?: string;
+      excludeCleanId?: string;
       competitionContext?: CompetitionContext | string | null;
     }
   ): {
@@ -4124,6 +4287,7 @@ export class ApexEngine {
     const refNowMs = options?.referenceMs && options.referenceMs > 0 ? options.referenceMs : Date.now();
     const twoYearsAgoMs = refNowMs - 730 * 24 * 60 * 60 * 1000;
     const beforeDateStr = options?.beforeDate ? normalizeDateStr(options.beforeDate) : '';
+    const excludeCleanId = options?.excludeCleanId || '';
     const compCtx = options?.competitionContext;
     const homeCohort = resolveTeamCohort(homeTeam, compCtx);
     const awayCohort = resolveTeamCohort(awayTeam, compCtx);
@@ -4199,6 +4363,7 @@ export class ApexEngine {
     if (historicalMatches.length > 0) {
       const candidateMatches = getTeamHistoricalMatches(homeTeam, historicalMatches, compCtx);
       for (const m of candidateMatches) {
+        if (excludeCleanId && m.id && this.cleanHistId(m.id) === excludeCleanId) continue;
         recordMatch(m.matchDate, m.homeTeam, m.awayTeam, m.fthg, m.ftag, {
           div: m.div,
           leagueName: m.leagueName,

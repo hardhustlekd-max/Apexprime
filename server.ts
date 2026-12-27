@@ -24,13 +24,15 @@ import { melbetOddsService } from './src/services/melbetOddsService.js';
 import { hydrationWorkerService } from './src/services/hydrationWorkerService.js';
 import { syncJobService } from './src/services/syncJobService.js';
 
-// Top-level crash guards: Prevent unhandled rejections or uncaught exceptions from abruptly terminating the container
+// Top-level crash guards: log unhandled rejections, and fail fast on uncaught exceptions so a
+// corrupted runtime state cannot spin indefinitely burning container resources.
 process.on('uncaughtException', (err) => {
-  console.error('[Fatal UncaughtException Guard]', err);
+  console.error('[Fatal UncaughtException]', err);
+  setTimeout(() => process.exit(1), 500).unref();
 });
 
 process.on('unhandledRejection', (reason) => {
-  console.error('[Fatal UnhandledRejection Guard]', reason);
+  console.error('[UnhandledRejection Guard]', reason);
 });
 
 // Enforce HMR disabled in AI Studio dev server environment to prevent WebSocket errors
@@ -196,7 +198,10 @@ async function startServer() {
   // OR whenever RSS crosses soft (65%) / hard (78%) budget thresholds even under active polling.
   let lastIdleTrimmedAt = 0;
   let lastPressureTrimAt = 0;
+  let lastAuthPruneAt = 0;
+  let lastDbMaintenanceAt = 0;
   const runMemoryTrim = (aggressive: boolean) => {
+    const now = Date.now();
     fixturesWorkerService.trimIdleMemory();
     melbetOddsService.trimIdleCaches(aggressive);
     ServerEngine.invalidateHistoricalUniverseCache();
@@ -205,9 +210,18 @@ async function startServer() {
     if (aggressive) {
       flashscoreScraperService.clearCaches();
     }
-    pruneAndCheckpointAuthDb();
-    if (isSqliteEnabled()) {
-      runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
+    if (aggressive || now - lastAuthPruneAt >= 30 * 60_000) {
+      lastAuthPruneAt = now;
+      pruneAndCheckpointAuthDb();
+    }
+    if (isSqliteEnabled() && (aggressive || now - lastDbMaintenanceAt >= 6 * 60 * 60_000)) {
+      lastDbMaintenanceAt = now;
+      runSqliteStorageMaintenance({
+        quiet: true,
+        vacuumIfTight: false,
+        skipAnalyze: !aggressive,
+        minWalBytesForCheckpoint: 4 * 1024 * 1024,
+      });
     }
     if (aggressive && typeof global.gc === 'function') {
       try {
@@ -246,7 +260,7 @@ async function startServer() {
 
   // Defer SQLite schema checks, DB init, and auth migrations until after server is listening,
   // yielding between synchronous better-sqlite3 steps so HTTP health/root probes stay sub-10ms.
-  const bootstrapDelayMs = runtimeConstraints.isLowMemoryMode ? 12000 : 4000;
+  const bootstrapDelayMs = runtimeConstraints.isLowMemoryMode ? 20_000 : 4000;
   setTimeout(() => {
     void (async () => {
       try {
@@ -275,13 +289,26 @@ async function startServer() {
             console.log('[FixturesWorker] Low-memory mode: deferring fixture index pre-warm until first request.');
           }
           pruneAndCheckpointAuthDb();
+          lastAuthPruneAt = Date.now();
           await yieldEventLoop();
-          runSqliteStorageMaintenance({ quiet: true, vacuumIfTight: false });
+          runSqliteStorageMaintenance({
+            quiet: true,
+            vacuumIfTight: false,
+            skipAnalyze: runtimeConstraints.isLowMemoryMode,
+            minWalBytesForCheckpoint: 4 * 1024 * 1024,
+          });
+          lastDbMaintenanceAt = Date.now();
           setTimeout(() => {
-            ServerEngine.scheduleCalibrationBootstrapIfNeeded();
+            const mem = getRuntimeMemoryStats();
+            const hasMemoryHeadroom = mem.rssMB < mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio;
+            if (!runtimeConstraints.isLowMemoryMode && hasMemoryHeadroom) {
+              ServerEngine.scheduleCalibrationBootstrapIfNeeded();
+            }
             syncJobService.resumeInterruptedJobsOnBoot();
-            hydrationWorkerService.resumeIfPending();
-          }, bootstrapDelayMs);
+            if (hasMemoryHeadroom) {
+              hydrationWorkerService.resumeIfPending();
+            }
+          }, bootstrapDelayMs).unref?.();
           console.log(
             `[SQLite] Active primary SQLite storage initialized (sqlite=${restored.sqliteGate.enabled}, scraping=${restored.scrapingGate.enabled}).`
           );
@@ -296,7 +323,7 @@ async function startServer() {
         console.warn('[Server] Deferred startup notice:', err?.message || err);
       }
     })();
-  }, 400);
+  }, 400).unref?.();
 
   // Shutdown handler: prevent background async work from re-opening SQLite after closing
   let shuttingDown = false;

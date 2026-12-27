@@ -2,13 +2,17 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Database,
+  Loader2,
+  SkipForward,
   WifiOff,
 } from 'lucide-react';
 import { SyncJobStepRecord } from '../core/types.js';
 import { SyncJobState } from '../services/syncJobService.js';
-import { Button, Card, ProgressBar } from './ui/index.js';
+import { Button } from './ui/index.js';
 
 interface SyncLockOverlayProps {
   job: SyncJobState | null;
@@ -17,32 +21,40 @@ interface SyncLockOverlayProps {
   subtitle?: string;
 }
 
-const DEFAULT_FULL_STEP_TITLES = [
-  'Database & Cache Preparation',
-  'Stale Match Reconciliation',
-  'Upcoming Fixtures & Schedule Discovery',
-  'Historical Archives & League Results',
-  'League Standings Tables',
-  'H2H & Tactical Context',
-  'Melbet Odds & Shot Telemetry',
-  'Live Scores, Calibration & Predictions',
+const DEFAULT_FULL_STAGE_TITLES = [
+  'Prepare & Reconcile',
+  'Discover Schedules & History',
+  'Enrich Odds, Context & Standings',
+  'Calibrate, Predict & Index',
 ];
 
-const DEFAULT_PREDICTION_STEP_TITLES = [
+const DEFAULT_PREDICTION_STAGE_TITLES = [
   'Reconcile Results & Query Slate',
   'Hydrate Odds, H2H & Tactical Context',
   'Calibrate, Predict & Warm Accumulators',
 ];
 
-function formatElapsed(ms: number): string {
+function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function formatEta(etaSeconds?: number | null): string | null {
+  if (etaSeconds === undefined || etaSeconds === null || !Number.isFinite(etaSeconds) || etaSeconds <= 0) {
+    return null;
+  }
+  if (etaSeconds < 60) {
+    return `~${Math.max(1, Math.round(etaSeconds))}s left`;
+  }
+  const mins = Math.floor(etaSeconds / 60);
+  const secs = Math.round(etaSeconds % 60);
+  return secs > 0 ? `~${mins}m ${String(secs).padStart(2, '0')}s left` : `~${mins}m left`;
+}
+
 function buildFallbackSteps(job: SyncJobState | null, isPredictionJob: boolean): SyncJobStepRecord[] {
-  const titles = isPredictionJob ? DEFAULT_PREDICTION_STEP_TITLES : DEFAULT_FULL_STEP_TITLES;
+  const titles = isPredictionJob ? DEFAULT_PREDICTION_STAGE_TITLES : DEFAULT_FULL_STAGE_TITLES;
   const total = job?.totalSteps || titles.length;
   const activeStep = Math.min(total, Math.max(1, job?.stepIndex ?? 1));
   const now = Date.now();
@@ -60,25 +72,40 @@ function buildFallbackSteps(job: SyncJobState | null, isPredictionJob: boolean):
         ? 'running'
         : 'pending';
 
-    const actions =
-      isCurrent && job?.currentStep
-        ? [
-            {
-              id: 'current',
-              text: job.currentStep,
-              status: (job.status === 'FAILED' ? 'warn' : 'running') as 'warn' | 'running',
-              timestamp: job.lastUpdatedAt || now,
-            },
-          ]
-        : [];
-
     return {
       stepIndex: stepNumber,
       title: stepTitle,
       status,
-      actions,
+      actions:
+        isCurrent && job?.currentStep
+          ? [
+              {
+                id: 'current',
+                text: job.currentStep,
+                status: job.status === 'FAILED' ? 'warn' : 'running',
+                timestamp: job.lastUpdatedAt || now,
+              },
+            ]
+          : [],
     };
   });
+}
+
+function getStageStatusLabel(step: SyncJobStepRecord): string {
+  const hasWarn = step.actions?.some((a) => a.status === 'warn');
+  if (step.status === 'done' && hasWarn) return 'Partial';
+  switch (step.status) {
+    case 'done':
+      return 'Done';
+    case 'running':
+      return 'Running';
+    case 'skipped':
+      return 'Skipped';
+    case 'failed':
+      return 'Failed';
+    default:
+      return 'Queued';
+  }
 }
 
 export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
@@ -89,118 +116,136 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
 }) => {
   const isPredictionJob = job?.jobType === 'PREDICTIONS';
   const displayTitle = title || (isPredictionJob ? 'Calculate Predictions' : 'Full Data Sync');
-  const displaySubtitle =
-    subtitle ||
-    (isPredictionJob
-      ? '3-stage odds hydration & Poisson probability engine'
-      : '8-stage historical, schedule, standings & odds pipeline');
 
-  const progress = Math.min(100, Math.max(0, Math.round(job?.progress ?? (isPredictionJob ? 10 : 5))));
-  const totalSteps = job?.totalSteps || (isPredictionJob ? 3 : 8);
+  const progress = Math.min(100, Math.max(0, Math.round(job?.progress ?? (isPredictionJob ? 10 : 4))));
+  const totalSteps = job?.totalSteps || (isPredictionJob ? 3 : 4);
   const currentStepIndex = Math.min(totalSteps, Math.max(1, job?.stepIndex ?? 1));
   const isJobCompleted = job?.status === 'COMPLETED';
   const isJobFailed = job?.status === 'FAILED';
+  const isRunning = !isJobCompleted && !isJobFailed && job?.status !== 'CANCELLED';
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [expandedStage, setExpandedStage] = useState<number | null>(null);
+  const [showAllDetails, setShowAllDetails] = useState(false);
+
   useEffect(() => {
-    if (!job?.startTime || isJobCompleted || isJobFailed || job?.status === 'CANCELLED') {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
+    if (!job?.startTime || !isRunning) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [job?.startTime, isJobCompleted, isJobFailed, job?.status]);
+  }, [job?.startTime, isRunning]);
 
   const elapsedLabel = useMemo(() => {
     if (!job?.startTime) return '00:00';
-    const end = job.endTime || nowMs;
-    return formatElapsed(end - job.startTime);
+    return formatDuration((job.endTime || nowMs) - job.startTime);
   }, [job?.startTime, job?.endTime, nowMs]);
 
+  const etaLabel = useMemo(
+    () => (isRunning && !job?.connectionLost ? formatEta(job?.etaSeconds) : null),
+    [isRunning, job?.connectionLost, job?.etaSeconds]
+  );
+
   const steps = useMemo<SyncJobStepRecord[]>(() => {
-    if (Array.isArray(job?.steps) && job.steps.length > 0) {
-      return job.steps;
-    }
+    if (Array.isArray(job?.steps) && job.steps.length > 0) return job.steps;
     return buildFallbackSteps(job, isPredictionJob);
   }, [job, isPredictionJob]);
 
-  // Proportional fill inside the currently active stage segment
-  const stepSlicePct = 100 / Math.max(1, steps.length);
+  const hasAnyWarning = useMemo(
+    () => steps.some((s) => s.actions?.some((a) => a.status === 'warn')),
+    [steps]
+  );
+
+  const stageSlicePct = 100 / Math.max(1, steps.length);
   const activeStageFillPct = useMemo(() => {
-    const startPct = (currentStepIndex - 1) * stepSlicePct;
-    const raw = ((progress - startPct) / stepSlicePct) * 100;
-    return Math.min(96, Math.max(12, Math.round(raw)));
-  }, [currentStepIndex, progress, stepSlicePct]);
+    const startPct = (currentStepIndex - 1) * stageSlicePct;
+    const raw = ((progress - startPct) / stageSlicePct) * 100;
+    return Math.min(96, Math.max(10, Math.round(raw)));
+  }, [currentStepIndex, progress, stageSlicePct]);
 
-  // Streamlined active execution summary line: automatically overwrites previous step with the next one
-  const activeSummaryText = useMemo(() => {
-    if (isJobCompleted) {
-      return job?.message || 'All pipeline stages completed successfully.';
-    }
-    if (isJobFailed) {
-      return job?.error || 'Process encountered an error.';
-    }
-    const currentStep =
-      steps.find((s) => s.stepIndex === currentStepIndex) ||
-      steps.find((s) => s.status === 'running');
-    const latestAction = currentStep?.actions?.[currentStep.actions.length - 1]?.text;
-    const stepTitle = currentStep?.title || '';
+  const modeLabel =
+    job?.mode === 'reset' ? 'Clean reset' : job?.mode === 'merge' ? 'Merge mode' : null;
+  const displaySubtitle =
+    subtitle ||
+    (isPredictionJob
+      ? '3-stage database prediction engine'
+      : `4-stage parallel sync${modeLabel ? ` · ${modeLabel}` : ''}`);
 
-    if (latestAction && latestAction !== stepTitle) {
-      return `${stepTitle} — ${latestAction}`;
+  const activeHeadline = useMemo(() => {
+    if (isJobCompleted) return job?.message || 'All stages completed successfully.';
+    if (isJobFailed) return job?.error || 'Sync ended with an error.';
+    return job?.currentStep || 'Preparing pipeline stage...';
+  }, [isJobCompleted, isJobFailed, job?.message, job?.error, job?.currentStep]);
+
+  const metrics = useMemo(() => {
+    if (isPredictionJob) {
+      return [
+        { label: 'Upcoming', value: job?.upcomingCount ?? 0, accent: false },
+        { label: 'Predicted', value: job?.matchesCount ?? 0, accent: true },
+        { label: 'Skipped (<70%)', value: job?.skippedCount ?? 0, accent: false },
+        { label: 'Stored Total', value: job?.predictionsCount ?? 0, accent: false },
+      ];
     }
-    if (job?.currentStep) {
-      return `${stepTitle ? `${stepTitle} — ` : ''}${job.currentStep}`;
-    }
-    return stepTitle || 'Executing pipeline stage...';
-  }, [isJobCompleted, isJobFailed, job?.message, job?.error, job?.currentStep, currentStepIndex, steps]);
+    return [
+      { label: 'Historical', value: job?.matchesCount ?? 0, accent: false },
+      { label: 'Upcoming', value: job?.upcomingCount ?? 0, accent: false },
+      { label: 'Odds Captured', value: job?.oddsCount ?? 0, accent: true },
+      { label: 'Live', value: job?.livePredictionsCount ?? 0, accent: false },
+    ];
+  }, [isPredictionJob, job]);
+
+  const toggleStage = (stepIdx: number) => {
+    setShowAllDetails(false);
+    setExpandedStage((prev) => (prev === stepIdx ? null : stepIdx));
+  };
 
   return (
-    <Card
-      surface="default"
-      padding="none"
-      radius="2xl"
-      className="relative w-full max-w-2xl mx-auto overflow-hidden panel-fade-enter z-30 my-1 shadow-theme-md"
+    <section
+      aria-label={displayTitle}
+      className="relative w-full max-w-3xl mx-auto rounded-2xl border border-theme-subdued bg-theme-card text-theme-main shadow-theme-md overflow-hidden panel-fade-enter z-30 my-2"
     >
-      {/* Top Header & Metrics Section */}
-      <div className="p-3.5 sm:p-4 space-y-3">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg border border-theme-subdued bg-theme-subtle text-theme-primary flex items-center justify-center shrink-0 mt-0.5">
+      {/* Header & Dominant Progress Anchor */}
+      <div className="px-4 sm:px-6 pt-5 pb-4 space-y-4">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg border border-theme-subdued bg-theme-subtle text-theme-primary flex items-center justify-center shrink-0">
               {job?.connectionLost ? (
                 <WifiOff className="w-4 h-4 text-theme-warning" aria-hidden="true" />
               ) : isPredictionJob ? (
-                <Cpu className="w-4 h-4 text-theme-primary" aria-hidden="true" />
+                <Cpu className="w-4 h-4" aria-hidden="true" />
               ) : (
-                <Database className="w-4 h-4 text-theme-primary" aria-hidden="true" />
+                <Database className="w-4 h-4" aria-hidden="true" />
               )}
             </div>
-            <div className="min-w-0 space-y-0.5">
-              <h3 className="text-sm sm:text-base font-semibold text-theme-main tracking-[-0.015em] truncate">
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-semibold tracking-[-0.02em] text-theme-main truncate">
                 {displayTitle}
-              </h3>
-              <p className="text-2xs sm:text-xs text-theme-sub flex items-center flex-wrap gap-x-2 gap-y-0.5 tabular-nums">
+              </h2>
+              <p className="text-xs text-theme-sub mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
                 <span>{displaySubtitle}</span>
                 <span aria-hidden="true">·</span>
                 <span>Elapsed {elapsedLabel}</span>
+                {etaLabel && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{etaLabel}</span>
+                  </>
+                )}
                 {job?.resumedAt && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="text-theme-info font-medium">Reconnected</span>
+                    <span className="text-theme-info font-medium">Resumed</span>
                   </>
                 )}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
             <div className="text-right tabular-nums">
-              <div className="text-lg sm:text-xl font-bold tracking-tight text-theme-main leading-none">
+              <div className="text-xl sm:text-2xl font-bold leading-none tracking-tight text-theme-main">
                 {progress}%
               </div>
-              <div className="text-2xs font-medium text-theme-dim mt-0.5">
-                Step {currentStepIndex} of {totalSteps}
+              <div className="text-[11px] font-medium text-theme-dim mt-1 whitespace-nowrap">
+                Stage {currentStepIndex} of {totalSteps}
               </div>
             </div>
             {onCancel && !isJobCompleted && (
@@ -208,61 +253,67 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
                 variant="secondary"
                 size="sm"
                 onClick={() => onCancel(job?.id || '')}
-                className="hover:text-theme-danger whitespace-nowrap shrink-0 text-xs py-1 px-2.5"
+                className="whitespace-nowrap shrink-0 hover:text-theme-danger"
               >
-                <span>Cancel</span>
+                Cancel
               </Button>
             )}
           </div>
         </div>
 
+        {/* Connection Interruption Notice */}
         {job?.connectionLost && (
-          <div className="w-full rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-theme-warning flex items-center gap-2">
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-theme-warning flex items-center gap-2">
             <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>
               {job.connectionStatusMessage ||
-                'Connection interrupted — background server job is still running and will resume automatically.'}
+                'Connection interrupted — the server sync continues in the background and will reconnect automatically.'}
             </span>
           </div>
         )}
 
-        {/* Multi-Layer Progress Track with Per-Stage Segmented Strip */}
-        <div className="space-y-1.5">
-          <ProgressBar
-            value={progress}
-            size="md"
-            trackSurface="subtle"
-            animated={!job?.connectionLost && job?.status === 'RUNNING'}
-            tone={job?.connectionLost ? 'warning' : isJobFailed ? 'danger' : 'primary'}
-            milestones={totalSteps}
-          />
-
-          {/* Per-Stage Segmented Progress Ribbon */}
+        {/* Unified Progress Track + Segmented Stage Ribbon */}
+        <div className="space-y-2">
           <div
-            className="grid gap-1"
+            className="h-2 w-full rounded-full bg-theme-subtle overflow-hidden"
+            role="progressbar"
+            aria-valuenow={progress}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={`${displayTitle} progress`}
+          >
+            <div
+              className={`h-full rounded-full transition-[width] duration-300 ease-out ${
+                job?.connectionLost
+                  ? 'bg-amber-500'
+                  : isJobFailed
+                  ? 'bg-rose-500'
+                  : 'bg-theme-primary'
+              }`}
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+
+          <div
+            className="grid gap-1.5"
             style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}
-            aria-label="Pipeline stage progress"
+            aria-hidden="true"
           >
             {steps.map((step) => {
-              const isDone = step.status === 'done';
-              const isRunning = step.status === 'running';
-              const isSkipped = step.status === 'skipped';
-              const isFailed = step.status === 'failed';
-
+              const hasWarn = step.actions?.some((a) => a.status === 'warn');
               return (
                 <div
                   key={step.stepIndex}
-                  title={`Step ${step.stepIndex}: ${step.title} (${step.status})`}
-                  className={`h-1 rounded-[2px] overflow-hidden bg-theme-subtle ${
-                    isRunning ? 'ring-1 ring-inset ring-theme-accent bg-theme-primary-subtle' : ''
-                  }`}
+                  className="h-1 rounded-full bg-theme-subtle overflow-hidden"
                 >
-                  {isDone && <div className="h-full w-full bg-theme-primary" />}
-                  {isSkipped && <div className="h-full w-full bg-theme-dim/40" />}
-                  {isFailed && <div className="h-full w-full bg-theme-danger" />}
-                  {isRunning && (
+                  {step.status === 'done' && (
+                    <div className={`h-full w-full ${hasWarn ? 'bg-amber-500' : 'bg-theme-primary'}`} />
+                  )}
+                  {step.status === 'skipped' && <div className="h-full w-full bg-theme-dim/40" />}
+                  {step.status === 'failed' && <div className="h-full w-full bg-rose-500" />}
+                  {step.status === 'running' && (
                     <div
-                      className="h-full bg-theme-primary transition-[width] duration-300"
+                      className="h-full bg-theme-primary transition-[width] duration-300 ease-out"
                       style={{ width: `${activeStageFillPct}%` }}
                     />
                   )}
@@ -272,87 +323,195 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
           </div>
         </div>
 
-        {/* Live Tabular Metrics Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 border border-theme-subdued rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subdued)] bg-theme-subtle/30 text-xs">
-          {isPredictionJob ? (
-            <>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Upcoming</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-main mt-0.5">
-                  {(job?.upcomingCount ?? 0).toLocaleString()}
-                </div>
+        {/* Hairline-Divided Tabular Metrics Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 border-y border-theme-subdued divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subdued)]">
+          {metrics.map((m) => (
+            <div key={m.label} className="px-3 py-2.5">
+              <div className="text-[11px] font-medium text-theme-dim">{m.label}</div>
+              <div
+                className={`text-sm sm:text-base font-semibold tabular-nums mt-0.5 ${
+                  m.accent ? 'text-theme-primary' : 'text-theme-main'
+                }`}
+              >
+                {m.value.toLocaleString()}
               </div>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Predicted</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-primary mt-0.5">
-                  {(job?.matchesCount ?? 0).toLocaleString()}
-                </div>
-              </div>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Skipped (&lt;70%)</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-warning mt-0.5">
-                  {(job?.skippedCount ?? 0).toLocaleString()}
-                </div>
-              </div>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Stored Total</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-main mt-0.5">
-                  {(job?.predictionsCount ?? 0).toLocaleString()}
-                </div>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Historical</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-main mt-0.5">
-                  {(job?.matchesCount ?? 0).toLocaleString()}
-                </div>
-              </div>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Upcoming</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-primary mt-0.5">
-                  {(job?.upcomingCount ?? 0).toLocaleString()}
-                </div>
-              </div>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Live Scores</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-main mt-0.5">
-                  {(job?.livePredictionsCount ?? 0).toLocaleString()}
-                </div>
-              </div>
-              <div className="px-2.5 py-1.5">
-                <div className="text-[10px] text-theme-dim uppercase tracking-wider">Stage</div>
-                <div className="text-xs sm:text-sm font-semibold tabular-nums text-theme-main mt-0.5">
-                  {currentStepIndex} / {totalSteps}
-                </div>
-              </div>
-            </>
-          )}
+            </div>
+          ))}
         </div>
       </div>
 
-      {/* Streamlined Single-Line Execution Summary Overwriting In-Place with Success Icon */}
-      <div className="border-t border-theme-subdued px-3.5 sm:px-4 py-2 bg-theme-subtle/40 flex items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2 min-w-0 flex-1">
-          <span className="font-semibold text-theme-dim shrink-0">
-            {isJobCompleted ? 'Summary:' : `Step ${currentStepIndex}/${totalSteps}:`}
-          </span>
-          <span
-            className="truncate text-theme-main font-medium"
-            title={activeSummaryText}
-          >
-            {activeSummaryText}
+      {/* 4-Stage Pipeline Ledger (Single-Elevation Hairline Rows) */}
+      <div className="border-t border-theme-subdued divide-y divide-[var(--border-subdued)]">
+        {steps.map((step) => {
+          const isDone = step.status === 'done';
+          const isActive = step.status === 'running';
+          const isFailed = step.status === 'failed';
+          const isSkipped = step.status === 'skipped';
+          const hasWarn = step.actions?.some((a) => a.status === 'warn');
+          const actions = Array.isArray(step.actions) ? step.actions : [];
+          const latestAction = actions.length > 0 ? actions[actions.length - 1] : null;
+          const isExpanded =
+            actions.length > 0 &&
+            (showAllDetails || expandedStage === step.stepIndex || (expandedStage === null && isActive));
+          const durationMs = step.startedAt
+            ? (step.completedAt || nowMs) - step.startedAt
+            : null;
+          const statusLabel = getStageStatusLabel(step);
+
+          return (
+            <div
+              key={step.stepIndex}
+              className={isActive ? 'bg-theme-subtle/40' : 'bg-transparent'}
+            >
+              <button
+                type="button"
+                onClick={() => actions.length > 0 && toggleStage(step.stepIndex)}
+                disabled={actions.length === 0}
+                aria-expanded={actions.length > 0 ? isExpanded : undefined}
+                className={`w-full px-4 sm:px-6 py-3 flex items-center justify-between gap-3 text-left transition-colors ${
+                  actions.length > 0 ? 'hover:bg-theme-subtle/60 cursor-pointer' : 'cursor-default'
+                }`}
+              >
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div className="w-5 h-5 mt-0.5 flex items-center justify-center shrink-0">
+                    {isDone && !hasWarn && (
+                      <Check className="w-4 h-4 text-theme-success stroke-[2.5]" aria-hidden="true" />
+                    )}
+                    {isDone && hasWarn && (
+                      <AlertTriangle className="w-4 h-4 text-theme-warning" aria-hidden="true" />
+                    )}
+                    {isActive && (
+                      <Loader2 className="w-4 h-4 text-theme-primary animate-spin" aria-hidden="true" />
+                    )}
+                    {isSkipped && (
+                      <SkipForward className="w-3.5 h-3.5 text-theme-dim" aria-hidden="true" />
+                    )}
+                    {isFailed && (
+                      <AlertTriangle className="w-4 h-4 text-theme-danger" aria-hidden="true" />
+                    )}
+                    {step.status === 'pending' && (
+                      <span className="text-xs font-medium text-theme-dim tabular-nums">
+                        {String(step.stepIndex).padStart(2, '0')}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={`text-xs sm:text-sm font-semibold truncate ${
+                        step.status === 'pending' ? 'text-theme-dim' : 'text-theme-main'
+                      }`}
+                    >
+                      {String(step.stepIndex).padStart(2, '0')}. {step.title}
+                    </div>
+                    {!isExpanded && latestAction && (
+                      <div className="text-[11px] text-theme-sub truncate mt-0.5">
+                        {latestAction.text}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                  {durationMs !== null && durationMs >= 0 && (
+                    <span className="text-[11px] text-theme-dim hidden sm:inline">
+                      {formatDuration(durationMs)}
+                    </span>
+                  )}
+                  <span
+                    className={`text-[11px] font-medium whitespace-nowrap ${
+                      isFailed
+                        ? 'text-theme-danger'
+                        : isDone && hasWarn
+                        ? 'text-theme-warning'
+                        : isDone
+                        ? 'text-theme-success'
+                        : isActive
+                        ? 'text-theme-primary'
+                        : 'text-theme-dim'
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                  {actions.length > 0 && (
+                    isExpanded ? (
+                      <ChevronUp className="w-3.5 h-3.5 text-theme-dim" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 text-theme-dim" aria-hidden="true" />
+                    )
+                  )}
+                </div>
+              </button>
+
+              {isExpanded && actions.length > 0 && (
+                <div className="pl-12 pr-4 sm:pr-6 pb-3 space-y-1.5">
+                  {actions.map((action) => (
+                    <div
+                      key={action.id}
+                      className="flex items-center justify-between gap-3 text-xs text-theme-sub"
+                    >
+                      <span className="truncate">{action.text}</span>
+                      <span
+                        className={`text-[11px] shrink-0 whitespace-nowrap ${
+                          action.status === 'warn'
+                            ? 'text-theme-warning'
+                            : action.status === 'done'
+                            ? 'text-theme-success'
+                            : action.status === 'running'
+                            ? 'text-theme-primary'
+                            : 'text-theme-dim'
+                        }`}
+                      >
+                        {action.status === 'warn'
+                          ? 'Partial'
+                          : action.status === 'done'
+                          ? 'Done'
+                          : action.status === 'running'
+                          ? 'Active'
+                          : 'Skipped'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Quiet Footer Summary & Optional Details Toggle */}
+      <div className="border-t border-theme-subdued bg-theme-subtle/30 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="min-w-0 flex-1 flex items-center gap-2 text-theme-sub">
+          {isJobFailed ? (
+            <AlertTriangle className="w-3.5 h-3.5 text-theme-danger shrink-0" aria-hidden="true" />
+          ) : isJobCompleted && hasAnyWarning ? (
+            <AlertTriangle className="w-3.5 h-3.5 text-theme-warning shrink-0" aria-hidden="true" />
+          ) : isJobCompleted ? (
+            <Check className="w-3.5 h-3.5 text-theme-success shrink-0" aria-hidden="true" />
+          ) : (
+            <Loader2 className="w-3.5 h-3.5 text-theme-primary animate-spin shrink-0" aria-hidden="true" />
+          )}
+          <span className="truncate text-theme-main font-medium" title={activeHeadline}>
+            {activeHeadline}
           </span>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0" title={isJobFailed ? 'Failed' : 'Status complete'}>
-          {isJobFailed ? (
-            <AlertTriangle className="w-4 h-4 text-theme-danger" aria-hidden="true" />
-          ) : (
-            <Check className="w-4 h-4 text-theme-success stroke-[2.5]" aria-hidden="true" />
+
+        <div className="flex items-center gap-3 shrink-0 tabular-nums text-[11px] text-theme-dim">
+          {typeof job?.memoryRssMB === 'number' && job.memoryRssMB > 0 && (
+            <span>RAM {job.memoryRssMB} MB</span>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setExpandedStage(null);
+              setShowAllDetails((prev) => !prev);
+            }}
+            className="text-theme-sub hover:text-theme-main font-medium underline-offset-2 hover:underline cursor-pointer whitespace-nowrap"
+          >
+            {showAllDetails ? 'Collapse stages' : 'Expand all'}
+          </button>
         </div>
       </div>
-    </Card>
+    </section>
   );
 };

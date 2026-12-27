@@ -7,6 +7,7 @@ import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanFixtureId } from '../core/types.js';
 import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
+import { runtimeConstraints } from '../core/runtimeProfile.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -125,7 +126,15 @@ async function evaluateAndSyncBets(forceLive: boolean): Promise<{ count: number;
       }
     }
 
-    const candidateLegs = Array.from(legByFixture.values()).slice(0, 4);
+    if (directProbeCooldown.size > 200) {
+      for (const [k, ts] of directProbeCooldown) {
+        if (nowMs - ts >= DIRECT_PROBE_TTL_MS) {
+          directProbeCooldown.delete(k);
+        }
+      }
+    }
+
+    const candidateLegs = Array.from(legByFixture.values()).slice(0, runtimeConstraints.isLowMemoryMode ? 2 : 4);
 
     if (candidateLegs.length > 0) {
       const statusUpdates: Array<{
@@ -136,9 +145,8 @@ async function evaluateAndSyncBets(forceLive: boolean): Promise<{ count: number;
       }> = [];
       const scrapedToPersist: any[] = [];
 
-      // Probe with strict timeout per request
-      await Promise.all(
-        candidateLegs.map(async (sel) => {
+      // Probe sequentially/boundedly with strict timeout per request
+      const probeLeg = async (sel: (typeof candidateLegs)[number]) => {
           const fid = sel.fixtureId;
           const cid = cleanFixtureId(fid);
           directProbeCooldown.set(cid, nowMs);
@@ -198,8 +206,12 @@ async function evaluateAndSyncBets(forceLive: boolean): Promise<{ count: number;
           } catch {
             // Non-fatal probe failure
           }
-        })
-      );
+      };
+
+      const maxProbeConcurrency = runtimeConstraints.isLowMemoryMode ? 1 : 2;
+      for (let i = 0; i < candidateLegs.length; i += maxProbeConcurrency) {
+        await Promise.all(candidateLegs.slice(i, i + maxProbeConcurrency).map(probeLeg));
+      }
 
       try {
         if (statusUpdates.length > 0) {

@@ -303,8 +303,8 @@ export function waitForPollOrReconnect(delayMs: number, signal?: AbortSignal): P
 }
 
 export const SYNC_POLL_DEFAULTS = {
-  INACTIVITY_TIMEOUT_MS: 160_000,
-  FULL_SYNC_MAX_DURATION_MS: 24 * 60 * 1000,
+  INACTIVITY_TIMEOUT_MS: 120_000,
+  FULL_SYNC_MAX_DURATION_MS: 16 * 60 * 1000,
   PREDICTIONS_MAX_DURATION_MS: 18 * 60 * 1000,
 };
 
