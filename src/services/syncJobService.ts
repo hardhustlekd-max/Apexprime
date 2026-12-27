@@ -975,12 +975,6 @@ export class SyncJobService {
           'Upcoming fixtures scrape',
           300_000,
           async () => {
-            await melbetOddsService
-              .getActiveMelbetLeagues({
-                forceRefresh: true,
-                signal: this.abortControllers.get(jobId)?.signal,
-              })
-              .catch(() => []);
             const [melbetFixtures] = await Promise.all([
               melbetOddsService.scrapeUpcomingFixtures({
                 forceRefresh: true,

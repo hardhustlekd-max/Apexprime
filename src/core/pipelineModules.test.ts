@@ -51,6 +51,8 @@ import {
   FULL_SYNC_MAX_DURATION_MS,
   JOB_INACTIVITY_TIMEOUT_MS,
 } from '../services/syncJobService.js';
+import { MelbetOddsService } from '../services/melbetOddsService.js';
+import { isScrapingEnabled, setScrapingGateEnabled } from './scrapingGate.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
   const teams = ['Alpha FC', 'Beta United', 'Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Athletic'];
@@ -2453,6 +2455,172 @@ test('Full Data Sync pipeline ordering, timeout unification, and cup filtering a
   assert.equal(isCupOrKnockout('Premier League', 'E0'), false);
   assert.equal(isCupOrKnockout('La Liga', 'SP1'), false);
   assert.equal(isCupOrKnockout('Serie A', 'I1'), false);
+});
+
+test('Melbet scraper uses GetChampZip primary, unions discovery, respects cooldowns, and propagates double failures', async () => {
+  const svc = new MelbetOddsService();
+  const prevScraping = isScrapingEnabled();
+  const originalFetch = globalThis.fetch;
+  setScrapingGateEnabled(true);
+
+  const calls: string[] = [];
+  const makeJsonResponse = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json', ...headers },
+    });
+
+  try {
+    // 1. fetchAllChampionships unions GetChampsZip when sumGC < football.C and preserves CN metadata + GC-desc order.
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes('GetSportsShortZip')) {
+        return makeJsonResponse({
+          Value: [
+            {
+              I: 1,
+              N: 'Football',
+              C: 100,
+              L: [
+                { LI: 10, L: 'England. Premier League', LE: 'England. Premier League', CN: 'England', GC: 20 },
+                { LI: 11, L: 'FIFA Esoccer 8 mins', LE: 'FIFA Esoccer 8 mins', CN: 'Esports', GC: 50 },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.includes('GetChampsZip')) {
+        return makeJsonResponse({
+          Value: [
+            { LI: 10, L: 'England. Premier League', LE: 'England. Premier League', GC: 20 },
+            { LI: 20, L: 'Spain. La Liga', LE: 'Spain. La Liga', CN: 'Spain', GC: 65 },
+          ],
+        });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    const discovery = await (svc as any).fetchAllChampionships();
+    assert.equal(discovery.totalRaw, 3);
+    assert.equal(discovery.expectedTotalGames, 100);
+    assert.deepEqual(
+      discovery.championships.map((c: any) => c.LI),
+      [20, 10]
+    );
+    assert.equal(discovery.championships[1].CN, 'England');
+
+    // Hydrating activeLeaguesCache from rawList performs zero additional HTTP requests.
+    const callsBeforeHydrate = calls.length;
+    const activeLeagues = (svc as any).hydrateActiveLeaguesFromRaw(discovery.rawList);
+    assert.equal(calls.length, callsBeforeHydrate);
+    assert.ok(activeLeagues.length >= 2);
+    assert.equal(svc.hasActiveMelbetLeaguesLoaded(), true);
+
+    // 2. fetchAllGamesForChampionship uses GetChampZip primary and returns >50 games without truncation.
+    calls.length = 0;
+    const bigGames = Array.from({ length: 65 }, (_, i) => ({
+      I: 100000 + i,
+      O1E: `Home ${i}`,
+      O2E: `Away ${i}`,
+      S: 1900000000 + i * 3600,
+      SI: 1,
+    }));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes('GetChampZip?champ=20')) {
+        return makeJsonResponse({ Value: { L: 'Spain. La Liga', CN: 'Spain', G: bigGames } });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+    const bigRes = await (svc as any).fetchAllGamesForChampionship({
+      LI: 20,
+      LE: 'Spain. La Liga',
+      CN: 'Spain',
+      GC: 65,
+    });
+    assert.equal(bigRes.usedChampZip, true);
+    assert.equal(bigRes.truncated, false);
+    assert.equal(bigRes.games.length, 65);
+    assert.equal(bigRes.games[0].LE, 'Spain. La Liga');
+    assert.ok(calls[0].includes('GetChampZip?champ=20'));
+
+    // 3. Fallback to Get1x2_VZip when GetChampZip returns 500; throw when BOTH endpoints fail.
+    (svc as any).originCooldownUntil = [0, 0];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('GetChampZip?champ=10')) {
+        return makeJsonResponse({ error: 'boom' }, 500);
+      }
+      if (url.includes('Get1x2_VZip?sports=1&champs=10')) {
+        return makeJsonResponse({
+          Value: [{ I: 200001, O1E: 'Arsenal', O2E: 'Chelsea', S: 1900000000, SI: 1 }],
+        });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+    const fallbackRes = await (svc as any).fetchAllGamesForChampionship({
+      LI: 10,
+      LE: 'England. Premier League',
+      CN: 'England',
+      GC: 1,
+    });
+    assert.equal(fallbackRes.usedChampZip, false);
+    assert.equal(fallbackRes.games.length, 1);
+
+    // Double failure throws instead of silently returning 0 games.
+    (svc as any).originCooldownUntil = [0, 0];
+    await assert.rejects(
+      () =>
+        (svc as any).fetchAllGamesForChampionship({
+          LI: 999,
+          LE: 'Test League',
+          CN: 'Test',
+          GC: 5,
+        }),
+      /Failed to fetch championship 999/
+    );
+
+    // 4. HTTP 406 is treated as non-blocking (no cooldown or consecutive-block increment).
+    (svc as any).originCooldownUntil = [0, 0];
+    (svc as any).originHardBlockUntil = [0, 0];
+    (svc as any).originConsecutiveBlocks = [0, 0];
+    globalThis.fetch = (async () => makeJsonResponse({ error: 'not acceptable' }, 406)) as typeof fetch;
+    const res406 = await (svc as any).fetchMelbetJsonDetailed('/service-api/LineFeed/GetChampZip?champ=1&lng=en');
+    assert.equal(res406.ok, false);
+    assert.equal(res406.status, 406);
+    assert.equal(res406.rateLimited, false);
+    assert.equal(res406.transient, false);
+    assert.deepEqual((svc as any).originConsecutiveBlocks, [0, 0]);
+    assert.deepEqual((svc as any).originCooldownUntil, [0, 0]);
+
+    // 5. Healthy origin is used immediately when the other origin is in cooldown.
+    calls.length = 0;
+    (svc as any).preferredOriginIndex = 0;
+    (svc as any).originCooldownUntil = [Date.now() + 60_000, 0];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return makeJsonResponse({ Value: { G: [] } });
+    }) as typeof fetch;
+    const healthyRes = await (svc as any).fetchMelbetJsonDetailed('/service-api/LineFeed/GetChampZip?champ=1&lng=en');
+    assert.equal(healthyRes.ok, true);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].startsWith('https://mel-bet.et/'));
+
+    // 6. When all origins have a short cooldown, waits briefly and succeeds without escalating blocks.
+    calls.length = 0;
+    (svc as any).originConsecutiveBlocks = [1, 1];
+    (svc as any).originCooldownUntil = [Date.now() + 40, Date.now() + 5000];
+    const waitedRes = await (svc as any).fetchMelbetJsonDetailed('/service-api/LineFeed/GetChampZip?champ=1&lng=en');
+    assert.equal(waitedRes.ok, true);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].startsWith('https://melbet.com/'));
+    assert.equal((svc as any).originConsecutiveBlocks[0], 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setScrapingGateEnabled(prevScraping);
+  }
 });
 
 
