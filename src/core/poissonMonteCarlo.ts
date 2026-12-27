@@ -88,8 +88,8 @@ export function simulateMatchMonteCarlo(
   let awayWins = 0;
   let over25 = 0;
   let btts = 0;
-  const hLambdas = new Array<number>(iterations);
-  const aMus = new Array<number>(iterations);
+  const hLambdas = new Float64Array(iterations);
+  const aMus = new Float64Array(iterations);
 
   for (let i = 0; i < iterations; i++) {
     const hSimLambda = sampleGammaMeanStd(homeLambda, sigmaEffective, rng);
@@ -106,10 +106,11 @@ export function simulateMatchMonteCarlo(
     if (hg > 0 && ag > 0) btts++;
   }
 
-  hLambdas.sort((a, b) => a - b);
-  aMus.sort((a, b) => a - b);
-  const pct = (arr: number[], q: number) =>
-    Number(arr[Math.min(arr.length - 1, Math.max(0, Math.floor((arr.length - 1) * q)))].toFixed(2));
+  hLambdas.sort();
+  aMus.sort();
+  const lastIdx = iterations - 1;
+  const pct = (arr: Float64Array, q: number) =>
+    Number(arr[Math.min(lastIdx, Math.max(0, Math.floor(lastIdx * q)))].toFixed(2));
 
   return {
     iterations,

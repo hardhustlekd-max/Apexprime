@@ -42,6 +42,7 @@ import { computeTeamEloTrend } from './eloTrend.js';
 import {
   classifyLeagueTier,
   getCompetitionHomeAdvantageScale,
+  getMatchesForLeague,
   LeagueScoringTier,
   matchesLeague,
 } from './leagueMapper.js';
@@ -125,6 +126,12 @@ export class ApexEngine {
   private static tierSeriesCache = new WeakMap<HistoricalMatch[], Map<LeagueScoringTier, TierSeriesIndex>>();
   private static teamSortedHistoryCache = new WeakMap<HistoricalMatch[], Map<string, HistoricalMatch[]>>();
   private static dateMsCache = new Map<string, number>();
+  private static leagueEloPriorCache = new Map<string, number>();
+  private static eloCompWeightCache = new Map<string, number>();
+  private static readonly GH_NODES = new Float64Array([-2.02018287, -0.95857246, 0.0, 0.95857246, 2.02018287]);
+  private static readonly GH_WEIGHTS = new Float64Array([0.01125741, 0.22207592, 0.53333333, 0.22207592, 0.01125741]);
+  private static readonly JOINT_DX = [1, -1, 0, 0, 1, -1];
+  private static readonly JOINT_DY = [0, 0, 1, -1, -1, 1];
 
   private static readonly CANONICAL_TIER_BASELINES: Record<LeagueScoringTier, { homeAvg: number; awayAvg: number }> = {
     SENIOR_11V11: { homeAvg: 1.44, awayAvg: 1.16 },
@@ -476,17 +483,29 @@ export class ApexEngine {
     }
 
     if (scrapedRecent && scrapedRecent.length > 0) {
+      const dbMs = new Float64Array(dbAsForm.length);
+      const dbNormDates = new Array<string>(dbAsForm.length);
+      for (let i = 0; i < dbAsForm.length; i++) {
+        dbMs[i] = this.getDateMs(dbAsForm[i].date);
+        dbNormDates[i] = dbAsForm[i].date ? normalizeDateStr(dbAsForm[i].date) : '';
+      }
+
       // Enrich scraped H2H form items with DB shot & set-piece telemetry when matching same date (±1d) & opponent
       const enrichedScraped = scrapedRecent.map((rm) => {
         const rmMs = this.getDateMs(rm.date);
-        const matchDb = dbAsForm.find((dm) => {
-          const dmMs = this.getDateMs(dm.date);
+        const rmNorm = rmMs > 0 ? '' : (rm.date ? normalizeDateStr(rm.date) : '');
+        let matchDb: TeamFormMatch | undefined;
+        for (let i = 0; i < dbAsForm.length; i++) {
+          const dmMs = dbMs[i];
           const closeDate =
             rmMs > 0 && dmMs > 0
               ? Math.abs(rmMs - dmMs) <= 86400000 * 1.5
-              : normalizeDateStr(rm.date) === normalizeDateStr(dm.date);
-          return closeDate && teamMatchScore(rm.opponent, dm.opponent) > 0;
-        });
+              : rmNorm === dbNormDates[i];
+          if (closeDate && teamMatchScore(rm.opponent, dbAsForm[i].opponent) > 0) {
+            matchDb = dbAsForm[i];
+            break;
+          }
+        }
 
         if (!matchDb) return rm;
         return {
@@ -504,19 +523,31 @@ export class ApexEngine {
 
       // Supplement from DB if scrapedRecent has fewer items than limit (dedup by date + opponent)
       const merged = [...enrichedScraped];
+      const mergedMs: number[] = merged.map((ex) => this.getDateMs(ex.date));
+      const mergedNorm: string[] = merged.map((ex, idx) => (mergedMs[idx] > 0 ? '' : (ex.date ? normalizeDateStr(ex.date) : '')));
       if (merged.length < limit && dbAsForm.length > 0) {
-        for (const dm of dbAsForm) {
+        for (let i = 0; i < dbAsForm.length; i++) {
           if (merged.length >= limit) break;
-          const dmMs = this.getDateMs(dm.date);
-          const dup = merged.some((ex) => {
-            const exMs = this.getDateMs(ex.date);
+          const dm = dbAsForm[i];
+          const dmMs = dbMs[i];
+          const dmNorm = dbNormDates[i];
+          let dup = false;
+          for (let j = 0; j < merged.length; j++) {
+            const exMs = mergedMs[j];
             const closeDate =
               exMs > 0 && dmMs > 0
                 ? Math.abs(exMs - dmMs) <= 86400000 * 1.5
-                : normalizeDateStr(ex.date) === normalizeDateStr(dm.date);
-            return closeDate && teamMatchScore(ex.opponent, dm.opponent) > 0;
-          });
-          if (!dup) merged.push(dm);
+                : mergedNorm[j] === dmNorm;
+            if (closeDate && teamMatchScore(merged[j].opponent, dm.opponent) > 0) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            merged.push(dm);
+            mergedMs.push(dmMs);
+            mergedNorm.push(dmNorm);
+          }
         }
       }
 
@@ -1509,30 +1540,42 @@ export class ApexEngine {
    * League-tier Elo prior anchor separating elite divisions, 2nd tiers, regional leagues, women's, and youth.
    */
   public static getLeagueEloPrior(div?: string, leagueName?: string, stage?: string): number {
+    const key = `${div || ''}\u0000${leagueName || ''}\u0000${stage || ''}`;
+    const cached = this.leagueEloPriorCache.get(key);
+    if (cached !== undefined) return cached;
+
     const tier = classifyLeagueTier(div, leagueName, stage);
     const popularity = getLeaguePopularityScore(div || 'DEFAULT', leagueName, stage);
 
-    if (tier === 'YOUTH_ACADEMY') return 1410;
-    if (tier === 'NOVELTY_SMALL_SIDED') return 1450;
-    if (tier === 'WOMEN_SENIOR') {
-      return popularity >= 750 ? 1500 : 1435;
-    }
+    let prior: number;
+    if (tier === 'YOUTH_ACADEMY') prior = 1410;
+    else if (tier === 'NOVELTY_SMALL_SIDED') prior = 1450;
+    else if (tier === 'WOMEN_SENIOR') prior = popularity >= 750 ? 1500 : 1435;
+    else if (popularity >= 920) prior = 1640; // Top-5 European Leagues & UCL
+    else if (popularity >= 780) prior = 1565; // UEL/UECL, Championship, Eredivisie, Portugal, Brazil Serie A
+    else if (popularity >= 620) prior = 1510; // Mid Tier-1 (Turkey, Belgium, Scotland, Argentina, Liga MX, Japan, etc.)
+    else if (popularity >= 450) prior = 1455; // Second tiers & smaller national top divisions
+    else prior = 1395; // Lower divisions & regional tiers
 
-    if (popularity >= 920) return 1640; // Top-5 European Leagues & UCL
-    if (popularity >= 780) return 1565; // UEL/UECL, Championship, Eredivisie, Portugal, Brazil Serie A
-    if (popularity >= 620) return 1510; // Mid Tier-1 (Turkey, Belgium, Scotland, Argentina, Liga MX, Japan, etc.)
-    if (popularity >= 450) return 1455; // Second tiers & smaller national top divisions
-    return 1395; // Lower divisions & regional tiers
+    if (this.leagueEloPriorCache.size > 4000) this.leagueEloPriorCache.clear();
+    this.leagueEloPriorCache.set(key, prior);
+    return prior;
   }
 
   /**
    * Competition Elo learning-rate weight: League (1.0), Cups/Qualifiers (0.68), Friendlies (0.25).
    */
   public static getEloCompetitionWeight(div?: string, leagueName?: string, stage?: string): number {
+    const key = `${div || ''}\u0000${leagueName || ''}\u0000${stage || ''}`;
+    const cached = this.eloCompWeightCache.get(key);
+    if (cached !== undefined) return cached;
+
     const haScale = getCompetitionHomeAdvantageScale(div, leagueName, stage);
-    if (haScale <= 0.55) return 0.25;
-    if (haScale < 0.85) return 0.68;
-    return 1.0;
+    const w = haScale <= 0.55 ? 0.25 : haScale < 0.85 ? 0.68 : 1.0;
+
+    if (this.eloCompWeightCache.size > 4000) this.eloCompWeightCache.clear();
+    this.eloCompWeightCache.set(key, w);
+    return w;
   }
 
   /**
@@ -1548,20 +1591,31 @@ export class ApexEngine {
     causalFilter?: CausalFilterSpec
   ): Map<string, number> {
     const ratings = new Map<string, number>();
-    const sorted: HistoricalMatch[] = [];
+    const filtered: HistoricalMatch[] = [];
     for (let i = 0; i < allMatches.length; i++) {
       const m = allMatches[i];
       if (!causalFilter || this.isMatchStrictlyPrior(m, causalFilter)) {
-        sorted.push(m);
+        filtered.push(m);
       }
     }
-    sorted.sort((a, b) => this.getDateMs(a.matchDate) - this.getDateMs(b.matchDate));
+    const n = filtered.length;
+    const datesMs = new Float64Array(n);
+    const order = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      order[i] = i;
+      datesMs[i] = this.getDateMs(filtered[i].matchDate);
+    }
+    order.sort((a, b) => datesMs[a] - datesMs[b]);
+
     const now = referenceDateMs && Number.isFinite(referenceDateMs) && referenceDateMs > 0 ? referenceDateMs : Date.now();
     const BASE_K = 28;
+    const compCtx: CompetitionContext = { div: undefined, leagueName: undefined };
 
-    for (let i = 0; i < sorted.length; i++) {
-      const m = sorted[i];
-      const compCtx: CompetitionContext = { div: m.div, leagueName: m.leagueName };
+    for (let i = 0; i < n; i++) {
+      const idx = order[i];
+      const m = filtered[idx];
+      compCtx.div = m.div;
+      compCtx.leagueName = m.leagueName;
       const hKey = getTeamJoinKey(m.homeTeam, compCtx);
       const aKey = getTeamJoinKey(m.awayTeam, compCtx);
       if (!hKey || !aKey || hKey === aKey) continue;
@@ -1572,7 +1626,7 @@ export class ApexEngine {
 
       const gd = Math.abs((m.fthg || 0) - (m.ftag || 0));
       const marginMult = Math.min(1.65, 1.0 + 0.35 * Math.log1p(gd));
-      const dateMs = this.getDateMs(m.matchDate);
+      const dateMs = datesMs[idx];
       const ageDays = dateMs > 0 ? Math.max(0, (now - dateMs) / 86400000) : 180;
       const recency = ageDays > 730 ? 0.35 : Math.exp(-ageDays / 420);
 
@@ -1597,7 +1651,7 @@ export class ApexEngine {
     return ratings;
   }
 
-  private static eloLookupCache = new WeakMap<Map<string, number>, Map<string, number>>();
+  private static eloLookupCache = new WeakMap<Map<string, number>, Map<string, number | null>>();
 
   public static getTeamElo(
     teamName: string,
@@ -1613,11 +1667,12 @@ export class ApexEngine {
 
     let mapCache = this.eloLookupCache.get(ratingsMap);
     if (!mapCache) {
-      mapCache = new Map<string, number>();
+      mapCache = new Map<string, number | null>();
       this.eloLookupCache.set(ratingsMap, mapCache);
     }
     const cacheKey = `${targetCohort}::${clean}`;
-    if (mapCache.has(cacheKey)) return mapCache.get(cacheKey)!;
+    const cached = mapCache.get(cacheKey);
+    if (cached !== undefined) return cached === null ? defaultElo : cached;
 
     let bestScore = 0;
     let bestVal = defaultElo;
@@ -1633,10 +1688,12 @@ export class ApexEngine {
         bestVal = val;
       }
     }
+    if (mapCache.size > 8000) mapCache.clear();
     if (bestScore > 0) {
       mapCache.set(cacheKey, bestVal);
       return bestVal;
     }
+    mapCache.set(cacheKey, null);
     return defaultElo;
   }
 
@@ -2857,21 +2914,17 @@ export class ApexEngine {
       rawHistoricalUniverse.length > 0 &&
       leagueHistoricalMatches === rawHistoricalUniverse
     );
+    const scopedLeagueMatches = needsLeagueFilter
+      ? getMatchesForLeague(leagueHistoricalMatches, volatilityConfig!.leagueId, volatilityConfig!.leagueName)
+      : leagueHistoricalMatches;
 
     const LEAGUE_PRIOR_WEIGHT = 12 * vL;
     let sumLeagueH = 0;
     let sumLeagueA = 0;
     let mLeague = 0;
-    for (let i = 0; i < leagueHistoricalMatches.length; i++) {
-      const m = leagueHistoricalMatches[i];
+    for (let i = 0; i < scopedLeagueMatches.length; i++) {
+      const m = scopedLeagueMatches[i];
       if (causalFilter && !this.isMatchStrictlyPrior(m, causalFilter)) continue;
-      if (
-        needsLeagueFilter &&
-        !matchesLeague(m.div, (m as any).leagueName, volatilityConfig!.leagueId!) &&
-        !(volatilityConfig!.leagueName && matchesLeague(m.div, (m as any).leagueName, volatilityConfig!.leagueName))
-      ) {
-        continue;
-      }
       const hg = m.fthg || 0;
       const ag = m.ftag || 0;
       if (leagueTier !== 'NOVELTY_SMALL_SIDED' && hg + ag >= 9) continue;
@@ -3116,10 +3169,16 @@ export class ApexEngine {
     const tempoRhoShift = Math.max(-0.025, Math.min(0.04, (leagueTeamAvg - 1.30) * 0.045));
     const RHO = Math.max(-0.18, Math.min(0.06, baseRho + stakesRhoShift + tempoRhoShift));
     const sigmaDisp = Math.max(0.08, Math.min(0.20, 0.13 * vL));
-    const GH_NODES = [-2.02018287, -0.95857246, 0.0, 0.95857246, 2.02018287];
-    const GH_WEIGHTS = [0.01125741, 0.22207592, 0.53333333, 0.22207592, 0.01125741];
+    const GH_NODES = ApexEngine.GH_NODES;
+    const GH_WEIGHTS = ApexEngine.GH_WEIGHTS;
     const GH_SQRT2_SIGMA = Math.SQRT2 * sigmaDisp;
     const meanShift = -0.5 * sigmaDisp * sigmaDisp;
+    const ghMults = new Float64Array(5);
+    for (let k = 0; k < 5; k++) {
+      ghMults[k] = Math.exp(GH_SQRT2_SIGMA * GH_NODES[k] + meanShift);
+    }
+    const hPoisBuf = new Float64Array(12);
+    const aPoisBuf = new Float64Array(12);
 
     // Overdispersion-aware total-goal inversion matching the shared-tempo Gauss-Hermite matrix
     const solveOverdispersedOverK = (targetOverProb: number, kThreshold: number): number | undefined => {
@@ -3132,8 +3191,8 @@ export class ApexEngine {
       for (let iter = 0; iter < 14; iter++) {
         const mid = (lo + hi) * 0.5;
         let cdf = 0;
-        for (let k = 0; k < GH_NODES.length; k++) {
-          const effTotal = mid * Math.exp(GH_SQRT2_SIGMA * GH_NODES[k] + meanShift);
+        for (let k = 0; k < 5; k++) {
+          const effTotal = mid * ghMults[k];
           let nodeCdf = 0;
           let term = Math.exp(-effTotal);
           for (let i = 0; i <= kThreshold; i++) {
@@ -3148,44 +3207,70 @@ export class ApexEngine {
       return (lo + hi) * 0.5;
     };
 
+    const fillPoissonArray = (rate: number, out: Float64Array, maxG: number) => {
+      if (rate <= 0) {
+        out[0] = 1;
+        for (let g = 1; g <= maxG; g++) out[g] = 0;
+        return;
+      }
+      let p = Math.exp(-rate);
+      for (let g = 0; g <= maxG; g++) {
+        out[g] = p;
+        p *= rate / (g + 1);
+      }
+    };
+
     const buildOverdispersedDCMatrix = (lam: number, mu: number, maxGoals: number): number[][] => {
       // Joint shared-tempo Gauss-Hermite integration preserves positive match-level
       // scoring covariance between Home and Away instead of independently inflating P(0).
       const mat: number[][] = Array.from({ length: maxGoals + 1 }, () =>
         new Array<number>(maxGoals + 1).fill(0)
       );
-      const hPois = new Array<number>(maxGoals + 1);
-      const aPois = new Array<number>(maxGoals + 1);
 
-      for (let k = 0; k < GH_NODES.length; k++) {
-        const mult = Math.exp(GH_SQRT2_SIGMA * GH_NODES[k] + meanShift);
+      for (let k = 0; k < 5; k++) {
+        const mult = ghMults[k];
         const w = GH_WEIGHTS[k];
         const lamK = lam * mult;
         const muK = mu * mult;
-        for (let g = 0; g <= maxGoals; g++) {
-          hPois[g] = this.poissonProb(g, lamK);
-          aPois[g] = this.poissonProb(g, muK);
-        }
+        fillPoissonArray(lamK, hPoisBuf, maxGoals);
+        fillPoissonArray(muK, aPoisBuf, maxGoals);
+
+        const tau00 = Math.max(0.01, 1 - lamK * muK * RHO);
+        const tau01 = Math.max(0.01, 1 + lamK * RHO);
+        const tau10 = Math.max(0.01, 1 + muK * RHO);
+        const tau11 = Math.max(0.01, 1 - RHO);
+
         for (let h = 0; h <= maxGoals; h++) {
           const row = mat[h];
-          const ph = hPois[h];
-          for (let a = 0; a <= maxGoals; a++) {
-            const tau = h <= 1 && a <= 1 ? this.dixonColesTau(h, a, lamK, muK, RHO) : 1.0;
-            row[a] += w * ph * aPois[a] * tau;
+          const wPh = w * hPoisBuf[h];
+          if (h === 0) {
+            row[0] += wPh * aPoisBuf[0] * tau00;
+            row[1] += wPh * aPoisBuf[1] * tau01;
+            for (let a = 2; a <= maxGoals; a++) row[a] += wPh * aPoisBuf[a];
+          } else if (h === 1) {
+            row[0] += wPh * aPoisBuf[0] * tau10;
+            row[1] += wPh * aPoisBuf[1] * tau11;
+            for (let a = 2; a <= maxGoals; a++) row[a] += wPh * aPoisBuf[a];
+          } else {
+            for (let a = 0; a <= maxGoals; a++) {
+              row[a] += wPh * aPoisBuf[a];
+            }
           }
         }
       }
 
       let s = 0;
       for (let h = 0; h <= maxGoals; h++) {
+        const row = mat[h];
         for (let a = 0; a <= maxGoals; a++) {
-          s += mat[h][a];
+          s += row[a];
         }
       }
       const inv = 1 / (s || 1);
       for (let h = 0; h <= maxGoals; h++) {
+        const row = mat[h];
         for (let a = 0; a <= maxGoals; a++) {
-          mat[h][a] *= inv;
+          row[a] *= inv;
         }
       }
       return mat;
@@ -3214,24 +3299,48 @@ export class ApexEngine {
       }
     ): number => {
       const fitMaxGoals = Math.max(lam, mu) > 2.0 ? 11 : 9;
-      const mat = buildOverdispersedDCMatrix(lam, mu, fitMaxGoals);
-      let pH = 0, pD = 0, pA = 0, o15 = 0, o25 = 0, o35 = 0, o45 = 0, btts = 0, hCs = 0, aCs = 0;
-      for (let hg = 0; hg <= fitMaxGoals; hg++) {
-        for (let ag = 0; ag <= fitMaxGoals; ag++) {
-          const p = mat[hg][ag];
-          if (hg > ag) pH += p;
-          else if (hg === ag) pD += p;
-          else pA += p;
-          const tot = hg + ag;
-          if (tot > 1) o15 += p;
-          if (tot > 2) o25 += p;
-          if (tot > 3) o35 += p;
-          if (tot > 4) o45 += p;
-          if (hg > 0 && ag > 0) btts += p;
-          if (ag === 0) hCs += p;
-          if (hg === 0) aCs += p;
+      let pH = 0, pD = 0, pA = 0, o15 = 0, o25 = 0, o35 = 0, o45 = 0, btts = 0, hCs = 0, aCs = 0, totalS = 0;
+
+      for (let k = 0; k < 5; k++) {
+        const mult = ghMults[k];
+        const w = GH_WEIGHTS[k];
+        const lamK = lam * mult;
+        const muK = mu * mult;
+        fillPoissonArray(lamK, hPoisBuf, fitMaxGoals);
+        fillPoissonArray(muK, aPoisBuf, fitMaxGoals);
+
+        const tau00 = Math.max(0.01, 1 - lamK * muK * RHO);
+        const tau01 = Math.max(0.01, 1 + lamK * RHO);
+        const tau10 = Math.max(0.01, 1 + muK * RHO);
+        const tau11 = Math.max(0.01, 1 - RHO);
+
+        for (let hg = 0; hg <= fitMaxGoals; hg++) {
+          const wPh = w * hPoisBuf[hg];
+          for (let ag = 0; ag <= fitMaxGoals; ag++) {
+            let p = wPh * aPoisBuf[ag];
+            if (hg <= 1 && ag <= 1) {
+              p *= hg === 0 ? (ag === 0 ? tau00 : tau01) : (ag === 0 ? tau10 : tau11);
+            }
+            totalS += p;
+            if (hg > ag) pH += p;
+            else if (hg === ag) pD += p;
+            else pA += p;
+            const tot = hg + ag;
+            if (tot > 1) o15 += p;
+            if (tot > 2) o25 += p;
+            if (tot > 3) o35 += p;
+            if (tot > 4) o45 += p;
+            if (hg > 0 && ag > 0) btts += p;
+            if (ag === 0) hCs += p;
+            if (hg === 0) aCs += p;
+          }
         }
       }
+
+      const inv = 1 / (totalS || 1);
+      pH *= inv; pD *= inv; pA *= inv;
+      o15 *= inv; o25 *= inv; o35 *= inv; o45 *= inv;
+      btts *= inv; hCs *= inv; aCs *= inv;
 
       // Weighted KL divergence (proper scoring rule) properly weights tail odds
       // and avoids squared-error underfitting on extreme BTTS / Totals lines.
@@ -3479,19 +3588,13 @@ export class ApexEngine {
           };
           let bestLoss = evalJointMarketLoss(mktLambda, mktMu, jointTargets);
           let step = 0.14;
+          const dxArr = ApexEngine.JOINT_DX;
+          const dyArr = ApexEngine.JOINT_DY;
           for (let round = 0; round < 6; round++) {
             let improved = false;
-            const deltas = [
-              [step, 0],
-              [-step, 0],
-              [0, step],
-              [0, -step],
-              [step, -step],
-              [-step, step],
-            ];
-            for (const [dl, dm] of deltas) {
-              const candL = Math.max(0.22, Math.min(4.4, mktLambda + dl));
-              const candM = Math.max(0.22, Math.min(4.4, mktMu + dm));
+            for (let dIdx = 0; dIdx < 6; dIdx++) {
+              const candL = Math.max(0.22, Math.min(4.4, mktLambda + dxArr[dIdx] * step));
+              const candM = Math.max(0.22, Math.min(4.4, mktMu + dyArr[dIdx] * step));
               const candLoss = evalJointMarketLoss(candL, candM, jointTargets);
               if (candLoss < bestLoss - 1e-6) {
                 bestLoss = candLoss;
@@ -3837,12 +3940,16 @@ export class ApexEngine {
       const bttsTargetNo = Math.max(1e-4, 1 - calibratedBtts);
       const damp = (ratio: number) => Math.pow(Math.max(0.60, Math.min(1.65, ratio)), 0.85);
 
+      const bandSums = new Float64Array(4);
+      const bandFactors = new Float64Array(4);
+
       for (let iter = 0; iter < 48; iter++) {
         // Pass A: Harmonize 1X2 partitions
         let sumH = 0, sumD = 0, sumA = 0;
         for (let h = 0; h <= MAX_GOALS; h++) {
+          const row = matrix[h];
           for (let a = 0; a <= MAX_GOALS; a++) {
-            const p = matrix[h][a];
+            const p = row[a];
             if (h > a) sumH += p;
             else if (h === a) sumD += p;
             else sumA += p;
@@ -3852,50 +3959,58 @@ export class ApexEngine {
         const fD = sumD > 1e-7 ? damp(finalDraw / sumD) : 1;
         const fA = sumA > 1e-7 ? damp(finalAwayWin / sumA) : 1;
         for (let h = 0; h <= MAX_GOALS; h++) {
+          const row = matrix[h];
           for (let a = 0; a <= MAX_GOALS; a++) {
-            matrix[h][a] *= h > a ? fH : h === a ? fD : fA;
+            row[a] *= h > a ? fH : h === a ? fD : fA;
           }
         }
 
         // Pass B: Harmonize disjoint goal-total bands (0-1, 2, 3, 4+)
-        const bandSums = [0, 0, 0, 0];
+        bandSums[0] = 0; bandSums[1] = 0; bandSums[2] = 0; bandSums[3] = 0;
         for (let h = 0; h <= MAX_GOALS; h++) {
+          const row = matrix[h];
           for (let a = 0; a <= MAX_GOALS; a++) {
             const tot = h + a;
             const b = tot <= 1 ? 0 : tot === 2 ? 1 : tot === 3 ? 2 : 3;
-            bandSums[b] += matrix[h][a];
+            bandSums[b] += row[a];
           }
         }
-        const bandFactors = bandSums.map((s, idx) => (s > 1e-7 ? damp(bandTargets[idx] / s) : 1));
+        for (let b = 0; b < 4; b++) {
+          bandFactors[b] = bandSums[b] > 1e-7 ? damp(bandTargets[b] / bandSums[b]) : 1;
+        }
         for (let h = 0; h <= MAX_GOALS; h++) {
+          const row = matrix[h];
           for (let a = 0; a <= MAX_GOALS; a++) {
             const tot = h + a;
             const b = tot <= 1 ? 0 : tot === 2 ? 1 : tot === 3 ? 2 : 3;
-            matrix[h][a] *= bandFactors[b];
+            row[a] *= bandFactors[b];
           }
         }
 
         // Pass C: Harmonize BTTS Yes / No partitions
         let sumBYes = 0, sumBNo = 0;
         for (let h = 0; h <= MAX_GOALS; h++) {
+          const row = matrix[h];
           for (let a = 0; a <= MAX_GOALS; a++) {
-            if (h > 0 && a > 0) sumBYes += matrix[h][a];
-            else sumBNo += matrix[h][a];
+            if (h > 0 && a > 0) sumBYes += row[a];
+            else sumBNo += row[a];
           }
         }
         const fBYes = sumBYes > 1e-7 ? damp(bttsTargetYes / sumBYes) : 1;
         const fBNo = sumBNo > 1e-7 ? damp(bttsTargetNo / sumBNo) : 1;
         for (let h = 0; h <= MAX_GOALS; h++) {
+          const row = matrix[h];
           for (let a = 0; a <= MAX_GOALS; a++) {
-            matrix[h][a] *= h > 0 && a > 0 ? fBYes : fBNo;
+            row[a] *= h > 0 && a > 0 ? fBYes : fBNo;
           }
         }
 
         // Check simultaneous marginal convergence across 1X2, ALL Totals lines (O1.5/O2.5/O3.5), and BTTS
         let cH = 0, cD = 0, cO15 = 0, cO25 = 0, cO35 = 0, cB = 0, cTot = 0;
         for (let h = 0; h <= MAX_GOALS; h++) {
+          const row = matrix[h];
           for (let a = 0; a <= MAX_GOALS; a++) {
-            const p = matrix[h][a];
+            const p = row[a];
             cTot += p;
             if (h > a) cH += p;
             else if (h === a) cD += p;
@@ -4164,15 +4279,23 @@ export class ApexEngine {
     competitionContext?: CompetitionContext | string | null,
     causalFilter?: CausalFilterSpec
   ): HeadToHeadMeasurement {
-    const twoYearsAgoTime = Date.now() - (730 * 24 * 60 * 60 * 1000);
+    const nowMs = Date.now();
+    const twoYearsAgoTime = nowMs - 730 * 24 * 60 * 60 * 1000;
     const homeCohort = resolveTeamCohort(homeTeam, competitionContext);
     const awayCohort = resolveTeamCohort(awayTeam, competitionContext);
 
-    const h2hMatches = getTeamHistoricalMatches(homeTeam, allMatches, competitionContext)
-      .filter((m) => {
-        if (causalFilter && !this.isMatchStrictlyPrior(m, causalFilter)) return false;
+    const homeHist = getTeamHistoricalMatches(homeTeam, allMatches, competitionContext);
+    const awayHist = homeHist.length > 0 ? getTeamHistoricalMatches(awayTeam, allMatches, competitionContext) : [];
+
+    const h2hEntries: Array<{ match: HistoricalMatch; isHomeFixture: boolean; dateMs: number }> = [];
+    if (homeHist.length > 0 && awayHist.length > 0) {
+      const awaySet = new Set(awayHist);
+      for (let i = 0; i < homeHist.length; i++) {
+        const m = homeHist[i];
+        if (!awaySet.has(m)) continue;
+        if (causalFilter && !this.isMatchStrictlyPrior(m, causalFilter)) continue;
         const alignment = resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam);
-        if (!alignment.matched) return false;
+        if (!alignment.matched) continue;
         const mHome = alignment.isHomeFixture ? m.homeTeam : m.awayTeam;
         const mAway = alignment.isHomeFixture ? m.awayTeam : m.homeTeam;
         const mComp: CompetitionContext = { div: m.div, leagueName: m.leagueName };
@@ -4180,13 +4303,16 @@ export class ApexEngine {
           resolveTeamCohort(mHome, mComp) !== homeCohort ||
           resolveTeamCohort(mAway, mComp) !== awayCohort
         ) {
-          return false;
+          continue;
         }
-        if (!m.matchDate) return true;
-        const mTime = new Date(m.matchDate).getTime();
-        return isNaN(mTime) || mTime >= twoYearsAgoTime;
-      })
-      .sort((a, b) => normalizeDateStr(b.matchDate).localeCompare(normalizeDateStr(a.matchDate)));
+        const mTime = m.matchDate ? this.getDateMs(m.matchDate) : 0;
+        if (mTime > 0 && mTime < twoYearsAgoTime) continue;
+        h2hEntries.push({ match: m, isHomeFixture: alignment.isHomeFixture, dateMs: mTime });
+      }
+      if (h2hEntries.length > 1) {
+        h2hEntries.sort((a, b) => b.dateMs - a.dateMs);
+      }
+    }
 
     let homeWins = 0;
     let draws = 0;
@@ -4197,11 +4323,10 @@ export class ApexEngine {
     let weightedWinDiff = 0;
     let weightedGoalDiff = 0;
     let weightTotal = 0;
-    const nowMs = Date.now();
     const recentH2H: HeadToHeadMatchRecord[] = [];
 
-    for (const m of h2hMatches) {
-      const { isHomeFixture } = resolveFixtureAlignment(homeTeam, awayTeam, m.homeTeam, m.awayTeam);
+    for (let i = 0; i < h2hEntries.length; i++) {
+      const { match: m, isHomeFixture, dateMs: dMs } = h2hEntries[i];
       const hGoals = isHomeFixture ? m.fthg : m.ftag;
       const aGoals = isHomeFixture ? m.ftag : m.fthg;
       homeGoalsTotal += hGoals;
@@ -4212,7 +4337,6 @@ export class ApexEngine {
       else if (aGoals > hGoals) awayWins++;
       else draws++;
 
-      const dMs = this.getDateMs(m.matchDate);
       const ageYears = dMs > 0 ? Math.max(0, (nowMs - dMs) / (365 * 86400000)) : 1.0;
       const wt = Math.exp(-ageYears * 0.45);
       weightedWinDiff += (hGoals > aGoals ? 1 : aGoals > hGoals ? -1 : 0) * wt;
@@ -4231,7 +4355,7 @@ export class ApexEngine {
       }
     }
 
-    const matchesCount = h2hMatches.length;
+    const matchesCount = h2hEntries.length;
     const homeGoalsAvg = matchesCount > 0 ? Number((homeGoalsTotal / matchesCount).toFixed(2)) : 0;
     const awayGoalsAvg = matchesCount > 0 ? Number((awayGoalsTotal / matchesCount).toFixed(2)) : 0;
     const bttsRate = matchesCount > 0 ? Number((bttsCount / matchesCount).toFixed(3)) : 0;
@@ -4361,13 +4485,21 @@ export class ApexEngine {
     }
 
     if (historicalMatches.length > 0) {
-      const candidateMatches = getTeamHistoricalMatches(homeTeam, historicalMatches, compCtx);
-      for (const m of candidateMatches) {
-        if (excludeCleanId && m.id && this.cleanHistId(m.id) === excludeCleanId) continue;
-        recordMatch(m.matchDate, m.homeTeam, m.awayTeam, m.fthg, m.ftag, {
-          div: m.div,
-          leagueName: m.leagueName,
-        });
+      const homeCandidates = getTeamHistoricalMatches(homeTeam, historicalMatches, compCtx);
+      if (homeCandidates.length > 0) {
+        const awayCandidates = getTeamHistoricalMatches(awayTeam, historicalMatches, compCtx);
+        if (awayCandidates.length > 0) {
+          const awaySet = new Set(awayCandidates);
+          for (let i = 0; i < homeCandidates.length; i++) {
+            const m = homeCandidates[i];
+            if (!awaySet.has(m)) continue;
+            if (excludeCleanId && m.id && this.cleanHistId(m.id) === excludeCleanId) continue;
+            recordMatch(m.matchDate, m.homeTeam, m.awayTeam, m.fthg, m.ftag, {
+              div: m.div,
+              leagueName: m.leagueName,
+            });
+          }
+        }
       }
     }
 

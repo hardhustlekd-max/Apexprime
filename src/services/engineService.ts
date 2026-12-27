@@ -2054,6 +2054,16 @@ export class EngineService {
     search?: string;
     limit?: number;
   }): Promise<TerminalLogEntry[]> {
+    const res = await this.getTerminalLogsDetailed(filter);
+    return res.logs;
+  }
+
+  public static async getTerminalLogsDetailed(filter?: {
+    category?: string;
+    level?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<{ logs: TerminalLogEntry[]; autoLoggingDisabled?: boolean }> {
     const params = new URLSearchParams();
     if (filter?.category) params.set('category', filter.category);
     if (filter?.level) params.set('level', filter.level);
@@ -2062,9 +2072,31 @@ export class EngineService {
 
     const serverData = await this.safeJsonFetch(`/api/logs?${params.toString()}`);
     if (serverData && serverData.success && Array.isArray(serverData.logs)) {
-      return serverData.logs;
+      return {
+        logs: serverData.logs,
+        autoLoggingDisabled: Boolean(serverData.autoLoggingDisabled),
+      };
     }
-    return loggerService.getLogs(filter as any);
+    return {
+      logs: loggerService.getLogs(filter as any),
+      autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
+    };
+  }
+
+  public static async getTerminalLoggingStatus(): Promise<{ autoLoggingDisabled: boolean }> {
+    const serverData = await this.safeJsonFetch('/api/logs?limit=1');
+    return {
+      autoLoggingDisabled: Boolean(serverData?.autoLoggingDisabled),
+    };
+  }
+
+  public static async setAutoLoggingDisabled(disabled: boolean): Promise<boolean> {
+    const res = await this.safeJsonFetch('/api/logs/toggle-auto-logging', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ disabled }),
+    });
+    return Boolean(res?.success);
   }
 
   public static async clearTerminalLogs(): Promise<boolean> {

@@ -26,6 +26,8 @@ import {
   getSqliteDbStats,
   checkpointSqliteWal,
   notifyDbMutation,
+  persistLoggingGateFile,
+  registerDbMutationListener,
   registerSqliteCloseHook,
 } from './sqliteClient.js';
 import { CalibrationProfile, setActiveCalibrationProfile } from './calibration.js';
@@ -47,16 +49,30 @@ export class FootballDB {
   private isInitialized = false;
   private fallbackSettings: EngineSettings = { ...DEFAULT_ENGINE_SETTINGS };
   private unregisterCloseHook: (() => void) | null = null;
+  private flashscoreIdLookupCache = new Map<string, { value: string | null; cachedAt: number; epoch: number }>();
+  private flashscoreLookupEpoch = 0;
+  private registeredLookupInvalidation = false;
 
   async init(): Promise<void> {
     if (!isSqliteEnabled()) {
       this.isInitialized = false;
       return;
     }
+    if (!this.registeredLookupInvalidation) {
+      this.registeredLookupInvalidation = true;
+      registerDbMutationListener((domain) => {
+        if (domain === 'all' || domain === 'upcoming' || domain === 'live' || domain === 'metadata') {
+          this.flashscoreLookupEpoch++;
+          this.flashscoreIdLookupCache.clear();
+        }
+      });
+    }
     if (!this.unregisterCloseHook) {
       this.unregisterCloseHook = registerSqliteCloseHook(() => {
         this.isInitialized = false;
         this.fallbackSettings = { ...DEFAULT_ENGINE_SETTINGS };
+        this.flashscoreLookupEpoch++;
+        this.flashscoreIdLookupCache.clear();
       });
     }
     if (this.isInitialized) return;
@@ -70,6 +86,10 @@ export class FootballDB {
       if (settingsRow && settingsRow.value) {
         try {
           this.fallbackSettings = JSON.parse(settingsRow.value);
+          if (this.fallbackSettings?.disableAutoLogging !== undefined) {
+            loggerService.setAutoLoggingDisabled(Boolean(this.fallbackSettings.disableAutoLogging), { silent: true });
+            persistLoggingGateFile(Boolean(this.fallbackSettings.disableAutoLogging));
+          }
         } catch {}
       }
 
@@ -1657,6 +1677,10 @@ export class FootballDB {
 
   saveSettings(settings: EngineSettings): void {
     this.fallbackSettings = settings;
+    if (settings.disableAutoLogging !== undefined) {
+      loggerService.setAutoLoggingDisabled(Boolean(settings.disableAutoLogging));
+      persistLoggingGateFile(Boolean(settings.disableAutoLogging));
+    }
     if (!isSqliteEnabled()) return;
     try {
       sqliteDb.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('engine_settings', ?)").run(
@@ -2307,6 +2331,18 @@ export class FootballDB {
     competitionContext?: CompetitionContext | string | null
   ): string | null {
     if (!isSqliteEnabled() || !homeTeam || !awayTeam) return null;
+    const compKey =
+      typeof competitionContext === 'string'
+        ? competitionContext
+        : competitionContext
+          ? `${competitionContext.div || ''}|${competitionContext.leagueName || ''}|${competitionContext.stage || ''}`
+          : '';
+    const cacheKey = `${homeTeam}\0${awayTeam}\0${matchDate || ''}\0${compKey}`;
+    const now = Date.now();
+    const cached = this.flashscoreIdLookupCache.get(cacheKey);
+    if (cached && cached.epoch === this.flashscoreLookupEpoch && now - cached.cachedAt < 30_000) {
+      return cached.value;
+    }
     try {
       const targetHomeCohort = resolveTeamCohort(homeTeam, competitionContext);
       const targetAwayCohort = resolveTeamCohort(awayTeam, competitionContext);
@@ -2466,6 +2502,15 @@ export class FootballDB {
         }
       }
 
+      if (this.flashscoreIdLookupCache.size >= 2000) {
+        const firstKey = this.flashscoreIdLookupCache.keys().next().value;
+        if (firstKey !== undefined) this.flashscoreIdLookupCache.delete(firstKey);
+      }
+      this.flashscoreIdLookupCache.set(cacheKey, {
+        value: bestId,
+        cachedAt: Date.now(),
+        epoch: this.flashscoreLookupEpoch,
+      });
       return bestId;
     } catch {
       return null;

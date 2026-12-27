@@ -158,6 +158,8 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
   const [searchQuery, setSearchQuery] = usePersistedState<string>('terminal.searchQuery', '');
   const deferredSearch = useDeferredValue(searchQuery);
   const [autoScroll, setAutoScroll] = usePersistedState<boolean>('terminal.autoScroll', true);
+  const [autoLoggingDisabled, setAutoLoggingDisabled] = useState<boolean>(false);
+  const [isTogglingLogging, setIsTogglingLogging] = useState<boolean>(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const logsSigRef = useRef<string>('');
   useRestoredContainerScroll('terminalBody', scrollRef, isOpen && !autoScroll);
@@ -165,8 +167,11 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
   const fetchLogs = useCallback(async (silent = false) => {
     try {
       if (!silent) setIsLoading(true);
-      const data = await EngineService.getTerminalLogs({ limit: 500 });
-      const list = Array.isArray(data) ? data : [];
+      const res = await EngineService.getTerminalLogsDetailed({ limit: 500 });
+      if (typeof res?.autoLoggingDisabled === 'boolean') {
+        setAutoLoggingDisabled(res.autoLoggingDisabled);
+      }
+      const list = Array.isArray(res?.logs) ? res.logs : [];
       const sig = `${list.length}:${list[0]?.id || ''}:${list[list.length - 1]?.id || ''}`;
       if (sig !== logsSigRef.current) {
         logsSigRef.current = sig;
@@ -178,6 +183,20 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
       if (!silent) setIsLoading(false);
     }
   }, []);
+
+  const handleToggleAutoLogging = useCallback(async () => {
+    setIsTogglingLogging(true);
+    try {
+      const nextDisabled = !autoLoggingDisabled;
+      await EngineService.setAutoLoggingDisabled(nextDisabled);
+      setAutoLoggingDisabled(nextDisabled);
+      await fetchLogs(false);
+    } catch (err) {
+      console.error('Failed to toggle auto logging:', err);
+    } finally {
+      setIsTogglingLogging(false);
+    }
+  }, [autoLoggingDisabled, fetchLogs]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -271,6 +290,21 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
       bodyClassName="p-0 flex flex-col min-h-0 flex-1 overflow-hidden text-xs tabular-nums"
       headerActions={
         <>
+          <button
+            type="button"
+            onClick={() => void handleToggleAutoLogging()}
+            disabled={isTogglingLogging}
+            className={`h-[1.875rem] px-2 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+              autoLoggingDisabled
+                ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 border border-amber-500/30'
+                : 'hover:bg-theme-subtle text-theme-sub hover:text-theme-main'
+            }`}
+            title={autoLoggingDisabled ? 'Auto logging blocked (click to re-enable)' : 'Auto logging active (click to disable)'}
+            aria-label="Toggle auto logging"
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${autoLoggingDisabled ? 'bg-amber-400' : 'bg-emerald-400'}`} />
+            <span className="hidden sm:inline">{autoLoggingDisabled ? 'Logging Blocked' : 'Logging Active'}</span>
+          </button>
           <button
             type="button"
             onClick={() => void fetchLogs(false)}
@@ -404,8 +438,31 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
         className="dark flex-1 overflow-y-auto overscroll-contain divide-y divide-white/[0.06] bg-[#060a10] select-text min-h-[12.1875rem] max-h-[46vh]"
       >
         {filteredLogs.length === 0 ? (
-          <div className="py-10 text-center text-zinc-500 text-sm">
-            No matching logs
+          <div className="py-12 px-4 text-center text-zinc-400 text-sm">
+            {autoLoggingDisabled ? (
+              <div className="max-w-md mx-auto space-y-2.5">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Auto Logging Disabled</span>
+                </div>
+                <p className="text-zinc-300 text-xs leading-relaxed">
+                  Terminal logging is blocked completely from app initialization (configured in Settings).
+                  No background terminal logs are stored in memory or printed to console.
+                </p>
+                <div className="pt-1">
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => void handleToggleAutoLogging()}
+                    disabled={isTogglingLogging}
+                  >
+                    <span>{isTogglingLogging ? 'Enabling...' : 'Enable Logging Now'}</span>
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <span>No matching logs</span>
+            )}
           </div>
         ) : (
           filteredLogs.map((log) => <TerminalLogRow key={log.id} log={log} />)

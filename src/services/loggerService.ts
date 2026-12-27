@@ -60,18 +60,65 @@ export function formatErrorDetails(
   return details;
 }
 
+function tryReadLoggingGateSync(): boolean {
+  if (typeof process === 'undefined') return false;
+  if (
+    process.env?.DISABLE_AUTO_LOGGING === 'true' ||
+    process.env?.DISABLE_AUTO_LOGGING === '1' ||
+    (Array.isArray(process.argv) && process.argv.includes('--disable-auto-logging'))
+  ) {
+    return true;
+  }
+  try {
+    const dataDir = process.env.DATA_DIR || process.env.DB_DIR || (process.cwd ? `${process.cwd()}/data` : '');
+    if (dataDir) {
+      const gateFile = `${dataDir}/.logging_gate.json`;
+      const fs = (globalThis as any).process?.getBuiltinModule ? (globalThis as any).process.getBuiltinModule('fs') : null;
+      if (fs && fs.existsSync(gateFile)) {
+        const content = JSON.parse(fs.readFileSync(gateFile, 'utf-8'));
+        if (typeof content?.disableAutoLogging === 'boolean') {
+          return content.disableAutoLogging;
+        }
+      }
+    }
+  } catch {}
+  return false;
+}
+
 class LoggerService {
   private logs: TerminalLogEntry[] = [];
   private maxLogs = 600;
   private syncVerboseDepth = 0;
+  private autoLoggingDisabled = tryReadLoggingGateSync();
 
   constructor() {
-    this.addLog({
-      level: 'INFO',
-      category: 'ENGINE',
-      source: 'System',
-      message: 'Apex Prediction Engine and Terminal Logger initialized',
-    });
+    if (!this.autoLoggingDisabled) {
+      this.addLog({
+        level: 'INFO',
+        category: 'ENGINE',
+        source: 'System',
+        message: 'Apex Prediction Engine and Terminal Logger initialized',
+      });
+    }
+  }
+
+  public isAutoLoggingDisabled(): boolean {
+    return this.autoLoggingDisabled;
+  }
+
+  public setAutoLoggingDisabled(disabled: boolean, options?: { silent?: boolean }): void {
+    const prev = this.autoLoggingDisabled;
+    this.autoLoggingDisabled = disabled;
+    if (disabled) {
+      this.logs = [];
+    } else if (prev && !options?.silent) {
+      this.addLog({
+        level: 'INFO',
+        category: 'ENGINE',
+        source: 'System',
+        message: 'Auto terminal logging re-enabled',
+      });
+    }
   }
 
   public setSyncVerboseMode(enabled: boolean): void {
@@ -111,6 +158,14 @@ class LoggerService {
     message: string;
     details?: any;
   }): TerminalLogEntry {
+    if (this.autoLoggingDisabled) {
+      return {
+        id: '',
+        timestamp: new Date().toISOString(),
+        ...entry,
+      };
+    }
+
     const fullEntry: TerminalLogEntry = {
       id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       timestamp: new Date().toISOString(),

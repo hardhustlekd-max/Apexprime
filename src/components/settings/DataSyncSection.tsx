@@ -8,6 +8,7 @@ import {
   Gauge,
   HardDrive,
   RefreshCw,
+  Terminal as TerminalIcon,
   Trash2,
   Upload,
   User as UserIcon,
@@ -72,6 +73,8 @@ export interface DataSyncSectionProps {
   setIsConfirmingWipeAll: (val: boolean) => void;
   isWipingAll: boolean;
   onConfirmFactoryReset: () => void;
+  disableAutoLogging?: boolean;
+  onToggleDisableAutoLogging?: (disabled: boolean) => void;
 }
 
 export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
@@ -112,6 +115,8 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
   setIsConfirmingWipeAll,
   isWipingAll,
   onConfirmFactoryReset,
+  disableAutoLogging,
+  onToggleDisableAutoLogging,
 }) => {
   const [showMirrors, setShowMirrors] = useState(false);
   const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
@@ -424,6 +429,40 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
             />
           </>
         )}
+      </SettingsSection>
+
+      <SettingsSection
+        title="Terminal & Diagnostic Logging"
+        description="Configure diagnostic log capture and terminal console verbosity."
+      >
+        <SettingsRow
+          icon={<TerminalIcon className="w-4 h-4" />}
+          label="Disable Auto Logging"
+          meta={
+            <span
+              className={`text-xs font-medium ${
+                disableAutoLogging ? 'text-theme-warning' : 'text-theme-success'
+              }`}
+            >
+              {disableAutoLogging ? 'Logging Blocked' : 'Logging Active'}
+            </span>
+          }
+          description="Blocks terminal and diagnostic auto-logging completely from app initialization to eliminate stdout, memory, and CPU overhead."
+          control={
+            isAdmin && onToggleDisableAutoLogging ? (
+              <SettingsToggle
+                id="disable-auto-logging-toggle"
+                checked={Boolean(disableAutoLogging)}
+                disabled={isOperating}
+                onChange={onToggleDisableAutoLogging}
+                label="Disable auto terminal logging"
+                stateLabel={disableAutoLogging ? 'Logging Blocked' : 'Logging Active'}
+              />
+            ) : (
+              <span className="text-xs font-medium text-theme-dim">Admin controlled</span>
+            )
+          }
+        />
       </SettingsSection>
 
       {isAdmin && (

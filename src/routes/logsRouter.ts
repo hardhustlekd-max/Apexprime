@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { requireAdmin, requireAuth } from '../core/auth.js';
+import { db } from '../core/db.js';
+import { DEFAULT_ENGINE_SETTINGS } from '../core/types.js';
 import { loggerService, LogCategory, LogLevel } from '../services/loggerService.js';
 
 export const logsRouter = Router();
@@ -17,6 +19,7 @@ logsRouter.get('/', requireAdmin, (req, res) => {
       success: true,
       count: logs.length,
       logs,
+      autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
     });
   } catch (err: any) {
     console.error('[LogsRouter] Failed to fetch logs:', err);
@@ -27,6 +30,10 @@ logsRouter.get('/', requireAdmin, (req, res) => {
 // POST /api/logs
 logsRouter.post('/', requireAuth, (req, res) => {
   try {
+    if (loggerService.isAutoLoggingDisabled()) {
+      return res.json({ success: true, disabled: true, ignored: true });
+    }
+
     const { level, category, source, message, details } = req.body;
     if (!message || !source) {
       return res.status(400).json({ success: false, error: 'Message and source are required' });
@@ -57,6 +64,32 @@ logsRouter.post('/', requireAuth, (req, res) => {
   } catch (err: any) {
     console.error('[LogsRouter] Failed to record log:', err);
     res.status(500).json({ success: false, error: 'Failed to record log' });
+  }
+});
+
+// POST /api/logs/toggle-auto-logging
+logsRouter.post('/toggle-auto-logging', requireAdmin, (req, res) => {
+  try {
+    const disabled =
+      typeof req.body?.disabled === 'boolean'
+        ? req.body.disabled
+        : !loggerService.isAutoLoggingDisabled();
+
+    loggerService.setAutoLoggingDisabled(disabled);
+
+    const current = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
+    db.saveSettings({ ...current, disableAutoLogging: disabled });
+
+    res.json({
+      success: true,
+      autoLoggingDisabled: disabled,
+      message: disabled
+        ? 'Auto terminal logging disabled (blocked completely)'
+        : 'Auto terminal logging enabled',
+    });
+  } catch (err: any) {
+    console.error('[LogsRouter] Failed to toggle auto logging:', err);
+    res.status(500).json({ success: false, error: 'Failed to toggle auto logging' });
   }
 });
 

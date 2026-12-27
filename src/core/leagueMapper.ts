@@ -427,6 +427,8 @@ const MELBET_BY_ALIAS = new Map<string, RegisteredMelbetLeague>();
 const MELBET_BY_COUNTRY_TITLE = new Map<string, RegisteredMelbetLeague>();
 const MELBET_BY_GLOBAL_TITLE = new Map<string, RegisteredMelbetLeague>();
 
+let leagueMapperEpoch = 1;
+
 export function registerMelbetLeagues(leagues: RegisteredMelbetLeague[]): void {
   REGISTERED_MELBET_LEAGUES = Array.isArray(leagues) ? leagues.slice() : [];
   MELBET_BY_CODE.clear();
@@ -434,6 +436,8 @@ export function registerMelbetLeagues(leagues: RegisteredMelbetLeague[]): void {
   MELBET_BY_COUNTRY_TITLE.clear();
   MELBET_BY_GLOBAL_TITLE.clear();
   CLEAN_ALIASES_CACHE.clear();
+  MATCHES_LEAGUE_CACHE.clear();
+  leagueMapperEpoch++;
 
   for (const item of REGISTERED_MELBET_LEAGUES) {
     const codeKey = cleanStr(item.code || '');
@@ -588,6 +592,8 @@ function getCleanLeagueAliases(query: string): string[] {
   return cleaned;
 }
 
+const MATCHES_LEAGUE_CACHE = new Map<string, boolean>();
+
 /**
  * Tests whether a fixture/match belongs to the requested league query
  */
@@ -598,34 +604,59 @@ export function matchesLeague(
 ): boolean {
   if (!targetQuery || targetQuery === 'ALL') return true;
 
+  const pairKey = `${itemLeague || ''}\u0000${itemLeagueName || ''}\u0000${targetQuery}`;
+  const cached = MATCHES_LEAGUE_CACHE.get(pairKey);
+  if (cached !== undefined) return cached;
+
   const cleanTarget = cleanStr(targetQuery);
   const cleanItem = itemLeague ? cleanStr(itemLeague) : '';
   const cleanName = itemLeagueName ? cleanStr(itemLeagueName) : '';
 
-  if ((cleanItem && cleanItem === cleanTarget) || (cleanName && cleanName === cleanTarget)) return true;
+  let result = false;
+  if ((cleanItem && cleanItem === cleanTarget) || (cleanName && cleanName === cleanTarget)) {
+    result = true;
+  } else {
+    const aliases = getCleanLeagueAliases(targetQuery);
+    for (let i = 0; i < aliases.length; i++) {
+      const alias = aliases[i];
+      if (cleanItem && cleanItem === alias) {
+        result = true;
+        break;
+      }
+      if (cleanName && cleanName === alias) {
+        result = true;
+        break;
+      }
+      if (alias.length >= 3 && cleanItem && (cleanItem.includes(alias) || alias.includes(cleanItem))) {
+        result = true;
+        break;
+      }
+      if (alias.length >= 3 && cleanName && (cleanName.includes(alias) || alias.includes(cleanName))) {
+        result = true;
+        break;
+      }
+    }
 
-  const aliases = getCleanLeagueAliases(targetQuery);
-  for (const alias of aliases) {
-    if (cleanItem && cleanItem === alias) return true;
-    if (cleanName && cleanName === alias) return true;
-    if (alias.length >= 3 && cleanItem && (cleanItem.includes(alias) || alias.includes(cleanItem))) return true;
-    if (alias.length >= 3 && cleanName && (cleanName.includes(alias) || alias.includes(cleanName))) return true;
+    if (!result) {
+      // Check if target matches global dataset reference
+      const ref = DATASET_BY_CODE.get(targetQuery.toUpperCase().trim()) || DATASET_BY_CLEAN_NAME.get(cleanTarget);
+      if (ref) {
+        const refName = cleanStr(ref.name);
+        const refCountryName = ref.country ? cleanStr(`${ref.country}_${ref.name}`) : '';
+        if (refCountryName && ((cleanItem && cleanItem === refCountryName) || (cleanName && cleanName === refCountryName))) {
+          result = true;
+        } else if (!ref.country && refName && ((cleanItem && cleanItem === refName) || (cleanName && cleanName === refName))) {
+          result = true;
+        }
+      }
+    }
   }
 
-  // Check if target matches global dataset reference
-  const ref = DATASET_BY_CODE.get(targetQuery.toUpperCase().trim()) || DATASET_BY_CLEAN_NAME.get(cleanTarget);
-  if (ref) {
-    const refName = cleanStr(ref.name);
-    const refCountryName = ref.country ? cleanStr(`${ref.country}_${ref.name}`) : '';
-    if (refCountryName && ((cleanItem && cleanItem === refCountryName) || (cleanName && cleanName === refCountryName))) {
-      return true;
-    }
-    if (!ref.country && refName && ((cleanItem && cleanItem === refName) || (cleanName && cleanName === refName))) {
-      return true;
-    }
+  if (MATCHES_LEAGUE_CACHE.size > 8000) {
+    MATCHES_LEAGUE_CACHE.clear();
   }
-
-  return false;
+  MATCHES_LEAGUE_CACHE.set(pairKey, result);
+  return result;
 }
 
 /**
@@ -800,6 +831,8 @@ const YOUTH_ACADEMY_PATTERN =
 const WOMEN_SENIOR_PATTERN =
   /\b(?:women(?:'?s)?|woman|femenin[oa]|femenil|feminin[ae]?|frauen|vrouwen|damer|kvinner|donne|femminile|ladies|girls|nwsl|wsl|uwcl|sznl\s+women|liga\s*f|we\s+league)\b/i;
 
+const CLASSIFY_TIER_CACHE = new Map<string, LeagueScoringTier>();
+
 /**
  * Segregates high-variance novelty small-sided leagues, youth/reserve tiers,
  * and women's competitions from standard senior 11v11 men's baselines.
@@ -809,6 +842,10 @@ export function classifyLeagueTier(
   leagueName?: string | null,
   stage?: string | null
 ): LeagueScoringTier {
+  const key = `${league || ''}\u0000${leagueName || ''}\u0000${stage || ''}`;
+  const cached = CLASSIFY_TIER_CACHE.get(key);
+  if (cached !== undefined) return cached;
+
   const text = [league, leagueName, stage]
     .filter(Boolean)
     .join(' ')
@@ -817,16 +854,24 @@ export function classifyLeagueTier(
     .replace(/\s+/g, ' ')
     .trim();
 
-  if (!text) return 'SENIOR_11V11';
-  if (NOVELTY_SMALL_SIDED_PATTERN.test(text)) return 'NOVELTY_SMALL_SIDED';
-  if (YOUTH_ACADEMY_PATTERN.test(text)) return 'YOUTH_ACADEMY';
-  if (WOMEN_SENIOR_PATTERN.test(text) || /\(\s*[wf]\s*\)/i.test(text) || /\s[wf]$/i.test(text)) return 'WOMEN_SENIOR';
-  return 'SENIOR_11V11';
+  let tier: LeagueScoringTier = 'SENIOR_11V11';
+  if (text) {
+    if (NOVELTY_SMALL_SIDED_PATTERN.test(text)) tier = 'NOVELTY_SMALL_SIDED';
+    else if (YOUTH_ACADEMY_PATTERN.test(text)) tier = 'YOUTH_ACADEMY';
+    else if (WOMEN_SENIOR_PATTERN.test(text) || /\(\s*[wf]\s*\)/i.test(text) || /\s[wf]$/i.test(text)) tier = 'WOMEN_SENIOR';
+  }
+
+  if (CLASSIFY_TIER_CACHE.size > 4000) {
+    CLASSIFY_TIER_CACHE.clear();
+  }
+  CLASSIFY_TIER_CACHE.set(key, tier);
+  return tier;
 }
 
 const FRIENDLY_COMP_PATTERN = /\b(?:friendly|friendlies|club\s+friendly)\b/i;
 const NEUTRAL_OR_CUP_COMP_PATTERN =
   /\b(?:nations\s+league|qualification|qualifiers|world\s+cup|euro\s+u|afcon|africa\s+cup|asian\s+cup|concacaf|copa\s+america|play\s*offs?|play-?in|preliminary|trophy|fa\s+cup|copa|pokal|coupe|coppa)\b/i;
+const COMP_HA_SCALE_CACHE = new Map<string, number>();
 
 /**
  * Returns empirical home-advantage dampening scale by competition format.
@@ -837,6 +882,10 @@ export function getCompetitionHomeAdvantageScale(
   leagueName?: string | null,
   stage?: string | null
 ): number {
+  const key = `${league || ''}\u0000${leagueName || ''}\u0000${stage || ''}`;
+  const cached = COMP_HA_SCALE_CACHE.get(key);
+  if (cached !== undefined) return cached;
+
   const text = [league, leagueName, stage]
     .filter(Boolean)
     .join(' ')
@@ -845,10 +894,17 @@ export function getCompetitionHomeAdvantageScale(
     .replace(/\s+/g, ' ')
     .trim();
 
-  if (!text) return 1.0;
-  if (FRIENDLY_COMP_PATTERN.test(text)) return 0.50;
-  if (NEUTRAL_OR_CUP_COMP_PATTERN.test(text)) return 0.72;
-  return 1.0;
+  let scale = 1.0;
+  if (text) {
+    if (FRIENDLY_COMP_PATTERN.test(text)) scale = 0.50;
+    else if (NEUTRAL_OR_CUP_COMP_PATTERN.test(text)) scale = 0.72;
+  }
+
+  if (COMP_HA_SCALE_CACHE.size > 4000) {
+    COMP_HA_SCALE_CACHE.clear();
+  }
+  COMP_HA_SCALE_CACHE.set(key, scale);
+  return scale;
 }
 
 /**
@@ -994,5 +1050,132 @@ export function resolveDisplayCompetitionName(
 
   return 'League';
 }
+
+interface LeagueBucket<T> {
+  div: string | undefined;
+  leagueName: string | undefined;
+  matches: T[];
+}
+
+interface LeagueUniverseBucketIndex<T> {
+  buckets: Array<LeagueBucket<T>>;
+  epoch: number;
+  queryCache: Map<string, T[]>;
+}
+
+const leagueUniverseBucketCache = new WeakMap<object, LeagueUniverseBucketIndex<any>>();
+
+function getOrBuildLeagueBucketIndex<T extends { div?: string; leagueName?: string }>(
+  allMatches: T[]
+): LeagueUniverseBucketIndex<T> {
+  let idx = leagueUniverseBucketCache.get(allMatches) as LeagueUniverseBucketIndex<T> | undefined;
+  if (idx) {
+    if (idx.epoch !== leagueMapperEpoch) {
+      idx.queryCache.clear();
+      idx.epoch = leagueMapperEpoch;
+    }
+    return idx;
+  }
+
+  const byKey = new Map<string, LeagueBucket<T>>();
+  for (let i = 0; i < allMatches.length; i++) {
+    const m = allMatches[i];
+    const div = m.div;
+    const leagueName = m.leagueName;
+    const key = `${div || ''}\u0000${leagueName || ''}`;
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = { div, leagueName, matches: [] };
+      byKey.set(key, bucket);
+    }
+    bucket.matches.push(m);
+  }
+
+  idx = {
+    buckets: Array.from(byKey.values()),
+    epoch: leagueMapperEpoch,
+    queryCache: new Map<string, T[]>(),
+  };
+  leagueUniverseBucketCache.set(allMatches, idx);
+  return idx;
+}
+
+/**
+ * WeakMap-indexed league filter matching:
+ * `(targetLeague && matchesLeague(m.div, m.leagueName, targetLeague)) || (targetLeagueName && matchesLeague(m.div, m.leagueName, targetLeagueName))`
+ * Tests only unique league headers (~100-250) instead of scanning all 25k+ rows per call.
+ */
+export function getMatchesForLeague<T extends { div?: string; leagueName?: string }>(
+  allMatches: T[],
+  league?: string,
+  leagueName?: string
+): T[] {
+  if (!allMatches || allMatches.length === 0) return [];
+  const targetLeague = league && league !== 'ALL' ? league : '';
+  const targetLeagueName = leagueName && leagueName !== 'ALL' ? leagueName : '';
+  if (!targetLeague && !targetLeagueName) return [];
+
+  const idx = getOrBuildLeagueBucketIndex(allMatches);
+  const qKey = `${targetLeague}\u0000${targetLeagueName}`;
+  const cached = idx.queryCache.get(qKey);
+  if (cached) return cached;
+
+  const matchedBuckets: Array<LeagueBucket<T>> = [];
+  let totalLen = 0;
+  for (let i = 0; i < idx.buckets.length; i++) {
+    const b = idx.buckets[i];
+    if (
+      (targetLeague && matchesLeague(b.div, b.leagueName, targetLeague)) ||
+      (targetLeagueName && matchesLeague(b.div, b.leagueName, targetLeagueName))
+    ) {
+      matchedBuckets.push(b);
+      totalLen += b.matches.length;
+    }
+  }
+
+  let out: T[];
+  if (matchedBuckets.length === 0) {
+    out = [];
+  } else if (matchedBuckets.length === 1) {
+    // Direct reference to single disjoint bucket (0 extra array allocation, preserves original order)
+    out = matchedBuckets[0].matches;
+  } else {
+    // Preserve exact filter order only if needed? Order-invariant for historical context, or push buckets:
+    out = new Array<T>(totalLen);
+    let pos = 0;
+    for (let i = 0; i < matchedBuckets.length; i++) {
+      const arr = matchedBuckets[i].matches;
+      for (let j = 0; j < arr.length; j++) {
+        out[pos++] = arr[j];
+      }
+    }
+  }
+
+  if (idx.queryCache.size >= 120) {
+    idx.queryCache.clear();
+  }
+  idx.queryCache.set(qKey, out);
+  return out;
+}
+
+/**
+ * Fast O(unique leagues) check whether any match in `allMatches` satisfies `matchesLeague(m.div, m.leagueName, targetQuery)`.
+ */
+export function hasAnyMatchesForLeague<T extends { div?: string; leagueName?: string }>(
+  allMatches: T[],
+  targetQuery?: string
+): boolean {
+  if (!allMatches || allMatches.length === 0) return false;
+  if (!targetQuery || targetQuery === 'ALL') return true;
+  const idx = getOrBuildLeagueBucketIndex(allMatches);
+  for (let i = 0; i < idx.buckets.length; i++) {
+    const b = idx.buckets[i];
+    if (matchesLeague(b.div, b.leagueName, targetQuery)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 
 

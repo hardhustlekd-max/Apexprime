@@ -214,6 +214,20 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [excludeVolatileLeaguesLocal, setExcludeVolatileLeaguesLocal] = useState<boolean>(
     settings?.excludeVolatileLeagues !== false
   );
+  const [disableAutoLoggingLocal, setDisableAutoLoggingLocal] = useState<boolean>(
+    Boolean(settings?.disableAutoLogging)
+  );
+
+  useEffect(() => {
+    if (settings?.disableAutoLogging !== undefined) {
+      setDisableAutoLoggingLocal(Boolean(settings.disableAutoLogging));
+    }
+  }, [settings?.disableAutoLogging]);
+
+  const handleToggleDisableAutoLogging = (disabled: boolean) => {
+    setDisableAutoLoggingLocal(disabled);
+    onSaveSettings({ disableAutoLogging: disabled }, { skipOverlay: true });
+  };
   const [volatilitySearch, setVolatilitySearch] = usePersistedState<string>(
     'settings.volatilitySearch',
     ''
@@ -701,6 +715,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       homeAdvantageFactor: settings.homeAdvantageFactor ?? 1.12,
       formDecayRate: settings.formDecayRate ?? 0.85,
       excludeVolatileLeagues: excludeVolatileLeaguesLocal,
+      disableAutoLogging: disableAutoLoggingLocal,
     });
   };
 
@@ -861,6 +876,8 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   setIsConfirmingWipeAll={setIsConfirmingWipeAll}
                   isWipingAll={isWipingAll}
                   onConfirmFactoryReset={() => void handleClearAllVolumeAndCache()}
+                  disableAutoLogging={disableAutoLoggingLocal}
+                  onToggleDisableAutoLogging={handleToggleDisableAutoLogging}
                 />
               )}
 

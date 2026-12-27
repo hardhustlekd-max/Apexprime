@@ -46,6 +46,53 @@ export function notifyDbMutation(domain: DbMutationDomain = 'all'): void {
 export const DATA_DIR = PERSISTENT_DATA_DIR;
 export const DB_PATH = path.join(DATA_DIR, 'football_engine.db');
 const GATE_STATE_PATH = path.join(DATA_DIR, '.load_data_gate.json');
+const LOGGING_GATE_PATH = path.join(DATA_DIR, '.logging_gate.json');
+
+export function persistLoggingGateFile(disableAutoLogging: boolean): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(
+      LOGGING_GATE_PATH,
+      JSON.stringify({ disableAutoLogging, updatedAt: new Date().toISOString() }),
+      'utf-8'
+    );
+  } catch (err: any) {
+    console.warn('[SQLite] Failed to persist Logging gate state:', err?.message || err);
+  }
+}
+
+export function readPersistedLoggingGate(): { disableAutoLogging: boolean } {
+  try {
+    if (
+      process.env.DISABLE_AUTO_LOGGING === 'true' ||
+      process.env.DISABLE_AUTO_LOGGING === '1' ||
+      (Array.isArray(process.argv) && process.argv.includes('--disable-auto-logging'))
+    ) {
+      return { disableAutoLogging: true };
+    }
+    if (!fs.existsSync(LOGGING_GATE_PATH)) {
+      return { disableAutoLogging: false };
+    }
+    const raw = fs.readFileSync(LOGGING_GATE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return {
+      disableAutoLogging: Boolean(parsed?.disableAutoLogging),
+    };
+  } catch {
+    return { disableAutoLogging: false };
+  }
+}
+
+export function restoreLoggingGateIfPersisted(): boolean {
+  const gate = readPersistedLoggingGate();
+  if (gate.disableAutoLogging) {
+    loggerService.setAutoLoggingDisabled(true, { silent: true });
+    return true;
+  }
+  return false;
+}
 
 function persistLoadDataGateFile(enabled: boolean, scrapingEnabled: boolean): void {
   try {
@@ -920,32 +967,166 @@ export function getSqliteDb(): Database.Database {
   return rawDbInstance;
 }
 
+const MAX_CACHED_STATEMENTS_PER_DB = 200;
+const STATEMENT_WRAPPER_CACHE = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+
+export function clearSqliteStatementCache(targetDb?: Database.Database | null): void {
+  const db = targetDb || rawDbInstance;
+  if (db) {
+    STATEMENT_WRAPPER_CACHE.delete(db);
+  }
+}
+
+function getCachedStatementMap(db: Database.Database): Map<string, Database.Statement> {
+  let map = STATEMENT_WRAPPER_CACHE.get(db);
+  if (!map) {
+    map = new Map<string, Database.Statement>();
+    STATEMENT_WRAPPER_CACHE.set(db, map);
+  }
+  return map;
+}
+
 function wrapStatementWithCorruptionRecovery(sql: string, initialStmt: Database.Statement): Database.Statement {
   let currentStmt = initialStmt;
-  return new Proxy(initialStmt, {
-    get(target, prop, receiver) {
-      const value = Reflect.get(currentStmt, prop, currentStmt);
-      if (typeof value !== 'function') {
-        return value;
-      }
-      if (prop === 'run' || prop === 'get' || prop === 'all' || prop === 'iterate') {
-        return function (...args: any[]) {
-          try {
-            return (currentStmt as any)[prop](...args);
-          } catch (err: any) {
-            if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-              const freshDb = recoverCorruptedSqliteDb();
-              currentStmt = freshDb.prepare(sql);
-              return (currentStmt as any)[prop](...args);
-            }
-            throw err;
-          }
-        };
-      }
-      return value.bind(currentStmt);
+  const recoverAndRun = (method: 'run' | 'get' | 'all' | 'iterate', args: any[]) => {
+    const freshDb = recoverCorruptedSqliteDb();
+    clearSqliteStatementCache(freshDb);
+    currentStmt = freshDb.prepare(sql);
+    return (currentStmt as any)[method](...args);
+  };
+
+  const wrapper: any = {
+    get source() {
+      return currentStmt.source;
     },
-  });
+    get reader() {
+      return currentStmt.reader;
+    },
+    get readonly() {
+      return currentStmt.readonly;
+    },
+    get busy() {
+      return currentStmt.busy;
+    },
+    get database() {
+      return currentStmt.database;
+    },
+    run(...args: any[]) {
+      try {
+        return currentStmt.run(...args);
+      } catch (err: any) {
+        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
+          return recoverAndRun('run', args);
+        }
+        throw err;
+      }
+    },
+    get(...args: any[]) {
+      try {
+        return currentStmt.get(...args);
+      } catch (err: any) {
+        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
+          return recoverAndRun('get', args);
+        }
+        throw err;
+      }
+    },
+    all(...args: any[]) {
+      try {
+        return currentStmt.all(...args);
+      } catch (err: any) {
+        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
+          return recoverAndRun('all', args);
+        }
+        throw err;
+      }
+    },
+    iterate(...args: any[]) {
+      try {
+        return currentStmt.iterate(...args);
+      } catch (err: any) {
+        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
+          return recoverAndRun('iterate', args);
+        }
+        throw err;
+      }
+    },
+    columns() {
+      return currentStmt.columns();
+    },
+    bind(...args: any[]) {
+      const freshStmt = getSqliteDb().prepare(sql);
+      freshStmt.bind(...args);
+      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
+    },
+    pluck(toggleState?: boolean) {
+      const freshStmt = getSqliteDb().prepare(sql);
+      freshStmt.pluck(toggleState);
+      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
+    },
+    expand(toggleState?: boolean) {
+      const freshStmt = getSqliteDb().prepare(sql);
+      freshStmt.expand(toggleState);
+      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
+    },
+    raw(toggleState?: boolean) {
+      const freshStmt = getSqliteDb().prepare(sql);
+      freshStmt.raw(toggleState);
+      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
+    },
+    safeIntegers(toggleState?: boolean) {
+      const freshStmt = getSqliteDb().prepare(sql);
+      freshStmt.safeIntegers(toggleState);
+      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
+    },
+  };
+  return wrapper as Database.Statement;
 }
+
+const prepareFn = (sql: string): Database.Statement => {
+  const db = getSqliteDb();
+  const stmtCache = getCachedStatementMap(db);
+  const cached = stmtCache.get(sql);
+  if (cached) {
+    return cached;
+  }
+  try {
+    const stmt = db.prepare(sql);
+    const wrapped = wrapStatementWithCorruptionRecovery(sql, stmt);
+    if (stmtCache.size >= MAX_CACHED_STATEMENTS_PER_DB) {
+      const firstKey = stmtCache.keys().next().value;
+      if (firstKey !== undefined) stmtCache.delete(firstKey);
+    }
+    stmtCache.set(sql, wrapped);
+    return wrapped;
+  } catch (err: any) {
+    if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
+      const freshDb = recoverCorruptedSqliteDb();
+      const stmt = freshDb.prepare(sql);
+      const wrapped = wrapStatementWithCorruptionRecovery(sql, stmt);
+      getCachedStatementMap(freshDb).set(sql, wrapped);
+      return wrapped;
+    }
+    throw err;
+  }
+};
+
+const transactionFn = (fn: (...args: any[]) => any) => {
+  const db = getSqliteDb();
+  const tx = db.transaction(fn);
+  return function (...args: any[]) {
+    try {
+      return tx(...args);
+    } catch (err: any) {
+      if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
+        const freshDb = recoverCorruptedSqliteDb();
+        const freshTx = freshDb.transaction(fn);
+        return freshTx(...args);
+      }
+      throw err;
+    }
+  };
+};
 
 /**
  * Proxy wrapper for sqliteDb (covers DB methods, prepared statements, and transactions)
@@ -955,44 +1136,16 @@ export const sqliteDb: Database.Database = new Proxy({} as any, {
     if (!isSchemaInitialized && !isInitializingSchema && !isRecoveringDb && sqliteManualEnabled && !isShuttingDownSqlite) {
       initSqliteSchema();
     }
+    if (prop === 'prepare') {
+      return prepareFn;
+    }
+    if (prop === 'transaction') {
+      return transactionFn;
+    }
     const db = getSqliteDb();
     const value = Reflect.get(db, prop, receiver);
 
     if (typeof value === 'function') {
-      if (prop === 'prepare') {
-        return function (sql: string) {
-          try {
-            const stmt = db.prepare(sql);
-            return wrapStatementWithCorruptionRecovery(sql, stmt);
-          } catch (err: any) {
-            if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-              const freshDb = recoverCorruptedSqliteDb();
-              const stmt = freshDb.prepare(sql);
-              return wrapStatementWithCorruptionRecovery(sql, stmt);
-            }
-            throw err;
-          }
-        };
-      }
-
-      if (prop === 'transaction') {
-        return function (fn: (...args: any[]) => any) {
-          const tx = db.transaction(fn);
-          return function (...args: any[]) {
-            try {
-              return tx(...args);
-            } catch (err: any) {
-              if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-                const freshDb = recoverCorruptedSqliteDb();
-                const freshTx = freshDb.transaction(fn);
-                return freshTx(...args);
-              }
-              throw err;
-            }
-          };
-        };
-      }
-
       return function (...args: any[]) {
         try {
           return value.apply(db, args);
@@ -1914,6 +2067,7 @@ export function closeSqliteDb(options?: { forShutdown?: boolean }): void {
   notifySqliteCloseHooks();
   if (rawDbInstance) {
     try {
+      clearSqliteStatementCache(rawDbInstance);
       if (rawDbInstance.inTransaction) {
         try {
           rawDbInstance.exec('ROLLBACK');
@@ -2108,6 +2262,7 @@ export function factoryResetSqliteDb(): {
     `${DB_PATH}-shm`,
     `${DB_PATH}-journal`,
     GATE_STATE_PATH,
+    LOGGING_GATE_PATH,
   ];
   for (const target of primaryTargets) {
     try {

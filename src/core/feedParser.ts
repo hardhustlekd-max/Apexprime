@@ -154,6 +154,9 @@ const RESERVE_NAME_SUFFIX_PATTERNS = [
   { regex: /\breal\s+sociedad\s+sanse\b/, tag: 'RESERVE_B' },
 ];
 
+const EXTRACT_TEAM_CATEGORY_CACHE = new Map<string, TeamCategory>();
+const RESOLVE_TEAM_COHORT_CACHE = new Map<string, TeamCategory>();
+
 /**
  * Extracts a composite squad category encoding gender, format, youth age group, and reserve team level.
  * Guarantees Senior Men, Women, Women B/Youth, U17, U19, U21, U23, B/II/Atletic, C/III, and Futsal never cross-match.
@@ -163,79 +166,90 @@ export function extractTeamCategory(name?: string): TeamCategory {
   const raw = String(name).trim();
   if (!raw) return 'SENIOR';
 
+  const cached = EXTRACT_TEAM_CATEGORY_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+
   const withoutCountry = raw.replace(COUNTRY_PAREN_REGEX, ' ');
   const spaced = normSpacedTeam(withoutCountry);
   const rawLower = raw.toLowerCase();
 
+  let result: TeamCategory | undefined;
+
   // Small-sided / novelty sports (Futsal, Beach Soccer, Indoor, Kings League)
   if (/\b(?:futsal|beach\s*soccer|indoor|7v7|6v6|kings?\s*(?:league|cup|world)|baller\s*league)\b/.test(spaced)) {
-    return 'SMALL_SIDED';
-  }
+    result = 'SMALL_SIDED';
+  } else {
+    // Axis 1: Women / Gender marker
+    const isWomen =
+      /\b(?:women(?:'?s)?|woman|femenin[oa]|femenil|feminin[ae]?|frauen|vrouwen|damer|kvinner|donne|femminile|ladies|girls)\b/.test(spaced) ||
+      /\(\s*(?:w|f|fem|femenino|femenina|frauen|vrouwen|ladies)\s*\)/i.test(rawLower) ||
+      /(?:^|\s)(?:w|f)$/.test(spaced);
 
-  // Axis 1: Women / Gender marker
-  const isWomen =
-    /\b(?:women(?:'?s)?|woman|femenin[oa]|femenil|feminin[ae]?|frauen|vrouwen|damer|kvinner|donne|femminile|ladies|girls)\b/.test(spaced) ||
-    /\(\s*(?:w|f|fem|femenino|femenina|frauen|vrouwen|ladies)\s*\)/i.test(rawLower) ||
-    /(?:^|\s)(?:w|f)$/.test(spaced);
-
-  // Axis 2: Youth / Age group marker (U10..U23, Under 10..23, Jong, Juvenil, Primavera, Academy, Youth)
-  let ageOrReserve = '';
-  const youthAgeMatch = spaced.match(/\b(?:u|under)\s*(1[0-9]|2[0-3])\b/);
-  if (youthAgeMatch) {
-    ageOrReserve = `YOUTH_${youthAgeMatch[1]}`;
-  } else if (/\bjong\b/.test(spaced)) {
-    ageOrReserve = 'YOUTH_JONG';
-  } else if (/\b(?:youth|juvenil|junior|academy|primavera|next\s*gen|development)\b/.test(spaced)) {
-    ageOrReserve = 'YOUTH_GENERIC';
-  }
-
-  // Axis 3: Reserve / B / II / C / III / IV / Atletic / Castilla marker
-  if (!ageOrReserve) {
-    for (const pat of RESERVE_NAME_SUFFIX_PATTERNS) {
-      if (pat.regex.test(spaced)) {
-        ageOrReserve = pat.tag;
-        break;
-      }
+    // Axis 2: Youth / Age group marker (U10..U23, Under 10..23, Jong, Juvenil, Primavera, Academy, Youth)
+    let ageOrReserve = '';
+    const youthAgeMatch = spaced.match(/\b(?:u|under)\s*(1[0-9]|2[0-3])\b/);
+    if (youthAgeMatch) {
+      ageOrReserve = `YOUTH_${youthAgeMatch[1]}`;
+    } else if (/\bjong\b/.test(spaced)) {
+      ageOrReserve = 'YOUTH_JONG';
+    } else if (/\b(?:youth|juvenil|junior|academy|primavera|next\s*gen|development)\b/.test(spaced)) {
+      ageOrReserve = 'YOUTH_GENERIC';
     }
-  }
-  if (!ageOrReserve) {
-    // Handle patterns like "Barcelona B W" where a gender marker trails the reserve marker
-    const tokensNoGender = spaced
-      .split(' ')
-      .filter(Boolean)
-      .filter((t, idx, arr) => {
-        if (idx === arr.length - 1 && isWomen && (t === 'w' || t === 'f' || t === 'women' || t === 'femenino' || t === 'femenina' || t === 'frauen' || t === 'vrouwen' || t === 'ladies')) {
-          return false;
+
+    // Axis 3: Reserve / B / II / C / III / IV / Atletic / Castilla marker
+    if (!ageOrReserve) {
+      for (const pat of RESERVE_NAME_SUFFIX_PATTERNS) {
+        if (pat.regex.test(spaced)) {
+          ageOrReserve = pat.tag;
+          break;
         }
-        return true;
-      });
-    if (tokensNoGender.length >= 2) {
-      const last = tokensNoGender[tokensNoGender.length - 1];
-      if (last === 'b' || last === 'ii' || last === '2' || last === 'res' || last === 'reserve' || last === 'reserves' || last === '2nd') {
-        ageOrReserve = 'RESERVE_B';
-      } else if (last === 'c' || last === 'iii' || last === '3') {
-        ageOrReserve = 'RESERVE_C';
-      } else if (last === 'iv' || last === '4') {
-        ageOrReserve = 'RESERVE_IV';
       }
     }
-  }
-  if (!ageOrReserve) {
-    const parenRes = rawLower.match(/\(\s*(b|c|ii|iii|iv|2|3|res|reserves|youth|juv|juvenil|jong)\s*\)/i);
-    if (parenRes) {
-      const m = parenRes[1].toLowerCase();
-      if (m === 'b' || m === 'ii' || m === '2' || m === 'res' || m === 'reserves') ageOrReserve = 'RESERVE_B';
-      else if (m === 'c' || m === 'iii' || m === '3') ageOrReserve = 'RESERVE_C';
-      else if (m === 'iv') ageOrReserve = 'RESERVE_IV';
-      else if (m === 'jong') ageOrReserve = 'YOUTH_JONG';
-      else ageOrReserve = 'YOUTH_GENERIC';
+    if (!ageOrReserve) {
+      // Handle patterns like "Barcelona B W" where a gender marker trails the reserve marker
+      const tokensNoGender = spaced
+        .split(' ')
+        .filter(Boolean)
+        .filter((t, idx, arr) => {
+          if (idx === arr.length - 1 && isWomen && (t === 'w' || t === 'f' || t === 'women' || t === 'femenino' || t === 'femenina' || t === 'frauen' || t === 'vrouwen' || t === 'ladies')) {
+            return false;
+          }
+          return true;
+        });
+      if (tokensNoGender.length >= 2) {
+        const last = tokensNoGender[tokensNoGender.length - 1];
+        if (last === 'b' || last === 'ii' || last === '2' || last === 'res' || last === 'reserve' || last === 'reserves' || last === '2nd') {
+          ageOrReserve = 'RESERVE_B';
+        } else if (last === 'c' || last === 'iii' || last === '3') {
+          ageOrReserve = 'RESERVE_C';
+        } else if (last === 'iv' || last === '4') {
+          ageOrReserve = 'RESERVE_IV';
+        }
+      }
     }
+    if (!ageOrReserve) {
+      const parenRes = rawLower.match(/\(\s*(b|c|ii|iii|iv|2|3|res|reserves|youth|juv|juvenil|jong)\s*\)/i);
+      if (parenRes) {
+        const m = parenRes[1].toLowerCase();
+        if (m === 'b' || m === 'ii' || m === '2' || m === 'res' || m === 'reserves') ageOrReserve = 'RESERVE_B';
+        else if (m === 'c' || m === 'iii' || m === '3') ageOrReserve = 'RESERVE_C';
+        else if (m === 'iv') ageOrReserve = 'RESERVE_IV';
+        else if (m === 'jong') ageOrReserve = 'YOUTH_JONG';
+        else ageOrReserve = 'YOUTH_GENERIC';
+      }
+    }
+
+    if (isWomen && ageOrReserve) result = `WOMEN_${ageOrReserve}`;
+    else if (isWomen) result = 'WOMEN';
+    else if (ageOrReserve) result = ageOrReserve;
+    else result = 'SENIOR';
   }
 
-  if (isWomen && ageOrReserve) return `WOMEN_${ageOrReserve}`;
-  if (isWomen) return 'WOMEN';
-  if (ageOrReserve) return ageOrReserve;
-  return 'SENIOR';
+  if (EXTRACT_TEAM_CATEGORY_CACHE.size > 8000) {
+    EXTRACT_TEAM_CATEGORY_CACHE.clear();
+  }
+  EXTRACT_TEAM_CATEGORY_CACHE.set(raw, result);
+  return result;
 }
 
 /**
@@ -246,33 +260,40 @@ export function resolveTeamCohort(
   teamName?: string,
   competition?: CompetitionContext | string | null
 ): TeamCategory {
-  const baseCat = extractTeamCategory(teamName);
-  if (!competition) return baseCat;
+  if (!competition) return extractTeamCategory(teamName);
 
   const compDiv = typeof competition === 'string' ? undefined : competition.div;
   const compName = typeof competition === 'string' ? competition : competition.leagueName;
   const compStage = typeof competition === 'string' ? undefined : competition.stage;
+  if (!compDiv && !compName && !compStage) return extractTeamCategory(teamName);
+
+  const cacheKey = `${teamName || ''}\u0000${compDiv || ''}\u0000${compName || ''}\u0000${compStage || ''}`;
+  const cached = RESOLVE_TEAM_COHORT_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const baseCat = extractTeamCategory(teamName);
   const compText = [compDiv, compName, compStage].filter(Boolean).join(' ').toLowerCase().replace(/[_-]+/g, ' ');
-  if (!compText) return baseCat;
-
-  const tier = classifyLeagueTier(compDiv, compName, compStage);
-  if (tier === 'NOVELTY_SMALL_SIDED') {
-    return 'SMALL_SIDED';
+  let result = baseCat;
+  if (compText) {
+    const tier = classifyLeagueTier(compDiv, compName, compStage);
+    if (tier === 'NOVELTY_SMALL_SIDED') {
+      result = 'SMALL_SIDED';
+    } else if (tier === 'WOMEN_SENIOR' && !baseCat.startsWith('WOMEN')) {
+      // Only upgrade SENIOR (or un-aged categories) with explicit competition tier info
+      result = baseCat === 'SENIOR' ? 'WOMEN' : `WOMEN_${baseCat}`;
+    } else if (tier === 'YOUTH_ACADEMY') {
+      const compAgeMatch = compText.match(/\b(?:u|under)\s*-?\s*(1[0-9]|2[0-3])\b/);
+      const compAgeCat = compAgeMatch ? `YOUTH_${compAgeMatch[1]}` : 'YOUTH_GENERIC';
+      if (baseCat === 'SENIOR') result = compAgeCat;
+      else if (baseCat === 'WOMEN') result = `WOMEN_${compAgeCat}`;
+    }
   }
 
-  // Only upgrade SENIOR (or un-aged categories) with explicit competition tier info
-  if (tier === 'WOMEN_SENIOR' && !baseCat.startsWith('WOMEN')) {
-    return baseCat === 'SENIOR' ? 'WOMEN' : `WOMEN_${baseCat}`;
+  if (RESOLVE_TEAM_COHORT_CACHE.size > 8000) {
+    RESOLVE_TEAM_COHORT_CACHE.clear();
   }
-
-  if (tier === 'YOUTH_ACADEMY') {
-    const compAgeMatch = compText.match(/\b(?:u|under)\s*-?\s*(1[0-9]|2[0-3])\b/);
-    const compAgeCat = compAgeMatch ? `YOUTH_${compAgeMatch[1]}` : 'YOUTH_GENERIC';
-    if (baseCat === 'SENIOR') return compAgeCat;
-    if (baseCat === 'WOMEN') return `WOMEN_${compAgeCat}`;
-  }
-
-  return baseCat;
+  RESOLVE_TEAM_COHORT_CACHE.set(cacheKey, result);
+  return result;
 }
 
 /**
@@ -394,6 +415,10 @@ interface TeamProfile {
   padded: string;
   tokens: string[];
   canonicalTokens: string[];
+  canonicalTokenSet: Set<string>;
+  shortNormKey: string;
+  coreTokens: string[];
+  coreTokenSet: Set<string>;
 }
 
 const teamProfileCache = new Map<string, TeamProfile>();
@@ -417,6 +442,20 @@ function getTeamProfile(name?: string): TeamProfile | null {
   const tokens = spaced.split(' ').filter(Boolean);
   const canonicalTokens = tokens.map((t) => COMMON_TEAM_TOKEN_SYNONYMS[t] || t);
   const canonicalCompact = canonicalTokens.join('');
+  const canonicalTokenSet = new Set(canonicalTokens);
+  const nonAffixTokens: string[] = [];
+  const coreTokens: string[] = [];
+  for (let i = 0; i < canonicalTokens.length; i++) {
+    const t = canonicalTokens[i];
+    if (!TEAM_AFFIX_SET.has(t)) {
+      nonAffixTokens.push(t);
+      if (t.length >= 2) {
+        coreTokens.push(t);
+      }
+    }
+  }
+  const shortNormKey = nonAffixTokens.join('');
+  const coreTokenSet = new Set(coreTokens);
   const profile: TeamProfile = {
     category,
     compact,
@@ -426,9 +465,13 @@ function getTeamProfile(name?: string): TeamProfile | null {
     padded: ` ${spaced} `,
     tokens,
     canonicalTokens,
+    canonicalTokenSet,
+    shortNormKey,
+    coreTokens,
+    coreTokenSet,
   };
 
-  if (teamProfileCache.size > 15000) {
+  if (teamProfileCache.size > 10000) {
     teamProfileCache.clear();
   }
   teamProfileCache.set(name, profile);
@@ -436,17 +479,22 @@ function getTeamProfile(name?: string): TeamProfile | null {
 }
 
 function isEcuadorBarcelonaScMismatch(pA: TeamProfile, pB: TeamProfile): boolean {
-  const isBarcaA = pA.coreCompact === 'barcelona';
-  const isBarcaB = pB.coreCompact === 'barcelona';
-  if (!isBarcaA || !isBarcaB) return false;
+  if (pA.coreCompact !== 'barcelona' || pB.coreCompact !== 'barcelona') return false;
   const aIsSc = pA.tokens.length >= 2 && pA.tokens[pA.tokens.length - 1] === 'sc';
   const bIsSc = pB.tokens.length >= 2 && pB.tokens[pB.tokens.length - 1] === 'sc';
   return aIsSc !== bIsSc;
 }
 
 function hasIncompatibleExtraTokens(shorter: TeamProfile, longer: TeamProfile): boolean {
-  const shortSet = new Set(shorter.canonicalTokens);
-  const firstMatchIdx = longer.canonicalTokens.findIndex((t) => shortSet.has(t));
+  const shortSet = shorter.canonicalTokenSet;
+  let firstMatchIdx = -1;
+  let lastMatchIdx = -1;
+  for (let i = 0; i < longer.canonicalTokens.length; i++) {
+    if (shortSet.has(longer.canonicalTokens[i])) {
+      if (firstMatchIdx === -1) firstMatchIdx = i;
+      lastMatchIdx = i;
+    }
+  }
   if (firstMatchIdx > 0) {
     // Reject distinct club prefixes before the shared name (e.g. "Rayo de Barcelona" vs "Barcelona")
     for (let i = 0; i < firstMatchIdx; i++) {
@@ -456,19 +504,12 @@ function hasIncompatibleExtraTokens(shorter: TeamProfile, longer: TeamProfile): 
       }
     }
   }
-  const shortNormKey = shorter.canonicalTokens.filter((t) => !TEAM_AFFIX_SET.has(t)).join('');
-  const isAmbiguousCityOnly = AMBIGUOUS_MULTI_CLUB_CITIES.has(shortNormKey);
-  const lastMatchIdx = (() => {
-    for (let i = longer.canonicalTokens.length - 1; i >= 0; i--) {
-      if (shortSet.has(longer.canonicalTokens[i])) return i;
-    }
-    return -1;
-  })();
+  const isAmbiguousCityOnly = AMBIGUOUS_MULTI_CLUB_CITIES.has(shorter.shortNormKey);
 
   for (let i = 0; i < longer.canonicalTokens.length; i++) {
     const tok = longer.canonicalTokens[i];
-    const rawTok = longer.tokens[i];
     if (shortSet.has(tok)) continue;
+    const rawTok = longer.tokens[i];
     // Allow trailing English-style "Athletic" (e.g. "Charlton" <-> "Charlton Athletic", "Wigan" <-> "Wigan Athletic")
     // while strictly blocking prefix "Athletic"/"Atletico"/"Atletic" (e.g. "Atletico Madrid" vs "Madrid").
     if (rawTok === 'athletic' && i > lastMatchIdx && !isAmbiguousCityOnly) {
@@ -496,13 +537,13 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
   if (pTarget.canonicalCompact && pCand.canonicalCompact && pTarget.canonicalCompact === pCand.canonicalCompact) return 950;
   if (pTarget.coreCompact && pCand.coreCompact && pTarget.coreCompact === pCand.coreCompact) return 800;
 
-  if (pTarget.padded.includes(pCand.padded) && pCand.compact.length >= 3) {
+  if (pCand.compact.length >= 3 && pTarget.padded.includes(pCand.padded)) {
     if (!hasIncompatibleExtraTokens(pCand, pTarget)) {
       return 400 + Math.round((pCand.compact.length / pTarget.compact.length) * 100);
     }
     return 0;
   }
-  if (pCand.padded.includes(pTarget.padded) && pTarget.compact.length >= 3) {
+  if (pTarget.compact.length >= 3 && pCand.padded.includes(pTarget.padded)) {
     if (!hasIncompatibleExtraTokens(pTarget, pCand)) {
       return 400 + Math.round((pTarget.compact.length / pCand.compact.length) * 100);
     }
@@ -524,14 +565,18 @@ function scoreTeamProfiles(pTarget: TeamProfile, pCand: TeamProfile): number {
     }
   }
 
-  const coreTargetTokens = pTarget.canonicalTokens.filter((t) => !TEAM_AFFIX_SET.has(t) && t.length >= 2);
-  const coreCandTokens = pCand.canonicalTokens.filter((t) => !TEAM_AFFIX_SET.has(t) && t.length >= 2);
-  const setTarget = new Set(coreTargetTokens);
-  const setCand = new Set(coreCandTokens);
+  const setTarget = pTarget.coreTokenSet;
+  const setCand = pCand.coreTokenSet;
+  if (setTarget.size === 0 || setCand.size === 0) return 0;
+
   let sharedCount = 0;
-  for (const t of setTarget) {
-    if (setCand.has(t)) {
-      sharedCount++;
+  if (setTarget.size <= setCand.size) {
+    for (const t of setTarget) {
+      if (setCand.has(t)) sharedCount++;
+    }
+  } else {
+    for (const t of setCand) {
+      if (setTarget.has(t)) sharedCount++;
     }
   }
   const minTokens = Math.min(setTarget.size, setCand.size);
@@ -574,12 +619,37 @@ export function resolveTeamSide(
   return homeScore >= awayScore ? 'HOME' : 'AWAY';
 }
 
+interface TeamIndexEntry<T> {
+  rawName: string;
+  profile: TeamProfile;
+  matches: T[];
+}
+
+interface TeamCohortBucket<T> {
+  byCompact: Map<string, TeamIndexEntry<T>[]>;
+  byCanonicalCompact: Map<string, TeamIndexEntry<T>[]>;
+  byCoreCompact: Map<string, TeamIndexEntry<T>[]>;
+  byToken: Map<string, TeamIndexEntry<T>[]>;
+  byHead5: Map<string, TeamIndexEntry<T>[]>;
+  byGram5: Map<string, TeamIndexEntry<T>[]>;
+}
+
 interface TeamUniverseIndex<T> {
-  uniqueTeams: Array<{ rawName: string; profile: TeamProfile; matches: T[] }>;
+  byCohort: Map<TeamCategory, TeamCohortBucket<T>>;
   resultCache: Map<string, T[]>;
 }
 
 const teamUniverseIndexCache = new WeakMap<object, TeamUniverseIndex<any>>();
+
+function pushBucketItem<T>(map: Map<string, TeamIndexEntry<T>[]>, key: string, item: TeamIndexEntry<T>): void {
+  if (!key) return;
+  let arr = map.get(key);
+  if (!arr) {
+    map.set(key, [item]);
+  } else if (arr[arr.length - 1] !== item) {
+    arr.push(item);
+  }
+}
 
 /**
  * Fast WeakMap-indexed team historical match lookup with strict cohort isolation
@@ -596,7 +666,25 @@ export function getTeamHistoricalMatches<
 
   let index = teamUniverseIndexCache.get(allMatches) as TeamUniverseIndex<T> | undefined;
   if (!index) {
-    const byKey = new Map<string, { rawName: string; profile: TeamProfile; matches: T[] }>();
+    const byKey = new Map<string, TeamIndexEntry<T>>();
+    const byCohort = new Map<TeamCategory, TeamCohortBucket<T>>();
+
+    const getOrCreateCohortBucket = (cohort: TeamCategory): TeamCohortBucket<T> => {
+      let cb = byCohort.get(cohort);
+      if (!cb) {
+        cb = {
+          byCompact: new Map(),
+          byCanonicalCompact: new Map(),
+          byCoreCompact: new Map(),
+          byToken: new Map(),
+          byHead5: new Map(),
+          byGram5: new Map(),
+        };
+        byCohort.set(cohort, cb);
+      }
+      return cb;
+    };
+
     const addMatchForTeam = (raw: string, match: T) => {
       if (!raw) return;
       const cohort = resolveTeamCohort(raw, {
@@ -613,6 +701,21 @@ export function getTeamHistoricalMatches<
           baseProfile.category === cohort ? baseProfile : { ...baseProfile, category: cohort };
         entry = { rawName: raw, profile, matches: [] };
         byKey.set(bucketKey, entry);
+
+        const cb = getOrCreateCohortBucket(cohort);
+        pushBucketItem(cb.byCompact, profile.compact, entry);
+        if (profile.canonicalCompact) pushBucketItem(cb.byCanonicalCompact, profile.canonicalCompact, entry);
+        if (profile.coreCompact) pushBucketItem(cb.byCoreCompact, profile.coreCompact, entry);
+        for (let t = 0; t < profile.canonicalTokens.length; t++) {
+          pushBucketItem(cb.byToken, profile.canonicalTokens[t], entry);
+        }
+        if (profile.compact.length >= 5) {
+          pushBucketItem(cb.byHead5, profile.compact.slice(0, 5), entry);
+          const maxStart = profile.compact.length - 5;
+          for (let g = 0; g <= maxStart; g++) {
+            pushBucketItem(cb.byGram5, profile.compact.slice(g, g + 5), entry);
+          }
+        }
       }
       const list = entry.matches;
       if (list[list.length - 1] !== match) {
@@ -620,7 +723,8 @@ export function getTeamHistoricalMatches<
       }
     };
 
-    for (const m of allMatches) {
+    for (let i = 0; i < allMatches.length; i++) {
+      const m = allMatches[i];
       addMatchForTeam(m.homeTeam, m);
       if (m.awayTeam !== m.homeTeam) {
         addMatchForTeam(m.awayTeam, m);
@@ -628,7 +732,7 @@ export function getTeamHistoricalMatches<
     }
 
     index = {
-      uniqueTeams: Array.from(byKey.values()),
+      byCohort,
       resultCache: new Map<string, T[]>(),
     };
     teamUniverseIndexCache.set(allMatches, index);
@@ -639,6 +743,13 @@ export function getTeamHistoricalMatches<
   const cached = index.resultCache.get(cacheKey);
   if (cached) return cached;
 
+  const cb = index.byCohort.get(targetCohort);
+  if (!cb) {
+    if (index.resultCache.size >= 10000) index.resultCache.clear();
+    index.resultCache.set(cacheKey, []);
+    return [];
+  }
+
   const baseTargetProfile = getTeamProfile(teamName);
   if (!baseTargetProfile) return [];
   const targetProfile: TeamProfile =
@@ -646,16 +757,57 @@ export function getTeamHistoricalMatches<
       ? baseTargetProfile
       : { ...baseTargetProfile, category: targetCohort };
 
-  const matchedSet = new Set<T>();
-  for (const item of index.uniqueTeams) {
-    if (scoreTeamProfiles(targetProfile, item.profile) > 0) {
-      for (const m of item.matches) {
-        matchedSet.add(m);
-      }
+  const candidates = new Set<TeamIndexEntry<T>>();
+  const collect = (arr?: TeamIndexEntry<T>[]) => {
+    if (!arr) return;
+    for (let i = 0; i < arr.length; i++) {
+      candidates.add(arr[i]);
+    }
+  };
+
+  collect(cb.byCompact.get(targetProfile.compact));
+  if (targetProfile.canonicalCompact) collect(cb.byCanonicalCompact.get(targetProfile.canonicalCompact));
+  if (targetProfile.coreCompact) collect(cb.byCoreCompact.get(targetProfile.coreCompact));
+  for (let i = 0; i < targetProfile.canonicalTokens.length; i++) {
+    collect(cb.byToken.get(targetProfile.canonicalTokens[i]));
+  }
+  if (targetProfile.compact.length >= 5) {
+    collect(cb.byGram5.get(targetProfile.compact.slice(0, 5)));
+    const maxStart = targetProfile.compact.length - 5;
+    for (let g = 0; g <= maxStart; g++) {
+      collect(cb.byHead5.get(targetProfile.compact.slice(g, g + 5)));
     }
   }
 
-  const result = Array.from(matchedSet);
+  let result: T[];
+  if (candidates.size === 0) {
+    result = [];
+  } else {
+    const matchedItems: TeamIndexEntry<T>[] = [];
+    for (const item of candidates) {
+      if (scoreTeamProfiles(targetProfile, item.profile) > 0) {
+        matchedItems.push(item);
+      }
+    }
+    if (matchedItems.length === 0) {
+      result = [];
+    } else if (matchedItems.length === 1) {
+      result = matchedItems[0].matches;
+    } else {
+      const matchedSet = new Set<T>();
+      for (let i = 0; i < matchedItems.length; i++) {
+        const list = matchedItems[i].matches;
+        for (let j = 0; j < list.length; j++) {
+          matchedSet.add(list[j]);
+        }
+      }
+      result = Array.from(matchedSet);
+    }
+  }
+
+  if (index.resultCache.size >= 10000) {
+    index.resultCache.clear();
+  }
   index.resultCache.set(cacheKey, result);
   return result;
 }

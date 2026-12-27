@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { isMatchStarted } from './dateUtils.js';
 import { getFixtureSortableDateTime, getHydrationPriorityScore, sortFixturesForHydration } from './leaguePriority.js';
 import { ApexEngine } from './poisson.js';
+import { loggerService } from '../services/loggerService.js';
 import { ServerEngine } from './serverEngine.js';
 import { calculatePredictionMarkets, FRAGILE_BAND_KEYS, inferEffectiveMinDepthFromPrediction } from './poissonMarkets.js';
 import {
@@ -2616,6 +2617,57 @@ test('Melbet scraper uses GetChampZip primary, unions discovery, respects cooldo
   } finally {
     globalThis.fetch = originalFetch;
     setScrapingGateEnabled(prevScraping);
+  }
+});
+
+test('disableAutoLogging setting blocks terminal logging completely from app initialization', () => {
+  // 1. DEFAULT_ENGINE_SETTINGS has disableAutoLogging: false by default
+  assert.equal(DEFAULT_ENGINE_SETTINGS.disableAutoLogging, false);
+
+  const prevDisabled = loggerService.isAutoLoggingDisabled();
+  try {
+    // 2. Enable disableAutoLogging
+    loggerService.setAutoLoggingDisabled(true);
+    assert.equal(loggerService.isAutoLoggingDisabled(), true);
+
+    // Any previous logs must be completely purged from memory
+    assert.equal(loggerService.getLogs().length, 0);
+
+    // Adding logs while disabled must be a complete no-op (zero entries recorded)
+    loggerService.addLog({
+      level: 'INFO',
+      category: 'ENGINE',
+      source: 'UnitTest',
+      message: 'This log should be blocked completely',
+    });
+    loggerService.addLog({
+      level: 'ERROR',
+      category: 'DATABASE',
+      source: 'UnitTest',
+      message: 'This error should also be blocked completely',
+    });
+    assert.equal(loggerService.getLogs().length, 0);
+
+    // clearLogs while disabled should also record zero logs
+    loggerService.clearLogs();
+    assert.equal(loggerService.getLogs().length, 0);
+
+    // 3. Re-enabling logging unblocks logging
+    loggerService.setAutoLoggingDisabled(false, { silent: true });
+    assert.equal(loggerService.isAutoLoggingDisabled(), false);
+
+    loggerService.addLog({
+      level: 'INFO',
+      category: 'ENGINE',
+      source: 'UnitTest',
+      message: 'This log should now be recorded normally',
+    });
+    const logs = loggerService.getLogs();
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].message, 'This log should now be recorded normally');
+  } finally {
+    loggerService.clearLogs();
+    loggerService.setAutoLoggingDisabled(prevDisabled, { silent: true });
   }
 });
 

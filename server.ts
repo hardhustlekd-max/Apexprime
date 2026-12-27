@@ -12,6 +12,7 @@ import {
   getSqliteGateState,
   isSqliteEnabled,
   restoreLoadDataGateIfPersisted,
+  restoreLoggingGateIfPersisted,
   runSqliteStorageMaintenance,
 } from './src/core/sqliteClient.js';
 import { db } from './src/core/db.js';
@@ -72,6 +73,7 @@ const yieldEventLoop = (ms = 25): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
 async function startServer() {
+  restoreLoggingGateIfPersisted();
   loggerService.setMaxLogs(runtimeConstraints.loggerMaxEntries);
 
   const distPath = path.join(process.cwd(), 'dist');

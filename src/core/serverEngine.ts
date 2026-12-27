@@ -17,7 +17,7 @@ import {
 import { ApexEngine, StandingsStrengthIndex } from './poisson.js';
 import { loggerService } from '../services/loggerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
-import { matchesLeague, getLeagueAliases, cleanStr, isSimulationLeague, isExcludedLeague, mapTournamentToLeagueCode } from './leagueMapper.js';
+import { getLeagueAliases, cleanStr, isSimulationLeague, isExcludedLeague, mapTournamentToLeagueCode, getMatchesForLeague, hasAnyMatchesForLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getCurrentSeason, getSeasonForDateStr, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
 import { OnDemandParser } from './onDemandParser.js';
 import {
@@ -716,10 +716,7 @@ export class ServerEngine {
     if (historicalContextOverride !== undefined) {
       historicalContext = historicalContextOverride;
     } else {
-      historicalContext = allMatches.filter((m) =>
-        matchesLeague(m.div, (m as any).leagueName, f.league) ||
-        matchesLeague(m.div, (m as any).leagueName, f.leagueName)
-      );
+      historicalContext = getMatchesForLeague(allMatches, f.league, f.leagueName);
     }
 
     // Dynamically calculate rest days if not already provided
@@ -879,12 +876,20 @@ export class ServerEngine {
       effectiveEloMap = sharedSingleCaches.eloByDateCache.get(dateCacheKey);
       if (!effectiveEloMap) {
         const refMs = effectiveBeforeDate ? parseDateMsNoon(effectiveBeforeDate) : undefined;
+        const singleVolCache = new Map<string, number>();
+        const volGetter = (div?: string, lName?: string) => {
+          if (!effectiveVolLookup) return 1.0;
+          const k = `${div || ''}\u0000${lName || ''}`;
+          let v = singleVolCache.get(k);
+          if (v === undefined) {
+            v = resolveLeagueVolatility(effectiveVolLookup, div, lName).volatilityCoefficient;
+            singleVolCache.set(k, v);
+          }
+          return v;
+        };
         effectiveEloMap = ApexEngine.computeAugmentedEloRatings(
           allMatches,
-          (div, lName) =>
-            effectiveVolLookup
-              ? resolveLeagueVolatility(effectiveVolLookup, div, lName).volatilityCoefficient
-              : 1.0,
+          volGetter,
           Number.isFinite(refMs) ? refMs : undefined,
           effectiveBeforeDate ? { beforeDateStr: effectiveBeforeDate } : undefined
         );
@@ -1093,13 +1098,7 @@ export class ServerEngine {
     } else if (precomputed?.leagueCountCache?.has(leagueCacheKey)) {
       leagueMatchesCount = precomputed.leagueCountCache.get(leagueCacheKey)!;
     } else {
-      leagueMatchesCount = 0;
-      for (const m of allMatches) {
-        if (matchesLeague(m.div, (m as any).leagueName, leagueName)) {
-          leagueMatchesCount++;
-          break; // Availability only checks >= 1 match in league
-        }
-      }
+      leagueMatchesCount = hasAnyMatchesForLeague(allMatches, leagueName) ? 1 : 0;
       precomputed?.leagueCountCache?.set(leagueCacheKey, leagueMatchesCount);
     }
 
@@ -1241,8 +1240,16 @@ export class ServerEngine {
     const activeCalProfile = this.ensureCalibrationProfileFresh(allMatches, { quiet: false });
 
     // Single-slot causal Elo & league context caches (eliminates holding multiple 30k copies or 120+ league slices)
-    const volForElo = (div?: string, lName?: string) =>
-      resolveLeagueVolatility(volatilityLookup, div, lName).volatilityCoefficient;
+    const volForEloCache = new Map<string, number>();
+    const volForElo = (div?: string, lName?: string) => {
+      const k = `${div || ''}\u0000${lName || ''}`;
+      let v = volForEloCache.get(k);
+      if (v === undefined) {
+        v = resolveLeagueVolatility(volatilityLookup, div, lName).volatilityCoefficient;
+        volForEloCache.set(k, v);
+      }
+      return v;
+    };
     let maxHistDateStr = '';
     for (let i = 0; i < allMatches.length; i++) {
       const d = allMatches[i].matchDate ? normalizeDateStr(allMatches[i].matchDate) : '';
@@ -1284,14 +1291,7 @@ export class ServerEngine {
     const getLeagueContext = (league?: string, leagueName?: string): HistoricalMatch[] => {
       const key = `${league || ''}::${leagueName || ''}`;
       if (key === activeLeagueKey) return activeLeagueContext;
-      const targetLeague = league && league !== 'ALL' ? league : '';
-      const targetLeagueName = leagueName && leagueName !== 'ALL' ? leagueName : '';
-      activeLeagueContext = (targetLeague || targetLeagueName)
-        ? allMatches.filter((m) =>
-            (targetLeague && matchesLeague(m.div, (m as any).leagueName, targetLeague)) ||
-            (targetLeagueName && matchesLeague(m.div, (m as any).leagueName, targetLeagueName))
-          )
-        : [];
+      activeLeagueContext = getMatchesForLeague(allMatches, league, leagueName);
       activeLeagueKey = key;
       leagueCountCache.set(key, activeLeagueContext.length);
       return activeLeagueContext;

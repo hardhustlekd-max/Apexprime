@@ -479,6 +479,9 @@ export function computeLeagueVolatilities(
     lCount: number;
     lHomeGoals: number;
     lAwayGoals: number;
+    leaguePrior: number;
+    haScale: number;
+    compWeight: number;
   }
 
   const leagueAccums = new Map<string, LeagueAccum>();
@@ -506,6 +509,7 @@ export function computeLeagueVolatilities(
     let acc = leagueAccums.get(lid);
     if (!acc) {
       const lName = String(m.leagueName || lid).trim() || lid;
+      const haScale = getCompetitionHomeAdvantageScale(m.div, m.leagueName);
       acc = {
         leagueName: lName,
         totalMatches: 0,
@@ -519,6 +523,9 @@ export function computeLeagueVolatilities(
         lCount: 0,
         lHomeGoals: 0,
         lAwayGoals: 0,
+        leaguePrior: ApexEngine.getLeagueEloPrior(m.div, m.leagueName),
+        haScale,
+        compWeight: haScale <= 0.55 ? 0.25 : haScale < 0.85 ? 0.68 : 1.0,
       };
       leagueAccums.set(lid, acc);
     }
@@ -553,6 +560,8 @@ export function computeLeagueVolatilities(
 
   let allSumNegLogP = 0;
   let allCount = 0;
+  const hPois = new Float64Array(7);
+  const aPois = new Float64Array(7);
 
   for (let idx = 0; idx < order.length; idx++) {
     const m = matches[order[idx]];
@@ -562,16 +571,16 @@ export function computeLeagueVolatilities(
     if (!hKey || !aKey) continue;
 
     const acc = leagueAccums.get(leagueId)!;
-    const leaguePrior = ApexEngine.getLeagueEloPrior(m.div, m.leagueName);
-    const haScale = getCompetitionHomeAdvantageScale(m.div, m.leagueName);
-    const compWeight = ApexEngine.getEloCompetitionWeight(m.div, m.leagueName);
+    const leaguePrior = acc.leaguePrior;
+    const haScale = acc.haScale;
+    const compWeight = acc.compWeight;
     const matchHA = 40 * haScale;
 
     const hElo = teamElo.get(hKey) ?? leaguePrior;
     const aElo = teamElo.get(aKey) ?? leaguePrior;
 
-    let hSt = teamStats.get(hKey);
-    let aSt = teamStats.get(aKey);
+    const hSt = teamStats.get(hKey);
+    const aSt = teamStats.get(aKey);
     const hWn = hSt ? hSt.wN : 0;
     const hGf = hSt ? hSt.wGfSum : 0;
     const hGa = hSt ? hSt.wGaSum : 0;
@@ -599,14 +608,34 @@ export function computeLeagueVolatilities(
     const lambda = Math.max(0.22, Math.min(4.0, adjAvgHome * Math.pow(hAttackAdj * aDefenseAdj, 0.90) * eloMultH));
     const mu = Math.max(0.22, Math.min(4.0, adjAvgAway * Math.pow(aAttackAdj * hDefenseAdj, 0.90) * eloMultA));
 
+    let hp = Math.exp(-lambda);
+    let ap = Math.exp(-mu);
+    for (let g = 0; g <= 6; g++) {
+      hPois[g] = hp;
+      aPois[g] = ap;
+      hp *= lambda / (g + 1);
+      ap *= mu / (g + 1);
+    }
+
     let pH = 0;
     let pD = 0;
     let pA = 0;
     let totalP = 0;
     for (let hg = 0; hg <= 6; hg++) {
-      const phg = ApexEngine.poissonProb(hg, lambda);
+      const phg = hPois[hg];
       for (let ag = 0; ag <= 6; ag++) {
-        const p = phg * ApexEngine.poissonProb(ag, mu) * ApexEngine.dixonColesTau(hg, ag, lambda, mu, RHO);
+        let p = phg * aPois[ag];
+        if (hg <= 1 && ag <= 1) {
+          const tau =
+            hg === 0 && ag === 0
+              ? Math.max(0.01, 1 - lambda * mu * RHO)
+              : hg === 0 && ag === 1
+              ? Math.max(0.01, 1 + lambda * RHO)
+              : hg === 1 && ag === 0
+              ? Math.max(0.01, 1 + mu * RHO)
+              : Math.max(0.01, 1 - RHO);
+          p *= tau;
+        }
         totalP += p;
         if (hg > ag) pH += p;
         else if (hg === ag) pD += p;

@@ -1815,7 +1815,7 @@ export default function App() {
       }
       return;
     }
-    if (!isLoadDataEnabled) {
+    if (!isLoadDataEnabled && newSettings.disableAutoLogging === undefined) {
       if (newSettings.colorTheme && !options?.skipOverlay) {
         triggerSavedOverlay('Preferences Saved');
         return;
