@@ -1724,7 +1724,9 @@ export class SyncJobService {
           livePredictionsCount: liveScores.length,
         });
         this.setStepStatus(jobId, 3, 'done');
+        await new Promise<void>((resolve) => setImmediate(resolve));
         trimTransientMemory();
+        await new Promise<void>((resolve) => setImmediate(resolve));
       } else {
         liveScores = await this.runStepWithTimeout(
           jobId,
@@ -1746,6 +1748,8 @@ export class SyncJobService {
       let liveEnrichedCount = 0;
       let calculatedPredictionsCount = 0;
 
+      const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
       if (!shouldSkipStep(4)) {
         this.updateProgress(jobId, {
           progress: 84,
@@ -1754,6 +1758,8 @@ export class SyncJobService {
           upcomingCount: upcomingTotal,
           currentStep: 'Persisting live scores & refreshing calibration profile...',
         });
+        // Flush Stage 4 transition to HTTP status polling before any synchronous DB/CPU work
+        await yieldToEventLoop();
 
         if (liveScores && liveScores.length > 0) {
           const enrichedLive = attachPredictionsToLiveScores(liveScores);
@@ -1768,11 +1774,18 @@ export class SyncJobService {
           'done',
           true
         );
+        await yieldToEventLoop();
 
         if (this.isTerminated(jobId)) return;
 
+        let stage4Matches: Awaited<ReturnType<typeof ServerEngine.ensureVolatilitiesAndRulesFresh>>['allMatches'] | undefined;
+        let stage4VolRecords: Awaited<ReturnType<typeof ServerEngine.ensureVolatilitiesAndRulesFresh>>['volatilityRecords'] | undefined;
+        let stage4LeagueRules: Awaited<ReturnType<typeof ServerEngine.ensureVolatilitiesAndRulesFresh>>['leagueRules'] | undefined;
+        let stage4CalProfile: ReturnType<typeof ServerEngine.ensureCalibrationProfileFresh> | undefined;
+
         if (isSqliteEnabled()) {
           trimTransientMemory(true);
+          await yieldToEventLoop();
           this.recordStepAction(
             jobId,
             4,
@@ -1781,22 +1794,55 @@ export class SyncJobService {
             'running',
             true
           );
+          this.updateProgress(jobId, {
+            progress: 85,
+            stepIndex: 4,
+            totalSteps: totalStages,
+            upcomingCount: upcomingTotal,
+            currentStep: 'Settling finished results & refreshing calibration profile...',
+          });
+          await yieldToEventLoop();
           try {
             await predictionsDb.reconcileStaleMatches(true);
           } catch (err: any) {
             logSyncError('WARN', 'DATABASE', 'Stage 4 Reconcile Stale Matches', err);
           }
+          await yieldToEventLoop();
+          if (this.isTerminated(jobId)) return;
           try {
-            const { allMatches } = ServerEngine.ensureVolatilitiesAndRulesFresh();
-            ServerEngine.ensureCalibrationProfileFresh(allMatches);
+            this.recordStepAction(
+              jobId,
+              4,
+              'calibration',
+              'Updating league volatilities & learned league rules...',
+              'running'
+            );
+            await yieldToEventLoop();
+            const freshVol = ServerEngine.ensureVolatilitiesAndRulesFresh();
+            stage4Matches = freshVol.allMatches;
+            stage4VolRecords = freshVol.volatilityRecords;
+            stage4LeagueRules = freshVol.leagueRules;
+            await yieldToEventLoop();
+            this.recordStepAction(
+              jobId,
+              4,
+              'calibration',
+              'Refreshing probability calibration profile...',
+              'running'
+            );
+            await yieldToEventLoop();
+            stage4CalProfile = ServerEngine.ensureCalibrationProfileFresh(freshVol.allMatches);
           } catch (err: any) {
             logSyncError('WARN', 'ENGINE', 'Stage 4 Volatilities & Calibration', err);
           }
+          await yieldToEventLoop();
+          if (this.isTerminated(jobId)) return;
           try {
             leaguePerformanceDb.recomputeAndPersistRankings();
           } catch (err: any) {
             logSyncError('WARN', 'DATABASE', 'Stage 4 League Rankings', err);
           }
+          await yieldToEventLoop();
           trimTransientMemory(false);
           this.recordStepAction(
             jobId,
@@ -1806,11 +1852,13 @@ export class SyncJobService {
             'done',
             true
           );
+          await yieldToEventLoop();
         }
 
         if (options.autoCalculatePredictions !== false && isSqliteEnabled() && !this.isTerminated(jobId)) {
           upcoming.length = 0;
           let unpredictedUpcoming = getUnstartedUpcomingFixturesForPrediction();
+          await yieldToEventLoop();
           if (unpredictedUpcoming.length > 0) {
             this.updateProgress(jobId, {
               progress: 87,
@@ -1826,6 +1874,8 @@ export class SyncJobService {
               'running',
               true
             );
+            // Flush "Calculating predictions..." state before entering prediction engine
+            await yieldToEventLoop();
             try {
               const predResult = await this.runStepWithTimeout(
                 jobId,
@@ -1859,6 +1909,10 @@ export class SyncJobService {
                       alreadyClearedUpcoming: false,
                       collectFixtures: false,
                       shouldCancel: () => this.isTerminated(jobId),
+                      precomputedMatches: stage4Matches,
+                      precomputedVolatilityRecords: stage4VolRecords,
+                      precomputedLeagueRules: stage4LeagueRules,
+                      precomputedCalibrationProfile: stage4CalProfile,
                     }
                   )
               );
@@ -1872,6 +1926,7 @@ export class SyncJobService {
                 'done',
                 true
               );
+              await yieldToEventLoop();
             } catch (predErr: any) {
               unpredictedUpcoming.length = 0;
               logSyncError('ERROR', 'PREDICTION', 'Stage 4 Prediction Calculation', predErr);
@@ -1885,6 +1940,10 @@ export class SyncJobService {
               );
             }
           }
+          stage4Matches = undefined;
+          stage4VolRecords = undefined;
+          stage4LeagueRules = undefined;
+          stage4CalProfile = undefined;
         }
 
         if (isSqliteEnabled() && !this.isTerminated(jobId)) {
@@ -1895,8 +1954,10 @@ export class SyncJobService {
             totalSteps: totalStages,
             currentStep: 'Checkpointing SQLite & warming feed index...',
           });
+          await yieldToEventLoop();
           try {
             trimTransientMemory(true);
+            await yieldToEventLoop();
             if (getAutoOptimizeDbEnabled()) {
               const mem = getRuntimeMemoryStats();
               runSqliteStorageMaintenance({
@@ -1907,8 +1968,10 @@ export class SyncJobService {
             } else {
               checkpointSqliteWal('PASSIVE');
             }
+            await yieldToEventLoop();
             fixturesWorkerService.invalidate('all');
             await fixturesWorkerService.ensureIndexReady(true);
+            await yieldToEventLoop();
             await fixturesWorkerService.getFeaturedHighConfidenceTips(true).catch((tipsErr: any) => {
               logSyncError('WARN', 'PREDICTION', 'Stage 4 Featured Tips Warmup', tipsErr);
               return null;
@@ -1917,10 +1980,12 @@ export class SyncJobService {
             logSyncError('WARN', 'DATABASE', 'Stage 4 SQLite Checkpoint & Index Warmup', idxErr);
           }
           this.recordStepAction(jobId, 4, 'index', 'Database checkpointed & feed index ready', 'done', true);
+          await yieldToEventLoop();
         }
         this.setStepStatus(jobId, 4, 'done');
       }
       trimTransientMemory();
+      await yieldToEventLoop();
 
       const histPredCount = predictionsDb.countHistoricalPredictions();
       invalidatePublicPerformanceCache();
@@ -1934,6 +1999,7 @@ export class SyncJobService {
       } else {
         completenessService.invalidateCache();
       }
+      await yieldToEventLoop();
 
       const updatedStats = await collectEngineStatsSummary();
       const totalStoredPredictions = updatedStats.predictionsCount;
@@ -2316,6 +2382,7 @@ export class SyncJobService {
         'running',
         true
       );
+      await new Promise<void>((resolve) => setImmediate(resolve));
 
       const { predictedCount, skippedCount, melbetOddsCount, highData90Count } = await this.runStepWithTimeout(
         jobId,

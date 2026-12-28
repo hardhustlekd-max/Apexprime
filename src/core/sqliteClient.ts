@@ -278,13 +278,34 @@ function assertSqliteAllowed(): void {
 }
 
 
+function isWalJournalMode(db: Database.Database | null): boolean {
+  if (!db) return false;
+  try {
+    return String(db.pragma('journal_mode', { simple: true }) || '').toLowerCase() === 'wal';
+  } catch {
+    return false;
+  }
+}
+
 function applySafeDbPragmas(db: Database.Database): void {
   db.pragma('busy_timeout = 20000');
-  db.pragma('journal_mode = WAL');
-  // FULL guarantees fsynced WAL commits across abrupt container restarts/deploys,
+  // Use rollback journal (DELETE) by default in this single-process better-sqlite3 app
+  // so SQLite never relies on a memory-mapped -shm index file (which tears pages on OverlayFS).
+  const requestedMode = (process.env.SQLITE_JOURNAL_MODE || 'DELETE').trim().toUpperCase();
+  const safeMode =
+    requestedMode === 'WAL' ||
+    requestedMode === 'DELETE' ||
+    requestedMode === 'TRUNCATE' ||
+    requestedMode === 'PERSIST'
+      ? requestedMode
+      : 'DELETE';
+  db.pragma(`journal_mode = ${safeMode}`);
+  // FULL guarantees fsynced commits across abrupt container restarts/deploys,
   // and mmap_size = 0 prevents OverlayFS page-cache tearing (btreeInitPage error 11).
   db.pragma('synchronous = FULL');
-  db.pragma('wal_autocheckpoint = 1000');
+  if (safeMode === 'WAL') {
+    db.pragma('wal_autocheckpoint = 1000');
+  }
   db.pragma(`temp_store = ${runtimeConstraints.sqliteTempStore}`);
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
   db.pragma('mmap_size = 0');
@@ -292,9 +313,24 @@ function applySafeDbPragmas(db: Database.Database): void {
   db.pragma('foreign_keys = ON');
 }
 
+function applyPendingDbSwapIfPresent(): void {
+  const pendingSwapPath = `${DB_PATH}.pending_swap`;
+  if (!fs.existsSync(pendingSwapPath)) return;
+  try {
+    if (fs.existsSync(`${DB_PATH}-wal`)) fs.unlinkSync(`${DB_PATH}-wal`);
+    if (fs.existsSync(`${DB_PATH}-shm`)) fs.unlinkSync(`${DB_PATH}-shm`);
+    if (fs.existsSync(`${DB_PATH}-journal`)) fs.unlinkSync(`${DB_PATH}-journal`);
+    fs.renameSync(pendingSwapPath, DB_PATH);
+    console.log('[SQLite] Applied rebuilt database swap cleanly on startup.');
+  } catch (err: any) {
+    console.warn('[SQLite] Pending database swap notice:', err?.message || err);
+  }
+}
+
 function createRawDbInstance(): Database.Database {
   assertSqliteAllowed();
   ensurePersistentDataDir();
+  applyPendingDbSwapIfPresent();
   seedPersistentVolumeIfNeeded(DATA_DIR);
 
   const db = new Database(DB_PATH, { timeout: 20000 });
@@ -306,7 +342,7 @@ function createRawDbInstance(): Database.Database {
  * Safely checkpoints SQLite WAL changes to disk without blocking readers
  */
 export function checkpointSqliteWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'PASSIVE'): void {
-  if (!rawDbInstance) return;
+  if (!rawDbInstance || !isWalJournalMode(rawDbInstance)) return;
   try {
     rawDbInstance.pragma(`wal_checkpoint(${mode})`);
   } catch (err: any) {
@@ -1545,7 +1581,9 @@ export function closeSqliteDb(options?: { forShutdown?: boolean }): void {
           rawDbInstance.exec('ROLLBACK');
         } catch {}
       }
-      rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
+      if (isWalJournalMode(rawDbInstance)) {
+        rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
+      }
       rawDbInstance.close();
     } catch (err: any) {
       console.warn('[SQLite] Notice closing database:', err?.message);

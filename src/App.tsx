@@ -690,7 +690,7 @@ export default function App() {
           ? 'Clearing dynamic cache and initializing Full Data Sync...'
           : 'Connecting Flashscore live scraper and initializing Full Data Sync...',
         stepIndex: 1,
-        totalSteps: 8,
+        totalSteps: 4,
         matchesCount: 0,
         upcomingCount: 0,
         predictionsCount: 0,

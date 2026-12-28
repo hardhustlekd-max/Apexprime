@@ -1177,6 +1177,10 @@ export class ServerEngine {
       shouldCancel?: () => boolean;
       alreadyClearedUpcoming?: boolean;
       collectFixtures?: boolean;
+      precomputedMatches?: HistoricalMatch[];
+      precomputedVolatilityRecords?: LeagueVolatilityRecord[];
+      precomputedLeagueRules?: LeagueRuleProfile[];
+      precomputedCalibrationProfile?: CalibrationProfile | null;
     }
   ): Promise<{
     predictedCount: number;
@@ -1219,25 +1223,53 @@ export class ServerEngine {
       return String(a.id).localeCompare(String(b.id));
     });
 
-    const allMatches = this.getUnifiedHistoricalUniverse();
+    const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    const allMatches = options?.precomputedMatches ?? this.getUnifiedHistoricalUniverse();
     console.log(`[ServerEngine] Recalculating ${validFixtures.length} upcoming fixtures with ${allMatches.length} historical matches in universe.`);
+    await yieldToLoop();
+    if (options?.shouldCancel?.()) {
+      return {
+        predictedCount: 0,
+        skippedCount: 0,
+        melbetOddsCount: 0,
+        highData90Count: 0,
+        simplexNormalizedCount: 0,
+        fixtures: [],
+      };
+    }
 
     const rawFeedPaths = db.getRawFeedPathsSet();
     let allStandingsTables: LeagueStandingTable[] | null = db.getAllLeagueStandingsTables();
     let standingsLookup: StandingsLookupIndex | null = this.buildStandingsLookup(allStandingsTables);
     let standingsStrengthIndex: StandingsStrengthIndex | null = ApexEngine.buildStandingsStrengthIndex(allStandingsTables);
     allStandingsTables = null;
+    await yieldToLoop();
 
     // Enforce strict Volatility -> League Rules -> Platt Calibration -> Prediction ordering
-    const {
-      volatilityRecords,
-      leagueRules: learnedLeagueRules,
-    } = this.ensureVolatilitiesAndRulesFresh(allMatches, settings);
+    // Reuse precomputed Stage 4 artifacts when supplied to avoid running heavy synchronous passes twice.
+    let volatilityRecords: LeagueVolatilityRecord[];
+    let learnedLeagueRules: LeagueRuleProfile[];
+    if (options?.precomputedVolatilityRecords && options?.precomputedLeagueRules) {
+      volatilityRecords = options.precomputedVolatilityRecords;
+      learnedLeagueRules = options.precomputedLeagueRules;
+    } else {
+      const fresh = this.ensureVolatilitiesAndRulesFresh(allMatches, settings);
+      volatilityRecords = fresh.volatilityRecords;
+      learnedLeagueRules = fresh.leagueRules;
+      await yieldToLoop();
+    }
     const volatilityLookup = buildLeagueVolatilityLookup(volatilityRecords);
     const leagueRuleLookup = buildLeagueRuleLookup(learnedLeagueRules);
 
     // Ensure an out-of-sample CalibrationProfile exists & stays fresh (<72h) for calibrated probabilities
-    const activeCalProfile = this.ensureCalibrationProfileFresh(allMatches, { quiet: false });
+    let activeCalProfile: CalibrationProfile | null;
+    if (options?.precomputedCalibrationProfile !== undefined) {
+      activeCalProfile = options.precomputedCalibrationProfile;
+    } else {
+      activeCalProfile = this.ensureCalibrationProfileFresh(allMatches, { quiet: false });
+      await yieldToLoop();
+    }
 
     // Single-slot causal Elo & league context caches (eliminates holding multiple 30k copies or 120+ league slices)
     const volForEloCache = new Map<string, number>();
@@ -1259,13 +1291,14 @@ export class ServerEngine {
     let postHistoryEloMap: Map<string, number> | null = null;
     let activeEloDateKey = '';
     let activeEloMap: Map<string, number> | null = null;
-    const getCausalEloForDate = (targetDate?: string): Map<string, number> => {
+    const getCausalEloForDate = async (targetDate?: string): Promise<Map<string, number>> => {
       const norm = targetDate ? normalizeDateStr(targetDate) : '';
       if (!norm || !maxHistDateStr || norm > maxHistDateStr) {
         if (!postHistoryEloMap) {
           activeEloMap = null;
           activeEloDateKey = '';
           postHistoryEloMap = ApexEngine.computeAugmentedEloRatings(allMatches, volForElo);
+          await yieldToLoop();
         }
         return postHistoryEloMap;
       }
@@ -1282,6 +1315,7 @@ export class ServerEngine {
         { beforeDateStr: norm }
       );
       activeEloDateKey = norm;
+      await yieldToLoop();
       return activeEloMap;
     };
 
@@ -1455,7 +1489,8 @@ export class ServerEngine {
             });
 
             if (availability.isEligible) {
-              const causalEloMap = getCausalEloForDate(f.matchDate);
+              const causalEloMap = await getCausalEloForDate(f.matchDate);
+              if (options?.shouldCancel?.()) break;
               const enriched = this.predictFixtureUnified(
                 fWithOdds,
                 allMatches,
@@ -1554,8 +1589,8 @@ export class ServerEngine {
           }
 
           // Yield cooperatively during heavy CPU chunks so HTTP polling & healthchecks never stall on 1 vCPU
-          if ((j & 7) === 7 && Date.now() - sliceStartMs >= yieldEveryMs) {
-            await new Promise<void>((resolve) => setImmediate(resolve));
+          if (Date.now() - sliceStartMs >= yieldEveryMs) {
+            await yieldToLoop();
             sliceStartMs = Date.now();
           }
         }
@@ -1587,6 +1622,7 @@ export class ServerEngine {
               }
             });
             persistChunkTx();
+            await yieldToLoop();
             if (predictedChunk.length > 0) {
               valueEdgeDb.saveValueEdgeRecommendations(predictedChunk);
             }
@@ -1613,12 +1649,13 @@ export class ServerEngine {
           onProgress(processed, validFixtures.length, predictedCount, skippedCount);
         }
 
+        // Yield to the Node.js event loop between chunks so HTTP polls remain instant
+        await yieldToLoop();
+
         if (runtimeConstraints.isLowMemoryMode && (i / effectiveChunkSize) % 4 === 3 && typeof global.gc === 'function') {
           global.gc();
+          await yieldToLoop();
         }
-
-        // Yield to the Node.js event loop between chunks so HTTP polls remain instant
-        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     } finally {
       activeEloMap = null;
