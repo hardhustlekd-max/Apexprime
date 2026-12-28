@@ -60,21 +60,94 @@ export function formatErrorDetails(
   return details;
 }
 
-function tryReadLoggingGateSync(): boolean {
+export function isAutoLoggingForcedByEnv(): boolean {
   if (typeof process === 'undefined') return false;
-  if (
+  return (
     process.env?.DISABLE_AUTO_LOGGING === 'true' ||
     process.env?.DISABLE_AUTO_LOGGING === '1' ||
     (Array.isArray(process.argv) && process.argv.includes('--disable-auto-logging'))
-  ) {
-    return true;
-  }
+  );
+}
+
+function getNodeBuiltin<T = any>(name: string): T | null {
   try {
-    const dataDir = process.env.DATA_DIR || process.env.DB_DIR || (process.cwd ? `${process.cwd()}/data` : '');
-    if (dataDir) {
-      const gateFile = `${dataDir}/.logging_gate.json`;
-      const fs = (globalThis as any).process?.getBuiltinModule ? (globalThis as any).process.getBuiltinModule('fs') : null;
-      if (fs && fs.existsSync(gateFile)) {
+    const proc = (globalThis as any).process;
+    if (proc && typeof proc.getBuiltinModule === 'function') {
+      return proc.getBuiltinModule(name) as T;
+    }
+  } catch {}
+  return null;
+}
+
+function isWritableExistingDir(fs: any, dirPath: string): boolean {
+  try {
+    if (!dirPath || !fs.existsSync(dirPath)) return false;
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveLoggingGateCandidates(): string[] {
+  const fs = getNodeBuiltin('fs');
+  const path = getNodeBuiltin('path');
+  const os = getNodeBuiltin('os');
+  if (!fs || !path || typeof process === 'undefined') return [];
+
+  const env = process.env || {};
+  const hasRailwayEnv = Boolean(
+    env.RAILWAY_ENVIRONMENT || env.RAILWAY_SERVICE_ID || env.RAILWAY_PROJECT_ID
+  );
+
+  const orderedDirs: string[] = [];
+  const pushUnique = (dir?: string) => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    if (!orderedDirs.includes(resolved)) orderedDirs.push(resolved);
+  };
+
+  if (env.DB_DIR?.trim() && isWritableExistingDir(fs, path.resolve(env.DB_DIR.trim()))) {
+    pushUnique(env.DB_DIR.trim());
+  }
+  if (env.DATA_DIR?.trim() && isWritableExistingDir(fs, path.resolve(env.DATA_DIR.trim()))) {
+    pushUnique(env.DATA_DIR.trim());
+  }
+  if (
+    env.RAILWAY_VOLUME_MOUNT_PATH?.trim() &&
+    isWritableExistingDir(fs, path.resolve(env.RAILWAY_VOLUME_MOUNT_PATH.trim()))
+  ) {
+    pushUnique(env.RAILWAY_VOLUME_MOUNT_PATH.trim());
+  }
+  if (hasRailwayEnv && isWritableExistingDir(fs, '/data')) {
+    pushUnique('/data');
+  }
+  if (typeof process.cwd === 'function') {
+    const localData = path.resolve(process.cwd(), 'data');
+    if (isWritableExistingDir(fs, localData)) {
+      pushUnique(localData);
+    }
+  }
+  if (os && typeof os.tmpdir === 'function') {
+    const tmpData = path.resolve(os.tmpdir(), 'football-engine-data');
+    if (isWritableExistingDir(fs, tmpData)) {
+      pushUnique(tmpData);
+    }
+  }
+
+  // Only inspect the highest-priority resolved data directory (exact match with dataDir.ts).
+  return orderedDirs.length > 0 ? [path.join(orderedDirs[0], '.logging_gate.json')] : [];
+}
+
+function tryReadLoggingGateSync(): boolean {
+  if (typeof process === 'undefined') return false;
+  if (isAutoLoggingForcedByEnv()) return true;
+  try {
+    const fs = getNodeBuiltin('fs');
+    if (!fs) return false;
+    const candidates = resolveLoggingGateCandidates();
+    for (const gateFile of candidates) {
+      if (fs.existsSync(gateFile)) {
         const content = JSON.parse(fs.readFileSync(gateFile, 'utf-8'));
         if (typeof content?.disableAutoLogging === 'boolean') {
           return content.disableAutoLogging;
@@ -85,6 +158,53 @@ function tryReadLoggingGateSync(): boolean {
   return false;
 }
 
+type ConsoleMethods = {
+  log: typeof console.log;
+  info: typeof console.info;
+  debug: typeof console.debug;
+  warn: typeof console.warn;
+  error: typeof console.error;
+};
+
+const ORIGINAL_CONSOLE_KEY = '__apexOriginalConsoleMethods__';
+const noopConsole = () => {};
+
+function isNodeServerRuntime(): boolean {
+  return typeof process !== 'undefined' && Boolean(process.versions?.node);
+}
+
+function getOrCaptureOriginalConsole(): ConsoleMethods {
+  const g = globalThis as Record<string, any>;
+  if (!g[ORIGINAL_CONSOLE_KEY]) {
+    g[ORIGINAL_CONSOLE_KEY] = {
+      log: console.log.bind(console),
+      info: console.info.bind(console),
+      debug: console.debug.bind(console),
+      warn: console.warn.bind(console),
+      error: console.error.bind(console),
+    } satisfies ConsoleMethods;
+  }
+  return g[ORIGINAL_CONSOLE_KEY] as ConsoleMethods;
+}
+
+function applyServerConsoleSuppression(disabled: boolean): void {
+  if (!isNodeServerRuntime()) return;
+  const originals = getOrCaptureOriginalConsole();
+  if (disabled) {
+    console.log = noopConsole;
+    console.info = noopConsole;
+    console.debug = noopConsole;
+    console.warn = noopConsole;
+    console.error = noopConsole;
+  } else {
+    console.log = originals.log;
+    console.info = originals.info;
+    console.debug = originals.debug;
+    console.warn = originals.warn;
+    console.error = originals.error;
+  }
+}
+
 class LoggerService {
   private logs: TerminalLogEntry[] = [];
   private maxLogs = 600;
@@ -92,6 +212,7 @@ class LoggerService {
   private autoLoggingDisabled = tryReadLoggingGateSync();
 
   constructor() {
+    applyServerConsoleSuppression(this.autoLoggingDisabled);
     if (!this.autoLoggingDisabled) {
       this.addLog({
         level: 'INFO',
@@ -107,9 +228,11 @@ class LoggerService {
   }
 
   public setAutoLoggingDisabled(disabled: boolean, options?: { silent?: boolean }): void {
+    const nextDisabled = Boolean(disabled);
     const prev = this.autoLoggingDisabled;
-    this.autoLoggingDisabled = disabled;
-    if (disabled) {
+    this.autoLoggingDisabled = nextDisabled;
+    applyServerConsoleSuppression(nextDisabled);
+    if (nextDisabled) {
       this.logs = [];
     } else if (prev && !options?.silent) {
       this.addLog({
@@ -130,6 +253,7 @@ class LoggerService {
   }
 
   public isSyncVerboseMode(): boolean {
+    if (this.autoLoggingDisabled) return false;
     return this.syncVerboseDepth > 0;
   }
 
@@ -161,7 +285,7 @@ class LoggerService {
     if (this.autoLoggingDisabled) {
       return {
         id: '',
-        timestamp: new Date().toISOString(),
+        timestamp: '',
         ...entry,
       };
     }
@@ -177,15 +301,20 @@ class LoggerService {
       this.logs = this.logs.slice(0, this.maxLogs);
     }
 
-    const verboseProd = process.env.DEBUG_VERBOSE_LOGS === '1' || this.syncVerboseDepth > 0;
-    const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.RAILWAY_ENVIRONMENT);
+    const verboseProd =
+      (typeof process !== 'undefined' && process.env?.DEBUG_VERBOSE_LOGS === '1') ||
+      this.syncVerboseDepth > 0;
+    const isProd =
+      typeof process !== 'undefined' &&
+      (process.env?.NODE_ENV === 'production' || Boolean(process.env?.RAILWAY_ENVIRONMENT));
     const prefix = `[${fullEntry.timestamp.slice(11, 19)}] [${fullEntry.category}] [${fullEntry.source}]`;
     if (fullEntry.level === 'ERROR') {
       console.error(prefix, fullEntry.message, this.formatConsoleDetails(fullEntry.details));
     } else if (fullEntry.level === 'WARN') {
       console.warn(prefix, fullEntry.message, this.formatConsoleDetails(fullEntry.details));
     } else if (!isProd || verboseProd) {
-      const includeDetailsInStdout = process.env.DEBUG_VERBOSE_LOGS === '1';
+      const includeDetailsInStdout =
+        typeof process !== 'undefined' && process.env?.DEBUG_VERBOSE_LOGS === '1';
       console.log(
         prefix,
         fullEntry.message,
@@ -202,6 +331,9 @@ class LoggerService {
     search?: string;
     limit?: number;
   }): TerminalLogEntry[] {
+    if (this.autoLoggingDisabled) {
+      return [];
+    }
     let result = this.logs;
 
     if (filter?.category) {
@@ -240,6 +372,7 @@ class LoggerService {
 
   public clearLogs(): void {
     this.logs = [];
+    if (this.autoLoggingDisabled) return;
     this.addLog({
       level: 'INFO',
       category: 'ENGINE',

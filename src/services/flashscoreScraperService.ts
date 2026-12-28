@@ -3,7 +3,7 @@ import { LiveScore } from '../providers/types.js';
 import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
-import { cleanStr, findRegisteredMelbetLeague, isExcludedLeague, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
+import { cleanStr, findRegisteredMelbetLeague, isExcludedLeague, isHardExcludedMatch, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
 import { getFixtureSortableDateTime, getLeaguePopularityScore, sortFixturesForHydration } from '../core/leaguePriority.js';
 import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
@@ -1542,7 +1542,7 @@ export class FlashscoreScraperService {
         const c = f.league.toLowerCase().trim();
         if (
           seenArchiveCodes.has(c) ||
-          isExcludedLeague(c, f.leagueName, undefined, f.leagueUrl)
+          isHardExcludedMatch(c, f.leagueName, undefined, f.leagueUrl)
         ) {
           continue;
         }
@@ -1679,7 +1679,7 @@ export class FlashscoreScraperService {
     for (const f of upcoming) {
       if (!f?.league || f.status === 'FINISHED' || f.status === 'CANCELLED') continue;
       const c = f.league.toLowerCase().trim();
-      if (!c || c === 'all' || isExcludedLeague(c, f.leagueName, undefined, f.leagueUrl, f.stage)) {
+      if (!c || c === 'all' || isHardExcludedMatch(c, f.leagueName, undefined, f.leagueUrl, f.stage)) {
         continue;
       }
       const curHist = histCountMap.get(c) || 0;
@@ -2178,7 +2178,7 @@ export class FlashscoreScraperService {
           f.status !== 'CANCELLED' &&
           f.status !== 'POSTPONED' &&
           !isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam) &&
-          !isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
+          !isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
       ),
       hasMelbetOddsFn
     );
@@ -2311,119 +2311,6 @@ export class FlashscoreScraperService {
     }
 
     return count;
-  }
-
-  /**
-   * Batch-prefetches tactical summary metadata (missing players, injuries/suspensions, referee, venue)
-   * for imminent unstarted fixtures within the horizon (default 48h, configurable via options)
-   * and persists merged `information` in SQLite.
-   */
-  async prefetchTacticalSummariesForUpcomingFixtures(
-    upcoming: Fixture[],
-    limit = 80,
-    concurrency = 6,
-    shouldStopOrOpts?: (() => boolean) | { shouldStop?: () => boolean; horizonHours?: number }
-  ): Promise<number> {
-    const shouldStop = typeof shouldStopOrOpts === 'function' ? shouldStopOrOpts : shouldStopOrOpts?.shouldStop;
-    const horizonHours = typeof shouldStopOrOpts === 'object' && shouldStopOrOpts?.horizonHours ? shouldStopOrOpts.horizonHours : 48;
-    if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
-
-    const nowMs = Date.now();
-    const horizonMs = nowMs + horizonHours * 3600_000;
-    const hasTacticalMetadata = (info?: Array<{ category: string; value: string }>) => {
-      if (!Array.isArray(info) || info.length === 0) return false;
-      const cats = new Set(info.map((x) => String(x?.category || '').toLowerCase()));
-      return cats.has('missing players') || (cats.has('referee') && cats.has('venue'));
-    };
-
-    const existingMelbetIds = db.getMelbetOddsFixtureIds(upcoming.map((f) => f.id));
-    const hasMelbetOddsFn = (f: Fixture) => {
-      const cid = cleanFixtureId(f.id);
-      return Boolean(existingMelbetIds.has(cid) || existingMelbetIds.has(f.id) || f.marketOdds?.provider === 'MELBET');
-    };
-
-    const sortedCandidates = sortFixturesForHydration(
-      upcoming.filter((f) => {
-        if (!f?.id) return false;
-        if (f.status === 'FINISHED' || f.status === 'CANCELLED' || f.status === 'POSTPONED') return false;
-        if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) return false;
-        if (isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) return false;
-        if (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName)) return false;
-        if (hasTacticalMetadata(f.information)) return false;
-        const dt = getFixtureSortableDateTime(f);
-        if (Number.isFinite(dt) && dt > horizonMs) return false;
-        return Boolean(this.resolveFlashscoreMatchId(f.id, f.homeTeam, f.awayTeam, f.matchDate));
-      }),
-      hasMelbetOddsFn
-    );
-
-    const candidates = limit > 0 ? sortedCandidates.slice(0, limit) : sortedCandidates;
-    if (candidates.length === 0) return 0;
-
-    const batchSize = Math.max(1, Math.min(8, concurrency));
-    const updatesToPersist: Array<{ id: string; information: Array<{ category: string; value: string }> }> = [];
-
-    let tacticalFailures = 0;
-    for (let i = 0; i < candidates.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) break;
-      const slice = candidates.slice(i, i + batchSize);
-      const settled = await Promise.allSettled(
-        slice.map(async (f) => {
-          if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return null;
-          const cleanId = cleanFixtureId(f.id);
-          const tactical = await this.getMatchTacticalSummary(cleanId, f.homeTeam, f.awayTeam);
-          if (!tactical || tactical.information.length === 0) return null;
-
-          const existingInfo = Array.isArray(f.information) ? [...f.information] : [];
-          for (const entry of tactical.information) {
-            const existsSame = existingInfo.some(
-              (x) =>
-                x.category.toLowerCase() === entry.category.toLowerCase() &&
-                x.value.toLowerCase() === entry.value.toLowerCase()
-            );
-            if (!existsSame) {
-              existingInfo.push(entry);
-            }
-          }
-          f.information = existingInfo;
-          return { id: f.id, information: existingInfo };
-        })
-      );
-
-      for (let j = 0; j < settled.length; j++) {
-        const r = settled[j];
-        if (r.status === 'fulfilled' && r.value) {
-          updatesToPersist.push(r.value);
-        } else if (r.status === 'rejected') {
-          tacticalFailures++;
-          if (loggerService.isSyncVerboseMode() && (tacticalFailures <= 10 || tacticalFailures % 10 === 0)) {
-            const failedFixture = slice[j];
-            loggerService.addLog({
-              level: 'WARN',
-              category: 'SCRAPER',
-              source: 'TacticalPrefetch',
-              message: `Tactical fetch rejected for ${failedFixture?.homeTeam || '?'} vs ${failedFixture?.awayTeam || '?'}: ${r.reason?.message || r.reason}`,
-              details: formatErrorDetails(r.reason, {
-                fixtureId: failedFixture?.id,
-                tacticalFailures,
-              }),
-            });
-          }
-        }
-      }
-    }
-
-    if (updatesToPersist.length > 0 && isSqliteEnabled()) {
-      db.updateUpcomingFixturesInformationBatch(updatesToPersist);
-      loggerService.addLog({
-        level: 'INFO',
-        category: 'SCRAPER',
-        source: 'FlashscoreScraper',
-        message: `Prefetched tactical summaries (absences/referee/venue) for ${updatesToPersist.length}/${candidates.length} imminent fixtures`,
-      });
-    }
-
-    return updatesToPersist.length;
   }
 
   /**
@@ -2847,121 +2734,6 @@ export class FlashscoreScraperService {
     });
 
     return enrichedTotal;
-  }
-
-  /**
-   * Scrapes match summary / lineups feed (df_li_1_{id} / df_su_1_{id}) for missing players,
-   * injuries/suspensions, referee, and venue metadata.
-   */
-  async getMatchTacticalSummary(
-    matchId: string,
-    homeTeam?: string,
-    awayTeam?: string
-  ): Promise<{
-    information: Array<{ category: string; value: string }>;
-    homeMissingCount: number;
-    awayMissingCount: number;
-  }> {
-    const cleanId = String(matchId || '').replace(/^fs_/, '').replace(/^hist_/, '').trim();
-    const empty = { information: [], homeMissingCount: 0, awayMissingCount: 0 };
-    if (!cleanId || !isScrapingEnabled()) return empty;
-
-    const fsMatchId = this.resolveFlashscoreMatchId(cleanId, homeTeam, awayTeam);
-    if (!fsMatchId) return empty;
-
-    try {
-      const [lineupFeed, summaryFeed] = await Promise.all([
-        this.fetchFlashscoreFeed(`df_li_1_${fsMatchId}`).catch(() => null),
-        this.fetchFlashscoreFeed(`df_su_1_${fsMatchId}`).catch(() => null),
-      ]);
-
-      const info: Array<{ category: string; value: string }> = [];
-      let homeMissingCount = 0;
-      let awayMissingCount = 0;
-
-      if (lineupFeed) {
-        const sections = lineupFeed.split('~');
-        let inMissingSection = false;
-        let activeSide: 'HOME' | 'AWAY' | null = null;
-        const missingHomeNames: string[] = [];
-        const missingAwayNames: string[] = [];
-
-        for (const sec of sections) {
-          if (!sec) continue;
-          if (/missing players|injured|suspensions|will not play/i.test(sec)) {
-            inMissingSection = true;
-          } else if (/starting lineups|substitutes|coaches/i.test(sec)) {
-            inMissingSection = false;
-          }
-
-          const pairs = sec.split('¬');
-          let playerName = '';
-          let teamFlag = '';
-          let reason = '';
-          for (const p of pairs) {
-            const idx = p.indexOf('÷');
-            if (idx <= 0) continue;
-            const k = p.slice(0, idx);
-            const v = p.slice(idx + 1).trim();
-            if (k === 'LC' || k === 'LE') {
-              if (v === '1') activeSide = 'HOME';
-              else if (v === '2') activeSide = 'AWAY';
-            } else if (k === 'LI' || k === 'NM' || k === 'LJ') {
-              playerName = v;
-            } else if (k === 'LM' || k === 'LP' || k === 'LN') {
-              reason = v;
-            } else if (k === 'LA') {
-              teamFlag = v;
-            }
-          }
-
-          if (inMissingSection && playerName && playerName.length >= 2) {
-            const label = reason ? `${playerName} (${reason})` : playerName;
-            if (teamFlag === '2' || activeSide === 'AWAY') {
-              if (missingAwayNames.length < 11) missingAwayNames.push(label);
-            } else {
-              if (missingHomeNames.length < 11) missingHomeNames.push(label);
-            }
-          }
-        }
-
-        homeMissingCount = missingHomeNames.length;
-        awayMissingCount = missingAwayNames.length;
-
-        if (missingHomeNames.length > 0 && homeTeam) {
-          info.push({
-            category: 'Missing Players',
-            value: `${homeTeam}: ${missingHomeNames.slice(0, 5).join(', ')}`,
-          });
-        }
-        if (missingAwayNames.length > 0 && awayTeam) {
-          info.push({
-            category: 'Missing Players',
-            value: `${awayTeam}: ${missingAwayNames.slice(0, 5).join(', ')}`,
-          });
-        }
-      }
-
-      if (summaryFeed) {
-        const pairs = summaryFeed.split(/[¬~]/);
-        for (const p of pairs) {
-          const idx = p.indexOf('÷');
-          if (idx <= 0) continue;
-          const k = p.slice(0, idx);
-          const v = p.slice(idx + 1).trim();
-          if (!v) continue;
-          if (k === 'MG' && !info.some((x) => x.category === 'Referee')) {
-            info.push({ category: 'Referee', value: v });
-          } else if (k === 'MF' && !info.some((x) => x.category === 'Venue')) {
-            info.push({ category: 'Venue', value: v });
-          }
-        }
-      }
-
-      return { information: info, homeMissingCount, awayMissingCount };
-    } catch {
-      return empty;
-    }
   }
 
   private normalizeLeagueBasePath(rawPath?: string): string | undefined {

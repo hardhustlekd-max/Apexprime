@@ -66,7 +66,7 @@ export const runtimeConstraints = {
   scraperMaxConcurrency: isLowMemoryMode ? 1 : 6,
   hydrationBatchLimit: isLowMemoryMode ? 1 : 6,
   sqlitePageCacheKB: isLowMemoryMode ? 6144 : 49152,
-  sqliteMmapBytes: isLowMemoryMode ? 0 : 64 * 1024 * 1024,
+  sqliteMmapBytes: 0,
   sqliteTempStore: isLowMemoryMode ? 'FILE' : 'MEMORY',
   authSqlitePageCacheKB: isLowMemoryMode ? 512 : 2048,
   workerChunkSize: isLowMemoryMode ? 30 : 100,

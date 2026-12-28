@@ -90,7 +90,10 @@ interface SettingPageProps {
   onClose: () => void;
   settings: EngineSettings | null;
   providers: ProviderStatus[];
-  onSaveSettings: (newSettings: Partial<EngineSettings>, options?: { skipOverlay?: boolean }) => void;
+  onSaveSettings: (
+    newSettings: Partial<EngineSettings>,
+    options?: { skipOverlay?: boolean }
+  ) => void | boolean | Promise<boolean | void>;
   onResetAndSync?: (resetData?: boolean) => void | Promise<void>;
   isResettingAndSyncing?: boolean;
   isSyncingData?: boolean;
@@ -111,6 +114,7 @@ interface SettingPageProps {
   scrapingGate?: ScrapingGateState | null;
   loadDataEnabled?: boolean;
   isTogglingLoadData?: boolean;
+  autoLoggingEnvForced?: boolean;
   onToggleLoadData?: (enabled: boolean) => Promise<void> | void;
   onTriggerSavedOverlay?: (message?: string) => void;
   onShowToast?: (message: string, type?: 'success' | 'info' | 'danger') => void;
@@ -142,6 +146,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   scrapingGate,
   loadDataEnabled,
   isTogglingLoadData = false,
+  autoLoggingEnvForced = false,
   onToggleLoadData,
   onShowToast,
   authUser,
@@ -211,12 +216,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [isCalibratingVolatility, setIsCalibratingVolatility] = useState<boolean>(false);
   const [volatilityMessage, setVolatilityMessage] = useState<string | null>(null);
 
-  const [excludeVolatileLeaguesLocal, setExcludeVolatileLeaguesLocal] = useState<boolean>(
-    settings?.excludeVolatileLeagues !== false
-  );
   const [disableAutoLoggingLocal, setDisableAutoLoggingLocal] = useState<boolean>(
     Boolean(settings?.disableAutoLogging)
   );
+  const [isTogglingDisableAutoLogging, setIsTogglingDisableAutoLogging] = useState<boolean>(false);
 
   useEffect(() => {
     if (settings?.disableAutoLogging !== undefined) {
@@ -224,9 +227,27 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     }
   }, [settings?.disableAutoLogging]);
 
-  const handleToggleDisableAutoLogging = (disabled: boolean) => {
+  const handleToggleDisableAutoLogging = async (disabled: boolean) => {
+    if (autoLoggingEnvForced && !disabled) {
+      onShowToast?.(
+        'Auto logging is locked off by DISABLE_AUTO_LOGGING env var or --disable-auto-logging flag.',
+        'info'
+      );
+      return;
+    }
+    const prevValue = disableAutoLoggingLocal;
     setDisableAutoLoggingLocal(disabled);
-    onSaveSettings({ disableAutoLogging: disabled }, { skipOverlay: true });
+    setIsTogglingDisableAutoLogging(true);
+    try {
+      const result = await onSaveSettings({ disableAutoLogging: disabled }, { skipOverlay: true });
+      if (result === false) {
+        setDisableAutoLoggingLocal(prevValue);
+      }
+    } catch {
+      setDisableAutoLoggingLocal(prevValue);
+    } finally {
+      setIsTogglingDisableAutoLogging(false);
+    }
   };
   const [volatilitySearch, setVolatilitySearch] = usePersistedState<string>(
     'settings.volatilitySearch',
@@ -235,10 +256,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [volatilityTierFilter, setVolatilityTierFilter] = usePersistedState<
     'ALL' | 'HIGH' | 'STANDARD'
   >('settings.volatilityTierFilter', 'ALL');
-  const [volatileLeaguesSearch, setVolatileLeaguesSearch] = usePersistedState<string>(
-    'settings.volatileLeaguesSearch',
-    ''
-  );
 
   const [leagueRankings, setLeagueRankings] =
     useState<LeaguePerformanceRankingsResponse | null>(() =>
@@ -261,12 +278,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [isConfirmingWipeAll, setIsConfirmingWipeAll] = useState<boolean>(false);
   const [internalTogglingLoadData, setInternalTogglingLoadData] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    if (settings?.excludeVolatileLeagues !== undefined) {
-      setExcludeVolatileLeaguesLocal(settings.excludeVolatileLeagues);
-    }
-  }, [settings?.excludeVolatileLeagues]);
 
   useEffect(() => {
     if (stats) setLocalStats(stats);
@@ -703,19 +714,12 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     if (onCalculatePredictions) onCalculatePredictions(shouldReset);
   };
 
-  const handleToggleExcludeVolatile = (enabled: boolean) => {
-    setExcludeVolatileLeaguesLocal(enabled);
-    onSaveSettings({ excludeVolatileLeagues: enabled }, { skipOverlay: true });
-  };
-
   const handleSave = () => {
     onSaveSettings({
       rollingMatchWindow: settings.rollingMatchWindow ?? 15,
       safeWinThreshold: settings.safeWinThreshold ?? 0.72,
       homeAdvantageFactor: settings.homeAdvantageFactor ?? 1.12,
       formDecayRate: settings.formDecayRate ?? 0.85,
-      excludeVolatileLeagues: excludeVolatileLeaguesLocal,
-      disableAutoLogging: disableAutoLoggingLocal,
     });
   };
 
@@ -877,7 +881,9 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   isWipingAll={isWipingAll}
                   onConfirmFactoryReset={() => void handleClearAllVolumeAndCache()}
                   disableAutoLogging={disableAutoLoggingLocal}
-                  onToggleDisableAutoLogging={handleToggleDisableAutoLogging}
+                  isTogglingDisableAutoLogging={isTogglingDisableAutoLogging}
+                  autoLoggingEnvForced={autoLoggingEnvForced}
+                  onToggleDisableAutoLogging={(disabled) => void handleToggleDisableAutoLogging(disabled)}
                 />
               )}
 
@@ -894,10 +900,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   isConfirmingCalc={isConfirmingCalc}
                   setIsConfirmingCalc={setIsConfirmingCalc}
                   onCalculatePredictions={handleCalculatePredictions}
-                  excludeVolatileLeaguesLocal={excludeVolatileLeaguesLocal}
-                  onToggleExcludeVolatile={handleToggleExcludeVolatile}
-                  volatileLeaguesSearch={volatileLeaguesSearch}
-                  setVolatileLeaguesSearch={setVolatileLeaguesSearch}
                   leagueVolatilities={leagueVolatilities}
                   isLoadingVolatility={isLoadingVolatility}
                   isCalibratingVolatility={isCalibratingVolatility}

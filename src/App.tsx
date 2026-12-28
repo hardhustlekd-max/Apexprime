@@ -44,7 +44,7 @@ import { getUtcDateStr, matchesResolvedDateFilter, resolveDateFilter } from './c
 import { resolveFixtureAlignment } from './core/feedParser.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
-import { TerminalLogEntry } from './services/loggerService.js';
+import { loggerService, TerminalLogEntry } from './services/loggerService.js';
 import type { SyncJobState } from './services/syncJobService.js';
 import { applyColorTheme, getActiveColorThemeId, setThemeMode, getSavedThemeMode } from './core/themeEngine.js';
 import { ClientCache } from './core/clientCache.js';
@@ -318,6 +318,7 @@ export default function App() {
   const [scrapingGate, setScrapingGate] = useState<ScrapingGateState | null>(null);
   const [hasResolvedLoadDataGate, setHasResolvedLoadDataGate] = useState<boolean>(false);
   const [isTogglingLoadData, setIsTogglingLoadData] = useState<boolean>(false);
+  const [autoLoggingEnvForced, setAutoLoggingEnvForced] = useState<boolean>(false);
   const [uiReloadEpoch, setUiReloadEpoch] = useState<number>(0);
   const hasCheckedResumeJobRef = useRef<boolean>(false);
   const forceNextFixturesRefreshRef = useRef<boolean>(false);
@@ -448,6 +449,14 @@ export default function App() {
 
   const checkForNewErrorLogs = useCallback(async (silent = false) => {
     if (!isAuthenticated || !isAdmin) return;
+    if (settings?.disableAutoLogging || loggerService.isAutoLoggingDisabled()) {
+      if (lastErrorIdsSigRef.current !== '') {
+        lastErrorIdsSigRef.current = '';
+        setErrorLogs([]);
+      }
+      setIsErrorLogModalOpen(false);
+      return;
+    }
     try {
       if (!silent) {
         setIsLoadingErrorLogs(true);
@@ -471,7 +480,7 @@ export default function App() {
         setIsLoadingErrorLogs(false);
       }
     }
-  }, [isAuthenticated, isAdmin, isIgnoredHmrWebSocketError]);
+  }, [isAuthenticated, isAdmin, settings?.disableAutoLogging, isIgnoredHmrWebSocketError]);
 
   const handleDismissErrorLogModal = useCallback(() => {
     for (const err of errorLogs) {
@@ -992,16 +1001,36 @@ export default function App() {
         storageData.loadDataEnabled ?? (nextSqliteGate?.enabled && nextScrapingGate?.enabled)
       );
       EngineService.setClientLoadDataEnabled(gateEnabled, true);
+      const storageAutoLoggingDisabled =
+        typeof storageData.autoLoggingDisabled === 'boolean'
+          ? storageData.autoLoggingDisabled
+          : undefined;
+      if (typeof storageData.autoLoggingEnvForced === 'boolean') {
+        setAutoLoggingEnvForced(storageData.autoLoggingEnvForced);
+      }
+      if (storageAutoLoggingDisabled === true) {
+        lastErrorIdsSigRef.current = '';
+        setErrorLogs([]);
+        setIsErrorLogModalOpen(false);
+      }
 
       if (!gateEnabled) {
-        setSettings((prev) => prev || {
-          rollingMatchWindow: 15,
-          safeWinThreshold: 0.72,
-          homeAdvantageFactor: 1.12,
-          formDecayRate: 0.85,
-          autoSyncDaily: true,
-          colorTheme: accountPrefs?.colorTheme as EngineSettings['colorTheme'],
-        });
+        setSettings((prev) =>
+          prev
+            ? storageAutoLoggingDisabled !== undefined &&
+              prev.disableAutoLogging !== storageAutoLoggingDisabled
+              ? { ...prev, disableAutoLogging: storageAutoLoggingDisabled }
+              : prev
+            : {
+                rollingMatchWindow: 15,
+                safeWinThreshold: 0.72,
+                homeAdvantageFactor: 1.12,
+                formDecayRate: 0.85,
+                autoSyncDaily: true,
+                disableAutoLogging: Boolean(storageAutoLoggingDisabled),
+                colorTheme: accountPrefs?.colorTheme as EngineSettings['colorTheme'],
+              }
+        );
         if (Array.isArray(accountPrefs?.favoriteLeagues)) {
           lastSyncedFavKeyRef.current = accountPrefs.favoriteLeagues
             .map((f) => `${f.code}|${f.name}|${f.country || ''}`)
@@ -1025,9 +1054,15 @@ export default function App() {
         return false;
       }
 
-      const mergedSettings = accountPrefs?.colorTheme
-        ? { ...sData, colorTheme: accountPrefs.colorTheme as EngineSettings['colorTheme'] }
-        : sData;
+      const mergedSettings: EngineSettings = {
+        ...sData,
+        ...(accountPrefs?.colorTheme
+          ? { colorTheme: accountPrefs.colorTheme as EngineSettings['colorTheme'] }
+          : {}),
+        ...(storageAutoLoggingDisabled !== undefined && sData?.disableAutoLogging === undefined
+          ? { disableAutoLogging: storageAutoLoggingDisabled }
+          : {}),
+      };
       setSettings(mergedSettings);
       const serverFavs =
         accountPrefs?.favoriteLeagues && accountPrefs.favoriteLeagues.length > 0
@@ -1660,7 +1695,7 @@ export default function App() {
       void checkForNewErrorLogs(true);
     },
     30000,
-    isAuthenticated && isAdmin,
+    isAuthenticated && isAdmin && !settings?.disableAutoLogging,
     { runOnVisible: false }
   );
 
@@ -1804,7 +1839,7 @@ export default function App() {
   const handleSaveSettings = async (
     newSettings: Partial<EngineSettings>,
     options?: { skipOverlay?: boolean }
-  ) => {
+  ): Promise<boolean> => {
     if (newSettings.colorTheme) {
       await EngineService.saveAccountPreferences({ colorTheme: newSettings.colorTheme }).catch(() => false);
       setSettings((prev) => (prev ? { ...prev, colorTheme: newSettings.colorTheme } : prev));
@@ -1813,26 +1848,40 @@ export default function App() {
       if (!options?.skipOverlay) {
         triggerSavedOverlay('Preferences Saved');
       }
-      return;
+      return true;
     }
     if (!isLoadDataEnabled && newSettings.disableAutoLogging === undefined) {
       if (newSettings.colorTheme && !options?.skipOverlay) {
         triggerSavedOverlay('Preferences Saved');
-        return;
+        return true;
       }
       showNotification('Turn on Load Data before modifying database settings.', 'info');
-      return;
+      return false;
     }
+    const keys = Object.keys(newSettings);
+    const isLoggingOnlyUpdate = keys.length > 0 && keys.every((k) => k === 'disableAutoLogging');
     try {
       const updated = await EngineService.updateSettings(newSettings);
-      setSettings(updated);
+      if (updated) {
+        setSettings((prev) => (prev ? { ...prev, ...updated } : updated));
+        if (updated.disableAutoLogging === true) {
+          lastErrorIdsSigRef.current = '';
+          setErrorLogs([]);
+          setIsErrorLogModalOpen(false);
+        }
+      }
       if (!options?.skipOverlay) {
         triggerSavedOverlay('Settings Saved');
       }
-      await fetchFixtures({ forceRefresh: true });
-      await fetchSettingsAndProviders();
-    } catch (e) {
-      console.error('Failed to update settings:', e);
+      if (!isLoggingOnlyUpdate && isLoadDataEnabled) {
+        await fetchFixtures({ forceRefresh: true });
+        await fetchSettingsAndProviders();
+      }
+      return true;
+    } catch (e: any) {
+      const msg = e?.message || 'Failed to update settings.';
+      showNotification(msg, 'danger');
+      return false;
     }
   };
 
@@ -1952,7 +2001,6 @@ export default function App() {
       countFilteredLiveScores(liveScores, {
         selectedLeague,
         searchQuery,
-        excludeVolatile: settings?.excludeVolatileLeagues !== false,
         topWinningRefs: canonicalRankings.topWinningRefs,
         mostLosingRefs: canonicalRankings.mostLosingRefs,
         favorites,
@@ -1961,7 +2009,6 @@ export default function App() {
       liveScores,
       selectedLeague,
       searchQuery,
-      settings?.excludeVolatileLeagues,
       canonicalRankings.topWinningRefs,
       canonicalRankings.mostLosingRefs,
       favorites,
@@ -2285,7 +2332,6 @@ export default function App() {
                       liveGroups={liveGroups}
                       leaguesCatalog={effectiveLeaguesCatalog}
                       leagueRankings={leagueRankings}
-                      excludeVolatileLeagues={settings?.excludeVolatileLeagues !== false}
                       onLiveCountChange={setReportedLiveCount}
                       activeScope={activeScope}
                       onSelectScope={handleSelectScope}
@@ -2434,6 +2480,17 @@ export default function App() {
         <TerminalModal
           isOpen={isTerminalOpen}
           onClose={handleCloseTerminal}
+          onAutoLoggingChanged={(disabled, envForced) => {
+            setSettings((prev) => (prev ? { ...prev, disableAutoLogging: disabled } : prev));
+            if (typeof envForced === 'boolean') {
+              setAutoLoggingEnvForced(envForced);
+            }
+            if (disabled) {
+              lastErrorIdsSigRef.current = '';
+              setErrorLogs([]);
+              setIsErrorLogModalOpen(false);
+            }
+          }}
         />
       )}
 
@@ -2487,6 +2544,7 @@ export default function App() {
           scrapingGate={scrapingGate}
           loadDataEnabled={isLoadDataEnabled}
           isTogglingLoadData={isTogglingLoadData}
+          autoLoggingEnvForced={autoLoggingEnvForced}
           onToggleLoadData={handleToggleLoadData}
           onTriggerSavedOverlay={triggerSavedOverlay}
           onShowToast={showNotification}

@@ -1,20 +1,16 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   AlertTriangle,
-  ChevronDown,
-  ChevronUp,
   Download,
   RefreshCw,
   Search,
   TrendingUp,
 } from 'lucide-react';
 import { LeagueVolatilityRecord } from '../../core/types.js';
-import { KNOWN_VOLATILE_LEAGUES } from '../../core/volatileLeagues.js';
 import { Button, ConfirmModal, Input, SegmentedTabs, Select } from '../ui/index.js';
 import {
   SettingsRow,
   SettingsSection,
-  SettingsToggle,
 } from './SettingsPrimitives.js';
 
 export interface PredictionsSectionProps {
@@ -29,10 +25,6 @@ export interface PredictionsSectionProps {
   isConfirmingCalc: boolean;
   setIsConfirmingCalc: (val: boolean) => void;
   onCalculatePredictions: () => void;
-  excludeVolatileLeaguesLocal: boolean;
-  onToggleExcludeVolatile: (enabled: boolean) => void;
-  volatileLeaguesSearch: string;
-  setVolatileLeaguesSearch: (val: string) => void;
   leagueVolatilities: LeagueVolatilityRecord[];
   isLoadingVolatility: boolean;
   isCalibratingVolatility: boolean;
@@ -60,10 +52,6 @@ export const PredictionsSection: React.FC<PredictionsSectionProps> = ({
   isConfirmingCalc,
   setIsConfirmingCalc,
   onCalculatePredictions,
-  excludeVolatileLeaguesLocal,
-  onToggleExcludeVolatile,
-  volatileLeaguesSearch,
-  setVolatileLeaguesSearch,
   leagueVolatilities,
   isLoadingVolatility,
   isCalibratingVolatility,
@@ -78,17 +66,6 @@ export const PredictionsSection: React.FC<PredictionsSectionProps> = ({
   isExporting,
   onExportPredictions,
 }) => {
-  const [showKnownVolatileList, setShowKnownVolatileList] = useState(false);
-
-  const filteredVolatileLeagues = KNOWN_VOLATILE_LEAGUES.filter((l) => {
-    if (!volatileLeaguesSearch.trim()) return true;
-    const q = volatileLeaguesSearch.trim().toLowerCase();
-    return (
-      l.name.toLowerCase().includes(q) ||
-      l.country.toLowerCase().includes(q) ||
-      l.code.toLowerCase().includes(q)
-    );
-  });
 
   const filteredVolatilities = leagueVolatilities.filter((r) => {
     if (volatilityTierFilter === 'HIGH' && r.volatility_coefficient <= 1.05) return false;
@@ -172,8 +149,8 @@ export const PredictionsSection: React.FC<PredictionsSectionProps> = ({
       </SettingsSection>
 
       <SettingsSection
-        title="League Volatility & Exclusions"
-        description="Manage feed exclusions for high-parity leagues and calibrate empirical V_L coefficients."
+        title="League Volatility"
+        description="Calibrate empirical V_L coefficients across tracked leagues."
         action={
           isAdmin ? (
             <Button
@@ -191,93 +168,6 @@ export const PredictionsSection: React.FC<PredictionsSectionProps> = ({
           ) : undefined
         }
       >
-        <SettingsRow
-          label="Hide Volatile Leagues in Feeds"
-          description="Display filter only — all senior leagues remain scraped and predicted, while Featured Tips gates dynamically."
-          control={
-            isAdmin ? (
-              <SettingsToggle
-                id="toggle-exclude-volatile-btn"
-                checked={excludeVolatileLeaguesLocal}
-                onChange={onToggleExcludeVolatile}
-                label="Hide volatile leagues from default fixture feeds"
-                stateLabel={excludeVolatileLeaguesLocal ? 'Hidden' : 'Shown'}
-              />
-            ) : (
-              <span
-                className={`text-xs font-medium ${
-                  excludeVolatileLeaguesLocal ? 'text-theme-primary' : 'text-theme-warning'
-                }`}
-              >
-                {excludeVolatileLeaguesLocal ? 'Hidden' : 'Shown'}
-              </span>
-            )
-          }
-        >
-          <div>
-            <button
-              type="button"
-              onClick={() => setShowKnownVolatileList((prev) => !prev)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-theme-sub hover:text-theme-main transition-colors cursor-pointer"
-            >
-              <span>
-                {showKnownVolatileList ? 'Hide' : 'View'} known volatile leagues (
-                {KNOWN_VOLATILE_LEAGUES.length})
-              </span>
-              {showKnownVolatileList ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            {showKnownVolatileList && (
-              <div className="mt-2.5 rounded-xl border border-theme-subdued overflow-hidden">
-                <div className="p-2.5 border-b border-theme-subdued bg-theme-bg/40">
-                  <Input
-                    placeholder="Filter by league, country, or code..."
-                    value={volatileLeaguesSearch}
-                    onChange={(e) => setVolatileLeaguesSearch(e.target.value)}
-                    leftIcon={<Search className="w-3.5 h-3.5" />}
-                    onClear={() => setVolatileLeaguesSearch('')}
-                    inputSize="sm"
-                    surface="subtle"
-                  />
-                </div>
-                <div className="max-h-52 overflow-y-auto divide-y divide-[var(--border-subdued)]">
-                  {filteredVolatileLeagues.length === 0 ? (
-                    <div className="px-3 py-4 text-center text-xs text-theme-dim">
-                      No matching leagues.
-                    </div>
-                  ) : (
-                    filteredVolatileLeagues.map((l) => (
-                      <div
-                        key={l.id}
-                        className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <span className="font-medium text-theme-main">{l.name}</span>
-                          <span className="text-theme-dim ml-1.5 tabular-nums">
-                            {l.country} · {l.code} · ~{(l.typicalVl ?? 0).toFixed(2)}x
-                          </span>
-                        </div>
-                        <span
-                          className={`text-2xs font-medium shrink-0 ${
-                            excludeVolatileLeaguesLocal
-                              ? 'text-theme-success'
-                              : 'text-theme-warning'
-                          }`}
-                        >
-                          {excludeVolatileLeaguesLocal ? 'Excluded' : 'Included'}
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        </SettingsRow>
 
         <div className="px-4 py-3 sm:px-5 space-y-2.5">
           {volatilityMessage && (

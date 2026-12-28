@@ -7,7 +7,7 @@ import {
   compactLeagueName,
   extractCountryAndTitle,
   getLeagueAliases,
-  isExcludedLeague,
+  isHardExcludedMatch,
   isSimulationLeague,
   isSpecialOrFakeMatch,
   mapTournamentToLeagueCode,
@@ -369,7 +369,7 @@ export class MelbetOddsService {
       if (
         NON_MATCH_CHAMPIONSHIP_PATTERN.test(rawTitle) ||
         CYBER_OR_VIRTUAL_PATTERN.test(rawTitle) ||
-        isExcludedLeague(undefined, parsed.tournament, parsed.country, undefined, rawTitle)
+        isHardExcludedMatch(undefined, parsed.tournament, parsed.country, undefined, rawTitle)
       ) {
         continue;
       }
@@ -380,7 +380,7 @@ export class MelbetOddsService {
       );
       const cleanCode = mapped.code;
       if (!cleanCode || cleanCode === 'all') continue;
-      if (isExcludedLeague(cleanCode, mapped.name, parsed.country, undefined, rawTitle)) {
+      if (isHardExcludedMatch(cleanCode, mapped.name, parsed.country, undefined, rawTitle)) {
         continue;
       }
 
@@ -942,7 +942,7 @@ export class MelbetOddsService {
       CYBER_OR_VIRTUAL_PATTERN.test(candLeague) ||
       CYBER_OR_VIRTUAL_PATTERN.test(candHome) ||
       CYBER_OR_VIRTUAL_PATTERN.test(candAway) ||
-      isExcludedLeague(candLeague, candLeague, cand.CN, undefined, undefined, candHome, candAway)
+      isHardExcludedMatch(candLeague, candLeague, cand.CN, undefined, undefined, candHome, candAway)
     ) {
       return -1;
     }
@@ -1088,7 +1088,7 @@ export class MelbetOddsService {
       if (
         NON_MATCH_CHAMPIONSHIP_PATTERN.test(title) ||
         CYBER_OR_VIRTUAL_PATTERN.test(title) ||
-        isExcludedLeague(undefined, title, country || undefined, undefined, title)
+        isHardExcludedMatch(undefined, title, country || undefined, undefined, title)
       ) {
         continue;
       }
@@ -1252,7 +1252,7 @@ export class MelbetOddsService {
 
         const { code, name } = mapTournamentToLeagueCode(rawLeague, rawCountry);
         if (
-          isExcludedLeague(
+          isHardExcludedMatch(
             code,
             name,
             rawCountry || undefined,

@@ -1,6 +1,6 @@
 import { Fixture } from './types.js';
 import { normalizeDateStr, normalizeTimeStr } from './dateUtils.js';
-import { isExcludedLeague, isSimulationLeague } from './leagueMapper.js';
+import { isHardExcludedMatch, isSimulationLeague } from './leagueMapper.js';
 import { isKnownVolatileLeague } from './volatileLeagues.js';
 
 const POPULARITY_SCORE_CACHE = new Map<string, number>();
@@ -646,7 +646,7 @@ export function getHydrationPriorityScore(
 ): number {
   if (
     isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam) ||
-    isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
+    isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
   ) {
     return -10_000;
   }

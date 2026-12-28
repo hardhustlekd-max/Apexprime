@@ -2,7 +2,7 @@ import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { isMatchStarted, getFixtureKickoffMs } from '../core/dateUtils.js';
-import { isExcludedLeague } from '../core/leagueMapper.js';
+import { isHardExcludedMatch } from '../core/leagueMapper.js';
 import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
 import { H2H_PARSER_VERSION, isPopulatedH2HMeasurement } from '../core/feedParser.js';
 import { ServerEngine } from '../core/serverEngine.js';
@@ -50,12 +50,6 @@ function isUnstartedActiveFixture(f?: Fixture | null): boolean {
     return false;
   }
   return !isMatchStarted(f);
-}
-
-function hasTacticalMetadata(info?: Array<{ category: string; value: string }>): boolean {
-  if (!Array.isArray(info) || info.length === 0) return false;
-  const cats = new Set(info.map((x) => String(x?.category || '').toLowerCase()));
-  return cats.has('missing players') || (cats.has('referee') && cats.has('venue'));
 }
 
 export class HydrationWorkerService {
@@ -110,7 +104,7 @@ export class HydrationWorkerService {
       .filter(
         (f) =>
           isUnstartedActiveFixture(f) &&
-          !isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
+          !isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
       );
 
     if (upcoming.length === 0) {
@@ -257,18 +251,6 @@ export class HydrationWorkerService {
             targetKey: cleanId,
             priority: 510 + imminenceBoost + popBoost + completenessBoost,
             payload: { cleanId },
-            forceRequeue: options?.forceRequeue,
-          });
-        }
-
-        // Per-fixture Tactical Summary hydration (aligned fixtures within 72h missing metadata)
-        if (fsId && isWithin72h && !hasTacticalMetadata(f.information)) {
-          tasksToEnqueue.push({
-            fixtureId: f.id,
-            taskType: 'TACTICAL',
-            targetKey: cleanId,
-            priority: 440 + imminenceBoost + Math.round(pop / 15),
-            payload: { cleanId, fsId },
             forceRequeue: options?.forceRequeue,
           });
         }
@@ -666,7 +648,7 @@ export class HydrationWorkerService {
       };
     }
 
-    // Per-fixture tasks: H2H, ODDS, TACTICAL
+    // Per-fixture tasks: H2H, ODDS
     const fixture = db.getFixtureById(task.fixtureId);
     if (!fixture || !isUnstartedActiveFixture(fixture)) {
       return { status: 'SKIPPED', reason: 'Fixture missing or already started/finished' };
@@ -700,23 +682,6 @@ export class HydrationWorkerService {
         return { status: 'COMPLETED', fixtureId: fixture.id };
       }
       return { status: 'RETRY', reason: 'Melbet odds not found on upstream' };
-    }
-
-    if (task.taskType === 'TACTICAL') {
-      const updatedCount = await flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
-        [fixture],
-        1,
-        1,
-        {
-          horizonHours: 96,
-          shouldStop: () => this.stopRequested || !isScrapingEnabled() || Boolean(this.pauseCheck?.()),
-        }
-      );
-      return {
-        status: updatedCount > 0 ? 'COMPLETED' : 'SKIPPED',
-        reason: updatedCount === 0 ? 'Tactical feed not yet published' : undefined,
-        fixtureId: fixture.id,
-      };
     }
 
     return { status: 'SKIPPED', reason: 'Unsupported task type' };

@@ -30,7 +30,7 @@ const DEFAULT_FULL_STAGE_TITLES = [
 
 const DEFAULT_PREDICTION_STAGE_TITLES = [
   'Reconcile Results & Query Slate',
-  'Hydrate Odds, H2H & Tactical Context',
+  'Hydrate Odds & H2H Context',
   'Calibrate, Predict & Warm Accumulators',
 ];
 

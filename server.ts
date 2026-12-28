@@ -1,3 +1,4 @@
+import { loggerService } from './src/services/loggerService.js';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -20,7 +21,6 @@ import { predictionsDb } from './src/core/predictionsDb.js';
 import { ServerEngine } from './src/core/serverEngine.js';
 import { fixturesWorkerService } from './src/services/fixturesWorkerService.js';
 import { flashscoreScraperService } from './src/services/flashscoreScraperService.js';
-import { loggerService } from './src/services/loggerService.js';
 import { melbetOddsService } from './src/services/melbetOddsService.js';
 import { hydrationWorkerService } from './src/services/hydrationWorkerService.js';
 import { syncJobService } from './src/services/syncJobService.js';

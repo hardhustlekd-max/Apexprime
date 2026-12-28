@@ -818,6 +818,35 @@ export function isExcludedLeague(
   return false;
 }
 
+/**
+ * Hard-blocks only genuine non-matches (placeholder/prop specials, fake teams,
+ * and simulated/virtual/cyber/esports competitions) while allowing all real
+ * football competitions listed by Melbet to flow through ingestion, storage,
+ * prediction, and display views.
+ */
+export function isHardExcludedMatch(
+  league?: string,
+  leagueName?: string,
+  country?: string,
+  leagueUrl?: string,
+  stage?: string,
+  homeTeam?: string,
+  awayTeam?: string
+): boolean {
+  if (
+    (homeTeam !== undefined || awayTeam !== undefined) &&
+    isSpecialOrFakeMatch(homeTeam, awayTeam)
+  ) {
+    return true;
+  }
+
+  if (isSimulationLeague(league, leagueName, country, leagueUrl, stage, homeTeam, awayTeam)) {
+    return true;
+  }
+
+  return false;
+}
+
 export type LeagueScoringTier =
   | 'SENIOR_11V11'
   | 'WOMEN_SENIOR'

@@ -2,7 +2,7 @@ import { db } from './db.js';
 import { isSqliteEnabled } from './sqliteClient.js';
 import { isMatchStarted } from './dateUtils.js';
 import { getTeamHistoricalMatches, isPopulatedH2HMeasurement } from './feedParser.js';
-import { isExcludedLeague } from './leagueMapper.js';
+import { isHardExcludedMatch } from './leagueMapper.js';
 import { getLeaguePopularityScore } from './leaguePriority.js';
 import { ServerEngine } from './serverEngine.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
@@ -50,21 +50,9 @@ function createEmptyReport(): DataCompletenessReport {
       melbetOddsPct: 0,
       h2hPct: 0,
       standingsPct: 0,
-      tacticalPct: 0,
       shotsCoveragePct: 0,
     },
   };
-}
-
-function hasTacticalInfo(info?: Array<{ category: string; value: string }>): boolean {
-  if (!Array.isArray(info) || info.length === 0) return false;
-  for (const item of info) {
-    const cat = String(item?.category || '').toLowerCase();
-    if (cat === 'missing players' || cat === 'referee' || cat === 'venue') {
-      return true;
-    }
-  }
-  return false;
 }
 
 export class CompletenessService {
@@ -108,7 +96,7 @@ export class CompletenessService {
         return false;
       }
       if (isMatchStarted(f)) return false;
-      if (isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+      if (isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
         return false;
       }
       return true;
@@ -148,7 +136,6 @@ export class CompletenessService {
     let melbetOddsCount = 0;
     let h2hCount = 0;
     let standingsCount = 0;
-    let tacticalCount = 0;
     let shotsCoveredFixtures = 0;
 
     const dbUpdates: Array<{
@@ -277,10 +264,6 @@ export class CompletenessService {
       if (hasStandings) standingsCount++;
       else missing.add('standings');
 
-      const hasTactical = hasTacticalInfo(fEval.information);
-      if (hasTactical) tacticalCount++;
-      else missing.add('tactical_info');
-
       if (!fsId) missing.add('flashscore_alignment');
 
       const hasHomeShots = homeHistMatches.some(
@@ -360,7 +343,6 @@ export class CompletenessService {
         melbetOddsPct: pct(melbetOddsCount),
         h2hPct: pct(h2hCount),
         standingsPct: pct(standingsCount),
-        tacticalPct: pct(tacticalCount),
         shotsCoveragePct: pct(shotsCoveredFixtures),
       },
     };

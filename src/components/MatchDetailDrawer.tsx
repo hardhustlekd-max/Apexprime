@@ -2,7 +2,6 @@ import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Clock, History, Target, Trophy, Copy, Check, ShieldCheck, TrendingUp } from 'lucide-react';
 import { cleanFixtureId, Fixture, HeadToHeadMeasurement, LeagueStandingEntry, LeagueStandingTable, MarketOption, BetSelection, TeamFormMatch } from '../core/types.js';
-import { TacticalAnalysis } from './TacticalAnalysis.js';
 import { parseDynamicStatistics, StatCategoryGroup } from '../core/statisticsParser.js';
 import { EngineService } from '../services/engineService.js';
 import { LeagueStandings } from './LeagueStandings.js';
@@ -984,7 +983,6 @@ const MatchDetailDrawerContent: React.FC<{
     { id: 'H2H' as DetailTab, label: 'H2H' },
     { id: 'TEAMS' as DetailTab, label: 'Teams' },
     { id: 'STANDINGS' as DetailTab, label: 'Table' },
-    { id: 'TACTICS' as DetailTab, label: 'Tactics' },
   ];
 
   const panelContainer = (
@@ -1583,19 +1581,6 @@ const MatchDetailDrawerContent: React.FC<{
                               {pred.volatilityContext.isFallback && (
                                 <span className="text-theme-dim font-normal text-xs pl-1.5">(Fallback)</span>
                               )}
-                            </div>
-                          </div>
-                        )}
-
-                        {pred?.tacticalContext?.tacticalNotes && pred.tacticalContext.tacticalNotes.length > 0 && (
-                          <div className="px-3 py-2 space-y-1">
-                            <span className="text-theme-sub font-normal block">Tactical Signals</span>
-                            <div className="space-y-0.5 text-xs text-theme-main">
-                              {pred.tacticalContext.tacticalNotes.slice(0, 3).map((note, idx) => (
-                                <div key={idx} className="leading-snug">
-                                  · {note}
-                                </div>
-                              ))}
                             </div>
                           </div>
                         )}
@@ -2967,20 +2952,6 @@ const MatchDetailDrawerContent: React.FC<{
               highlightTeams={{ homeTeam: currentFixture.homeTeam, awayTeam: currentFixture.awayTeam }}
               compact
               isLoadDataEnabled={isLoadDataEnabled}
-            />
-          </div>
-        )}
-
-        {/* TAB 7: TACTICS */}
-        {activeTab === 'TACTICS' && (
-          <div className="space-y-2.5">
-            <TacticalAnalysis
-              fixture={enrichedFixture}
-              standingsTable={standingsTable}
-              homeStanding={homeStandingInfo}
-              awayStanding={awayStandingInfo}
-              isLoadingStandings={isLoadingStandings}
-              compact={isPanel}
             />
           </div>
         )}

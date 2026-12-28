@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isExcludedLeague, isUnsupportedMinorLeague } from './leagueMapper.js';
+import { isExcludedLeague, isHardExcludedMatch, isUnsupportedMinorLeague } from './leagueMapper.js';
 import { ScraperCircuitBreaker } from '../services/flashscoreScraperHelpers.js';
 
 test('isUnsupportedMinorLeague uses word boundaries instead of substring matching', () => {
@@ -30,6 +30,25 @@ test('isExcludedLeague matches excluded country codes precisely without dropping
   // Unrelated codes/names starting with bra/lbr/cmr/irq must NOT be excluded
   assert.equal(isExcludedLeague('brabant_cup', 'Belgium: Brabant Cup', 'Belgium'), false);
   assert.equal(isExcludedLeague('braga_cup', 'Portugal: Braga Cup', 'Portugal'), false);
+});
+
+test('isHardExcludedMatch keeps real Melbet competitions while blocking fake and simulation matches', () => {
+  // Real Melbet leagues that previously got dropped must remain allowed
+  assert.equal(isHardExcludedMatch('gambia_1', 'Gambian Championship. 1st Division', 'Gambia', undefined, 'Gambian Championship. 1st Division', 'Bombada', 'Banjul Hawks'), false);
+  assert.equal(isHardExcludedMatch('mali_premiere', 'Mali. Premiere Division', 'Mali', undefined, 'Mali. Premiere Division', 'Djoliba AC Bamako', 'AS Bakaridjan'), false);
+  assert.equal(isHardExcludedMatch('chad_league', 'Chad. Premier League', 'Chad', undefined, 'Chad. Premier League', 'As DGSSIE', 'Fehra'), false);
+  assert.equal(isHardExcludedMatch('isr_alef_south', 'Israel. Liga Alef. South', 'Israel', undefined, 'Israel. Liga Alef. South', 'Maccabi Ashdod', 'Hapoel Azor'), false);
+  assert.equal(isHardExcludedMatch('irq_stars', 'Iraq. Stars League', 'Iraq', undefined, 'Iraq. Stars League', 'Al Shorta', 'Al Zawraa'), false);
+  assert.equal(isHardExcludedMatch('bra_super', 'Brazilian Super Cup', 'Brazil', undefined, 'Brazilian Super Cup', 'Flamengo', 'Palmeiras'), false);
+  assert.equal(isHardExcludedMatch('cmr_elite', 'Cameroon. Elite One', 'Cameroon', undefined, 'Cameroon. Elite One', 'Coton Sport', 'Canon Yaounde'), false);
+  assert.equal(isHardExcludedMatch('dza_u20', 'Algeria Championship U20', 'Algeria', undefined, 'Algeria Championship U20', 'MC Alger U20', 'USM Alger U20'), false);
+
+  // Genuine non-matches, placeholders, and virtual/esports leagues remain blocked
+  assert.equal(isHardExcludedMatch('esoccer', 'Esoccer Battle Volta', 'World', undefined, 'Esoccer Battle Volta', 'Barcelona (x)', 'Real Madrid (y)'), true);
+  assert.equal(isHardExcludedMatch('virtual', 'Virtual eComp. Premier League', 'World', undefined, 'Virtual eComp. Premier League', 'Arsenal', 'Chelsea'), true);
+  assert.equal(isHardExcludedMatch('srl', 'Simulated Reality League', 'World', undefined, 'Simulated Reality League', 'Team A (SRL)', 'Team B (SRL)'), true);
+  assert.equal(isHardExcludedMatch('epl', 'Premier League', 'England', undefined, 'Premier League', 'Home', 'Away'), true);
+  assert.equal(isHardExcludedMatch('epl', 'Premier League', 'England', undefined, 'Premier League', 'Special Bets', 'Other'), true);
 });
 
 test('ScraperCircuitBreaker tolerates short transient failure bursts before opening', async () => {

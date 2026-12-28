@@ -47,7 +47,7 @@ import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js'
 import { resolveTierRuleFallback } from '../core/leagueRules.js';
 import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getFixtureUtcDate, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
-import { cleanStr, getLeagueAliases, isExcludedLeague, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
+import { cleanStr, getLeagueAliases, isHardExcludedMatch, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
 import {
   CompetitionContext,
   foldLatinAccents,
@@ -1109,7 +1109,6 @@ class FixturesWorkerService {
         ? params.popularMarkets.slice(0, 3)
         : undefined;
 
-    const excludeVolatile = db.getSettings()?.excludeVolatileLeagues !== false;
     const rawPage = params.page !== undefined ? Math.floor(Number(params.page)) : undefined;
     const rawPageSize = params.pageSize !== undefined ? Math.floor(Number(params.pageSize)) : undefined;
     const usePagination = Boolean(
@@ -1135,7 +1134,6 @@ class FixturesWorkerService {
       sortBy,
       marketFilter,
       popularMarkets,
-      excludeVolatile,
       page: reqPage,
       pageSize: reqPageSize,
     });
@@ -1185,9 +1183,6 @@ class FixturesWorkerService {
       } else if (isExcludeLosingFilter) {
         if (matchesMostLosingLeagueRefs(f.league, f.leagueName, resolvedMostLosingLeagues)) return false;
       } else if (checkLeague && !matchesLeague(f.league, f.leagueName, league)) {
-        return false;
-      }
-      if ((!checkLeague || isExcludeLosingFilter) && excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) {
         return false;
       }
       if (hasSearch && !searchBlob.includes(search)) {
@@ -1375,7 +1370,6 @@ class FixturesWorkerService {
         : undefined;
     const limit = params?.limit && params.limit > 0 ? params.limit : 200;
 
-    const excludeVolatile = db.getSettings()?.excludeVolatileLeagues !== false;
     const cacheKey = JSON.stringify({
       v: this.indexVersion,
       liveSig: liveData.signature,
@@ -1388,7 +1382,6 @@ class FixturesWorkerService {
       marketFilter,
       popularMarkets,
       limit,
-      excludeVolatile,
     });
 
     const cached = this.lruGet(this.liveQueryCache, cacheKey);
@@ -1542,7 +1535,6 @@ class FixturesWorkerService {
       } else if (league !== 'ALL' && !matchesLeague(f.league, f.leagueName, league)) {
         continue;
       }
-      if ((league === 'ALL' || isExcludeLosingFilter) && excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) continue;
       if (search.length > 0) {
         const blob = `${f.homeTeam || ''} ${f.awayTeam || ''} ${f.leagueName || ''}`.toLowerCase();
         if (!blob.includes(search)) continue;
@@ -2498,7 +2490,7 @@ class FixturesWorkerService {
     const melbetLoaded = melbetOddsService.hasActiveMelbetLeaguesLoaded();
     const isAllowedOnLeagueList = (code?: string, name?: string, country?: string, url?: string, stage?: string): boolean => {
       if (isSimulationLeague(code, name, country, url, stage)) return false;
-      if (isExcludedLeague(code, name, country, url, stage)) return false;
+      if (isHardExcludedMatch(code, name, country, url, stage)) return false;
       if (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(code, name, country, stage)) {
         return false;
       }
@@ -2511,7 +2503,7 @@ class FixturesWorkerService {
       for (const ml of melbetOddsService.getCachedMelbetLeagues()) {
         const key = String(ml.code || '').toLowerCase().trim();
         if (!key || key === 'all') continue;
-        if (!isExcludedLeague(ml.code, ml.name, ml.country, undefined, ml.rawTitle) && !map.has(key)) {
+        if (!isHardExcludedMatch(ml.code, ml.name, ml.country, undefined, ml.rawTitle) && !map.has(key)) {
           const parsed = parseCountryAndName(ml.name, ml.country);
           map.set(key, {
             code: ml.code,
@@ -2894,7 +2886,7 @@ class FixturesWorkerService {
         const name = cleanDisplayName(ml.name, country);
         if (
           isSimulationLeague(ml.code, name, country) ||
-          isExcludedLeague(ml.code, name, country, undefined, ml.rawTitle)
+          isHardExcludedMatch(ml.code, name, country, undefined, ml.rawTitle)
         ) {
           continue;
         }
@@ -2919,7 +2911,7 @@ class FixturesWorkerService {
       const name = cleanDisplayName(s.leagueName, country);
       if (
         isSimulationLeague(s.leagueCode, name, country, s.leagueUrl) ||
-        isExcludedLeague(s.leagueCode, name, country, s.leagueUrl) ||
+        isHardExcludedMatch(s.leagueCode, name, country, s.leagueUrl) ||
         (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(s.leagueCode, name, country))
       ) {
         continue;
@@ -2962,7 +2954,7 @@ class FixturesWorkerService {
       const code = (d.leagueCode || fallbackCode).toLowerCase();
       if (
         isSimulationLeague(code, name, country, d.leagueUrl, d.tournament) ||
-        isExcludedLeague(code, name, country, d.leagueUrl, d.tournament) ||
+        isHardExcludedMatch(code, name, country, d.leagueUrl, d.tournament) ||
         (melbetLoaded && !melbetOddsService.isLeagueOnMelbet(code, name, country, d.tournament))
       ) {
         continue;
@@ -2995,7 +2987,7 @@ class FixturesWorkerService {
         const country = (g.country || 'International').trim();
         if (
           isSimulationLeague(g.code, g.name, country) ||
-          isExcludedLeague(g.code, g.name, country)
+          isHardExcludedMatch(g.code, g.name, country)
         ) {
           continue;
         }
@@ -3080,7 +3072,6 @@ class FixturesWorkerService {
     }
 
     const q = (query || '').trim().toLowerCase();
-    const excludeVolatile = db.getSettings()?.excludeVolatileLeagues !== false;
 
     interface TeamAcc {
       name: string;
@@ -3122,9 +3113,6 @@ class FixturesWorkerService {
     for (const rec of this.records) {
       const f = rec.slimFixture;
       if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
-        continue;
-      }
-      if (excludeVolatile && (isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName))) {
         continue;
       }
 

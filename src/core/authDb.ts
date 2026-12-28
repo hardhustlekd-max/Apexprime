@@ -53,24 +53,6 @@ function initializeAuthTables(db: Database.Database, isInMemory = false): void {
   `);
 }
 
-function isAuthDbCorruptionError(err: any): boolean {
-  const code = String(err?.code || '').toUpperCase();
-  if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB') return true;
-  const msg = String(err?.message || '').toLowerCase();
-  return msg.includes('malformed') || msg.includes('file is not a database');
-}
-
-function backupCorruptAuthFiles(dbPath: string): void {
-  const suffix = `.corrupt.${Date.now()}`;
-  for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-    try {
-      if (fs.existsSync(target)) {
-        fs.renameSync(target, `${target}${suffix}`);
-      }
-    } catch {}
-  }
-}
-
 function createAuthDb(): Database.Database {
   try {
     const db = new Database(AUTH_DB_PATH, { timeout: 10000 });
@@ -78,18 +60,6 @@ function createAuthDb(): Database.Database {
     return db;
   } catch (primaryErr: any) {
     console.warn(`[AuthDB] Failed to open ${AUTH_DB_PATH}:`, primaryErr?.message || primaryErr);
-
-    if (isAuthDbCorruptionError(primaryErr)) {
-      backupCorruptAuthFiles(AUTH_DB_PATH);
-      try {
-        const fresh = new Database(AUTH_DB_PATH, { timeout: 10000 });
-        initializeAuthTables(fresh, false);
-        console.log('[AuthDB] Recreated clean auth.db after corruption recovery.');
-        return fresh;
-      } catch (recreateErr: any) {
-        console.warn('[AuthDB] Recreate after corruption notice:', recreateErr?.message || recreateErr);
-      }
-    }
 
     const fallbackPath = path.join(os.tmpdir(), 'football-engine-auth.db');
     try {

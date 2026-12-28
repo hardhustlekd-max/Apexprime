@@ -17,7 +17,7 @@ import {
 import { ApexEngine, StandingsStrengthIndex } from './poisson.js';
 import { loggerService } from '../services/loggerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
-import { getLeagueAliases, cleanStr, isSimulationLeague, isExcludedLeague, mapTournamentToLeagueCode, getMatchesForLeague, hasAnyMatchesForLeague } from './leagueMapper.js';
+import { getLeagueAliases, cleanStr, isSimulationLeague, isHardExcludedMatch, mapTournamentToLeagueCode, getMatchesForLeague, hasAnyMatchesForLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getCurrentSeason, getSeasonForDateStr, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
 import { OnDemandParser } from './onDemandParser.js';
 import {
@@ -1195,7 +1195,7 @@ export class ServerEngine {
     for (let i = 0; i < upcomingFixtures.length; i++) {
       const f = upcomingFixtures[i];
       if (!f?.id || seenIds.has(f.id)) continue;
-      if (isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+      if (isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
         continue;
       }
       seenIds.add(f.id);

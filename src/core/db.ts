@@ -1,6 +1,6 @@
 import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, TeamFormMatch, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, LeagueRuleTier, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection, LeagueRegistryEntry, HydrationTask, HydrationTaskType, HydrationTaskStatus } from './types.js';
 import { getCurrentSeason, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
-import { loggerService } from '../services/loggerService.js';
+import { isAutoLoggingForcedByEnv, loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import {
   CompetitionContext,
@@ -15,7 +15,7 @@ import {
   alignH2HMeasurementToFixture,
   projectSingleH2HMeasurementToHistorical,
 } from './feedParser.js';
-import { isExcludedLeague, isSimulationLeague, getLeagueAliases, resolveDisplayCompetitionName } from './leagueMapper.js';
+import { isHardExcludedMatch, isSimulationLeague, getLeagueAliases, resolveDisplayCompetitionName } from './leagueMapper.js';
 import {
   sqliteDb,
   initSqliteSchema,
@@ -27,6 +27,7 @@ import {
   checkpointSqliteWal,
   notifyDbMutation,
   persistLoggingGateFile,
+  readPersistedLoggingGate,
   registerDbMutationListener,
   registerSqliteCloseHook,
 } from './sqliteClient.js';
@@ -85,12 +86,29 @@ export class FootballDB {
       const settingsRow = sqliteDb.prepare("SELECT value FROM app_settings WHERE key = 'engine_settings'").get() as any;
       if (settingsRow && settingsRow.value) {
         try {
-          this.fallbackSettings = JSON.parse(settingsRow.value);
-          if (this.fallbackSettings?.disableAutoLogging !== undefined) {
-            loggerService.setAutoLoggingDisabled(Boolean(this.fallbackSettings.disableAutoLogging), { silent: true });
-            persistLoggingGateFile(Boolean(this.fallbackSettings.disableAutoLogging));
+          const parsed = JSON.parse(settingsRow.value);
+          const merged: EngineSettings = {
+            ...DEFAULT_ENGINE_SETTINGS,
+            ...(parsed && typeof parsed === 'object' ? parsed : {}),
+          };
+          if (typeof parsed?.disableAutoLogging === 'boolean') {
+            persistLoggingGateFile(parsed.disableAutoLogging);
+            merged.disableAutoLogging = isAutoLoggingForcedByEnv() ? true : parsed.disableAutoLogging;
+            loggerService.setAutoLoggingDisabled(merged.disableAutoLogging, { silent: true });
+          } else {
+            const gate = readPersistedLoggingGate();
+            merged.disableAutoLogging = gate.disableAutoLogging;
+            loggerService.setAutoLoggingDisabled(gate.disableAutoLogging, { silent: true });
           }
+          this.fallbackSettings = merged;
         } catch {}
+      } else {
+        const gate = readPersistedLoggingGate();
+        this.fallbackSettings = {
+          ...DEFAULT_ENGINE_SETTINGS,
+          disableAutoLogging: gate.disableAutoLogging,
+        };
+        loggerService.setAutoLoggingDisabled(gate.disableAutoLogging, { silent: true });
       }
 
       const calProfile = this.getCalibrationProfile();
@@ -299,7 +317,7 @@ export class FootballDB {
     const seen = new Set<string>();
     const unique = fixtures.filter((f) => {
       if (!f.id || seen.has(f.id)) return false;
-      if (isExcludedLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) return false;
+      if (isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) return false;
       seen.add(f.id);
       return true;
     });
@@ -703,37 +721,6 @@ export class FootballDB {
       });
     } catch (err: any) {
       console.warn('[FootballDB] Notice clearing all prediction data:', err?.message);
-    }
-  }
-
-  updateUpcomingFixturesInformationBatch(
-    updates: Array<{ id: string; information: Array<{ category: string; value: string }> }>
-  ): number {
-    if (!isSqliteEnabled() || !updates || updates.length === 0) return 0;
-    try {
-      const stmt = sqliteDb.prepare(`
-        UPDATE upcoming_fixtures
-        SET information_json = ?, updated_at = ?
-        WHERE id IN (?, ?, ?)
-      `);
-      const now = new Date().toISOString();
-      let updated = 0;
-      const tx = sqliteDb.transaction((items: typeof updates) => {
-        for (const item of items) {
-          if (!item.id || !Array.isArray(item.information) || item.information.length === 0) continue;
-          const cleanId = cleanFixtureId(item.id);
-          const res = stmt.run(JSON.stringify(item.information), now, item.id, `fs_${cleanId}`, `mb_${cleanId}`);
-          if (res.changes > 0) updated++;
-        }
-      });
-      tx(updates);
-      if (updated > 0) {
-        notifyDbMutation('metadata');
-      }
-      return updated;
-    } catch (err: any) {
-      console.warn('[FootballDB] Notice updating upcoming fixtures information:', err?.message);
-      return 0;
     }
   }
 
@@ -1669,22 +1656,41 @@ export class FootballDB {
   }
 
   getSettings(): EngineSettings {
+    const gate = readPersistedLoggingGate();
     if (!isSqliteEnabled()) {
-      return { ...DEFAULT_ENGINE_SETTINGS };
+      return {
+        ...DEFAULT_ENGINE_SETTINGS,
+        disableAutoLogging: gate.disableAutoLogging,
+      };
     }
-    return this.fallbackSettings;
+    return {
+      ...DEFAULT_ENGINE_SETTINGS,
+      ...this.fallbackSettings,
+      disableAutoLogging: gate.envForced
+        ? true
+        : (this.fallbackSettings.disableAutoLogging ?? gate.disableAutoLogging),
+    };
   }
 
   saveSettings(settings: EngineSettings): void {
-    this.fallbackSettings = settings;
+    const envForced = isAutoLoggingForcedByEnv();
+    const nextSettings: EngineSettings = {
+      ...DEFAULT_ENGINE_SETTINGS,
+      ...settings,
+    };
     if (settings.disableAutoLogging !== undefined) {
-      loggerService.setAutoLoggingDisabled(Boolean(settings.disableAutoLogging));
-      persistLoggingGateFile(Boolean(settings.disableAutoLogging));
+      const requestedDisabled = Boolean(settings.disableAutoLogging);
+      nextSettings.disableAutoLogging = envForced ? true : requestedDisabled;
+      if (!envForced) {
+        persistLoggingGateFile(requestedDisabled);
+      }
+      loggerService.setAutoLoggingDisabled(nextSettings.disableAutoLogging);
     }
+    this.fallbackSettings = nextSettings;
     if (!isSqliteEnabled()) return;
     try {
       sqliteDb.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('engine_settings', ?)").run(
-        JSON.stringify(settings)
+        JSON.stringify(nextSettings)
       );
     } catch (err: any) {
       console.error('[FootballDB] Error saving settings:', err?.message);
@@ -1932,7 +1938,7 @@ export class FootballDB {
       for (const row of iter) {
         const m = mapScrapedMatchRow(row, includeJsonBlobs);
         if (
-          !isExcludedLeague(
+          !isHardExcludedMatch(
             undefined,
             m.leagueName || m.stage,
             m.country,
@@ -1993,7 +1999,7 @@ export class FootballDB {
       const ingestRow = (row: any) => {
         const sm = mapScrapedMatchRow(row, includeJsonBlobs);
         if (
-          isExcludedLeague(
+          isHardExcludedMatch(
             undefined,
             sm.leagueName || sm.stage,
             sm.country,
@@ -4065,7 +4071,7 @@ export class FootballDB {
         const colonIdx = rawName.indexOf(':');
         const country = colonIdx > 0 ? rawName.slice(0, colonIdx).trim() : 'International';
         const tournament = colonIdx > 0 ? rawName.slice(colonIdx + 1).trim() : rawName;
-        if (isExcludedLeague(String(r.league || ''), rawName, country, leagueUrl)) continue;
+        if (isHardExcludedMatch(String(r.league || ''), rawName, country, leagueUrl)) continue;
         const key = `${leagueUrl || ''}::${country}::${tournament}`.toLowerCase();
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -4094,7 +4100,7 @@ export class FootballDB {
           flashscore_template_id?: string;
         }>;
       for (const rr of regRows) {
-        if (isExcludedLeague(rr.league_code, rr.league_name, rr.country, rr.flashscore_url)) continue;
+        if (isHardExcludedMatch(rr.league_code, rr.league_name, rr.country, rr.flashscore_url)) continue;
         const key = `${rr.flashscore_url || ''}::${rr.country || 'International'}::${rr.league_name}`.toLowerCase();
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -4294,7 +4300,7 @@ export class FootballDB {
       const tx = sqliteDb.transaction((rows: typeof entries) => {
         for (const e of rows) {
           if (!e?.leagueKey || !e.leagueCode) continue;
-          if (isExcludedLeague(e.leagueCode, e.leagueName, e.country, e.flashscoreUrl)) continue;
+          if (isHardExcludedMatch(e.leagueCode, e.leagueName, e.country, e.flashscoreUrl)) continue;
           stmt.run(
             e.leagueKey.toLowerCase().trim(),
             e.leagueCode.toLowerCase().trim(),

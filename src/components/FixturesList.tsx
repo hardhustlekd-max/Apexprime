@@ -76,7 +76,6 @@ interface FixturesListProps {
   liveGroups?: LeagueGroupDTO[];
   leaguesCatalog?: LeagueOptionDTO[];
   leagueRankings?: LeaguePerformanceRankingsResponse | null;
-  excludeVolatileLeagues?: boolean;
   onLiveCountChange?: (count: number) => void;
   activeScope?: 'UPCOMING' | 'LIVE' | 'HISTORY';
   onSelectScope?: (scope: 'UPCOMING' | 'LIVE' | 'HISTORY') => void;
@@ -117,7 +116,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   liveGroups = [],
   leaguesCatalog: propLeaguesCatalog,
   leagueRankings,
-  excludeVolatileLeagues = true,
   onLiveCountChange,
   activeScope: propActiveScope,
   onSelectScope,
@@ -859,7 +857,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       countFilteredLiveScores(liveScores, {
         selectedLeague,
         searchQuery,
-        excludeVolatile: excludeVolatileLeagues,
         topWinningRefs: canonicalRankings.topWinningRefs,
         mostLosingRefs: canonicalRankings.mostLosingRefs,
         favorites,
@@ -868,7 +865,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       liveScores,
       selectedLeague,
       searchQuery,
-      excludeVolatileLeagues,
       canonicalRankings.topWinningRefs,
       canonicalRankings.mostLosingRefs,
       favorites,

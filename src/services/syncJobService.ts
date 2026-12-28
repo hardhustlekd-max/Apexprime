@@ -165,7 +165,7 @@ export const FULL_SYNC_STEP_TITLES = [
 function getPredictionStepTitles(resetData: boolean): string[] {
   return [
     'Reconcile Results & Query Slate',
-    resetData ? 'Reset Slate & Hydrate Context' : 'Hydrate Odds, H2H & Tactical Context',
+    resetData ? 'Reset Slate & Hydrate Context' : 'Hydrate Odds & H2H Context',
     'Calibrate, Predict & Warm Accumulators',
   ];
 }
@@ -1386,12 +1386,11 @@ export class SyncJobService {
       // =========================================================================
       // STAGE 3 (44% -> 82%): Enrich Odds, Context & Standings (Parallel Origins)
       // Lane A: Melbet all-market odds (with soft-cooldown breaker + batched writes)
-      // Lane B: Flashscore serialized (Standings -> H2H -> Tactical -> Shots -> Live)
+      // Lane B: Flashscore serialized (Standings -> H2H -> Shots -> Live)
       // =========================================================================
       let oddsCaptured = 0;
       let standingsSaved = 0;
       let h2hHydrated = 0;
-      let tacticalCaptured = 0;
       let shotsEnriched = 0;
       let liveScores: LiveScore[] = [];
 
@@ -1622,38 +1621,7 @@ export class SyncJobService {
             emitStage3Progress();
           }
 
-          // B3. Tactical Context & Absences (0.65 -> 0.80)
-          if (!this.isTerminated(jobId)) {
-            laneSummaries.fs = 'tactical';
-            this.recordStepAction(jobId, 3, 'tactical', 'Fetching tactical summaries & squad absences', 'running', true);
-            tacticalCaptured = await this.runStepWithTimeout(
-              jobId,
-              'Tactical summary prefetch',
-              40_000,
-              () =>
-                flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
-                  upcoming,
-                  80,
-                  runtimeConstraints.isLowMemoryMode ? 3 : 5,
-                  () => this.isTerminated(jobId)
-                )
-            ).catch((err: any) => {
-              logSyncError('ERROR', 'SCRAPER', 'Stage 3 Tactical Prefetch', err, { tacticalCaptured });
-              return 0;
-            });
-            fsLaneFrac = 0.8;
-            this.recordStepAction(
-              jobId,
-              3,
-              'tactical',
-              `Tactical context captured (${tacticalCaptured.toLocaleString()} matches)`,
-              'done',
-              true
-            );
-            emitStage3Progress();
-          }
-
-          // B4. Shot Telemetry (0.80 -> 0.95) with abort signal + deadline + worker pool + circuit breaker
+          // B3. Shot Telemetry (0.65 -> 0.95) with abort signal + deadline + worker pool + circuit breaker
           if (!this.isTerminated(jobId)) {
             laneSummaries.fs = 'shots';
             const shotSoftTimeoutMs = runtimeConstraints.isLowMemoryMode ? 30_000 : 38_000;
@@ -2197,14 +2165,14 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 2: Hydrate fresh Melbet odds (respecting kickoff-proximity TTLs) + bounded H2H/tactical context BEFORE calculating predictions
+      // Step 2: Hydrate fresh Melbet odds (respecting kickoff-proximity TTLs) + bounded H2H context BEFORE calculating predictions
       if (isScrapingEnabled() && isSqliteEnabled() && !this.isTerminated(jobId)) {
         this.updateProgress(jobId, {
           progress: 18,
           stepIndex: 2,
           totalSteps: 3,
           upcomingCount: initialCount,
-          currentStep: 'Refreshing imminent Melbet odds, missing H2H, and tactical absences before running prediction engine...',
+          currentStep: 'Refreshing imminent Melbet odds and missing H2H before running prediction engine...',
         });
         this.recordStepAction(jobId, 2, 'hydrate-odds', 'Refreshing imminent Melbet pre-match market odds', 'running', true);
         let predOddsCaptured = 0;
@@ -2262,22 +2230,6 @@ export class SyncJobService {
         ).catch(() => 0);
         this.recordStepAction(jobId, 2, 'hydrate-h2h', `H2H & form context hydrated (${h2hHydrated} updated)`, 'done', true);
         if (this.isTerminated(jobId)) return;
-
-        this.recordStepAction(jobId, 2, 'hydrate-tactical', 'Fetching tactical summaries & squad absences', 'running', true);
-        const tacHydrated = await this.runStepWithTimeout(
-          jobId,
-          'Bounded tactical summary hydration',
-          30_000,
-          () =>
-            flashscoreScraperService.prefetchTacticalSummariesForUpcomingFixtures(
-              upcoming,
-              75,
-              6,
-              () => this.isTerminated(jobId)
-            )
-        ).catch(() => 0);
-        this.recordStepAction(jobId, 2, 'hydrate-tactical', `Tactical notes hydrated (${tacHydrated} updated)`, 'done', true);
-        if (this.isTerminated(jobId)) return;
       } else if (isSqliteEnabled() && !this.isTerminated(jobId)) {
         this.recordStepAction(jobId, 2, 'hydrate-local', 'Hydrating local SQLite H2H feeds (remote scraping off)', 'running', true);
         // Pure local SQLite H2H hydration (zero network) when remote scraping is off
@@ -2291,7 +2243,7 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Re-query unstarted upcoming fixtures after hydration so newly scraped tactical metadata/odds are attached
+      // Re-query unstarted upcoming fixtures after hydration so newly scraped metadata/odds are attached
       // and any fixtures that kicked off during Step 2 are excluded cleanly before purging upcoming predictions.
       upcoming = getUnstartedUpcomingFixturesForPrediction();
       const totalCount = upcoming.length;

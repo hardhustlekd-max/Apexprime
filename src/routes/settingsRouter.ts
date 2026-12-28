@@ -25,6 +25,8 @@ import {
   getSqliteGateState,
   isLoadDataEnabled,
   isSqliteEnabled,
+  persistLoggingGateFile,
+  readPersistedLoggingGate,
   replaceSqliteDbFromFile,
   runSqliteStorageMaintenance,
   setAutoOptimizeDbEnabled,
@@ -48,19 +50,30 @@ settingsRouter.use(requireAuth);
 
 settingsRouter.get('/', (req, res) => {
   try {
+    const loggingGate = readPersistedLoggingGate();
     if (!isSqliteEnabled()) {
       return res.json({
         success: true,
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
-        settings: DEFAULT_ENGINE_SETTINGS,
+        autoLoggingEnvForced: loggingGate.envForced,
+        settings: {
+          ...DEFAULT_ENGINE_SETTINGS,
+          disableAutoLogging: loggingGate.disableAutoLogging,
+        },
       });
     }
-    const settings = db.getSettings();
+    const settings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
     res.json({
       success: true,
       sqliteBlocked: false,
-      settings: settings || DEFAULT_ENGINE_SETTINGS,
+      autoLoggingEnvForced: loggingGate.envForced,
+      settings: {
+        ...settings,
+        disableAutoLogging: loggingGate.envForced
+          ? true
+          : (settings.disableAutoLogging ?? loggingGate.disableAutoLogging),
+      },
     });
   } catch (err: any) {
     console.error('[SettingsRouter] Failed to get settings:', err);
@@ -74,6 +87,7 @@ const getStorageStatusHandler = (_req: any, res: any) => {
   const stats = getSqliteDbStats();
   const gate = getSqliteGateState();
   const scrapingGate = getScrapingGateState();
+  const loggingGate = readPersistedLoggingGate();
   const storageInfo = getPersistentStorageInfo();
   const volumeUsage = getPersistentVolumeUsage();
   const runtime = getRuntimeMemoryStats();
@@ -81,6 +95,8 @@ const getStorageStatusHandler = (_req: any, res: any) => {
   res.json({
     success: true,
     loadDataEnabled,
+    autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
+    autoLoggingEnvForced: loggingGate.envForced,
     sqliteGate: gate,
     scrapingGate,
     storage: storageInfo,
@@ -666,6 +682,9 @@ settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
       }
       updated.favoriteLeagues = updated.favoriteLeagues.slice(0, 200);
     }
+    if (updated.disableAutoLogging !== undefined && typeof updated.disableAutoLogging !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'disableAutoLogging must be a boolean.' });
+    }
     const isAdmin = String(req.authUser?.role || 'user').toLowerCase() === 'admin';
 
     // Always persist personal preferences per user in authDb
@@ -685,15 +704,40 @@ settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
       });
     }
 
+    const loggingGate = readPersistedLoggingGate();
+    if (updated.disableAutoLogging === false && loggingGate.envForced) {
+      return res.status(409).json({
+        success: false,
+        envForced: true,
+        autoLoggingDisabled: true,
+        error: 'Auto logging is locked off by DISABLE_AUTO_LOGGING environment variable or CLI flag.',
+      });
+    }
+
     if (!isSqliteEnabled()) {
+      let nextDisabled = loggingGate.disableAutoLogging;
+      if (isAdmin && updated.disableAutoLogging !== undefined) {
+        nextDisabled = loggingGate.envForced ? true : updated.disableAutoLogging;
+        if (!loggingGate.envForced) {
+          persistLoggingGateFile(updated.disableAutoLogging);
+        }
+        loggerService.setAutoLoggingDisabled(nextDisabled);
+      }
       return res.json({
         success: true,
         sqliteBlocked: true,
+        autoLoggingEnvForced: loggingGate.envForced,
         settings: {
           ...DEFAULT_ENGINE_SETTINGS,
           ...updated,
+          disableAutoLogging: nextDisabled,
         },
-        message: 'Personal preferences saved.',
+        message:
+          updated.disableAutoLogging !== undefined
+            ? nextDisabled
+              ? 'Auto terminal logging disabled (blocked completely).'
+              : 'Auto terminal logging re-enabled.'
+            : 'Personal preferences saved.',
       });
     }
 
@@ -701,15 +745,22 @@ settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
     const newSettings: EngineSettings = {
       ...current,
       ...updated,
+      disableAutoLogging: loggingGate.envForced
+        ? true
+        : (updated.disableAutoLogging ?? current.disableAutoLogging ?? loggingGate.disableAutoLogging),
     };
 
     if (isAdmin) {
       db.saveSettings(newSettings);
-      fixturesWorkerService.invalidate();
+      const nonLoggingKeysChanged = updatedKeys.some((k) => k !== 'disableAutoLogging');
+      if (nonLoggingKeysChanged) {
+        fixturesWorkerService.invalidate();
+      }
     }
 
     res.json({
       success: true,
+      autoLoggingEnvForced: loggingGate.envForced,
       settings: newSettings,
       message: 'Engine settings updated successfully',
     });

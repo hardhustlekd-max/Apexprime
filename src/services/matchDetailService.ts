@@ -280,10 +280,6 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
 
   const needsH2HTask = !hasFullTeamForm;
   const needsOddsTask = !stored.marketOdds && isUnstartedMatch && isScrapingEnabled();
-  const hasMissingOrVenue = (stored.information || []).some((i) =>
-    /missing|injury|referee|venue/i.test(i.category || '')
-  );
-  const needsTacticalTask = !hasMissingOrVenue && isUnstartedMatch && isScrapingEnabled();
 
   const h2hPromise = needsH2HTask
     ? withTimeoutFallback(
@@ -339,20 +335,9 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
       )
     : Promise.resolve(null);
 
-  const tacticalPromise = needsTacticalTask
-    ? withTimeoutFallback(
-        flashscoreScraperService
-          .getMatchTacticalSummary(fixtureId, stored.homeTeam, stored.awayTeam)
-          .catch(() => null),
-        5500,
-        null
-      )
-    : Promise.resolve(null);
-
-  const [resolvedH2H, fetchedOdds, summary] = await Promise.all([
+  const [resolvedH2H, fetchedOdds] = await Promise.all([
     h2hPromise,
     oddsPromise,
-    tacticalPromise,
   ]);
 
   if (isPopulatedH2HMeasurement(resolvedH2H)) {
@@ -377,27 +362,6 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
 
   if (fetchedOdds) {
     stored.marketOdds = fetchedOdds;
-  }
-
-  let scrapedHomeMissing = 0;
-  let scrapedAwayMissing = 0;
-  let tacticalSummaryAdded = false;
-
-  if (summary) {
-    scrapedHomeMissing = summary.homeMissingCount || 0;
-    scrapedAwayMissing = summary.awayMissingCount || 0;
-    if (summary.information.length > 0) {
-      const existingKeys = new Set(
-        (stored.information || []).map((x) => `${x.category}::${x.value}`)
-      );
-      const freshItems = summary.information.filter(
-        (x) => !existingKeys.has(`${x.category}::${x.value}`)
-      );
-      if (freshItems.length > 0) {
-        stored.information = [...(stored.information || []), ...freshItems];
-        tacticalSummaryAdded = true;
-      }
-    }
   }
 
   if (!stored.information || stored.information.length === 0) {
@@ -457,8 +421,7 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
   // 1) No prediction existed yet and on-demand hydration brings data availability >= 70%, OR
   // 2) Newly fetched Melbet odds upgrade a match without Melbet anchoring, OR
   // 3) Live Melbet line steam updated since the stored prediction's odds snapshot, OR
-  // 4) Newly fetched missing-player tactical absences have not yet been reflected in tacticalNotes, OR
-  // 5) On-demand H2H hydration materially improved recent/H2H sample depth over the stored snapshot.
+  // 4) On-demand H2H hydration materially improved recent/H2H sample depth over the stored snapshot.
   const prevHomeRecentLen = existingH2H?.homeRecentMatches?.length ?? 0;
   const prevAwayRecentLen = existingH2H?.awayRecentMatches?.length ?? 0;
   const nextHomeRecentLen = stored.measurements?.h2h?.homeRecentMatches?.length ?? 0;
@@ -483,19 +446,8 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
           (Math.abs(stored.marketOdds.steamDeltaHome ?? 0) >= 0.02 ||
             Math.abs(stored.marketOdds.steamDeltaOver25 ?? 0) >= 0.02)))
   );
-  const existingNotesHaveMissing = Boolean(
-    stored.prediction?.tacticalContext?.tacticalNotes?.some((n) =>
-      /missing|absence/i.test(n)
-    )
-  );
-  const needsTacticalRepredict = Boolean(
-    isUnstartedMatch &&
-      stored.prediction &&
-      (scrapedHomeMissing > 0 || scrapedAwayMissing > 0) &&
-      !existingNotesHaveMissing
-  );
 
-  if (needsInitialPredict || needsMelbetRepredict || needsTacticalRepredict || upgradedH2HDepth) {
+  if (needsInitialPredict || needsMelbetRepredict || upgradedH2HDepth) {
     try {
       const settings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
       const allMatches = ServerEngine.getUnifiedHistoricalUniverse();
@@ -516,8 +468,6 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
           {
             information: stored.information,
             stage: stored.stage,
-            ...(scrapedHomeMissing > 0 ? { homeMissingCount: scrapedHomeMissing } : {}),
-            ...(scrapedAwayMissing > 0 ? { awayMissingCount: scrapedAwayMissing } : {}),
           }
         );
         if (repredicted.prediction) {
@@ -543,14 +493,8 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
         level: 'WARN',
         category: 'ENGINE',
         source: 'MatchDetail',
-        message: `Melbet/Tactical prediction calibration fallback for ${stored.homeTeam} vs ${stored.awayTeam}: ${repredErr?.message || repredErr}`,
+        message: `Melbet prediction calibration fallback for ${stored.homeTeam} vs ${stored.awayTeam}: ${repredErr?.message || repredErr}`,
       });
-    }
-  } else if (tacticalSummaryAdded) {
-    try {
-      db.saveUpcomingFixturesSync([stored]);
-    } catch {
-      // Non-fatal persistence safeguard
     }
   }
 

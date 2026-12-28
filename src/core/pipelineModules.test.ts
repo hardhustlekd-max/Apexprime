@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isMatchStarted } from './dateUtils.js';
 import { getFixtureSortableDateTime, getHydrationPriorityScore, sortFixturesForHydration } from './leaguePriority.js';
 import { ApexEngine } from './poisson.js';
-import { loggerService } from '../services/loggerService.js';
+import { isAutoLoggingForcedByEnv, loggerService } from '../services/loggerService.js';
 import { ServerEngine } from './serverEngine.js';
 import { calculatePredictionMarkets, FRAGILE_BAND_KEYS, inferEffectiveMinDepthFromPrediction } from './poissonMarkets.js';
 import {
@@ -1664,14 +1664,9 @@ test('countFilteredLiveScores mirrors server live filters across league scopes, 
   ];
   const favorites = [{ code: 'F1', name: 'Ligue 1', country: 'France', addedAt: 1 }];
 
-  // ALL with excludeVolatile=true drops E1 (volatile) and SIM_VFL (simulation) -> 2 matches
+  // ALL includes E1 (volatile) and excludes SIM_VFL (simulation) -> 3 matches
   assert.equal(
-    countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'ALL', excludeVolatile: true }),
-    2
-  );
-  // ALL with excludeVolatile=false includes E1 -> 3 matches (SIM_VFL still excluded)
-  assert.equal(
-    countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'ALL', excludeVolatile: false }),
+    countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'ALL' }),
     3
   );
   assert.equal(
@@ -1681,10 +1676,9 @@ test('countFilteredLiveScores mirrors server live filters across league scopes, 
   assert.equal(
     countFilteredLiveScores(sampleLiveScores, {
       selectedLeague: 'EXCLUDE_LOSING',
-      excludeVolatile: true,
       mostLosingRefs,
     }),
-    1
+    2
   );
   assert.equal(
     countFilteredLiveScores(sampleLiveScores, { selectedLeague: 'FAVORITES', favorites }),
@@ -1693,7 +1687,6 @@ test('countFilteredLiveScores mirrors server live filters across league scopes, 
   assert.equal(
     countFilteredLiveScores(sampleLiveScores, {
       selectedLeague: 'ALL',
-      excludeVolatile: true,
       searchQuery: 'arsenal',
     }),
     1
@@ -2625,36 +2618,64 @@ test('disableAutoLogging setting blocks terminal logging completely from app ini
   assert.equal(DEFAULT_ENGINE_SETTINGS.disableAutoLogging, false);
 
   const prevDisabled = loggerService.isAutoLoggingDisabled();
+  const prevVerbose = loggerService.isSyncVerboseMode();
+  const prevEnv = process.env.DISABLE_AUTO_LOGGING;
   try {
-    // 2. Enable disableAutoLogging
+    // 2. Env override helper honors DISABLE_AUTO_LOGGING
+    delete process.env.DISABLE_AUTO_LOGGING;
+    assert.equal(isAutoLoggingForcedByEnv(), false);
+    process.env.DISABLE_AUTO_LOGGING = 'true';
+    assert.equal(isAutoLoggingForcedByEnv(), true);
+    process.env.DISABLE_AUTO_LOGGING = '1';
+    assert.equal(isAutoLoggingForcedByEnv(), true);
+    delete process.env.DISABLE_AUTO_LOGGING;
+
+    // 3. Enable disableAutoLogging
+    loggerService.setSyncVerboseMode(true);
     loggerService.setAutoLoggingDisabled(true);
     assert.equal(loggerService.isAutoLoggingDisabled(), true);
+    assert.equal(loggerService.isSyncVerboseMode(), false);
+
+    // Console methods are suppressed (no-ops) while disabled
+    const origLogRef = console.log;
+    console.log('should be suppressed');
+    console.warn('should be suppressed');
+    console.error('should be suppressed');
+    console.info('should be suppressed');
+    console.debug('should be suppressed');
+    assert.equal(typeof origLogRef, 'function');
+    assert.equal(origLogRef.toString().includes('native code'), false);
 
     // Any previous logs must be completely purged from memory
     assert.equal(loggerService.getLogs().length, 0);
 
-    // Adding logs while disabled must be a complete no-op (zero entries recorded)
-    loggerService.addLog({
+    // Adding logs while disabled must be a complete no-op (zero entries recorded, empty metadata)
+    const blocked1 = loggerService.addLog({
       level: 'INFO',
       category: 'ENGINE',
       source: 'UnitTest',
       message: 'This log should be blocked completely',
     });
-    loggerService.addLog({
+    const blocked2 = loggerService.addLog({
       level: 'ERROR',
       category: 'DATABASE',
       source: 'UnitTest',
       message: 'This error should also be blocked completely',
     });
+    assert.equal(blocked1.id, '');
+    assert.equal(blocked1.timestamp, '');
+    assert.equal(blocked2.id, '');
     assert.equal(loggerService.getLogs().length, 0);
 
     // clearLogs while disabled should also record zero logs
     loggerService.clearLogs();
     assert.equal(loggerService.getLogs().length, 0);
 
-    // 3. Re-enabling logging unblocks logging
+    // 4. Re-enabling logging unblocks logging and restores console methods
     loggerService.setAutoLoggingDisabled(false, { silent: true });
     assert.equal(loggerService.isAutoLoggingDisabled(), false);
+    assert.equal(loggerService.isSyncVerboseMode(), true);
+    assert.notEqual(console.log, origLogRef);
 
     loggerService.addLog({
       level: 'INFO',
@@ -2666,6 +2687,12 @@ test('disableAutoLogging setting blocks terminal logging completely from app ini
     assert.equal(logs.length, 1);
     assert.equal(logs[0].message, 'This log should now be recorded normally');
   } finally {
+    if (prevEnv === undefined) {
+      delete process.env.DISABLE_AUTO_LOGGING;
+    } else {
+      process.env.DISABLE_AUTO_LOGGING = prevEnv;
+    }
+    loggerService.setSyncVerboseMode(prevVerbose);
     loggerService.clearLogs();
     loggerService.setAutoLoggingDisabled(prevDisabled, { silent: true });
   }

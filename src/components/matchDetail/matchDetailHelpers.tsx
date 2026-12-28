@@ -164,7 +164,7 @@ export function buildStandingsCacheKey(f: Fixture): string {
   ].join('|');
 }
 
-export type DetailTab = 'PREDICTIONS' | 'OVERVIEW' | 'H2H' | 'STATS' | 'TEAMS' | 'STANDINGS' | 'TACTICS';
+export type DetailTab = 'PREDICTIONS' | 'OVERVIEW' | 'H2H' | 'STATS' | 'TEAMS' | 'STANDINGS';
 export type MarketCategoryFilter =
   | 'ALL'
   | 'MAIN'

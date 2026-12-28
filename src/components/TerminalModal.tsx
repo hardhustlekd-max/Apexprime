@@ -148,9 +148,10 @@ TerminalLogRow.displayName = 'TerminalLogRow';
 interface TerminalModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onAutoLoggingChanged?: (disabled: boolean, envForced?: boolean) => void;
 }
 
-export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen, onClose }) => {
+export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen, onClose, onAutoLoggingChanged }) => {
   const [logs, setLogs] = useState<TerminalLogEntry[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [selectedCategory, setSelectedCategory] = usePersistedState<string>('terminal.selectedCategory', 'ALL');
@@ -159,6 +160,8 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
   const deferredSearch = useDeferredValue(searchQuery);
   const [autoScroll, setAutoScroll] = usePersistedState<boolean>('terminal.autoScroll', true);
   const [autoLoggingDisabled, setAutoLoggingDisabled] = useState<boolean>(false);
+  const [envForced, setEnvForced] = useState<boolean>(false);
+  const [toggleError, setToggleError] = useState<string | null>(null);
   const [isTogglingLogging, setIsTogglingLogging] = useState<boolean>(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const logsSigRef = useRef<string>('');
@@ -168,8 +171,12 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
     try {
       if (!silent) setIsLoading(true);
       const res = await EngineService.getTerminalLogsDetailed({ limit: 500 });
+      if (typeof res?.envForced === 'boolean') {
+        setEnvForced(res.envForced);
+      }
       if (typeof res?.autoLoggingDisabled === 'boolean') {
         setAutoLoggingDisabled(res.autoLoggingDisabled);
+        onAutoLoggingChanged?.(res.autoLoggingDisabled, res.envForced);
       }
       const list = Array.isArray(res?.logs) ? res.logs : [];
       const sig = `${list.length}:${list[0]?.id || ''}:${list[list.length - 1]?.id || ''}`;
@@ -177,29 +184,50 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
         logsSigRef.current = sig;
         setLogs(list);
       }
-    } catch (err) {
-      console.error('Failed to load terminal logs:', err);
+    } catch {
+      if (!silent) {
+        setToggleError('Unable to refresh terminal logs.');
+      }
     } finally {
       if (!silent) setIsLoading(false);
     }
-  }, []);
+  }, [onAutoLoggingChanged]);
 
   const handleToggleAutoLogging = useCallback(async () => {
+    if (envForced && autoLoggingDisabled) {
+      setToggleError('Locked off by DISABLE_AUTO_LOGGING env var or --disable-auto-logging flag.');
+      return;
+    }
+    setToggleError(null);
     setIsTogglingLogging(true);
     try {
       const nextDisabled = !autoLoggingDisabled;
-      await EngineService.setAutoLoggingDisabled(nextDisabled);
-      setAutoLoggingDisabled(nextDisabled);
-      await fetchLogs(false);
-    } catch (err) {
-      console.error('Failed to toggle auto logging:', err);
+      const result = await EngineService.setAutoLoggingDisabled(nextDisabled);
+      if (typeof result.envForced === 'boolean') {
+        setEnvForced(result.envForced);
+      }
+      if (!result.success) {
+        setToggleError(result.error || 'Failed to update auto logging setting.');
+        return;
+      }
+      setAutoLoggingDisabled(result.autoLoggingDisabled);
+      onAutoLoggingChanged?.(result.autoLoggingDisabled, result.envForced);
+      if (result.autoLoggingDisabled) {
+        logsSigRef.current = '';
+        setLogs([]);
+      } else {
+        await fetchLogs(false);
+      }
+    } catch {
+      setToggleError('Failed to update auto logging setting.');
     } finally {
       setIsTogglingLogging(false);
     }
-  }, [autoLoggingDisabled, fetchLogs]);
+  }, [autoLoggingDisabled, envForced, fetchLogs, onAutoLoggingChanged]);
 
   useEffect(() => {
     if (!isOpen) return;
+    setToggleError(null);
     void fetchLogs(false);
   }, [isOpen, fetchLogs]);
 
@@ -208,7 +236,7 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
       void fetchLogs(true);
     },
     3000,
-    isOpen
+    isOpen && !autoLoggingDisabled
   );
 
   useEffect(() => {
@@ -293,17 +321,29 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
           <button
             type="button"
             onClick={() => void handleToggleAutoLogging()}
-            disabled={isTogglingLogging}
-            className={`h-[1.875rem] px-2 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+            disabled={isTogglingLogging || (envForced && autoLoggingDisabled)}
+            className={`h-[1.875rem] px-2 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed ${
               autoLoggingDisabled
                 ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 border border-amber-500/30'
                 : 'hover:bg-theme-subtle text-theme-sub hover:text-theme-main'
             }`}
-            title={autoLoggingDisabled ? 'Auto logging blocked (click to re-enable)' : 'Auto logging active (click to disable)'}
+            title={
+              envForced && autoLoggingDisabled
+                ? 'Locked off by DISABLE_AUTO_LOGGING env var or --disable-auto-logging flag'
+                : autoLoggingDisabled
+                ? 'Auto logging blocked (click to re-enable)'
+                : 'Auto logging active (click to disable)'
+            }
             aria-label="Toggle auto logging"
           >
             <span className={`w-1.5 h-1.5 rounded-full ${autoLoggingDisabled ? 'bg-amber-400' : 'bg-emerald-400'}`} />
-            <span className="hidden sm:inline">{autoLoggingDisabled ? 'Logging Blocked' : 'Logging Active'}</span>
+            <span className="hidden sm:inline">
+              {envForced && autoLoggingDisabled
+                ? 'Locked Off'
+                : autoLoggingDisabled
+                ? 'Logging Blocked'
+                : 'Logging Active'}
+            </span>
           </button>
           <button
             type="button"
@@ -431,6 +471,19 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
         </label>
       </div>
 
+      {toggleError && (
+        <div className="px-3 py-1.5 bg-rose-500/10 border-b border-rose-500/25 text-rose-300 text-xs flex items-center justify-between gap-2 shrink-0">
+          <span>{toggleError}</span>
+          <button
+            type="button"
+            onClick={() => setToggleError(null)}
+            className="text-rose-200 hover:text-white underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Terminal Console Output */}
       <div
         ref={scrollRef}
@@ -443,22 +496,25 @@ export const TerminalModal: React.FC<TerminalModalProps> = React.memo(({ isOpen,
               <div className="max-w-md mx-auto space-y-2.5">
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-medium">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>Auto Logging Disabled</span>
+                  <span>{envForced ? 'Auto Logging Locked Off' : 'Auto Logging Disabled'}</span>
                 </div>
                 <p className="text-zinc-300 text-xs leading-relaxed">
-                  Terminal logging is blocked completely from app initialization (configured in Settings).
-                  No background terminal logs are stored in memory or printed to console.
+                  {envForced
+                    ? 'Terminal logging is locked off by DISABLE_AUTO_LOGGING or --disable-auto-logging. Remove that flag and restart to re-enable logging.'
+                    : 'Terminal logging is blocked completely from app initialization (configured in Settings). No background terminal logs are stored in memory or printed to console.'}
                 </p>
-                <div className="pt-1">
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={() => void handleToggleAutoLogging()}
-                    disabled={isTogglingLogging}
-                  >
-                    <span>{isTogglingLogging ? 'Enabling...' : 'Enable Logging Now'}</span>
-                  </Button>
-                </div>
+                {!envForced && (
+                  <div className="pt-1">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => void handleToggleAutoLogging()}
+                      disabled={isTogglingLogging}
+                    >
+                      <span>{isTogglingLogging ? 'Enabling...' : 'Enable Logging Now'}</span>
+                    </Button>
+                  </div>
+                )}
               </div>
             ) : (
               <span>No matching logs</span>

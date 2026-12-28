@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
-import { loggerService } from '../services/loggerService.js';
+import { isAutoLoggingForcedByEnv, loggerService } from '../services/loggerService.js';
 import { DEFAULT_ENGINE_SETTINGS } from './types.js';
 import { PERSISTENT_DATA_DIR, getPersistentVolumeUsage, ensurePersistentDataDir, seedPersistentVolumeIfNeeded } from './dataDir.js';
 import { runtimeConstraints } from './runtimeProfile.js';
@@ -53,45 +53,49 @@ export function persistLoggingGateFile(disableAutoLogging: boolean): void {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(
-      LOGGING_GATE_PATH,
-      JSON.stringify({ disableAutoLogging, updatedAt: new Date().toISOString() }),
-      'utf-8'
-    );
+    const payload = JSON.stringify({
+      disableAutoLogging: Boolean(disableAutoLogging),
+      updatedAt: new Date().toISOString(),
+    });
+    const tmpPath = `${LOGGING_GATE_PATH}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(tmpPath, payload, 'utf-8');
+      fs.renameSync(tmpPath, LOGGING_GATE_PATH);
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
+      fs.writeFileSync(LOGGING_GATE_PATH, payload, 'utf-8');
+    }
   } catch (err: any) {
     console.warn('[SQLite] Failed to persist Logging gate state:', err?.message || err);
   }
 }
 
-export function readPersistedLoggingGate(): { disableAutoLogging: boolean } {
+export function readPersistedLoggingGate(): { disableAutoLogging: boolean; envForced: boolean } {
+  const envForced = isAutoLoggingForcedByEnv();
+  if (envForced) {
+    return { disableAutoLogging: true, envForced: true };
+  }
   try {
-    if (
-      process.env.DISABLE_AUTO_LOGGING === 'true' ||
-      process.env.DISABLE_AUTO_LOGGING === '1' ||
-      (Array.isArray(process.argv) && process.argv.includes('--disable-auto-logging'))
-    ) {
-      return { disableAutoLogging: true };
-    }
     if (!fs.existsSync(LOGGING_GATE_PATH)) {
-      return { disableAutoLogging: false };
+      return { disableAutoLogging: false, envForced: false };
     }
     const raw = fs.readFileSync(LOGGING_GATE_PATH, 'utf-8');
     const parsed = JSON.parse(raw);
     return {
       disableAutoLogging: Boolean(parsed?.disableAutoLogging),
+      envForced: false,
     };
   } catch {
-    return { disableAutoLogging: false };
+    return { disableAutoLogging: false, envForced: false };
   }
 }
 
 export function restoreLoggingGateIfPersisted(): boolean {
   const gate = readPersistedLoggingGate();
-  if (gate.disableAutoLogging) {
-    loggerService.setAutoLoggingDisabled(true, { silent: true });
-    return true;
-  }
-  return false;
+  loggerService.setAutoLoggingDisabled(gate.disableAutoLogging, { silent: true });
+  return gate.disableAutoLogging;
 }
 
 function persistLoadDataGateFile(enabled: boolean, scrapingEnabled: boolean): void {
@@ -145,7 +149,6 @@ export interface SqliteGateState {
 }
 
 let rawDbInstance: Database.Database | null = null;
-let isRecoveringDb = false;
 let isShuttingDownSqlite = false;
 let sqliteManualEnabled = false;
 let isSchemaInitialized = false;
@@ -274,38 +277,17 @@ function assertSqliteAllowed(): void {
   }
 }
 
-const RECOVERY_TABLES = [
-  'app_settings',
-  'historical_matches',
-  'upcoming_fixtures',
-  'predictions',
-  'prediction_measurements_cache',
-  'match_odds_cache',
-  'raw_feed_data',
-  'flashscore_scraped_matches',
-  'league_standings',
-  'league_volatility',
-  'league_rules',
-  'model_backtests',
-  'bets',
-  'featured_tip_legs',
-  'featured_accumulators',
-  'league_performance_rankings',
-  'melbet_value_edge_recommendations',
-  'league_registry',
-  'hydration_queue',
-  'sync_jobs',
-];
 
 function applySafeDbPragmas(db: Database.Database): void {
   db.pragma('busy_timeout = 20000');
   db.pragma('journal_mode = WAL');
-  // NORMAL is crash-safe in WAL mode and avoids per-commit fsync stalls on large syncs/predictions
-  db.pragma('synchronous = NORMAL');
+  // FULL guarantees fsynced WAL commits across abrupt container restarts/deploys,
+  // and mmap_size = 0 prevents OverlayFS page-cache tearing (btreeInitPage error 11).
+  db.pragma('synchronous = FULL');
   db.pragma('wal_autocheckpoint = 1000');
   db.pragma(`temp_store = ${runtimeConstraints.sqliteTempStore}`);
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
-  db.pragma(`mmap_size = ${runtimeConstraints.sqliteMmapBytes}`);
+  db.pragma('mmap_size = 0');
   db.pragma(`journal_size_limit = ${runtimeConstraints.isLowMemoryMode ? 16777216 : 67108864}`);
   db.pragma('foreign_keys = ON');
 }
@@ -332,29 +314,16 @@ export function checkpointSqliteWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUN
   }
 }
 
-function cleanupOldCorruptBackups(): void {
+function cleanupStaleTransferTemps(): void {
   try {
     const files = fs.readdirSync(DATA_DIR);
-    const corruptMainDbs = files
-      .filter((f) => /^football_engine\.db\.corrupt\.\d+$/.test(f))
-      .sort()
-      .reverse();
-    const vol = getPersistentVolumeUsage();
-    const isConstrained = vol.nearLimit || runtimeConstraints.isLowMemoryMode;
-    const maxAgeMs = isConstrained ? 60 * 60 * 1000 : 12 * 60 * 60 * 1000;
     const now = Date.now();
-    // Prune large backup copies aggressively once the active DB is healthy
-    const keepCount = isConstrained ? 0 : 1;
-    const keepSet = new Set(corruptMainDbs.slice(0, keepCount));
     for (const f of files) {
-      const isBackupArtifact = f.includes('.corrupt.') || f.includes('.pre_restore.') || f.includes('.repaired.');
-      const isStaleTransferTemp = f.startsWith('.browser_export_') || f.startsWith('.browser_restore_');
-      if (isBackupArtifact || isStaleTransferTemp) {
+      if (f.startsWith('.browser_export_') || f.startsWith('.browser_restore_')) {
         const fullPath = path.join(DATA_DIR, f);
         try {
           const st = fs.statSync(fullPath);
-          const staleTemp = isStaleTransferTemp && now - st.mtimeMs > 30 * 60 * 1000;
-          if (staleTemp || (isBackupArtifact && (!keepSet.has(f) || now - st.mtimeMs > maxAgeMs || isConstrained))) {
+          if (now - st.mtimeMs > 30 * 60 * 1000) {
             fs.unlinkSync(fullPath);
           }
         } catch {}
@@ -507,7 +476,7 @@ export function runSqliteStorageMaintenance(options?: {
 } {
   const startMs = Date.now();
   const preserveAllData = options?.preserveAllData !== false;
-  cleanupOldCorruptBackups();
+  cleanupStaleTransferTemps();
 
   let prunedRawFeeds = 0;
   let prunedOddsCache = 0;
@@ -665,422 +634,34 @@ export function runSqliteStorageMaintenance(options?: {
   };
 }
 
-function clearResolvedDebugLog(): void {
-  try {
-    const dbgPath = path.join(process.cwd(), 'sqlite_debug.log');
-    if (fs.existsSync(dbgPath)) {
-      fs.writeFileSync(dbgPath, '', 'utf-8');
-    }
-  } catch {}
-}
-
-function isIndexOnlyIntegrityFailure(lines: string[]): boolean {
-  const nonEmpty = lines.map((l) => String(l || '').trim()).filter(Boolean);
-  if (nonEmpty.length === 0) return false;
-  return nonEmpty.every((line) => {
-    const lower = line.toLowerCase();
-    return (
-      lower.startsWith('*** in database') ||
-      lower.includes('wrong # of entries in index') ||
-      lower.includes('missing from index') ||
-      lower.includes('rowid') && lower.includes('out of order') === false && lower.includes('index')
-    );
-  });
-}
-
-/**
- * Attempts lossless recovery of all readable tables from a corrupted SQLite DB into a brand new clean B-tree file.
- * Falls back to empty DB reset only if the file is completely unreadable.
- */
-export function recoverCorruptedSqliteDb(): Database.Database {
-  assertSqliteAllowed();
-  if (isRecoveringDb && rawDbInstance) {
-    return rawDbInstance;
-  }
-
-  isRecoveringDb = true;
-  const repairedPath = `${DB_PATH}.repaired.${Date.now()}`;
-  let recoveredRowsTotal = 0;
-
-  try {
-    console.log('[SQLite] Initiating automatic lossless B-tree database recovery...');
-
-    // Ensure any mid-flight transaction on rawDbInstance is rolled back before salvaging
-    if (rawDbInstance) {
-      if (rawDbInstance.inTransaction) {
-        try {
-          rawDbInstance.exec('ROLLBACK');
-        } catch {}
-      }
-      try {
-        rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
-      } catch {}
-    }
-
-    // 1. Ensure we have a readable source handle
-    let sourceDb = rawDbInstance;
-    let openedTempSource = false;
-    if (!sourceDb) {
-      try {
-        sourceDb = new Database(DB_PATH, { readonly: true, timeout: 5000 });
-        openedTempSource = true;
-      } catch {
-        sourceDb = null;
-      }
-    }
-
-    // 2. Create fresh clean target database with full schema
-    const targetDb = new Database(repairedPath, { timeout: 10000 });
-    targetDb.pragma('journal_mode = DELETE');
-    targetDb.pragma('synchronous = FULL');
-    targetDb.pragma('mmap_size = 0');
-    initSqliteSchemaInternal(targetDb);
-
-    if (sourceDb) {
-      for (const table of RECOVERY_TABLES) {
-        let rows: any[] = [];
-        try {
-          rows = sourceDb.prepare(`SELECT * FROM ${table}`).all() as any[];
-        } catch {
-          // Fallback: scan rowids individually to salvage intact rows around corrupt B-tree leaves
-          try {
-            const idRows = sourceDb.prepare(`SELECT rowid FROM ${table}`).all() as Array<{ rowid: number }>;
-            const singleStmt = sourceDb.prepare(`SELECT * FROM ${table} WHERE rowid = ?`);
-            for (const { rowid } of idRows) {
-              try {
-                const row = singleStmt.get(rowid);
-                if (row) rows.push(row);
-              } catch {}
-            }
-          } catch {}
-        }
-
-        if (rows.length > 0) {
-          try {
-            const targetColsInfo = targetDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-            const targetColSet = new Set(targetColsInfo.map((c) => c.name));
-            const cols = Object.keys(rows[0]).filter((c) => targetColSet.has(c));
-            if (cols.length === 0) continue;
-            const placeholders = cols.map(() => '?').join(', ');
-            const insertStmt = targetDb.prepare(
-              `INSERT OR REPLACE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`
-            );
-            const insertBatch = targetDb.transaction((batch: any[]) => {
-              for (const row of batch) {
-                try {
-                  insertStmt.run(...cols.map((c) => row[c]));
-                  recoveredRowsTotal++;
-                } catch {}
-              }
-            });
-            insertBatch(rows);
-          } catch (tableErr: any) {
-            console.log(`[SQLite] Partial table recovery notice for ${table}:`, tableErr?.message);
-          }
-        }
-      }
-    }
-
-    if (openedTempSource && sourceDb) {
-      try {
-        sourceDb.close();
-      } catch {}
-    }
-
-    // Verify recovered DB integrity before swapping
-    const check = targetDb.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
-    const isOk = check.length === 1 && check[0]?.integrity_check === 'ok';
-    try {
-      targetDb.close();
-    } catch {}
-
-    if (!isOk) {
-      try {
-        if (fs.existsSync(repairedPath)) fs.unlinkSync(repairedPath);
-      } catch {}
-      throw new Error('Recovered DB failed integrity verification');
-    }
-
-    // Close active handle and move corrupted files aside
-    if (rawDbInstance) {
-      try {
-        rawDbInstance.close();
-      } catch {}
-      rawDbInstance = null;
-    }
-
-    const suffix = `.corrupt.${Date.now()}`;
-    if (fs.existsSync(DB_PATH)) fs.renameSync(DB_PATH, `${DB_PATH}${suffix}`);
-    if (fs.existsSync(`${DB_PATH}-wal`)) fs.renameSync(`${DB_PATH}-wal`, `${DB_PATH}-wal${suffix}`);
-    if (fs.existsSync(`${DB_PATH}-shm`)) fs.renameSync(`${DB_PATH}-shm`, `${DB_PATH}-shm${suffix}`);
-    if (fs.existsSync(`${DB_PATH}-journal`)) fs.renameSync(`${DB_PATH}-journal`, `${DB_PATH}-journal${suffix}`);
-
-    fs.renameSync(repairedPath, DB_PATH);
-    cleanupOldCorruptBackups();
-    clearResolvedDebugLog();
-
-    rawDbInstance = createRawDbInstance();
-    initSqliteSchemaInternal(rawDbInstance);
-    console.log(`[SQLite] Automatic database recovery succeeded (${recoveredRowsTotal} rows preserved, PRAGMA integrity_check = ok).`);
-    loggerService.addLog({
-      level: 'SUCCESS',
-      category: 'DATABASE',
-      source: 'SQLiteClient',
-      message: `Automatic database recovery succeeded (${recoveredRowsTotal} rows preserved, integrity_check = ok)`,
-      details: { recoveredRowsTotal },
-    });
-    return rawDbInstance;
-  } catch (recoverErr: any) {
-    console.warn('[SQLite] Lossless recovery fallback triggered reset:', recoverErr?.message);
-    try {
-      if (fs.existsSync(repairedPath)) fs.unlinkSync(repairedPath);
-    } catch {}
-    return resetCorruptedSqliteDb();
-  } finally {
-    isRecoveringDb = false;
-  }
-}
-
-/**
- * Safely backs up and resets a confirmed corrupted SQLite database on disk
- */
-export function resetCorruptedSqliteDb(): Database.Database {
-  assertSqliteAllowed();
-  console.log('[SQLite] Resetting unrecoverable database file to fresh schema...');
-  if (rawDbInstance) {
-    try {
-      rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
-    } catch {}
-    try {
-      rawDbInstance.close();
-    } catch {}
-    rawDbInstance = null;
-  }
-
-  const suffix = `.corrupt.${Date.now()}`;
-  try {
-    if (fs.existsSync(DB_PATH)) fs.renameSync(DB_PATH, `${DB_PATH}${suffix}`);
-    if (fs.existsSync(`${DB_PATH}-wal`)) fs.renameSync(`${DB_PATH}-wal`, `${DB_PATH}-wal${suffix}`);
-    if (fs.existsSync(`${DB_PATH}-shm`)) fs.renameSync(`${DB_PATH}-shm`, `${DB_PATH}-shm${suffix}`);
-    if (fs.existsSync(`${DB_PATH}-journal`)) fs.renameSync(`${DB_PATH}-journal`, `${DB_PATH}-journal${suffix}`);
-    cleanupOldCorruptBackups();
-    clearResolvedDebugLog();
-  } catch (err: any) {
-    console.warn('[SQLite] Notice backing up corrupted database files:', err?.message);
-  }
-
-  rawDbInstance = createRawDbInstance();
-  initSqliteSchemaInternal(rawDbInstance);
-  console.log('[SQLite] Fresh database created and schema initialized successfully.');
-  loggerService.addLog({
-    level: 'INFO',
-    category: 'DATABASE',
-    source: 'SQLiteClient',
-    message: 'Reset malformed SQLite file and initialized fresh clean schema',
-  });
-  return rawDbInstance;
-}
-
-/**
- * Verifies SQLite B-Tree integrity on disk and attempts in-place REINDEX for index-only mismatches.
- * Returns false only when full lossless B-tree rebuild is needed (without emitting noisy console errors/stacks).
- */
-export function checkAndRepairSqliteIntegrity(dbInstance?: Database.Database): boolean {
-  try {
-    const db = dbInstance || getSqliteDb();
-    try {
-      db.pragma('wal_checkpoint(TRUNCATE)');
-    } catch {}
-
-    const rows = db.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
-    const lines = rows.map((r) => String(r.integrity_check || ''));
-    const isOk = lines.length === 1 && lines[0] === 'ok';
-    if (isOk) {
-      return true;
-    }
-
-    // Attempt fast in-place REINDEX when only secondary index entries drifted
-    if (isIndexOnlyIntegrityFailure(lines)) {
-      try {
-        db.exec('REINDEX;');
-        db.pragma('wal_checkpoint(TRUNCATE)');
-        const recheck = db.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
-        if (recheck.length === 1 && String(recheck[0]?.integrity_check || '') === 'ok') {
-          console.log('[SQLite] Rebuilt secondary indexes in-place (PRAGMA integrity_check = ok).');
-          loggerService.addLog({
-            level: 'SUCCESS',
-            category: 'DATABASE',
-            source: 'SQLiteClient',
-            message: 'Rebuilt SQLite secondary indexes cleanly on startup (integrity_check = ok)',
-          });
-          clearResolvedDebugLog();
-          return true;
-        }
-      } catch {}
-    }
-
-    const resultStr = lines.join('; ');
-    console.log('[SQLite] Integrity check detected page mismatch; initiating automatic lossless recovery...');
-    loggerService.addLog({
-      level: 'INFO',
-      category: 'DATABASE',
-      source: 'SQLiteClient',
-      message: `SQLite startup check initiated lossless recovery: ${resultStr.slice(0, 180)}`,
-    });
-    return false;
-  } catch (err: any) {
-    console.log(`[SQLite] Startup integrity check triggered automatic lossless recovery (${err?.message || 'malformed page'}).`);
-    loggerService.addLog({
-      level: 'INFO',
-      category: 'DATABASE',
-      source: 'SQLiteClient',
-      message: `SQLite startup check initiated automatic recovery (${err?.message || 'malformed page'})`,
-    });
-    return false;
-  }
-}
-
-function isFatalSqliteCorruptionError(err: any): boolean {
-  const code = String(err?.code || '').toUpperCase();
-  if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB') {
-    return true;
-  }
-  const msg = String(err?.message || '').toLowerCase();
-  return msg.includes('database disk image is malformed') || msg.includes('file is not a database');
-}
-
 /**
  * Returns the current active raw SQLite database instance
  */
 export function getSqliteDb(): Database.Database {
   assertSqliteAllowed();
   if (!rawDbInstance) {
-    try {
-      rawDbInstance = createRawDbInstance();
-    } catch (err: any) {
-      if (isFatalSqliteCorruptionError(err)) {
-        return recoverCorruptedSqliteDb();
-      }
-      throw err;
-    }
+    rawDbInstance = createRawDbInstance();
   }
   return rawDbInstance;
 }
 
 const MAX_CACHED_STATEMENTS_PER_DB = 200;
-const STATEMENT_WRAPPER_CACHE = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+const STATEMENT_CACHE = new WeakMap<Database.Database, Map<string, Database.Statement>>();
 
 export function clearSqliteStatementCache(targetDb?: Database.Database | null): void {
   const db = targetDb || rawDbInstance;
   if (db) {
-    STATEMENT_WRAPPER_CACHE.delete(db);
+    STATEMENT_CACHE.delete(db);
   }
 }
 
 function getCachedStatementMap(db: Database.Database): Map<string, Database.Statement> {
-  let map = STATEMENT_WRAPPER_CACHE.get(db);
+  let map = STATEMENT_CACHE.get(db);
   if (!map) {
     map = new Map<string, Database.Statement>();
-    STATEMENT_WRAPPER_CACHE.set(db, map);
+    STATEMENT_CACHE.set(db, map);
   }
   return map;
-}
-
-function wrapStatementWithCorruptionRecovery(sql: string, initialStmt: Database.Statement): Database.Statement {
-  let currentStmt = initialStmt;
-  const recoverAndRun = (method: 'run' | 'get' | 'all' | 'iterate', args: any[]) => {
-    const freshDb = recoverCorruptedSqliteDb();
-    clearSqliteStatementCache(freshDb);
-    currentStmt = freshDb.prepare(sql);
-    return (currentStmt as any)[method](...args);
-  };
-
-  const wrapper: any = {
-    get source() {
-      return currentStmt.source;
-    },
-    get reader() {
-      return currentStmt.reader;
-    },
-    get readonly() {
-      return currentStmt.readonly;
-    },
-    get busy() {
-      return currentStmt.busy;
-    },
-    get database() {
-      return currentStmt.database;
-    },
-    run(...args: any[]) {
-      try {
-        return currentStmt.run(...args);
-      } catch (err: any) {
-        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-          return recoverAndRun('run', args);
-        }
-        throw err;
-      }
-    },
-    get(...args: any[]) {
-      try {
-        return currentStmt.get(...args);
-      } catch (err: any) {
-        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-          return recoverAndRun('get', args);
-        }
-        throw err;
-      }
-    },
-    all(...args: any[]) {
-      try {
-        return currentStmt.all(...args);
-      } catch (err: any) {
-        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-          return recoverAndRun('all', args);
-        }
-        throw err;
-      }
-    },
-    iterate(...args: any[]) {
-      try {
-        return currentStmt.iterate(...args);
-      } catch (err: any) {
-        if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-          return recoverAndRun('iterate', args);
-        }
-        throw err;
-      }
-    },
-    columns() {
-      return currentStmt.columns();
-    },
-    bind(...args: any[]) {
-      const freshStmt = getSqliteDb().prepare(sql);
-      freshStmt.bind(...args);
-      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
-    },
-    pluck(toggleState?: boolean) {
-      const freshStmt = getSqliteDb().prepare(sql);
-      freshStmt.pluck(toggleState);
-      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
-    },
-    expand(toggleState?: boolean) {
-      const freshStmt = getSqliteDb().prepare(sql);
-      freshStmt.expand(toggleState);
-      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
-    },
-    raw(toggleState?: boolean) {
-      const freshStmt = getSqliteDb().prepare(sql);
-      freshStmt.raw(toggleState);
-      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
-    },
-    safeIntegers(toggleState?: boolean) {
-      const freshStmt = getSqliteDb().prepare(sql);
-      freshStmt.safeIntegers(toggleState);
-      return wrapStatementWithCorruptionRecovery(sql, freshStmt);
-    },
-  };
-  return wrapper as Database.Statement;
 }
 
 const prepareFn = (sql: string): Database.Statement => {
@@ -1090,50 +671,26 @@ const prepareFn = (sql: string): Database.Statement => {
   if (cached) {
     return cached;
   }
-  try {
-    const stmt = db.prepare(sql);
-    const wrapped = wrapStatementWithCorruptionRecovery(sql, stmt);
-    if (stmtCache.size >= MAX_CACHED_STATEMENTS_PER_DB) {
-      const firstKey = stmtCache.keys().next().value;
-      if (firstKey !== undefined) stmtCache.delete(firstKey);
-    }
-    stmtCache.set(sql, wrapped);
-    return wrapped;
-  } catch (err: any) {
-    if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-      const freshDb = recoverCorruptedSqliteDb();
-      const stmt = freshDb.prepare(sql);
-      const wrapped = wrapStatementWithCorruptionRecovery(sql, stmt);
-      getCachedStatementMap(freshDb).set(sql, wrapped);
-      return wrapped;
-    }
-    throw err;
+  const stmt = db.prepare(sql);
+  if (stmtCache.size >= MAX_CACHED_STATEMENTS_PER_DB) {
+    const firstKey = stmtCache.keys().next().value;
+    if (firstKey !== undefined) stmtCache.delete(firstKey);
   }
+  stmtCache.set(sql, stmt);
+  return stmt;
 };
 
 const transactionFn = (fn: (...args: any[]) => any) => {
   const db = getSqliteDb();
-  const tx = db.transaction(fn);
-  return function (...args: any[]) {
-    try {
-      return tx(...args);
-    } catch (err: any) {
-      if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite) {
-        const freshDb = recoverCorruptedSqliteDb();
-        const freshTx = freshDb.transaction(fn);
-        return freshTx(...args);
-      }
-      throw err;
-    }
-  };
+  return db.transaction(fn);
 };
 
 /**
- * Proxy wrapper for sqliteDb (covers DB methods, prepared statements, and transactions)
+ * Proxy wrapper for sqliteDb (handles lazy schema init, cached prepared statements, and transactions)
  */
 export const sqliteDb: Database.Database = new Proxy({} as any, {
   get(_target, prop, receiver) {
-    if (!isSchemaInitialized && !isInitializingSchema && !isRecoveringDb && sqliteManualEnabled && !isShuttingDownSqlite) {
+    if (!isSchemaInitialized && !isInitializingSchema && sqliteManualEnabled && !isShuttingDownSqlite) {
       initSqliteSchema();
     }
     if (prop === 'prepare') {
@@ -1144,22 +701,8 @@ export const sqliteDb: Database.Database = new Proxy({} as any, {
     }
     const db = getSqliteDb();
     const value = Reflect.get(db, prop, receiver);
-
     if (typeof value === 'function') {
-      return function (...args: any[]) {
-        try {
-          return value.apply(db, args);
-        } catch (err: any) {
-          if (isFatalSqliteCorruptionError(err) && !isRecoveringDb && !isShuttingDownSqlite && !checkAndRepairSqliteIntegrity(db)) {
-            const freshDb = recoverCorruptedSqliteDb();
-            const freshMethod = (freshDb as any)[prop];
-            if (typeof freshMethod === 'function') {
-              return freshMethod.apply(freshDb, args);
-            }
-          }
-          throw err;
-        }
-      };
+      return value.bind(db);
     }
     return value;
   },
@@ -1679,21 +1222,7 @@ export function initSqliteSchema(): void {
   isInitializingSchema = true;
 
   try {
-    let db = getSqliteDb();
-    try {
-      db.prepare('SELECT count(*) AS cnt FROM sqlite_master LIMIT 1').get();
-    } catch (qcErr: any) {
-      if (isFatalSqliteCorruptionError(qcErr)) {
-        db = recoverCorruptedSqliteDb();
-      }
-    }
-    if (!checkAndRepairSqliteIntegrity(db)) {
-      db = recoverCorruptedSqliteDb();
-    }
-    if (!db || !db.open) {
-      rawDbInstance = null;
-      db = getSqliteDb();
-    }
+    const db = getSqliteDb();
     initSqliteSchemaInternal(db);
 
     // Schema Migration: Ensure halftime columns exist in historical_matches
@@ -1804,62 +1333,16 @@ export function initSqliteSchema(): void {
     } catch {}
 
     // Version-gated one-time legacy data purge so warm/persistent volume reboots avoid full-table LIKE scans
-    const SCHEMA_HYGIENE_VERSION = 'v3_20261215';
+    const SCHEMA_HYGIENE_VERSION = 'v4_20261228';
     try {
       const hygieneRow = db
         .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
         .get() as { value?: string } | undefined;
       if (hygieneRow?.value !== SCHEMA_HYGIENE_VERSION) {
         db.exec(`
-          DELETE FROM historical_matches WHERE lower(div) IN ('mls', 'mls1') OR lower(div) LIKE 'usa_mls%' OR lower(div) LIKE 'usa_msl%' OR lower(div) LIKE 'usa_major_league_soccer%';
-          DELETE FROM upcoming_fixtures WHERE lower(league) IN ('mls', 'mls1') OR lower(league) LIKE 'usa_mls%' OR lower(league) LIKE 'usa_msl%' OR lower(league) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR lower(league_url) LIKE '%/football/usa/mls%';
-          DELETE FROM predictions WHERE lower(league) IN ('mls', 'mls1') OR lower(league) LIKE 'usa_mls%' OR lower(league) LIKE 'usa_msl%' OR lower(league) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%';
-          DELETE FROM league_standings WHERE lower(league_code) IN ('mls', 'mls1') OR lower(league_code) LIKE 'usa_mls%' OR lower(league_code) LIKE 'usa_msl%' OR lower(league_code) LIKE 'usa_major_league_soccer%' OR lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR (lower(country) = 'usa' AND (lower(league_name) LIKE '%mls%' OR lower(league_name) LIKE '%msl%')) OR lower(league_url) LIKE '%/football/usa/mls%';
-          DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%major league soccer%' OR lower(league_name) LIKE '%usa: mls%' OR lower(league_name) LIKE '%usa: msl%' OR (lower(country) = 'usa' AND (lower(league_name) LIKE '%mls%' OR lower(league_name) LIKE '%msl%'));
-
-          DELETE FROM historical_matches WHERE lower(div) LIKE 'bra%' OR lower(div) LIKE 'lbr%' OR lower(div) LIKE 'cmr%' OR lower(div) LIKE 'irq%';
-          DELETE FROM upcoming_fixtures WHERE lower(league) LIKE 'bra%' OR lower(league) LIKE 'lbr%' OR lower(league) LIKE 'cmr%' OR lower(league) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
-          DELETE FROM predictions WHERE lower(league) LIKE 'bra%' OR lower(league) LIKE 'lbr%' OR lower(league) LIKE 'cmr%' OR lower(league) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
-          DELETE FROM league_standings WHERE lower(league_code) LIKE 'bra%' OR lower(league_code) LIKE 'lbr%' OR lower(league_code) LIKE 'cmr%' OR lower(league_code) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq') OR lower(league_url) LIKE '%/football/brazil%' OR lower(league_url) LIKE '%/football/liberia%' OR lower(league_url) LIKE '%/football/cameroon%' OR lower(league_url) LIKE '%/football/iraq%';
-          DELETE FROM flashscore_scraped_matches WHERE lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%' OR lower(country) IN ('brazil', 'liberia', 'cameroon', 'iraq');
-          DELETE FROM league_volatility WHERE lower(league_id) LIKE 'bra%' OR lower(league_id) LIKE 'lbr%' OR lower(league_id) LIKE 'cmr%' OR lower(league_id) LIKE 'irq%' OR lower(league_name) LIKE '%brazil%' OR lower(league_name) LIKE '%brasileirao%' OR lower(league_name) LIKE '%campeonato brasileiro%' OR lower(league_name) LIKE '%liberia%' OR lower(league_name) LIKE '%cameroon%' OR lower(league_name) LIKE '%iraq%';
-
-          -- Purge synthetic / fake betting specials and placeholders
+          -- Purge synthetic / fake betting specials and placeholders only (real Melbet football leagues are kept)
           DELETE FROM upcoming_fixtures WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
           DELETE FROM predictions WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
-
-          -- Purge obscure amateur divisions, youth/reserve fixtures, and unsupported minor leagues
-          DELETE FROM upcoming_fixtures WHERE
-            lower(league_name) LIKE '%premier league 2%' OR lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
-            lower(league_name) LIKE '%oberliga%' OR lower(league_name) LIKE '%verbandsliga%' OR lower(league_name) LIKE '%landesliga%' OR lower(league_name) LIKE '%bezirksliga%' OR
-            lower(league_name) LIKE '%tweede divisie%' OR lower(league_name) LIKE '%derde divisie%' OR lower(league_name) LIKE '%vierde divisie%' OR lower(league_name) LIKE '%hoofdklasse%' OR
-            lower(league_name) LIKE '%serie d%' OR lower(league_name) LIKE '%eccellenza%' OR lower(league_name) LIKE '%promozione%' OR
-            lower(league_name) LIKE '%segunda federaci%' OR lower(league_name) LIKE '%segunda rfef%' OR lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%tercera rfef%' OR lower(league_name) LIKE '%regional preferente%' OR
-            lower(league_name) LIKE '%national 2%' OR lower(league_name) LIKE '%national 3%' OR
-            lower(league_name) LIKE '%liga alef%' OR lower(league_name) LIKE '%liga bet%' OR lower(league_name) LIKE '%liga gimel%' OR
-            lower(league_name) LIKE '%inter-r%' OR lower(league_name) LIKE '%interr%' OR
-            lower(league_name) LIKE '%second division b%' OR lower(league_name) LIKE '%third division%' OR
-            lower(league_name) LIKE '%kings league%' OR lower(league_name) LIKE '%baller league%' OR lower(league_name) LIKE '%barrios%' OR
-            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%u23%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
-            lower(home_team) LIKE '%u19%' OR lower(home_team) LIKE '%u20%' OR lower(home_team) LIKE '%u21%' OR lower(home_team) LIKE '%u23%' OR lower(home_team) LIKE '%reserves%' OR
-            lower(away_team) LIKE '%u19%' OR lower(away_team) LIKE '%u20%' OR lower(away_team) LIKE '%u21%' OR lower(away_team) LIKE '%u23%' OR lower(away_team) LIKE '%reserves%' OR
-            lower(league_name) LIKE 'cuba:%' OR lower(league_name) LIKE 'gambia:%' OR lower(league_name) LIKE 'lesotho:%' OR lower(league_name) LIKE 'mali:%' OR lower(league_name) LIKE 'mauritania:%' OR lower(league_name) LIKE 'myanmar:%' OR lower(league_name) LIKE 'rwanda:%' OR lower(league_name) LIKE 'san marino:%' OR lower(league_name) LIKE 'uganda:%' OR lower(league_name) LIKE 'laos:%' OR lower(league_name) LIKE 'cambodia:%' OR lower(league_name) LIKE 'gibraltar:%' OR lower(league_name) LIKE 'bermuda:%' OR lower(league_name) LIKE 'barbados:%' OR lower(league_name) LIKE 'bhutan:%' OR lower(league_name) LIKE 'maldives:%' OR lower(league_name) LIKE 'somalia:%' OR lower(league_name) LIKE 'south sudan:%' OR lower(league_name) LIKE 'yemen:%' OR lower(league_name) LIKE 'djibouti:%' OR lower(league_name) LIKE 'eswatini:%' OR lower(league_name) LIKE 'burundi:%' OR lower(league_name) LIKE 'chad:%' OR lower(league_name) LIKE 'central african republic:%' OR lower(league_name) LIKE 'eritrea:%';
-
-          DELETE FROM predictions WHERE
-            lower(league_name) LIKE '%premier league 2%' OR lower(league_name) LIKE '%northern premier%' OR lower(league_name) LIKE '%southern league%' OR lower(league_name) LIKE '%isthmian%' OR lower(league_name) LIKE '%northern league div%' OR lower(league_name) LIKE '%essex senior%' OR lower(league_name) LIKE '%hellenic league%' OR lower(league_name) LIKE '%north west counties%' OR
-            lower(league_name) LIKE '%oberliga%' OR lower(league_name) LIKE '%verbandsliga%' OR lower(league_name) LIKE '%landesliga%' OR lower(league_name) LIKE '%bezirksliga%' OR
-            lower(league_name) LIKE '%tweede divisie%' OR lower(league_name) LIKE '%derde divisie%' OR lower(league_name) LIKE '%vierde divisie%' OR lower(league_name) LIKE '%hoofdklasse%' OR
-            lower(league_name) LIKE '%serie d%' OR lower(league_name) LIKE '%eccellenza%' OR lower(league_name) LIKE '%promozione%' OR
-            lower(league_name) LIKE '%segunda federaci%' OR lower(league_name) LIKE '%segunda rfef%' OR lower(league_name) LIKE '%tercera federaci%' OR lower(league_name) LIKE '%tercera rfef%' OR lower(league_name) LIKE '%regional preferente%' OR
-            lower(league_name) LIKE '%national 2%' OR lower(league_name) LIKE '%national 3%' OR
-            lower(league_name) LIKE '%liga alef%' OR lower(league_name) LIKE '%liga bet%' OR lower(league_name) LIKE '%liga gimel%' OR
-            lower(league_name) LIKE '%inter-r%' OR lower(league_name) LIKE '%interr%' OR
-            lower(league_name) LIKE '%second division b%' OR lower(league_name) LIKE '%third division%' OR
-            lower(league_name) LIKE '%kings league%' OR lower(league_name) LIKE '%baller league%' OR lower(league_name) LIKE '%barrios%' OR
-            lower(league_name) LIKE '%primavera%' OR lower(league_name) LIKE '%u19%' OR lower(league_name) LIKE '%u20%' OR lower(league_name) LIKE '%u21%' OR lower(league_name) LIKE '%u23%' OR lower(league_name) LIKE '%reserve%' OR lower(league_name) LIKE '%development league%' OR
-            lower(home_team) LIKE '%u19%' OR lower(home_team) LIKE '%u20%' OR lower(home_team) LIKE '%u21%' OR lower(home_team) LIKE '%u23%' OR lower(home_team) LIKE '%reserves%' OR
-            lower(away_team) LIKE '%u19%' OR lower(away_team) LIKE '%u20%' OR lower(away_team) LIKE '%u21%' OR lower(away_team) LIKE '%u23%' OR lower(away_team) LIKE '%reserves%' OR
-            lower(league_name) LIKE 'cuba:%' OR lower(league_name) LIKE 'gambia:%' OR lower(league_name) LIKE 'lesotho:%' OR lower(league_name) LIKE 'mali:%' OR lower(league_name) LIKE 'mauritania:%' OR lower(league_name) LIKE 'myanmar:%' OR lower(league_name) LIKE 'rwanda:%' OR lower(league_name) LIKE 'san marino:%' OR lower(league_name) LIKE 'uganda:%' OR lower(league_name) LIKE 'laos:%' OR lower(league_name) LIKE 'cambodia:%' OR lower(league_name) LIKE 'gibraltar:%' OR lower(league_name) LIKE 'bermuda:%' OR lower(league_name) LIKE 'barbados:%' OR lower(league_name) LIKE 'bhutan:%' OR lower(league_name) LIKE 'maldives:%' OR lower(league_name) LIKE 'somalia:%' OR lower(league_name) LIKE 'south sudan:%' OR lower(league_name) LIKE 'yemen:%' OR lower(league_name) LIKE 'djibouti:%' OR lower(league_name) LIKE 'eswatini:%' OR lower(league_name) LIKE 'burundi:%' OR lower(league_name) LIKE 'chad:%' OR lower(league_name) LIKE 'central african republic:%' OR lower(league_name) LIKE 'eritrea:%';
 
           DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
           UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';
@@ -1874,17 +1357,6 @@ export function initSqliteSchema(): void {
 
     isSchemaInitialized = true;
   } catch (err: any) {
-    const errMsg = String(err?.message || '').toLowerCase();
-    if (isFatalSqliteCorruptionError(err) || errMsg.includes('database connection is not open')) {
-      console.warn('[SQLite] Corruption or stale handle detected during schema init; triggering automatic recovery...');
-      if (rawDbInstance && !rawDbInstance.open) {
-        rawDbInstance = null;
-      }
-      const freshDb = recoverCorruptedSqliteDb();
-      initSqliteSchemaInternal(freshDb);
-      isSchemaInitialized = true;
-      return;
-    }
     console.warn('[SQLite] Error during schema init:', err?.message);
   } finally {
     isInitializingSchema = false;
@@ -2149,7 +1621,7 @@ export async function createConsistentSqliteSnapshot(destPath: string): Promise<
 }
 
 /**
- * Validates an incoming SQLite file via PRAGMA integrity_check and atomically replaces DB_PATH.
+ * Validates an incoming SQLite file contains expected tables and atomically replaces DB_PATH.
  * Automatically rolls back if re-opening the restored database fails.
  */
 export async function replaceSqliteDbFromFile(
@@ -2159,15 +1631,10 @@ export async function replaceSqliteDbFromFile(
     throw new Error('SQLite backup file does not exist.');
   }
 
-  // 1. Validate incoming SQLite file before touching active DB
+  // 1. Validate incoming SQLite file contains expected schema tables before touching active DB
   let probeDb: Database.Database | null = null;
   try {
     probeDb = new Database(sourcePath, { readonly: true, timeout: 10000 });
-    const check = probeDb.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
-    const isOk = check.length === 1 && String(check[0]?.integrity_check || '') === 'ok';
-    if (!isOk) {
-      throw new Error('Restored SQLite file failed PRAGMA integrity_check.');
-    }
     const tables = probeDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table'")
       .all() as Array<{ name: string }>;
@@ -2209,6 +1676,21 @@ export async function replaceSqliteDbFromFile(
     enableScrapingManually();
     initSqliteSchema();
     persistLoadDataGateFile(true, true);
+    try {
+      const restoredSettingsRow = getSqliteDb()
+        .prepare("SELECT value FROM app_settings WHERE key = 'engine_settings' LIMIT 1")
+        .get() as { value?: string } | undefined;
+      if (restoredSettingsRow?.value) {
+        const parsed = JSON.parse(restoredSettingsRow.value);
+        if (typeof parsed?.disableAutoLogging === 'boolean') {
+          persistLoggingGateFile(parsed.disableAutoLogging);
+          loggerService.setAutoLoggingDisabled(
+            isAutoLoggingForcedByEnv() || parsed.disableAutoLogging,
+            { silent: true }
+          );
+        }
+      }
+    } catch {}
 
     // Remove temporary pre-restore copy after verified init
     if (movedOldDb && fs.existsSync(backupPrevPath)) {
@@ -2320,6 +1802,7 @@ export function factoryResetSqliteDb(): {
   enableScrapingManually();
   isSchemaInitialized = true;
   persistLoadDataGateFile(true, true);
+  loggerService.setAutoLoggingDisabled(isAutoLoggingForcedByEnv(), { silent: true });
   checkpointSqliteWal('TRUNCATE');
   notifyDbMutation();
 

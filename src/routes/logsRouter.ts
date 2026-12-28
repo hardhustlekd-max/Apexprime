@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { requireAdmin, requireAuth } from '../core/auth.js';
 import { db } from '../core/db.js';
+import { readPersistedLoggingGate } from '../core/sqliteClient.js';
 import { DEFAULT_ENGINE_SETTINGS } from '../core/types.js';
 import { loggerService, LogCategory, LogLevel } from '../services/loggerService.js';
 
@@ -14,12 +15,14 @@ logsRouter.get('/', requireAdmin, (req, res) => {
     const search = req.query.search as string | undefined;
     const limit = parseInt((req.query.limit as string) || '200', 10);
 
+    const loggingGate = readPersistedLoggingGate();
     const logs = loggerService.getLogs({ category, level, search, limit });
     res.json({
       success: true,
       count: logs.length,
       logs,
       autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
+      envForced: loggingGate.envForced,
     });
   } catch (err: any) {
     console.error('[LogsRouter] Failed to fetch logs:', err);
@@ -70,19 +73,34 @@ logsRouter.post('/', requireAuth, (req, res) => {
 // POST /api/logs/toggle-auto-logging
 logsRouter.post('/toggle-auto-logging', requireAdmin, (req, res) => {
   try {
+    if (req.body?.disabled !== undefined && typeof req.body.disabled !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'disabled must be a boolean' });
+    }
+
+    const loggingGate = readPersistedLoggingGate();
     const disabled =
       typeof req.body?.disabled === 'boolean'
         ? req.body.disabled
         : !loggerService.isAutoLoggingDisabled();
 
-    loggerService.setAutoLoggingDisabled(disabled);
+    if (!disabled && loggingGate.envForced) {
+      return res.status(409).json({
+        success: false,
+        envForced: true,
+        autoLoggingDisabled: true,
+        error: 'Auto logging is locked off by DISABLE_AUTO_LOGGING environment variable or CLI flag.',
+      });
+    }
 
     const current = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
-    db.saveSettings({ ...current, disableAutoLogging: disabled });
+    const nextSettings = { ...current, disableAutoLogging: disabled };
+    db.saveSettings(nextSettings);
 
     res.json({
       success: true,
-      autoLoggingDisabled: disabled,
+      autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
+      envForced: loggingGate.envForced,
+      settings: nextSettings,
       message: disabled
         ? 'Auto terminal logging disabled (blocked completely)'
         : 'Auto terminal logging enabled',
@@ -97,7 +115,11 @@ logsRouter.post('/toggle-auto-logging', requireAdmin, (req, res) => {
 logsRouter.post('/clear', requireAdmin, (_req, res) => {
   try {
     loggerService.clearLogs();
-    res.json({ success: true, message: 'Logs cleared successfully' });
+    res.json({
+      success: true,
+      autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
+      message: 'Logs cleared successfully',
+    });
   } catch (err: any) {
     console.error('[LogsRouter] Failed to clear logs:', err);
     res.status(500).json({ success: false, error: 'Failed to clear logs' });

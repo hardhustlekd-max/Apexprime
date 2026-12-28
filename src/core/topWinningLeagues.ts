@@ -5,7 +5,6 @@ import {
   parseLeagueCountryAndName,
 } from './favoriteLeagues.js';
 import { cleanStr, isSimulationLeague, matchesLeague } from './leagueMapper.js';
-import { isKnownVolatileLeague } from './volatileLeagues.js';
 import type { LiveScore } from '../providers/types.js';
 import type {
   FavoriteLeagueEntry,
@@ -774,7 +773,6 @@ export function countFilteredLiveScores(
   options: {
     selectedLeague: string;
     searchQuery?: string;
-    excludeVolatile?: boolean;
     topWinningRefs?: Array<Pick<TopWinningLeagueRef, 'code' | 'name' | 'country'>>;
     mostLosingRefs?: Array<Pick<MostLosingLeagueRef, 'code' | 'name' | 'country'>>;
     favorites?: Array<string | Pick<FavoriteLeagueEntry, 'code' | 'name' | 'country'>>;
@@ -784,7 +782,6 @@ export function countFilteredLiveScores(
 
   const selectedLeague = options.selectedLeague || 'ALL';
   const upperLeague = selectedLeague.toUpperCase();
-  const excludeVolatile = options.excludeVolatile !== false;
   const search = (options.searchQuery || '').trim().toLowerCase();
   const favorites = options.favorites || [];
   const topWinningRefs = options.topWinningRefs || [];
@@ -804,14 +801,6 @@ export function countFilteredLiveScores(
       if (matchesMostLosingLeagueRefs(ls.league, ls.leagueName, mostLosingRefs)) continue;
     } else if (selectedLeague !== 'ALL') {
       if (!matchesLeague(ls.league, ls.leagueName, selectedLeague)) continue;
-    }
-
-    if (
-      (selectedLeague === 'ALL' || upperLeague === 'EXCLUDE_LOSING') &&
-      excludeVolatile &&
-      (isKnownVolatileLeague(ls.league) || isKnownVolatileLeague(ls.leagueName))
-    ) {
-      continue;
     }
 
     if (search.length > 0) {

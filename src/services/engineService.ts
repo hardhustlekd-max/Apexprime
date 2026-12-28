@@ -875,6 +875,9 @@ export class EngineService {
     const serverData = await this.safeJsonFetch('/api/settings');
     if (serverData && serverData.success && serverData.settings) {
       localSettings = serverData.settings;
+      if (typeof serverData.settings.disableAutoLogging === 'boolean') {
+        loggerService.setAutoLoggingDisabled(serverData.settings.disableAutoLogging, { silent: true });
+      }
       if (!serverData.sqliteBlocked) {
         void ClientCache.setCachedSettings(serverData.settings);
       }
@@ -893,6 +896,8 @@ export class EngineService {
 
   public static async getStorageStatus(): Promise<{
     loadDataEnabled?: boolean;
+    autoLoggingDisabled?: boolean;
+    autoLoggingEnvForced?: boolean;
     sqliteGate?: SqliteGateState;
     scrapingGate?: ScrapingGateState;
     footballDb: {
@@ -927,6 +932,10 @@ export class EngineService {
   } | null> {
     const serverData = await this.safeJsonFetch('/api/settings/storage-status', { cache: 'no-store' });
     if (serverData && serverData.success) {
+      if (typeof serverData.autoLoggingDisabled === 'boolean') {
+        loggerService.setAutoLoggingDisabled(serverData.autoLoggingDisabled, { silent: true });
+        localSettings = { ...localSettings, disableAutoLogging: serverData.autoLoggingDisabled };
+      }
       const enabled = Boolean(
         serverData.loadDataEnabled ?? (serverData.sqliteGate?.enabled && serverData.scrapingGate?.enabled)
       );
@@ -1071,7 +1080,8 @@ export class EngineService {
   }
 
   public static async updateSettings(newSettings: Partial<EngineSettings>): Promise<EngineSettings> {
-    if (this.isClientLoadDataBlocked()) {
+    const includesLoggingToggle = newSettings.disableAutoLogging !== undefined;
+    if (this.isClientLoadDataBlocked() && !includesLoggingToggle) {
       localSettings = { ...localSettings, ...newSettings };
       return localSettings;
     }
@@ -1084,7 +1094,14 @@ export class EngineService {
 
     if (serverData && serverData.success && serverData.settings) {
       localSettings = serverData.settings;
+      if (typeof serverData.settings.disableAutoLogging === 'boolean') {
+        loggerService.setAutoLoggingDisabled(serverData.settings.disableAutoLogging, { silent: true });
+      }
       return serverData.settings;
+    }
+
+    if (includesLoggingToggle) {
+      throw new Error(serverData?.error || 'Failed to update auto logging setting.');
     }
 
     localSettings = { ...localSettings, ...newSettings };
@@ -2063,7 +2080,7 @@ export class EngineService {
     level?: string;
     search?: string;
     limit?: number;
-  }): Promise<{ logs: TerminalLogEntry[]; autoLoggingDisabled?: boolean }> {
+  }): Promise<{ logs: TerminalLogEntry[]; autoLoggingDisabled?: boolean; envForced?: boolean }> {
     const params = new URLSearchParams();
     if (filter?.category) params.set('category', filter.category);
     if (filter?.level) params.set('level', filter.level);
@@ -2072,31 +2089,59 @@ export class EngineService {
 
     const serverData = await this.safeJsonFetch(`/api/logs?${params.toString()}`);
     if (serverData && serverData.success && Array.isArray(serverData.logs)) {
+      const disabled = Boolean(serverData.autoLoggingDisabled);
+      loggerService.setAutoLoggingDisabled(disabled, { silent: true });
+      localSettings = { ...localSettings, disableAutoLogging: disabled };
       return {
         logs: serverData.logs,
-        autoLoggingDisabled: Boolean(serverData.autoLoggingDisabled),
+        autoLoggingDisabled: disabled,
+        envForced: Boolean(serverData.envForced),
       };
     }
     return {
       logs: loggerService.getLogs(filter as any),
       autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
+      envForced: false,
     };
   }
 
-  public static async getTerminalLoggingStatus(): Promise<{ autoLoggingDisabled: boolean }> {
+  public static async getTerminalLoggingStatus(): Promise<{ autoLoggingDisabled: boolean; envForced?: boolean }> {
     const serverData = await this.safeJsonFetch('/api/logs?limit=1');
+    const disabled = Boolean(serverData?.autoLoggingDisabled);
+    if (serverData?.success) {
+      loggerService.setAutoLoggingDisabled(disabled, { silent: true });
+      localSettings = { ...localSettings, disableAutoLogging: disabled };
+    }
     return {
-      autoLoggingDisabled: Boolean(serverData?.autoLoggingDisabled),
+      autoLoggingDisabled: disabled,
+      envForced: Boolean(serverData?.envForced),
     };
   }
 
-  public static async setAutoLoggingDisabled(disabled: boolean): Promise<boolean> {
+  public static async setAutoLoggingDisabled(
+    disabled: boolean
+  ): Promise<{ success: boolean; autoLoggingDisabled: boolean; envForced?: boolean; error?: string }> {
     const res = await this.safeJsonFetch('/api/logs/toggle-auto-logging', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ disabled }),
     });
-    return Boolean(res?.success);
+    if (res && res.success) {
+      const actualDisabled = Boolean(res.autoLoggingDisabled);
+      loggerService.setAutoLoggingDisabled(actualDisabled, { silent: true });
+      localSettings = { ...localSettings, disableAutoLogging: actualDisabled };
+      return {
+        success: true,
+        autoLoggingDisabled: actualDisabled,
+        envForced: Boolean(res.envForced),
+      };
+    }
+    return {
+      success: false,
+      autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
+      envForced: Boolean(res?.envForced),
+      error: res?.error || 'Failed to update auto logging setting.',
+    };
   }
 
   public static async clearTerminalLogs(): Promise<boolean> {
@@ -2116,6 +2161,9 @@ export class EngineService {
     message: string;
     details?: any;
   }): Promise<void> {
+    if (loggerService.isAutoLoggingDisabled()) {
+      return;
+    }
     loggerService.addLog(entry);
     await this.safeJsonFetch('/api/logs', {
       method: 'POST',

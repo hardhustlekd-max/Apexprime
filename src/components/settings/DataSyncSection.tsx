@@ -74,6 +74,8 @@ export interface DataSyncSectionProps {
   isWipingAll: boolean;
   onConfirmFactoryReset: () => void;
   disableAutoLogging?: boolean;
+  isTogglingDisableAutoLogging?: boolean;
+  autoLoggingEnvForced?: boolean;
   onToggleDisableAutoLogging?: (disabled: boolean) => void;
 }
 
@@ -116,6 +118,8 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
   isWipingAll,
   onConfirmFactoryReset,
   disableAutoLogging,
+  isTogglingDisableAutoLogging = false,
+  autoLoggingEnvForced = false,
   onToggleDisableAutoLogging,
 }) => {
   const [showMirrors, setShowMirrors] = useState(false);
@@ -444,16 +448,28 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
                 disableAutoLogging ? 'text-theme-warning' : 'text-theme-success'
               }`}
             >
-              {disableAutoLogging ? 'Logging Blocked' : 'Logging Active'}
+              {autoLoggingEnvForced && disableAutoLogging
+                ? 'Locked Off (Env/CLI)'
+                : disableAutoLogging
+                ? 'Logging Blocked'
+                : 'Logging Active'}
             </span>
           }
-          description="Blocks terminal and diagnostic auto-logging completely from app initialization to eliminate stdout, memory, and CPU overhead."
+          description={
+            autoLoggingEnvForced && disableAutoLogging
+              ? 'Locked off at startup by DISABLE_AUTO_LOGGING or --disable-auto-logging. Remove that flag and restart to re-enable logging.'
+              : 'Blocks terminal and diagnostic auto-logging completely from app initialization to eliminate stdout, memory, and CPU overhead.'
+          }
           control={
             isAdmin && onToggleDisableAutoLogging ? (
               <SettingsToggle
                 id="disable-auto-logging-toggle"
                 checked={Boolean(disableAutoLogging)}
-                disabled={isOperating}
+                disabled={
+                  isOperating ||
+                  isTogglingDisableAutoLogging ||
+                  Boolean(autoLoggingEnvForced && disableAutoLogging)
+                }
                 onChange={onToggleDisableAutoLogging}
                 label="Disable auto terminal logging"
                 stateLabel={disableAutoLogging ? 'Logging Blocked' : 'Logging Active'}
