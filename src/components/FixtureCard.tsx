@@ -268,8 +268,56 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           </div>
         </div>
 
-        {/* Teams Matchup Display with Centered Kickoff Time / Score */}
-        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 my-3">
+        {/* Teams Matchup Display: Stacked full-width rows on mobile, centered grid on sm+ */}
+        <div className="flex flex-col gap-1.5 my-3 sm:hidden">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="sm" />
+              <TeamName
+                name={fixture.homeTeam}
+                badge={fixture.homeBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+                disabled
+                className="min-w-0 block text-sm font-semibold text-theme-main leading-snug"
+                title={fixture.homeTeam}
+              />
+            </div>
+            {fixture.score && fixture.score.home !== undefined ? (
+              <span className={`tabular-nums text-sm font-bold shrink-0 min-w-[1.25rem] text-right ${fixture.status === 'LIVE' ? 'text-theme-live' : 'text-theme-main'}`}>
+                {fixture.score.home}
+              </span>
+            ) : (
+              <span className="text-xs font-semibold text-theme-sub tabular-nums whitespace-nowrap shrink-0">
+                {localTime}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="sm" />
+              <TeamName
+                name={fixture.awayTeam}
+                badge={fixture.awayBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+                disabled
+                className="min-w-0 block text-sm font-semibold text-theme-main leading-snug"
+                title={fixture.awayTeam}
+              />
+            </div>
+            {fixture.score && fixture.score.away !== undefined && (
+              <span className={`tabular-nums text-sm font-bold shrink-0 min-w-[1.25rem] text-right ${fixture.status === 'LIVE' ? 'text-theme-live' : 'text-theme-main'}`}>
+                {fixture.score.away}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="hidden sm:grid sm:grid-cols-[1fr_auto_1fr] items-center gap-2.5 my-3">
           <div className="flex items-center gap-2 min-w-0">
             <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="sm" />
             <TeamName
@@ -279,7 +327,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
               disabled
-              className="text-sm font-semibold text-theme-main truncate whitespace-nowrap"
+              className="min-w-0 block text-sm font-semibold text-theme-main truncate whitespace-nowrap"
               title={fixture.homeTeam}
             />
           </div>
@@ -304,7 +352,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
               leagueName={fixture.leagueName || fixture.stage}
               fixtureId={fixture.id}
               disabled
-              className="text-sm font-semibold text-theme-main truncate whitespace-nowrap"
+              className="min-w-0 block text-sm font-semibold text-theme-main truncate whitespace-nowrap"
               title={fixture.awayTeam}
             />
             <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="sm" />

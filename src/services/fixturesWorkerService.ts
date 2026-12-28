@@ -28,19 +28,16 @@ import {
 } from '../core/types.js';
 import {
   buildTotalOddsAccumulators,
+  computePickEfficiencyScore,
   QualifiedPredictionPick,
   TOTAL_ODDS_CATEGORY_SPECS,
-  TOTAL_ODDS_MIN_COMPLETENESS_SCORE,
   TOTAL_ODDS_MIN_MELBET_ODD,
   TOTAL_ODDS_MIN_PREDICTION_PROB,
   TotalOddsCandidateFixture,
 } from '../core/featuredAccumulatorBuilder.js';
 import {
   applyMarketCalibration,
-  classifyFeaturedLeagueTier,
-  FeaturedLeagueTier,
   getEmpiricalMarketCalibration,
-  passesFeaturedDataQualityGate,
 } from '../core/featuredCalibration.js';
 import { ApexEngine } from '../core/poisson.js';
 import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js';
@@ -69,7 +66,6 @@ import {
   TopWinningLeagueStat,
 } from '../core/topWinningLeagues.js';
 import { GLOBAL_LEAGUES_DATASET } from '../core/globalLeaguesDataset.js';
-import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import {
   getFixtureSortableDateTime,
   getLeaguePopularityScore,
@@ -1582,8 +1578,8 @@ class FixturesWorkerService {
 
   /**
    * Builds 8 total-odds accumulator categories (4-8, 8-20, 20-50, 50-100, 100-300, 300-600, 600-1200, 1200+)
-   * from Today's upcoming predicted fixtures that have >90% data completeness, across ALL market types
-   * with >70% engine prediction probability (prioritizing highest %) and >=1.20 Melbet odds only.
+   * from Today's upcoming predicted fixtures across all market types using ONLY the >=1.20 Melbet odds rule,
+   * ranked by log-probability odds efficiency & calibrated engine probability.
    */
   public async getFeaturedHighConfidenceTips(
     forceRefresh = false,
@@ -1658,7 +1654,6 @@ class FixturesWorkerService {
     const gateFunnel = emptyFunnel();
     const empCalibration = getEmpiricalMarketCalibration();
     const perfRankings = leaguePerformanceDb.getPersistedRankings(false);
-    const tierByCandidateId = new Map<string, FeaturedLeagueTier>();
     const candidates: TotalOddsCandidateFixture[] = [];
     let totalUpcomingWithMelbetOdds = 0;
 
@@ -1673,14 +1668,10 @@ class FixturesWorkerService {
       gateFunnel.todayUpcomingCount = (gateFunnel.todayUpcomingCount ?? 0) + 1;
       gateFunnel.evaluatedCount++;
 
-      // Gate 1: >90% data availability + non-SKIP conviction + non-volatile league
       const completenessScore =
         typeof f.completenessScore === 'number' && Number.isFinite(f.completenessScore)
           ? f.completenessScore
           : 0;
-      const ml = f.mostLikelyOutcome || f.prediction?.mostLikelyOutcome;
-      const volCoeff = f.prediction?.volatilityContext?.volatilityCoefficient ?? 1.0;
-      const isVolatileLeague = isKnownVolatileLeague(f.league) || isKnownVolatileLeague(f.leagueName);
       const matchedPerf = perfRankings.find((p) =>
         isFavoriteLeagueMatch(
           { code: p.leagueCode, name: p.leagueName, country: p.country },
@@ -1688,45 +1679,23 @@ class FixturesWorkerService {
           f.leagueName || f.league
         )
       );
-      const leagueTier = classifyFeaturedLeagueTier({
-        isVolatile: isVolatileLeague,
-        isSimulation: isSim,
-        isMostLosing: matchedPerf?.isMostLosing,
-        perfSettled: matchedPerf?.settledCount,
-        perfWinRate: matchedPerf?.winRate,
-        perfIsTopWinning: matchedPerf?.isTopWinning,
-      });
+      const leagueAccuracy =
+        matchedPerf && matchedPerf.settledCount >= 5 && Number.isFinite(matchedPerf.winRate)
+          ? Number((matchedPerf.winRate / 100).toFixed(4))
+          : undefined;
 
-      const passesQuality =
-        completenessScore > TOTAL_ODDS_MIN_COMPLETENESS_SCORE &&
-        leagueTier !== 'REJECTED' &&
-        passesFeaturedDataQualityGate({
-          hasPrediction: true,
-          marketsCount: rec.fullMarkets.length,
-          convictionTier: ml?.convictionTier,
-          volatilityCoefficient: volCoeff,
-          completenessScore,
-          minCompleteness: TOTAL_ODDS_MIN_COMPLETENESS_SCORE,
-        });
-      if (!passesQuality) {
-        gateFunnel.rejectedDataQuality++;
-        continue;
-      }
-      gateFunnel.over90DataCount = (gateFunnel.over90DataCount ?? 0) + 1;
-
-      // Gate 2: Melbet odds present
+      // Melbet odds present (required for the >=1.20 odds selection rule)
       if (!rec.marketOdds || rec.marketOdds.provider !== 'MELBET') {
         gateFunnel.rejectedOddsUnavailable++;
         continue;
       }
       totalUpcomingWithMelbetOdds++;
 
-      // Gate 3: All market types, >70% calibrated prediction %, >=1.20 Melbet odd
+      // Gate: ALL market types, ALL probabilities/completeness, ONLY >=1.20 Melbet odds required
       const picksByKey = new Map<string, QualifiedPredictionPick>();
-      let sawOver70Prob = false;
 
       for (const market of rec.fullMarkets) {
-        if (!market || isDisallowedMarketKey(market.key)) continue;
+        if (!market || !market.key) continue;
 
         const normKey = normalizeMarketKey(market.key);
         const rawProbVal = Number(market.probability ?? 0);
@@ -1739,10 +1708,9 @@ class FixturesWorkerService {
             ? applyMarketCalibration(rawModelProb, normKey, empCalibration)
             : rawModelProb;
 
-        if (!Number.isFinite(modelProb) || modelProb <= TOTAL_ODDS_MIN_PREDICTION_PROB || modelProb >= 1.0) {
+        if (!Number.isFinite(modelProb) || modelProb <= 0 || modelProb >= 1.0) {
           continue;
         }
-        sawOver70Prob = true;
 
         const melbetOdd = extractMelbetOddsServer(market.key, rec.marketOdds);
         if (melbetOdd === null || melbetOdd < TOTAL_ODDS_MIN_MELBET_ODD - 1e-6) {
@@ -1753,15 +1721,6 @@ class FixturesWorkerService {
         const evEdge = Number((modelProb * melbetOdd - 1).toFixed(4));
         const fairOdds = Number(Math.max(1.01, 1 / modelProb).toFixed(2));
         const impliedProb = Number((1 / melbetOdd).toFixed(4));
-
-        // Guardrail: reject strongly negative-EV legs (overpriced vs Melbet, especially O1.5/U3.5 traps)
-        const minEvFloor = marketCategory === 'OVER_UNDER' ? -0.005 : -0.015;
-        if (evEdge < minEvFloor) {
-          continue;
-        }
-        if (marketCategory === 'OVER_UNDER' && modelProb - impliedProb > 0.085) {
-          continue;
-        }
 
         const pick: QualifiedPredictionPick = {
           market: {
@@ -1781,51 +1740,49 @@ class FixturesWorkerService {
         };
 
         const existing = picksByKey.get(normKey);
-        if (!existing || pick.modelProb > existing.modelProb) {
+        if (
+          !existing ||
+          computePickEfficiencyScore(pick, leagueAccuracy) >
+            computePickEfficiencyScore(existing, leagueAccuracy)
+        ) {
           picksByKey.set(normKey, pick);
         }
       }
 
-      if (sawOver70Prob) {
-        gateFunnel.over70ProbCount = (gateFunnel.over70ProbCount ?? 0) + 1;
-      }
-
       const qualifiedPicks = Array.from(picksByKey.values()).sort((a, b) => {
+        const effDiff =
+          computePickEfficiencyScore(b, leagueAccuracy) -
+          computePickEfficiencyScore(a, leagueAccuracy);
+        if (Math.abs(effDiff) > 1e-6) return effDiff;
         if (Math.abs(b.modelProb - a.modelProb) > 1e-6) return b.modelProb - a.modelProb;
         if (Math.abs(b.melbetOdds - a.melbetOdds) > 1e-6) return b.melbetOdds - a.melbetOdds;
         return a.marketKey.localeCompare(b.marketKey);
       });
 
       if (qualifiedPicks.length === 0) {
-        if (!sawOver70Prob) {
-          gateFunnel.rejectedProbFloor++;
-        } else {
-          gateFunnel.rejectedOddsUnavailable++;
-        }
+        gateFunnel.rejectedOddsUnavailable++;
         continue;
       }
 
       gateFunnel.passedCount++;
       gateFunnel.qualifiedPickCount = (gateFunnel.qualifiedPickCount ?? 0) + qualifiedPicks.length;
-      tierByCandidateId.set(f.id, leagueTier);
 
       candidates.push({
         fixture: f,
         completenessScore,
         picks: qualifiedPicks,
         primaryPick: qualifiedPicks[0],
+        leagueAccuracy,
       });
     }
 
     candidates.sort((a, b) => {
+      const effDiff =
+        computePickEfficiencyScore(b.primaryPick, b.leagueAccuracy) -
+        computePickEfficiencyScore(a.primaryPick, a.leagueAccuracy);
+      if (Math.abs(effDiff) > 1e-6) return effDiff;
       const probDiff = b.primaryPick.modelProb - a.primaryPick.modelProb;
-      if (Math.abs(probDiff) > 0.03) return probDiff;
-      const tierA = tierByCandidateId.get(a.fixture.id) === 'PROVEN' ? 1 : 0;
-      const tierB = tierByCandidateId.get(b.fixture.id) === 'PROVEN' ? 1 : 0;
-      if (tierB !== tierA) return tierB - tierA;
       if (Math.abs(probDiff) > 1e-6) return probDiff;
-      const compDiff = b.completenessScore - a.completenessScore;
-      if (Math.abs(compDiff) > 1e-6) return compDiff;
       return b.primaryPick.melbetOdds - a.primaryPick.melbetOdds;
     });
 
@@ -1848,6 +1805,7 @@ class FixturesWorkerService {
         fairOdds: best.fairOdds,
         impliedProb: best.impliedProb,
         kellyStakeFraction: 0,
+        leagueAccuracy: cand.leagueAccuracy,
         convictionTier: ml?.convictionTier,
         convictionScore: ml?.convictionScore,
         compositeScore: Number((best.modelProb * 100).toFixed(2)),
@@ -1858,7 +1816,7 @@ class FixturesWorkerService {
       };
     });
 
-    // Store all additional qualifying >70% & >=1.20 markets per fixture for UI browsing
+    // Store all additional qualifying >=1.20 markets per fixture for UI browsing
     const comboMarketsByFixture: Record<string, FeaturedTipComboOptionDTO[]> = {};
     for (const cand of candidates) {
       if (cand.picks.length > 1) {
@@ -1902,7 +1860,7 @@ class FixturesWorkerService {
       thinSlateMessage =
         gateFunnel.evaluatedCount === 0
           ? 'No predicted upcoming fixtures scheduled for today.'
-          : `${gateFunnel.evaluatedCount} today predictions checked · ${gateFunnel.over90DataCount ?? 0} with >90% data · 0 had a >70% prediction with ≥1.20 Melbet odds.`;
+          : `${gateFunnel.evaluatedCount} today predictions checked · 0 had a market with ≥1.20 Melbet odds.`;
     } else if (availableTiersCount < accumulators.length) {
       const missingLabels = accumulators
         .filter((a) => !a.available)

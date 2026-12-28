@@ -299,9 +299,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           <p className="mt-1 text-xs text-theme-sub tabular-nums">
             Today&apos;s predictions
             <span aria-hidden="true" className="mx-1.5 text-theme-dim">·</span>
-            Over 90% data available
-            <span aria-hidden="true" className="mx-1.5 text-theme-dim">·</span>
-            Over 70% prediction %
+            All market types
             <span aria-hidden="true" className="mx-1.5 text-theme-dim">·</span>
             Melbet ≥ 1.20 odds
           </p>
@@ -332,15 +330,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
           <>
             <span aria-hidden="true" className="text-theme-dim">·</span>
             <span>
-              <strong className="font-semibold text-theme-main">{funnel.qualifiedPickCount}</strong> market picks (&gt;70% &amp; ≥1.20)
-            </span>
-          </>
-        )}
-        {funnel?.todayUpcomingCount !== undefined && (
-          <>
-            <span aria-hidden="true" className="text-theme-dim">·</span>
-            <span>
-              {funnel.over90DataCount ?? 0}/{funnel.todayUpcomingCount} with &gt;90% data
+              <strong className="font-semibold text-theme-main">{funnel.qualifiedPickCount}</strong> market picks (≥1.20 odds)
             </span>
           </>
         )}
@@ -420,7 +410,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 </span>
               </div>
               <div className="mt-1 text-xs text-theme-sub tabular-nums">
-                Sorted by highest engine prediction probability
+                Optimized by odds efficiency &amp; combined win probability
                 {activeSlip.legs.some((l) => (l.reuseCount ?? 1) > 1) && (
                   <>
                     <span aria-hidden="true" className="mx-1.5 text-theme-dim">·</span>
@@ -687,7 +677,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             description={
               activeSlip?.unavailableReason ||
               data?.slateDiagnostics?.thinSlateMessage ||
-              'Not enough qualifying predictions today (>90% data, >70% model %, ≥1.20 Melbet odd) to reach this total-odds band.'
+              'Not enough qualifying predictions today (≥1.20 Melbet odd) to reach this total-odds band.'
             }
             minHeight="min-h-[10rem]"
           />
@@ -702,7 +692,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               Qualifying Today&apos;s Picks
             </h3>
             <p className="text-xs text-theme-sub tabular-nums">
-              Every upcoming match today with &gt;90% data, &gt;70% engine prediction, and ≥1.20 Melbet odds
+              Every upcoming match today with ≥1.20 Melbet odds, ranked by odds efficiency
             </p>
           </div>
 
@@ -740,7 +730,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             description={
               tipRows.length === 0
                 ? data?.slateDiagnostics?.thinSlateMessage ||
-                  'Run predictions or sync today Melbet odds to populate qualifying >70% picks.'
+                  'Run predictions or sync today Melbet odds to populate qualifying ≥1.20 picks.'
                 : 'Adjust your search or market-type filter.'
             }
             minHeight="min-h-[9rem]"

@@ -12,8 +12,9 @@ import {
 import { normalizeDateStr } from './dateUtils.js';
 import { getHistoryMarketCategory, normalizeMarketKey } from './marketEvaluator.js';
 
-export const TOTAL_ODDS_MIN_COMPLETENESS_SCORE = 0.90;
-export const TOTAL_ODDS_MIN_PREDICTION_PROB = 0.70;
+// Only the >= 1.20 Melbet odds rule is enforced; all data-completeness and probability thresholds are removed.
+export const TOTAL_ODDS_MIN_COMPLETENESS_SCORE = 0;
+export const TOTAL_ODDS_MIN_PREDICTION_PROB = 0;
 export const TOTAL_ODDS_MIN_MELBET_ODD = 1.20;
 
 // Compatibility exports used by empirical calibration utilities
@@ -151,8 +152,27 @@ interface CandidateSlot {
   candidate: TotalOddsCandidateFixture;
   pick: QualifiedPredictionPick;
   cid: string;
+  leagueKey: string;
   priorUses: number;
   isSeenCategory: boolean;
+  slotScore: number;
+}
+
+/**
+ * Ranks a >= 1.20 pick by log-probability efficiency (ln(prob) / ln(odds)) plus a
+ * gentle reliability preference toward higher-probability markets, mathematically
+ * favoring combinations with the highest combined slip win probability for any target odds.
+ */
+export function computePickEfficiencyScore(
+  pick: Pick<QualifiedPredictionPick, 'modelProb' | 'melbetOdds'>,
+  leagueAccuracy?: number
+): number {
+  const p = Math.max(0.01, Math.min(0.995, Number(pick.modelProb) || 0.01));
+  const o = Math.max(TOTAL_ODDS_MIN_MELBET_ODD, Number(pick.melbetOdds) || TOTAL_ODDS_MIN_MELBET_ODD);
+  const logEff = Math.log(p) / Math.log(o); // less negative = higher prob per unit log-odds
+  const probBias = 0.15 * (p - 0.50);
+  const provenBonus = leagueAccuracy !== undefined && leagueAccuracy >= 0.65 ? 0.02 : 0;
+  return Number((logEff + probBias + provenBonus).toFixed(6));
 }
 
 function roundOdds(val: number): number {
@@ -182,8 +202,27 @@ function withinUpperBound(prod: number, spec: TotalOddsCategorySpec): boolean {
   return roundOdds(prod) <= spec.targetMaxOdds;
 }
 
+function scoreSlotForBand(
+  candidate: TotalOddsCandidateFixture,
+  pick: QualifiedPredictionPick,
+  spec: TotalOddsCategorySpec
+): number {
+  let score = computePickEfficiencyScore(pick, candidate.leagueAccuracy);
+
+  // Band-odds affinity: prevents 4-8x / 8-20x from unnecessarily consuming high-odds legs
+  // needed by 100x+ bands when compact 1.20-1.65 legs are available.
+  if (spec.targetMaxOdds !== undefined && spec.targetMaxOdds <= 20) {
+    if (pick.melbetOdds <= 1.65) score += 0.03;
+  } else if (spec.targetMinOdds >= 100) {
+    if (pick.melbetOdds >= 1.45) score += 0.04;
+  }
+
+  return score;
+}
+
 function buildOrderedSlots(params: {
   candidates: TotalOddsCandidateFixture[];
+  spec: TotalOddsCategorySpec;
   fixtureUseCount: Map<string, number>;
   usedMarketsByFixture: Map<string, Set<string>>;
   usedCategoriesByFixture: Map<string, Set<string>>;
@@ -192,6 +231,7 @@ function buildOrderedSlots(params: {
 }): CandidateSlot[] {
   const {
     candidates,
+    spec,
     fixtureUseCount,
     usedMarketsByFixture,
     usedCategoriesByFixture,
@@ -202,24 +242,20 @@ function buildOrderedSlots(params: {
   const slots: CandidateSlot[] = [];
 
   for (const candidate of candidates) {
-    if (
-      !Number.isFinite(candidate.completenessScore) ||
-      candidate.completenessScore <= TOTAL_ODDS_MIN_COMPLETENESS_SCORE
-    ) {
-      continue;
-    }
-
     const cid = cleanFixtureId(candidate.fixture.id);
     const priorUses = fixtureUseCount.get(cid) || 0;
     if (!includeRepeatedFixtures && priorUses > 0) continue;
 
     const usedKeys = usedMarketsByFixture.get(cid);
     const usedCats = usedCategoriesByFixture.get(cid);
+    const leagueKey = (candidate.fixture.leagueName || candidate.fixture.league || 'other').toLowerCase();
 
     for (const pick of candidate.picks) {
+      // STRICT RULE KEPT: >= 1.20 Melbet odds only; no completeness or probability floor.
       if (
         !Number.isFinite(pick.modelProb) ||
-        pick.modelProb <= TOTAL_ODDS_MIN_PREDICTION_PROB ||
+        pick.modelProb <= 0 ||
+        pick.modelProb >= 1.0 ||
         !Number.isFinite(pick.melbetOdds) ||
         pick.melbetOdds < TOTAL_ODDS_MIN_MELBET_ODD - 1e-6
       ) {
@@ -237,8 +273,10 @@ function buildOrderedSlots(params: {
         candidate,
         pick,
         cid,
+        leagueKey,
         priorUses,
         isSeenCategory,
+        slotScore: scoreSlotForBand(candidate, pick, spec),
       });
     }
   }
@@ -254,11 +292,11 @@ function buildOrderedSlots(params: {
 
     if (a.priorUses !== b.priorUses) return a.priorUses - b.priorUses;
 
+    const scoreDiff = b.slotScore - a.slotScore;
+    if (Math.abs(scoreDiff) > 1e-6) return scoreDiff;
+
     const probDiff = b.pick.modelProb - a.pick.modelProb;
     if (Math.abs(probDiff) > 1e-6) return probDiff;
-
-    const compDiff = b.candidate.completenessScore - a.candidate.completenessScore;
-    if (Math.abs(compDiff) > 1e-6) return compDiff;
 
     if (Math.abs(b.pick.melbetOdds - a.pick.melbetOdds) > 1e-6) {
       return b.pick.melbetOdds - a.pick.melbetOdds;
@@ -268,6 +306,34 @@ function buildOrderedSlots(params: {
   });
 
   return slots;
+}
+
+function computeSlipObjective(chosen: CandidateSlot[]): number {
+  let logProb = 0;
+  const leagueCounts = new Map<string, number>();
+  for (const s of chosen) {
+    logProb += Math.log(Math.max(1e-6, s.pick.modelProb));
+    leagueCounts.set(s.leagueKey, (leagueCounts.get(s.leagueKey) || 0) + 1);
+  }
+  let excessLeagueLegs = 0;
+  for (const count of leagueCounts.values()) {
+    if (count > 2) excessLeagueLegs += count - 2;
+  }
+  // Soft league-diversity tie-breaker (never rejects a valid slip)
+  return logProb - 0.05 * excessLeagueLegs;
+}
+
+function selectSearchSlots(slots: CandidateSlot[], maxPerFixture = 3, maxTotal = 120): CandidateSlot[] {
+  const perFixtureCount = new Map<string, number>();
+  const picked: CandidateSlot[] = [];
+  for (const s of slots) {
+    const c = perFixtureCount.get(s.cid) || 0;
+    if (c >= maxPerFixture) continue;
+    perFixtureCount.set(s.cid, c + 1);
+    picked.push(s);
+    if (picked.length >= maxTotal) break;
+  }
+  return picked;
 }
 
 function findSlotsForBand(
@@ -293,7 +359,7 @@ function findSlotsForBand(
     return null;
   }
 
-  // Pass A: Probability-first greedy scan (no leg limit, pure total-odds target)
+  // Pass A: Efficiency-first greedy scan across distinct matches
   const greedyChosen: CandidateSlot[] = [];
   const greedyCids = new Set<string>();
   let greedyProduct = 1.0;
@@ -308,37 +374,45 @@ function findSlotsForBand(
     greedyProduct = nextProduct;
 
     if (matchesTargetBand(greedyProduct, spec)) {
+      break;
+    }
+  }
+
+  // For unbounded upper target (1200x+), upgrade chosen legs to higher-odds >=1.20 picks
+  // on the same matches and/or append remaining matches if greedy stopped short.
+  if (spec.targetMaxOdds === undefined) {
+    if (matchesTargetBand(greedyProduct, spec)) {
       return greedyChosen;
     }
-  }
-
-  // For unbounded upper target (1200x+), upgrade selected picks to higher-odds >70% picks on same matches if needed
-  if (spec.targetMaxOdds === undefined && greedyChosen.length > 0) {
-    const upgraded = greedyChosen.slice();
-    let upProduct = greedyProduct;
-    for (let i = upgraded.length - 1; i >= 0 && !matchesTargetBand(upProduct, spec); i--) {
-      const current = upgraded[i];
-      const altSlots = slots
-        .filter((s) => s.cid === current.cid && s.pick.melbetOdds > current.pick.melbetOdds)
-        .sort((a, b) => b.pick.melbetOdds - a.pick.melbetOdds);
-      if (altSlots.length > 0) {
-        const bestAlt = altSlots[0];
-        upProduct = (upProduct / current.pick.melbetOdds) * bestAlt.pick.melbetOdds;
-        upgraded[i] = bestAlt;
+    if (greedyChosen.length > 0) {
+      const upgraded = greedyChosen.slice();
+      let upProduct = greedyProduct;
+      for (let i = upgraded.length - 1; i >= 0 && !matchesTargetBand(upProduct, spec); i--) {
+        const current = upgraded[i];
+        const altSlots = slots
+          .filter((s) => s.cid === current.cid && s.pick.melbetOdds > current.pick.melbetOdds)
+          .sort((a, b) => b.pick.melbetOdds - a.pick.melbetOdds);
+        if (altSlots.length > 0) {
+          const bestAlt = altSlots[0];
+          upProduct = (upProduct / current.pick.melbetOdds) * bestAlt.pick.melbetOdds;
+          upgraded[i] = bestAlt;
+        }
+      }
+      if (matchesTargetBand(upProduct, spec)) {
+        return upgraded;
       }
     }
-    if (matchesTargetBand(upProduct, spec)) {
-      return upgraded;
-    }
-  }
-
-  if (spec.targetMaxOdds === undefined) {
     return null;
   }
 
-  // Pass B: Bounded branch-and-bound DFS to land inside [targetMinOdds, targetMaxOdds]
-  // when greedy stopped below targetMinOdds because later picks would overshoot targetMaxOdds.
-  const searchSlots = slots.slice(0, 80);
+  // Seed bestSolution with Pass A if it already landed inside [targetMinOdds, targetMaxOdds],
+  // then run bounded branch-and-bound DFS maximizing slip combined probability & diversity.
+  let bestSolution: CandidateSlot[] | null = matchesTargetBand(greedyProduct, spec)
+    ? greedyChosen.slice()
+    : null;
+  let bestScore = bestSolution ? computeSlipObjective(bestSolution) : -Infinity;
+
+  const searchSlots = selectSearchSlots(slots, 3, 120);
   const distinctMaxAfter: number[] = new Array(searchSlots.length + 1).fill(1.0);
   for (let i = searchSlots.length - 1; i >= 0; i--) {
     const maxMap = new Map<string, number>();
@@ -360,15 +434,20 @@ function findSlotsForBand(
   const chosen: CandidateSlot[] = [];
   const chosenCids = new Set<string>();
   let steps = 0;
-  const MAX_STEPS = 18_000;
-  let solution: CandidateSlot[] | null = null;
+  const MAX_STEPS = bestSolution ? 8_000 : 24_000;
 
-  const dfs = (idx: number, currentProd: number) => {
-    if (solution || steps >= MAX_STEPS) return;
+  const dfs = (idx: number, currentProd: number, currentLogProb: number) => {
+    if (steps >= MAX_STEPS) return;
     steps++;
 
+    if (bestSolution && currentLogProb <= bestScore) return;
+
     if (matchesTargetBand(currentProd, spec)) {
-      solution = chosen.slice();
+      const obj = computeSlipObjective(chosen);
+      if (obj > bestScore) {
+        bestScore = obj;
+        bestSolution = chosen.slice();
+      }
       return;
     }
     if (idx >= searchSlots.length) return;
@@ -380,18 +459,18 @@ function findSlotsForBand(
       if (withinUpperBound(nextProd, spec)) {
         chosen.push(slot);
         chosenCids.add(slot.cid);
-        dfs(idx + 1, nextProd);
+        dfs(idx + 1, nextProd, currentLogProb + Math.log(Math.max(1e-6, slot.pick.modelProb)));
         chosen.pop();
         chosenCids.delete(slot.cid);
       }
     }
-    if (!solution && steps < MAX_STEPS) {
-      dfs(idx + 1, currentProd);
+    if (steps < MAX_STEPS) {
+      dfs(idx + 1, currentProd, currentLogProb);
     }
   };
 
-  dfs(0, 1.0);
-  return solution;
+  dfs(0, 1.0, 0);
+  return bestSolution;
 }
 
 export function buildTotalOddsAccumulators(params: {
@@ -416,6 +495,7 @@ export function buildTotalOddsAccumulators(params: {
     let solved = findSlotsForBand(
       buildOrderedSlots({
         candidates,
+        spec,
         fixtureUseCount,
         usedMarketsByFixture,
         usedCategoriesByFixture,
@@ -431,6 +511,7 @@ export function buildTotalOddsAccumulators(params: {
       solved = findSlotsForBand(
         buildOrderedSlots({
           candidates,
+          spec,
           fixtureUseCount,
           usedMarketsByFixture,
           usedCategoriesByFixture,
@@ -447,6 +528,7 @@ export function buildTotalOddsAccumulators(params: {
       solved = findSlotsForBand(
         buildOrderedSlots({
           candidates,
+          spec,
           fixtureUseCount,
           usedMarketsByFixture,
           usedCategoriesByFixture,
@@ -463,7 +545,7 @@ export function buildTotalOddsAccumulators(params: {
         : `>${spec.targetMinOdds}x`;
       const unavailableReason =
         candidates.length === 0
-          ? 'No upcoming predictions today have >90% data, >70% engine %, and ≥1.20 Melbet odds.'
+          ? 'No upcoming predictions today have ≥1.20 Melbet odds.'
           : `Available qualifying predictions today cannot reach the ${bandLabel} total-odds band without duplicating match & market picks.`;
 
       return {

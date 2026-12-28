@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildTotalOddsAccumulators,
   classifyFeaturedMarketTier,
+  computePickEfficiencyScore,
   getTierRegime,
   QualifiedPredictionPick,
   TOTAL_ODDS_CATEGORY_SPECS,
@@ -49,7 +50,9 @@ function makeCandidate(
   picks: QualifiedPredictionPick[],
   completenessScore = 0.95
 ): TotalOddsCandidateFixture {
-  const sortedPicks = picks.slice().sort((a, b) => b.modelProb - a.modelProb);
+  const sortedPicks = picks
+    .slice()
+    .sort((a, b) => computePickEfficiencyScore(b) - computePickEfficiencyScore(a));
   const fixture: Fixture = {
     id,
     providerId: 'FLASHSCORE',
@@ -70,7 +73,7 @@ function makeCandidate(
   };
 }
 
-test('TOTAL_ODDS_CATEGORY_SPECS covers all 8 required total-odds bands and regimes', () => {
+test('TOTAL_ODDS_CATEGORY_SPECS covers all 8 required total-odds bands and only enforces >= 1.20 odds rule', () => {
   assert.deepEqual(
     TOTAL_ODDS_CATEGORY_SPECS.map((s) => [s.tier, s.targetMinOdds, s.targetMaxOdds ?? null, Boolean(s.minOddsExclusive)]),
     [
@@ -88,27 +91,21 @@ test('TOTAL_ODDS_CATEGORY_SPECS covers all 8 required total-odds bands and regim
   for (const tier of TOTAL_ODDS_ACCUMULATOR_TIERS) {
     assert.equal(getTierRegime(tier), 'TOTAL_ODDS');
   }
-  assert.equal(TOTAL_ODDS_MIN_COMPLETENESS_SCORE, 0.90);
-  assert.equal(TOTAL_ODDS_MIN_PREDICTION_PROB, 0.70);
+  assert.equal(TOTAL_ODDS_MIN_COMPLETENESS_SCORE, 0);
+  assert.equal(TOTAL_ODDS_MIN_PREDICTION_PROB, 0);
   assert.equal(TOTAL_ODDS_MIN_MELBET_ODD, 1.20);
   assert.equal(classifyFeaturedMarketTier('DOUBLE_CHANCE_1X'), 'A');
 });
 
-test('enforces >90% data completeness, >70% model prob, and >=1.20 Melbet odds gates strictly', () => {
+test('allows all data completeness levels and probabilities while strictly enforcing >= 1.20 Melbet odds', () => {
   const candidates: TotalOddsCandidateFixture[] = [
-    // Exact 0.90 completeness MUST be rejected (strictly > 90% required)
-    makeCandidate('exact_90_data', 'L1', [makePick('HOME_WIN', 0.88, 1.85)], 0.90),
-    // Below 0.90 completeness MUST be rejected
-    makeCandidate('low_data', 'L2', [makePick('BTTS_YES', 0.85, 1.80)], 0.88),
-    // Exact 0.70 modelProb MUST be rejected (strictly > 70% required)
-    makeCandidate('exact_70_prob', 'L3', [makePick('OVER_25', 0.70, 1.90)], 0.96),
+    // Low completeness (0.45) and <= 70% probability (0.64) MUST now be allowed when Melbet odd >= 1.20
+    makeCandidate('low_data_ok', 'L1', [makePick('HOME_WIN', 0.88, 1.85)], 0.45),
+    makeCandidate('mid_prob_ok', 'L2', [makePick('OVER_25', 0.64, 1.90)], 0.60),
     // 1.19 odd MUST be rejected (< 1.20)
-    makeCandidate('odd_119', 'L4', [makePick('OVER_15', 0.92, 1.19)], 0.96),
-    // Valid picks across all diverse market types, including exact 1.20 odd and >0.70 prob
-    makeCandidate('valid_1', 'L5', [makePick('COMBO_1X_OVER_15', 0.86, 1.55)], 0.95),
-    makeCandidate('valid_2', 'L6', [makePick('BTTS_YES', 0.84, 1.75)], 0.94),
-    makeCandidate('valid_3', 'L7', [makePick('MULTIGOALS_1_3', 0.82, 1.45)], 0.92),
-    makeCandidate('valid_4', 'L8', [makePick('HOME_OVER_15', 0.78, 1.20)], 0.91),
+    makeCandidate('odd_119', 'L3', [makePick('OVER_15', 0.92, 1.19)], 0.96),
+    // Exact 1.20 odd MUST be allowed
+    makeCandidate('odd_120_ok', 'L4', [makePick('HOME_OVER_15', 0.82, 1.20)], 0.50),
   ];
 
   const { accumulators } = buildTotalOddsAccumulators({
@@ -122,41 +119,40 @@ test('enforces >90% data completeness, >70% model prob, and >=1.20 Melbet odds g
   assert.ok(acc.totalOdds >= 4 && acc.totalOdds <= 8, `expected 4-8x, got ${acc.totalOdds}`);
 
   const pickedIds = new Set(acc.legs.map((l) => l.fixtureId));
-  assert.equal(pickedIds.has('exact_90_data'), false);
-  assert.equal(pickedIds.has('low_data'), false);
-  assert.equal(pickedIds.has('exact_70_prob'), false);
-  assert.equal(pickedIds.has('odd_119'), false);
+  assert.equal(pickedIds.has('odd_119'), false, '1.19 odd must never be selected');
+  assert.equal(pickedIds.has('low_data_ok'), true);
+  assert.equal(pickedIds.has('mid_prob_ok'), true);
+  assert.equal(pickedIds.has('odd_120_ok'), true);
 
   for (const leg of acc.legs) {
-    assert.ok(leg.modelProb > 0.70, `expected >70% prob, got ${leg.modelProb}`);
     assert.ok(leg.melbetOdds >= 1.20, `expected >=1.20 odd, got ${leg.melbetOdds}`);
   }
 });
 
-test('allows all market types and prioritizes highest prediction percentage in each accumulator', () => {
-  const candidates: TotalOddsCandidateFixture[] = [
-    makeCandidate('m_low_prob', 'L1', [makePick('BTTS_YES', 0.72, 2.20)], 0.96),
-    makeCandidate('m_mid_prob', 'L2', [makePick('OVER_25', 0.81, 2.10)], 0.96),
-    makeCandidate('m_top_prob_a', 'L3', [makePick('COMBO_1X_OVER_15', 0.94, 2.05)], 0.96),
-    makeCandidate('m_top_prob_b', 'L4', [makePick('HANDICAP_HOME_MINUS_1', 0.91, 2.15)], 0.96),
-    makeCandidate('m_top_prob_c', 'L5', [makePick('HOME_OVER_15', 0.88, 1.40)], 0.96),
-  ];
+test('optimizes slip combined win probability using log-probability efficiency instead of naive raw prob', () => {
+  // 7 low-odds picks at 0.76 @ 1.22 (4.02x combined, combinedProb = 0.76^7 = 14.6%)
+  // vs 3 efficient picks at 0.72 @ 1.62 (4.25x combined, combinedProb = 0.72^3 = 37.3%)
+  const bloatedLowOdds: TotalOddsCandidateFixture[] = Array.from({ length: 7 }, (_, i) =>
+    makeCandidate(`bloat_${i + 1}`, `LeagueA_${i}`, [makePick('OVER_15', 0.76, 1.22)], 0.95)
+  );
+  const efficientPicks: TotalOddsCandidateFixture[] = Array.from({ length: 3 }, (_, i) =>
+    makeCandidate(`eff_${i + 1}`, `LeagueB_${i}`, [makePick('HOME_WIN', 0.72, 1.62)], 0.95)
+  );
 
   const { accumulators } = buildTotalOddsAccumulators({
     batchDate: '2026-12-22',
-    candidates,
+    candidates: [...bloatedLowOdds, ...efficientPicks],
     specs: [TOTAL_ODDS_CATEGORY_SPECS[0]], // 4-8x
   });
 
   const acc = accumulators[0];
   assert.equal(acc.available, true);
   assert.ok(acc.totalOdds >= 4 && acc.totalOdds <= 8, `got ${acc.totalOdds}`);
-  // Highest probability matches (0.94 and 0.91 -> 2.05 * 2.15 = 4.41x) must be picked ahead of 0.81/0.72
   assert.deepEqual(
-    acc.legs.map((l) => l.fixtureId),
-    ['m_top_prob_a', 'm_top_prob_b']
+    acc.legs.map((l) => l.fixtureId).sort(),
+    ['eff_1', 'eff_2', 'eff_3']
   );
-  assert.ok(acc.legs[0].modelProb >= acc.legs[1].modelProb);
+  assert.ok(acc.combinedProb > 0.35, `expected high combinedProb >35%, got ${acc.combinedProb}`);
 });
 
 test('builds all 8 total-odds categories with zero match repetition when sufficient distinct matches exist', () => {
@@ -218,8 +214,6 @@ test('builds all 8 total-odds categories with zero match repetition when suffici
 });
 
 test('repeats matches across categories only when fewer unused matches exist, and never repeats the same market on a match', () => {
-  // Only 6 distinct matches, each with multiple distinct qualifying market categories.
-  // Building 4-8x, 8-20x, and 20-50x forces cross-category reuse once unused matches run out.
   const candidates: TotalOddsCandidateFixture[] = Array.from({ length: 6 }, (_, i) =>
     makeCandidate(
       `scarce_${i + 1}`,
@@ -238,9 +232,9 @@ test('repeats matches across categories only when fewer unused matches exist, an
     batchDate: '2026-12-22',
     candidates,
     specs: [
-      TOTAL_ODDS_CATEGORY_SPECS[0], // 4-8x (uses 2 matches: ~4.20x)
-      TOTAL_ODDS_CATEGORY_SPECS[1], // 8-20x (uses remaining 4 unused matches first: ~17.6x)
-      TOTAL_ODDS_CATEGORY_SPECS[2], // 20-50x (0 unused left -> must repeat matches with DIFFERENT market types)
+      TOTAL_ODDS_CATEGORY_SPECS[0], // 4-8x
+      TOTAL_ODDS_CATEGORY_SPECS[1], // 8-20x
+      TOTAL_ODDS_CATEGORY_SPECS[2], // 20-50x
     ],
   });
 
@@ -252,14 +246,12 @@ test('repeats matches across categories only when fewer unused matches exist, an
   assert.equal(slip2.available, true);
   assert.equal(slip3.available, true);
 
-  // Slip 1 + Slip 2 together use distinct matches first (zero overlap between slip 1 and slip 2)
   const slip1Ids = new Set(slip1.legs.map((l) => l.fixtureId));
   const slip2Ids = new Set(slip2.legs.map((l) => l.fixtureId));
   for (const id of slip2Ids) {
     assert.equal(slip1Ids.has(id), false, `slip 2 should consume unused fixtures before repeating ${id}`);
   }
 
-  // Across ALL slips, no fixture may ever have the same marketKey OR marketCategory repeated if unseen categories exist
   const marketsUsedPerFixture = new Map<string, Set<string>>();
   const categoriesUsedPerFixture = new Map<string, Set<string>>();
 
@@ -292,7 +284,7 @@ test('repeats matches across categories only when fewer unused matches exist, an
   }
 });
 
-test('marks unreachable bands as unavailable on thin slates without relaxing odds/prob/data rules', () => {
+test('marks unreachable bands as unavailable on thin slates without relaxing >= 1.20 odds rule', () => {
   const thinCandidates: TotalOddsCandidateFixture[] = [
     makeCandidate('thin_1', 'L1', [makePick('DOUBLE_CHANCE_1X', 0.88, 1.35)], 0.94),
     makeCandidate('thin_2', 'L2', [makePick('OVER_15', 0.84, 1.40)], 0.93),
@@ -303,19 +295,23 @@ test('marks unreachable bands as unavailable on thin slates without relaxing odd
     candidates: thinCandidates,
   });
 
-  // Max possible total odds is 1.35 * 1.40 = 1.89 < 4.0, so every category must report available=false
   for (const acc of accumulators) {
     assert.equal(acc.available, false, `${acc.tier} should be unavailable for max odds 1.89`);
   }
 });
 
-test('market calibration shrinkage penalizes overconfident markets asymmetrically', () => {
+test('market calibration shrinkage calibrates all markets and <50% bands asymmetrically', () => {
   const rows = Array.from({ length: 50 }, (_, i) => ({
     homeScore: i < 38 ? 0 : 2,
     awayScore: i < 38 ? 1 : 0,
-    markets: [{ key: 'DOUBLE_CHANCE_X2', probability: 0.92 }],
+    markets: [
+      { key: 'DOUBLE_CHANCE_X2', probability: 0.92 },
+      { key: 'BTTS_YES', probability: 0.40 },
+    ],
   }));
   const snap = buildMarketCalibrationFromRows(rows, { priorStrength: 25 });
-  const calibrated = applyMarketCalibration(0.92, 'DOUBLE_CHANCE_X2', snap);
-  assert.ok(calibrated < 0.85, `expected strong downward penalty, got ${calibrated}`);
+  const calibratedDc = applyMarketCalibration(0.92, 'DOUBLE_CHANCE_X2', snap);
+  assert.ok(calibratedDc < 0.85, `expected strong downward penalty, got ${calibratedDc}`);
+  assert.ok(snap.buckets.has('BTTS_YES'), 'expected BTTS_YES bucket to be tracked');
+  assert.ok(snap.bandBuckets.has('LT_50'), 'expected LT_50 band bucket to be tracked');
 });

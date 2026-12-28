@@ -5,7 +5,7 @@ import {
 } from './featuredAccumulatorBuilder.js';
 import { isSqliteEnabled, sqliteDb } from './sqliteClient.js';
 
-export type ProbabilityBandKey = '50_69' | '70_79' | '80_84' | '85_89' | '90_PLUS';
+export type ProbabilityBandKey = 'LT_50' | '50_69' | '70_79' | '80_84' | '85_89' | '90_PLUS';
 
 export interface MarketCalibrationBucket {
   marketKey: string;
@@ -31,8 +31,8 @@ export interface MarketCalibrationSnapshot {
 
 const CALIBRATION_PRIOR_STRENGTH = 15;
 const BAND_PRIOR_STRENGTH = 25;
-// Cover 0.50-0.99 so the overconfident 70-84% bands are calibrated instead of blind-spotted at >=0.80
-const CALIBRATION_MIN_PROB_FOR_FIT = 0.50;
+// Cover 0.05-0.999 across all market types & probability ranges
+const CALIBRATION_MIN_PROB_FOR_FIT = 0.05;
 const CALIBRATION_MAX_NEGATIVE_BIAS = -0.18;
 const CALIBRATION_MAX_POSITIVE_BIAS = 0.02;
 const CALIBRATION_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -44,7 +44,8 @@ export function getProbabilityBandKey(prob: number): ProbabilityBandKey {
   if (prob >= 0.85) return '85_89';
   if (prob >= 0.80) return '80_84';
   if (prob >= 0.70) return '70_79';
-  return '50_69';
+  if (prob >= 0.50) return '50_69';
+  return 'LT_50';
 }
 
 /**
@@ -93,7 +94,7 @@ export function buildMarketCalibrationFromRows(
     if (!Number.isFinite(row.homeScore) || !Number.isFinite(row.awayScore)) continue;
     for (const m of row.markets) {
       const key = String(m.key || '').trim().toUpperCase();
-      if (!classifyFeaturedMarketTier(key)) continue;
+      if (!key) continue;
       const prob = Number(m.probability ?? 0);
       if (!Number.isFinite(prob) || prob < minProb || prob > 0.999) continue;
 

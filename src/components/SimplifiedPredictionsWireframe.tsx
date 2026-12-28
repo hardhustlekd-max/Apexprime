@@ -264,7 +264,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
           onSelectDetail(fixture);
         }
       }}
-      className={`list-item-contain group flex items-center justify-between min-h-[3.5rem] px-3 sm:px-4 py-2 border-b border-theme-subdued last:border-b-0 transition-colors duration-150 cursor-pointer gap-2 sm:gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
+      className={`list-item-contain group flex flex-col sm:flex-row sm:items-center sm:justify-between min-h-[3.5rem] px-3 sm:px-4 py-2.5 sm:py-2 border-b border-theme-subdued last:border-b-0 transition-colors duration-150 cursor-pointer gap-2 sm:gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
         isSelected
           ? 'bg-theme-primary-subtle/80'
           : isLive
@@ -272,106 +272,113 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
           : 'bg-transparent hover:bg-theme-subtle/55'
       }`}
     >
-      {/* Left Time / Status Gutter */}
-      <div className="w-[2.875rem] sm:w-[3.375rem] pr-2 sm:pr-2.5 border-r border-theme-subdued flex flex-col items-center justify-center text-center shrink-0 tabular-nums self-stretch">
-        {isLive ? (
-          <>
-            <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-live leading-tight">
-              <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse shrink-0" />
-              <span>Live</span>
-            </span>
-            {fixture.minute ? (
-              <span className="text-2xs font-semibold text-theme-live leading-tight mt-0.5">
-                {fixture.minute}&apos;
+      {/* Primary Top Row on Mobile / Left+Center Columns on Desktop */}
+      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 w-full sm:w-auto">
+        {/* Left Time / Status Gutter */}
+        <div className="w-[2.75rem] sm:w-[3.375rem] pr-2 sm:pr-2.5 border-r border-theme-subdued flex flex-col items-center justify-center text-center shrink-0 tabular-nums self-stretch">
+          {isLive ? (
+            <>
+              <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-live leading-tight">
+                <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse shrink-0" />
+                <span>Live</span>
               </span>
-            ) : null}
-          </>
-        ) : isFinished ? (
-          <span className="text-xs font-medium text-theme-dim leading-tight">FT</span>
-        ) : (
-          <span className="text-xs font-medium text-theme-sub leading-tight">{kickOff}</span>
-        )}
-      </div>
-
-      {/* Match Info Column */}
-      <div className="flex-1 flex flex-col justify-center gap-1 min-w-0">
-        {/* Home Team */}
-        <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="xs" />
-            <TeamName
-              name={fixture.homeTeam}
-              badge={fixture.homeBadge}
-              leagueCode={fixture.league}
-              leagueName={fixture.leagueName || fixture.stage}
-              fixtureId={fixture.id}
-              disabled
-              className={`text-sm truncate whitespace-nowrap transition-colors group-hover:text-theme-primary ${
-                awayWonScore ? 'font-normal text-theme-sub' : 'font-semibold text-theme-main'
-              }`}
-              title={fixture.homeTeam}
-            />
-          </div>
-          {hasScore && (
-            <span
-              className={`tabular-nums text-sm shrink-0 min-w-[1.25rem] text-right ${
-                isLive
-                  ? 'font-bold text-theme-live'
-                  : homeWonScore
-                  ? 'font-bold text-theme-main'
-                  : 'font-medium text-theme-sub'
-              }`}
-            >
-              {fixture.score!.home}
-            </span>
+              {fixture.minute ? (
+                <span className="text-2xs font-semibold text-theme-live leading-tight mt-0.5">
+                  {fixture.minute}&apos;
+                </span>
+              ) : null}
+            </>
+          ) : isFinished ? (
+            <span className="text-xs font-medium text-theme-dim leading-tight">FT</span>
+          ) : (
+            <span className="text-xs font-medium text-theme-sub leading-tight">{kickOff}</span>
           )}
         </div>
 
-        {/* Away Team */}
-        <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="xs" />
-            <TeamName
-              name={fixture.awayTeam}
-              badge={fixture.awayBadge}
-              leagueCode={fixture.league}
-              leagueName={fixture.leagueName || fixture.stage}
-              fixtureId={fixture.id}
-              disabled
-              className={`text-sm truncate whitespace-nowrap transition-colors group-hover:text-theme-primary ${
-                homeWonScore ? 'font-normal text-theme-sub' : 'font-medium text-theme-main'
-              }`}
-              title={fixture.awayTeam}
-            />
+        {/* Match Info Column */}
+        <div className="flex-1 flex flex-col justify-center gap-1 min-w-0">
+          {/* Home Team */}
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <TeamAvatar src={fixture.homeBadge} name={fixture.homeTeam} size="xs" />
+              <TeamName
+                name={fixture.homeTeam}
+                badge={fixture.homeBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+                disabled
+                className={`min-w-0 block text-sm leading-snug sm:truncate sm:whitespace-nowrap transition-colors group-hover:text-theme-primary ${
+                  awayWonScore ? 'font-normal text-theme-sub' : 'font-semibold text-theme-main'
+                }`}
+                title={fixture.homeTeam}
+              />
+            </div>
+            {hasScore && (
+              <span
+                className={`tabular-nums text-sm shrink-0 min-w-[1.25rem] text-right ${
+                  isLive
+                    ? 'font-bold text-theme-live'
+                    : homeWonScore
+                    ? 'font-bold text-theme-main'
+                    : 'font-medium text-theme-sub'
+                }`}
+              >
+                {fixture.score!.home}
+              </span>
+            )}
           </div>
-          {hasScore && (
-            <span
-              className={`tabular-nums text-sm shrink-0 min-w-[1.25rem] text-right ${
-                isLive
-                  ? 'font-bold text-theme-live'
-                  : awayWonScore
-                  ? 'font-bold text-theme-main'
-                  : 'font-medium text-theme-sub'
-              }`}
-            >
-              {fixture.score!.away}
-            </span>
+
+          {/* Away Team */}
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="xs" />
+              <TeamName
+                name={fixture.awayTeam}
+                badge={fixture.awayBadge}
+                leagueCode={fixture.league}
+                leagueName={fixture.leagueName || fixture.stage}
+                fixtureId={fixture.id}
+                disabled
+                className={`min-w-0 block text-sm leading-snug sm:truncate sm:whitespace-nowrap transition-colors group-hover:text-theme-primary ${
+                  homeWonScore ? 'font-normal text-theme-sub' : 'font-medium text-theme-main'
+                }`}
+                title={fixture.awayTeam}
+              />
+            </div>
+            {hasScore && (
+              <span
+                className={`tabular-nums text-sm shrink-0 min-w-[1.25rem] text-right ${
+                  isLive
+                    ? 'font-bold text-theme-live'
+                    : awayWonScore
+                    ? 'font-bold text-theme-main'
+                    : 'font-medium text-theme-sub'
+                }`}
+              >
+                {fixture.score!.away}
+              </span>
+            )}
+          </div>
+
+          {/* Competition name only in flat percentage-sorted view */}
+          {showLeagueInRow && (
+            <div className="text-2xs font-normal text-theme-dim truncate leading-tight">
+              {fixture.leagueName || fixture.league}
+            </div>
           )}
         </div>
-
-        {/* Competition name only in flat percentage-sorted view */}
-        {showLeagueInRow && (
-          <div className="text-2xs font-normal text-theme-dim truncate leading-tight">
-            {fixture.leagueName || fixture.league}
-          </div>
-        )}
       </div>
 
       {/* Prediction Data Columns */}
-      <div className="flex items-center justify-end gap-1.5 sm:gap-3 shrink-0">
+      <div
+        className={`${
+          hasPred ? 'flex' : 'hidden sm:flex'
+        } items-center justify-between sm:justify-end gap-2 sm:gap-3 shrink-0 w-full sm:w-auto pl-[3.375rem] sm:pl-0 pt-1.5 sm:pt-0 border-t border-theme-subdued/45 sm:border-t-0`}
+      >
         {/* Section 1: Model Pick */}
         <div
-          className="w-[3.75rem] sm:w-[5.75rem] flex items-center justify-center shrink-0"
+          className="w-[4.75rem] sm:w-[5.75rem] flex items-center justify-center shrink-0"
           title={
             isSkipPick
               ? reason || 'Skipped — coin-flip / low-conviction match with no actionable edge'
@@ -405,7 +412,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                   {pick.shortLabel || pick.type || '1'}
                 </span>
                 <span
-                  className={`hidden sm:inline-block shrink-0 font-semibold tabular-nums ${
+                  className={`inline-block shrink-0 font-semibold tabular-nums ${
                     isPickSelected ? 'text-theme-primary-text/90' : 'text-theme-main'
                   }`}
                 >
@@ -417,7 +424,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                 <span className="truncate leading-none font-semibold text-theme-model-pick tabular-nums">
                   {pick.shortLabel || pick.type || '1'}
                 </span>
-                <span className="hidden sm:inline-block shrink-0 font-semibold text-theme-main tabular-nums">
+                <span className="inline-block shrink-0 font-semibold text-theme-main tabular-nums">
                   {(pick.probabilityPercent ?? 0).toFixed(0)}%
                 </span>
               </div>
@@ -428,8 +435,8 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
         </div>
 
         {/* Section 2: Clean De-Boxed Probabilities + Proportional Balance Bar */}
-        <div className="flex flex-col gap-1 shrink-0">
-          <div className="flex items-center justify-end gap-0.5 sm:gap-1 tabular-nums text-xs sm:text-sm whitespace-nowrap">
+        <div className="flex-1 sm:flex-none flex flex-col gap-1 min-w-0">
+          <div className="flex items-center justify-end gap-1 tabular-nums text-xs sm:text-sm whitespace-nowrap">
             {marketFilter === 'OVER_UNDER' ? (
               <>
                 {canBet && over25 !== null ? (
@@ -438,7 +445,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     aria-pressed={isSel('OVER_25')}
                     onClick={(e) => handleAddBet(e, 'OVER_25', 'Over 2.5 Goals', over25 / 100)}
                     title="Tap to add Over 2.5 Goals to Bet Builder"
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('OVER_25')
                         ? 'bg-theme-primary text-theme-primary-text font-bold'
                         : over25 >= 50
@@ -446,17 +453,19 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
                     }`}
                   >
-                    {(over25 ?? 0).toFixed(0)}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">O2.5</span>
+                    <span>{(over25 ?? 0).toFixed(0)}</span>
                   </button>
                 ) : (
                   <span
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
                       over25 && over25 >= 50
                         ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
                         : 'text-theme-sub font-normal'
                     }`}
                   >
-                    {over25 !== null ? (over25 ?? 0).toFixed(0) : '—'}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">O2.5</span>
+                    <span>{over25 !== null ? (over25 ?? 0).toFixed(0) : '—'}</span>
                   </span>
                 )}
                 {canBet && under25 !== null ? (
@@ -465,7 +474,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     aria-pressed={isSel('UNDER_25')}
                     onClick={(e) => handleAddBet(e, 'UNDER_25', 'Under 2.5 Goals', under25 / 100)}
                     title="Tap to add Under 2.5 Goals to Bet Builder"
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('UNDER_25')
                         ? 'bg-theme-primary text-theme-primary-text font-bold'
                         : under25 >= 50
@@ -473,17 +482,19 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
                     }`}
                   >
-                    {(under25 ?? 0).toFixed(0)}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">U2.5</span>
+                    <span>{(under25 ?? 0).toFixed(0)}</span>
                   </button>
                 ) : (
                   <span
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
                       under25 && under25 >= 50
                         ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
                         : 'text-theme-sub font-normal'
                     }`}
                   >
-                    {under25 !== null ? (under25 ?? 0).toFixed(0) : '—'}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">U2.5</span>
+                    <span>{under25 !== null ? (under25 ?? 0).toFixed(0) : '—'}</span>
                   </span>
                 )}
               </>
@@ -495,7 +506,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     aria-pressed={isSel('BTTS_YES')}
                     onClick={(e) => handleAddBet(e, 'BTTS_YES', 'Both Teams To Score (Yes)', bttsYes / 100)}
                     title="Tap to add BTTS Yes to Bet Builder"
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('BTTS_YES')
                         ? 'bg-theme-primary text-theme-primary-text font-bold'
                         : bttsYes >= 50
@@ -503,17 +514,19 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
                     }`}
                   >
-                    {(bttsYes ?? 0).toFixed(0)}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">Yes</span>
+                    <span>{(bttsYes ?? 0).toFixed(0)}</span>
                   </button>
                 ) : (
                   <span
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
                       bttsYes && bttsYes >= 50
                         ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
                         : 'text-theme-sub font-normal'
                     }`}
                   >
-                    {bttsYes !== null ? (bttsYes ?? 0).toFixed(0) : '—'}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">Yes</span>
+                    <span>{bttsYes !== null ? (bttsYes ?? 0).toFixed(0) : '—'}</span>
                   </span>
                 )}
                 {canBet && bttsNo !== null ? (
@@ -522,7 +535,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     aria-pressed={isSel('BTTS_NO')}
                     onClick={(e) => handleAddBet(e, 'BTTS_NO', 'Both Teams To Score (No)', bttsNo / 100)}
                     title="Tap to add BTTS No to Bet Builder"
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('BTTS_NO')
                         ? 'bg-theme-primary text-theme-primary-text font-bold'
                         : bttsNo >= 50
@@ -530,17 +543,19 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'bg-transparent text-theme-sub font-medium hover:bg-theme-subtle hover:text-theme-main'
                     }`}
                   >
-                    {(bttsNo ?? 0).toFixed(0)}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">No</span>
+                    <span>{(bttsNo ?? 0).toFixed(0)}</span>
                   </button>
                 ) : (
                   <span
-                    className={`w-[2.5rem] sm:w-[2.75rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                    className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
                       bttsNo && bttsNo >= 50
                         ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
                         : 'text-theme-sub font-normal'
                     }`}
                   >
-                    {bttsNo !== null ? (bttsNo ?? 0).toFixed(0) : '—'}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">No</span>
+                    <span>{bttsNo !== null ? (bttsNo ?? 0).toFixed(0) : '—'}</span>
                   </span>
                 )}
               </>
@@ -552,7 +567,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     aria-pressed={isSel('HOME_WIN')}
                     onClick={(e) => handleAddBet(e, 'HOME_WIN', `${fixture.homeTeam} Win`, homeProb / 100)}
                     title="Tap to add Home Win (1) to Bet Builder"
-                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('HOME_WIN')
                         ? 'bg-theme-primary text-theme-primary-text font-bold'
                         : homeProb >= 50
@@ -562,11 +577,12 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'bg-transparent text-theme-sub font-normal hover:bg-theme-subtle hover:text-theme-main'
                     }`}
                   >
-                    {(homeProb ?? 0).toFixed(0)}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">1</span>
+                    <span>{(homeProb ?? 0).toFixed(0)}</span>
                   </button>
                 ) : (
                   <span
-                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                    className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
                       homeProb && homeProb >= 50
                         ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
                         : homeProb && homeProb >= 35
@@ -574,7 +590,8 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'text-theme-sub font-normal'
                     }`}
                   >
-                    {homeProb !== null ? (homeProb ?? 0).toFixed(0) : '—'}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">1</span>
+                    <span>{homeProb !== null ? (homeProb ?? 0).toFixed(0) : '—'}</span>
                   </span>
                 )}
                 {canBet && drawProb !== null ? (
@@ -583,7 +600,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     aria-pressed={isSel('DRAW')}
                     onClick={(e) => handleAddBet(e, 'DRAW', 'Draw', drawProb / 100)}
                     title="Tap to add Draw (X) to Bet Builder"
-                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('DRAW')
                         ? 'bg-theme-primary text-theme-primary-text font-bold'
                         : drawProb >= 35
@@ -591,17 +608,19 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'bg-transparent text-theme-sub font-normal hover:bg-theme-subtle hover:text-theme-main'
                     }`}
                   >
-                    {(drawProb ?? 0).toFixed(0)}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">X</span>
+                    <span>{(drawProb ?? 0).toFixed(0)}</span>
                   </button>
                 ) : (
                   <span
-                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                    className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
                       drawProb && drawProb >= 35
                         ? 'bg-amber-500/12 text-theme-warning font-semibold'
                         : 'text-theme-sub font-normal'
                     }`}
                   >
-                    {drawProb !== null ? (drawProb ?? 0).toFixed(0) : '—'}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">X</span>
+                    <span>{drawProb !== null ? (drawProb ?? 0).toFixed(0) : '—'}</span>
                   </span>
                 )}
                 {canBet && awayProb !== null ? (
@@ -610,7 +629,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     aria-pressed={isSel('AWAY_WIN')}
                     onClick={(e) => handleAddBet(e, 'AWAY_WIN', `${fixture.awayTeam} Win`, awayProb / 100)}
                     title="Tap to add Away Win (2) to Bet Builder"
-                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('AWAY_WIN')
                         ? 'bg-theme-primary text-theme-primary-text font-bold'
                         : awayProb >= 50
@@ -620,11 +639,12 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'bg-transparent text-theme-sub font-normal hover:bg-theme-subtle hover:text-theme-main'
                     }`}
                   >
-                    {(awayProb ?? 0).toFixed(0)}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">2</span>
+                    <span>{(awayProb ?? 0).toFixed(0)}</span>
                   </button>
                 ) : (
                   <span
-                    className={`w-[2.125rem] sm:w-[2.5rem] h-[2rem] flex items-center justify-center rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
+                    className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 tabular-nums ${
                       awayProb && awayProb >= 50
                         ? 'bg-theme-primary-subtle/80 text-theme-primary font-semibold'
                         : awayProb && awayProb >= 35
@@ -632,7 +652,8 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                         : 'text-theme-sub font-normal'
                     }`}
                   >
-                    {awayProb !== null ? (awayProb ?? 0).toFixed(0) : '—'}
+                    <span className="sm:hidden text-2xs opacity-70 font-medium">2</span>
+                    <span>{awayProb !== null ? (awayProb ?? 0).toFixed(0) : '—'}</span>
                   </span>
                 )}
               </>
@@ -942,7 +963,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         </div>
       ) : isPercentageSortActive ? (
         <div className="rounded-2xl overflow-hidden bg-theme-card border border-theme-subdued transition-colors">
-          <div className="bg-theme-subtle/45 border-b border-theme-subdued flex items-center justify-between px-3 sm:px-4 py-2 gap-2 sm:gap-3 select-none min-h-[2.5rem]">
+          <div className="hidden sm:flex bg-theme-subtle/45 border-b border-theme-subdued items-center justify-between px-3 sm:px-4 py-2 gap-2 sm:gap-3 select-none min-h-[2.5rem]">
             <div className="w-[2.875rem] sm:w-[3.375rem] text-center text-2xs font-medium text-theme-dim shrink-0">
               Time
             </div>
@@ -1178,7 +1199,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                     {isExpanded && (
                       <>
                         {/* Quiet aligned column labels */}
-                        <div className="flex items-center justify-between px-3 sm:px-4 py-1.5 border-b border-theme-subdued/70 text-2xs font-medium text-theme-dim select-none gap-2 sm:gap-3">
+                        <div className="hidden sm:flex items-center justify-between px-3 sm:px-4 py-1.5 border-b border-theme-subdued/70 text-2xs font-medium text-theme-dim select-none gap-2 sm:gap-3">
                           <span className="w-[2.875rem] sm:w-[3.375rem] text-center shrink-0">Time</span>
                           <span className="flex-1 min-w-0">Match</span>
                           <div className="flex items-center justify-end gap-1.5 sm:gap-3 shrink-0">
