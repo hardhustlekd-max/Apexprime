@@ -75,6 +75,7 @@ import {
   extractMelbetOddFromScraped,
   getHistoryMarketCategory,
   hasMinOddsFloorViolation,
+  isCoinFlipMarketKey,
   isDisallowedMarketKey,
   normalizeMarketKey,
   parseUpcomingMarketFilter,
@@ -1684,6 +1685,10 @@ class FixturesWorkerService {
           ? Number((matchedPerf.winRate / 100).toFixed(4))
           : undefined;
 
+      const ml = f.mostLikelyOutcome || f.prediction?.mostLikelyOutcome;
+      const mostLikelyMarketKey = ml?.marketKey ? normalizeMarketKey(ml.marketKey) : undefined;
+      const convictionTier = ml?.convictionTier;
+
       // Melbet odds present (required for the >=1.20 odds selection rule)
       if (!rec.marketOdds || rec.marketOdds.provider !== 'MELBET') {
         gateFunnel.rejectedOddsUnavailable++;
@@ -1695,7 +1700,7 @@ class FixturesWorkerService {
       const picksByKey = new Map<string, QualifiedPredictionPick>();
 
       for (const market of rec.fullMarkets) {
-        if (!market || !market.key) continue;
+        if (!market || !market.key || isCoinFlipMarketKey(market.key)) continue;
 
         const normKey = normalizeMarketKey(market.key);
         const rawProbVal = Number(market.probability ?? 0);
@@ -1721,6 +1726,7 @@ class FixturesWorkerService {
         const evEdge = Number((modelProb * melbetOdd - 1).toFixed(4));
         const fairOdds = Number(Math.max(1.01, 1 / modelProb).toFixed(2));
         const impliedProb = Number((1 / melbetOdd).toFixed(4));
+        const isMostLikely = Boolean(market.isMostLikely || (mostLikelyMarketKey && normKey === mostLikelyMarketKey));
 
         const pick: QualifiedPredictionPick = {
           market: {
@@ -1729,6 +1735,7 @@ class FixturesWorkerService {
             marketOdds: melbetOdd,
             evEdge,
             isPositiveEV: evEdge > 0,
+            isMostLikely,
           },
           marketKey: normKey,
           marketCategory,
@@ -1739,11 +1746,17 @@ class FixturesWorkerService {
           evEdge,
         };
 
+        const scoreCtx = {
+          leagueAccuracy,
+          convictionTier,
+          completenessScore,
+          isMostLikely,
+        };
         const existing = picksByKey.get(normKey);
         if (
           !existing ||
-          computePickEfficiencyScore(pick, leagueAccuracy) >
-            computePickEfficiencyScore(existing, leagueAccuracy)
+          computePickEfficiencyScore(pick, scoreCtx) >
+            computePickEfficiencyScore(existing, scoreCtx)
         ) {
           picksByKey.set(normKey, pick);
         }
@@ -1751,8 +1764,8 @@ class FixturesWorkerService {
 
       const qualifiedPicks = Array.from(picksByKey.values()).sort((a, b) => {
         const effDiff =
-          computePickEfficiencyScore(b, leagueAccuracy) -
-          computePickEfficiencyScore(a, leagueAccuracy);
+          computePickEfficiencyScore(b, { leagueAccuracy, convictionTier, completenessScore }) -
+          computePickEfficiencyScore(a, { leagueAccuracy, convictionTier, completenessScore });
         if (Math.abs(effDiff) > 1e-6) return effDiff;
         if (Math.abs(b.modelProb - a.modelProb) > 1e-6) return b.modelProb - a.modelProb;
         if (Math.abs(b.melbetOdds - a.melbetOdds) > 1e-6) return b.melbetOdds - a.melbetOdds;
@@ -1773,13 +1786,23 @@ class FixturesWorkerService {
         picks: qualifiedPicks,
         primaryPick: qualifiedPicks[0],
         leagueAccuracy,
+        convictionTier,
+        mostLikelyMarketKey,
       });
     }
 
     candidates.sort((a, b) => {
       const effDiff =
-        computePickEfficiencyScore(b.primaryPick, b.leagueAccuracy) -
-        computePickEfficiencyScore(a.primaryPick, a.leagueAccuracy);
+        computePickEfficiencyScore(b.primaryPick, {
+          leagueAccuracy: b.leagueAccuracy,
+          convictionTier: b.convictionTier,
+          completenessScore: b.completenessScore,
+        }) -
+        computePickEfficiencyScore(a.primaryPick, {
+          leagueAccuracy: a.leagueAccuracy,
+          convictionTier: a.convictionTier,
+          completenessScore: a.completenessScore,
+        });
       if (Math.abs(effDiff) > 1e-6) return effDiff;
       const probDiff = b.primaryPick.modelProb - a.primaryPick.modelProb;
       if (Math.abs(probDiff) > 1e-6) return probDiff;

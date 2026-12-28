@@ -410,7 +410,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                 </span>
               </div>
               <div className="mt-1 text-xs text-theme-sub tabular-nums">
-                Optimized by odds efficiency &amp; combined win probability
+                Wise selection by prediction confidence &amp; combined win probability
                 {activeSlip.legs.some((l) => (l.reuseCount ?? 1) > 1) && (
                   <>
                     <span aria-hidden="true" className="mx-1.5 text-theme-dim">·</span>
@@ -692,7 +692,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               Qualifying Today&apos;s Picks
             </h3>
             <p className="text-xs text-theme-sub tabular-nums">
-              Every upcoming match today with ≥1.20 Melbet odds, ranked by odds efficiency
+              Every upcoming match today with ≥1.20 Melbet odds, prioritized by strongest predictions first
             </p>
           </div>
 

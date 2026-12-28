@@ -10,7 +10,7 @@ import {
   TOTAL_ODDS_ACCUMULATOR_TIERS,
 } from './types.js';
 import { normalizeDateStr } from './dateUtils.js';
-import { getHistoryMarketCategory, normalizeMarketKey } from './marketEvaluator.js';
+import { getHistoryMarketCategory, isCoinFlipMarketKey, normalizeMarketKey } from './marketEvaluator.js';
 
 // Only the >= 1.20 Melbet odds rule is enforced; all data-completeness and probability thresholds are removed.
 export const TOTAL_ODDS_MIN_COMPLETENESS_SCORE = 0;
@@ -146,6 +146,15 @@ export interface TotalOddsCandidateFixture {
   picks: QualifiedPredictionPick[];
   primaryPick: QualifiedPredictionPick;
   leagueAccuracy?: number;
+  convictionTier?: string;
+  mostLikelyMarketKey?: string;
+}
+
+export interface WisePickScoreContext {
+  leagueAccuracy?: number;
+  convictionTier?: string;
+  completenessScore?: number;
+  isMostLikely?: boolean;
 }
 
 interface CandidateSlot {
@@ -159,20 +168,64 @@ interface CandidateSlot {
 }
 
 /**
- * Ranks a >= 1.20 pick by log-probability efficiency (ln(prob) / ln(odds)) plus a
- * gentle reliability preference toward higher-probability markets, mathematically
- * favoring combinations with the highest combined slip win probability for any target odds.
+ * Ranks a >= 1.20 pick using wise prediction-engine scoring for high accuracy picks:
+ * - Engine prediction probability is the primary backbone
+ * - Engine signals (conviction tier, data completeness, proven league accuracy, primary outcome match)
+ *   guide close rankings without hard cutoffs
+ * - Positive-EV value relative to Melbet odds breaks ties cleanly
+ * - Toss-up / coin-flip probabilities (<62%, especially <=55%) are steeply penalized so
+ *   high-accuracy predictions always beat ~50% coin-flips
  */
 export function computePickEfficiencyScore(
-  pick: Pick<QualifiedPredictionPick, 'modelProb' | 'melbetOdds'>,
-  leagueAccuracy?: number
+  pick: Pick<QualifiedPredictionPick, 'modelProb' | 'melbetOdds'> & { market?: { isMostLikely?: boolean } },
+  contextOrLeagueAccuracy?: number | WisePickScoreContext
 ): number {
+  const ctx: WisePickScoreContext =
+    typeof contextOrLeagueAccuracy === 'number'
+      ? { leagueAccuracy: contextOrLeagueAccuracy }
+      : contextOrLeagueAccuracy || {};
+
   const p = Math.max(0.01, Math.min(0.995, Number(pick.modelProb) || 0.01));
   const o = Math.max(TOTAL_ODDS_MIN_MELBET_ODD, Number(pick.melbetOdds) || TOTAL_ODDS_MIN_MELBET_ODD);
-  const logEff = Math.log(p) / Math.log(o); // less negative = higher prob per unit log-odds
-  const probBias = 0.15 * (p - 0.50);
-  const provenBonus = leagueAccuracy !== undefined && leagueAccuracy >= 0.65 ? 0.02 : 0;
-  return Number((logEff + probBias + provenBonus).toFixed(6));
+  const ev = p * o - 1;
+  const clampedEv = Math.max(-0.08, Math.min(0.10, ev));
+
+  let coinFlipPenalty = 0;
+  if (p < 0.62) {
+    coinFlipPenalty += 0.35 * (0.62 - p);
+  }
+  if (p <= 0.55) {
+    coinFlipPenalty += 0.12;
+  }
+
+  const isMostLikelyBonus = Boolean(ctx.isMostLikely ?? pick.market?.isMostLikely) ? 0.025 : 0;
+
+  let convictionBonus = 0;
+  if (ctx.convictionTier === 'ELITE') convictionBonus = 0.035;
+  else if (ctx.convictionTier === 'HIGH') convictionBonus = 0.02;
+  else if (ctx.convictionTier === 'SKIP') convictionBonus = -0.015;
+
+  const dataBonus =
+    ctx.completenessScore !== undefined && Number.isFinite(ctx.completenessScore)
+      ? Math.max(-0.015, Math.min(0.015, 0.03 * (ctx.completenessScore - 0.5)))
+      : 0;
+
+  const leagueBonus =
+    ctx.leagueAccuracy !== undefined && Number.isFinite(ctx.leagueAccuracy)
+      ? Math.max(-0.03, Math.min(0.025, 0.06 * (ctx.leagueAccuracy - 0.58)))
+      : 0;
+
+  return Number(
+    (
+      p +
+      0.20 * clampedEv +
+      isMostLikelyBonus +
+      convictionBonus +
+      dataBonus +
+      leagueBonus -
+      coinFlipPenalty
+    ).toFixed(6)
+  );
 }
 
 function roundOdds(val: number): number {
@@ -202,19 +255,38 @@ function withinUpperBound(prod: number, spec: TotalOddsCategorySpec): boolean {
   return roundOdds(prod) <= spec.targetMaxOdds;
 }
 
+function getCandidateWiseScore(
+  candidate: TotalOddsCandidateFixture,
+  pick: QualifiedPredictionPick
+): number {
+  const normKey = normalizeMarketKey(pick.marketKey || pick.market.key);
+  const isMl =
+    Boolean(pick.market?.isMostLikely) ||
+    Boolean(candidate.mostLikelyMarketKey && normalizeMarketKey(candidate.mostLikelyMarketKey) === normKey);
+  return computePickEfficiencyScore(pick, {
+    leagueAccuracy: candidate.leagueAccuracy,
+    convictionTier:
+      candidate.convictionTier ??
+      candidate.fixture.mostLikelyOutcome?.convictionTier ??
+      candidate.fixture.prediction?.mostLikelyOutcome?.convictionTier,
+    completenessScore: candidate.completenessScore,
+    isMostLikely: isMl,
+  });
+}
+
 function scoreSlotForBand(
   candidate: TotalOddsCandidateFixture,
   pick: QualifiedPredictionPick,
   spec: TotalOddsCategorySpec
 ): number {
-  let score = computePickEfficiencyScore(pick, candidate.leagueAccuracy);
+  let score = getCandidateWiseScore(candidate, pick);
 
-  // Band-odds affinity: prevents 4-8x / 8-20x from unnecessarily consuming high-odds legs
-  // needed by 100x+ bands when compact 1.20-1.65 legs are available.
+  // Gentle band-odds affinity ONLY for strong predictions (>= 65%) so 4-8x / 8-20x
+  // preserve higher-odds strong predictions for 100x+ bands without promoting coin flips.
   if (spec.targetMaxOdds !== undefined && spec.targetMaxOdds <= 20) {
-    if (pick.melbetOdds <= 1.65) score += 0.03;
+    if (pick.melbetOdds <= 1.65 && pick.modelProb >= 0.68) score += 0.012;
   } else if (spec.targetMinOdds >= 100) {
-    if (pick.melbetOdds >= 1.45) score += 0.04;
+    if (pick.melbetOdds >= 1.45 && pick.modelProb >= 0.65) score += 0.015;
   }
 
   return score;
@@ -228,6 +300,7 @@ function buildOrderedSlots(params: {
   usedCategoriesByFixture: Map<string, Set<string>>;
   includeRepeatedFixtures: boolean;
   allowSeenMarketCategory: boolean;
+  minModelProb?: number;
 }): CandidateSlot[] {
   const {
     candidates,
@@ -237,6 +310,7 @@ function buildOrderedSlots(params: {
     usedCategoriesByFixture,
     includeRepeatedFixtures,
     allowSeenMarketCategory,
+    minModelProb = 0,
   } = params;
 
   const slots: CandidateSlot[] = [];
@@ -251,11 +325,12 @@ function buildOrderedSlots(params: {
     const leagueKey = (candidate.fixture.leagueName || candidate.fixture.league || 'other').toLowerCase();
 
     for (const pick of candidate.picks) {
-      // STRICT RULE KEPT: >= 1.20 Melbet odds only; no completeness or probability floor.
+      // STRICT RULE KEPT: >= 1.20 Melbet odds; minModelProb is only used as a tiered pass preference.
       if (
         !Number.isFinite(pick.modelProb) ||
         pick.modelProb <= 0 ||
         pick.modelProb >= 1.0 ||
+        pick.modelProb < minModelProb - 1e-6 ||
         !Number.isFinite(pick.melbetOdds) ||
         pick.melbetOdds < TOTAL_ODDS_MIN_MELBET_ODD - 1e-6
       ) {
@@ -263,6 +338,7 @@ function buildOrderedSlots(params: {
       }
 
       const normKey = normalizeMarketKey(pick.marketKey || pick.market.key);
+      if (isCoinFlipMarketKey(normKey)) continue;
       if (usedKeys?.has(normKey)) continue;
 
       const cat = pick.marketCategory || getHistoryMarketCategory(normKey);
@@ -309,9 +385,12 @@ function buildOrderedSlots(params: {
 }
 
 function computeSlipObjective(chosen: CandidateSlot[]): number {
+  if (chosen.length === 0) return -Infinity;
+  let sumWise = 0;
   let logProb = 0;
   const leagueCounts = new Map<string, number>();
   for (const s of chosen) {
+    sumWise += getCandidateWiseScore(s.candidate, s.pick);
     logProb += Math.log(Math.max(1e-6, s.pick.modelProb));
     leagueCounts.set(s.leagueKey, (leagueCounts.get(s.leagueKey) || 0) + 1);
   }
@@ -319,8 +398,9 @@ function computeSlipObjective(chosen: CandidateSlot[]): number {
   for (const count of leagueCounts.values()) {
     if (count > 2) excessLeagueLegs += count - 2;
   }
-  // Soft league-diversity tie-breaker (never rejects a valid slip)
-  return logProb - 0.05 * excessLeagueLegs;
+  const avgWise = sumWise / chosen.length;
+  // Prioritize wise per-leg prediction strength while rewarding higher combined slip win probability & league diversity
+  return avgWise + 0.15 * logProb - 0.03 * excessLeagueLegs;
 }
 
 function selectSearchSlots(slots: CandidateSlot[], maxPerFixture = 3, maxTotal = 120): CandidateSlot[] {
@@ -414,7 +494,13 @@ function findSlotsForBand(
 
   const searchSlots = selectSearchSlots(slots, 3, 120);
   const distinctMaxAfter: number[] = new Array(searchSlots.length + 1).fill(1.0);
+  const slotWiseScores: number[] = searchSlots.map((s) =>
+    getCandidateWiseScore(s.candidate, s.pick)
+  );
+  const suffixMaxWise: number[] = new Array(searchSlots.length + 1).fill(-Infinity);
+
   for (let i = searchSlots.length - 1; i >= 0; i--) {
+    suffixMaxWise[i] = Math.max(slotWiseScores[i], suffixMaxWise[i + 1]);
     const maxMap = new Map<string, number>();
     for (let j = i; j < searchSlots.length; j++) {
       const cid = searchSlots[j].cid;
@@ -436,11 +522,9 @@ function findSlotsForBand(
   let steps = 0;
   const MAX_STEPS = bestSolution ? 8_000 : 24_000;
 
-  const dfs = (idx: number, currentProd: number, currentLogProb: number) => {
+  const dfs = (idx: number, currentProd: number, currentLogProb: number, currentSumWise: number) => {
     if (steps >= MAX_STEPS) return;
     steps++;
-
-    if (bestSolution && currentLogProb <= bestScore) return;
 
     if (matchesTargetBand(currentProd, spec)) {
       const obj = computeSlipObjective(chosen);
@@ -453,23 +537,34 @@ function findSlotsForBand(
     if (idx >= searchSlots.length) return;
     if (!canReachLowerBound(currentProd * distinctMaxAfter[idx], spec)) return;
 
+    if (bestSolution) {
+      const curAvg = chosen.length > 0 ? currentSumWise / chosen.length : suffixMaxWise[idx];
+      const maxPossibleAvg = Math.max(curAvg, suffixMaxWise[idx]);
+      if (maxPossibleAvg + 0.15 * currentLogProb <= bestScore) return;
+    }
+
     const slot = searchSlots[idx];
     if (!chosenCids.has(slot.cid)) {
       const nextProd = currentProd * slot.pick.melbetOdds;
       if (withinUpperBound(nextProd, spec)) {
         chosen.push(slot);
         chosenCids.add(slot.cid);
-        dfs(idx + 1, nextProd, currentLogProb + Math.log(Math.max(1e-6, slot.pick.modelProb)));
+        dfs(
+          idx + 1,
+          nextProd,
+          currentLogProb + Math.log(Math.max(1e-6, slot.pick.modelProb)),
+          currentSumWise + slotWiseScores[idx]
+        );
         chosen.pop();
         chosenCids.delete(slot.cid);
       }
     }
     if (steps < MAX_STEPS) {
-      dfs(idx + 1, currentProd, currentLogProb);
+      dfs(idx + 1, currentProd, currentLogProb, currentSumWise);
     }
   };
 
-  dfs(0, 1.0, 0);
+  dfs(0, 1.0, 0, 0);
   return bestSolution;
 }
 
@@ -491,23 +586,31 @@ export function buildTotalOddsAccumulators(params: {
   const usedCategoriesByFixture = new Map<string, Set<string>>();
 
   const accumulators: FeaturedAccumulatorGroupDTO[] = specs.map((spec) => {
-    // 1. Strict pass: strictly UNUSED matches (zero match repetition across categories)
-    let solved = findSlotsForBand(
-      buildOrderedSlots({
-        candidates,
-        spec,
-        fixtureUseCount,
-        usedMarketsByFixture,
-        usedCategoriesByFixture,
-        includeRepeatedFixtures: false,
-        allowSeenMarketCategory: false,
-      }),
-      spec
-    );
+    // Tiered wise-prediction search so high-accuracy predictions (>=65%) are exhausted
+    // (including unseen alternate market categories) BEFORE touching <=58% toss-up / coin-flip picks.
+    const searchPasses: Array<{
+      includeRepeatedFixtures: boolean;
+      allowSeenMarketCategory: boolean;
+      minModelProb: number;
+    }> = [
+      // 1A: Unused fixtures with high-accuracy predictions (>=65%)
+      { includeRepeatedFixtures: false, allowSeenMarketCategory: false, minModelProb: 0.65 },
+      // 1B: Unseen market category on high-accuracy predictions (>=65%)
+      { includeRepeatedFixtures: true, allowSeenMarketCategory: false, minModelProb: 0.65 },
+      // 1C: Unused fixtures with solid lean predictions (>=58%)
+      { includeRepeatedFixtures: false, allowSeenMarketCategory: false, minModelProb: 0.58 },
+      // 2: Unseen market category with solid lean predictions (>=58%)
+      { includeRepeatedFixtures: true, allowSeenMarketCategory: false, minModelProb: 0.58 },
+      // 3: Remaining unused >=1.20 fixtures (only when high-accuracy pool cannot reach band)
+      { includeRepeatedFixtures: false, allowSeenMarketCategory: false, minModelProb: 0 },
+      // 4: Remaining unseen market categories across >=1.20 picks
+      { includeRepeatedFixtures: true, allowSeenMarketCategory: false, minModelProb: 0 },
+      // 5: Final fallback allowing seen categories (still never repeating exact marketKey)
+      { includeRepeatedFixtures: true, allowSeenMarketCategory: true, minModelProb: 0 },
+    ];
 
-    // 2. Fallback pass A (only if fewer unused matches exist to reach this odds band):
-    // repeat matches ONLY with both a DIFFERENT marketKey AND DIFFERENT market category.
-    if (!solved) {
+    let solved: CandidateSlot[] | null = null;
+    for (const pass of searchPasses) {
       solved = findSlotsForBand(
         buildOrderedSlots({
           candidates,
@@ -515,28 +618,13 @@ export function buildTotalOddsAccumulators(params: {
           fixtureUseCount,
           usedMarketsByFixture,
           usedCategoriesByFixture,
-          includeRepeatedFixtures: true,
-          allowSeenMarketCategory: false,
+          includeRepeatedFixtures: pass.includeRepeatedFixtures,
+          allowSeenMarketCategory: pass.allowSeenMarketCategory,
+          minModelProb: pass.minModelProb,
         }),
         spec
       );
-    }
-
-    // 3. Fallback pass B (only if still unreachable due to tiny match count):
-    // still strictly forbid exact same marketKey on a repeated match.
-    if (!solved) {
-      solved = findSlotsForBand(
-        buildOrderedSlots({
-          candidates,
-          spec,
-          fixtureUseCount,
-          usedMarketsByFixture,
-          usedCategoriesByFixture,
-          includeRepeatedFixtures: true,
-          allowSeenMarketCategory: true,
-        }),
-        spec
-      );
+      if (solved && solved.length > 0) break;
     }
 
     if (!solved || solved.length === 0) {

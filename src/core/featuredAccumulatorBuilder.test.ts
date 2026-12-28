@@ -315,3 +315,64 @@ test('market calibration shrinkage calibrates all markets and <50% bands asymmet
   assert.ok(snap.buckets.has('BTTS_YES'), 'expected BTTS_YES bucket to be tracked');
   assert.ok(snap.bandBuckets.has('LT_50'), 'expected LT_50 band bucket to be tracked');
 });
+
+test('prefers high-accuracy engine predictions over coin-flip ~50% picks across bands and skips ODD/EVEN coin flips', () => {
+  const highAccuracyFixtures: TotalOddsCandidateFixture[] = Array.from({ length: 4 }, (_, i) =>
+    makeCandidate(
+      `hi_${i + 1}`,
+      `Premier_${i + 1}`,
+      [
+        makePick('HOME_WIN', 0.82 - i * 0.02, 1.55),
+        makePick('OVER_15', 0.79 - i * 0.01, 1.60),
+        makePick('COMBO_1X_OVER_15', 0.74 - i * 0.01, 1.72),
+      ],
+      0.95
+    )
+  );
+  // Add many unused ~50% coin-flip fixtures + a literal GOALS_ODD market
+  const coinFlipFixtures: TotalOddsCandidateFixture[] = Array.from({ length: 12 }, (_, i) =>
+    makeCandidate(
+      `flip_${i + 1}`,
+      `TossUp_${i + 1}`,
+      [
+        makePick('GOALS_ODD' as MarketKey, 0.51, 1.95),
+        makePick('BTTS_YES', 0.51, 2.02),
+      ],
+      0.70
+    )
+  );
+
+  const { accumulators } = buildTotalOddsAccumulators({
+    batchDate: '2026-12-22',
+    candidates: [...coinFlipFixtures, ...highAccuracyFixtures],
+    specs: [
+      TOTAL_ODDS_CATEGORY_SPECS[0], // 4-8x
+      TOTAL_ODDS_CATEGORY_SPECS[1], // 8-20x
+    ],
+  });
+
+  for (const acc of accumulators) {
+    assert.equal(acc.available, true, `${acc.tier} should build from high-accuracy picks`);
+    for (const leg of acc.legs) {
+      assert.notEqual(leg.marketKey, 'GOALS_ODD');
+      assert.ok(
+        leg.fixtureId.startsWith('hi_'),
+        `expected high-accuracy fixture, got coin-flip ${leg.fixtureId} (${leg.marketKey} @ ${leg.modelProb})`
+      );
+      assert.ok(leg.modelProb >= 0.65, `expected high-accuracy prob >=0.65, got ${leg.modelProb}`);
+    }
+  }
+});
+
+test('computePickEfficiencyScore ranks ELITE/HIGH conviction and engine primary picks ahead of coin-flips', () => {
+  const eliteHighAcc = computePickEfficiencyScore(
+    { modelProb: 0.78, melbetOdds: 1.32 },
+    { leagueAccuracy: 0.74, convictionTier: 'ELITE', completenessScore: 0.96, isMostLikely: true }
+  );
+  const coinFlip = computePickEfficiencyScore(
+    { modelProb: 0.52, melbetOdds: 2.05 },
+    { leagueAccuracy: 0.50, convictionTier: 'MEDIUM', completenessScore: 0.60, isMostLikely: false }
+  );
+  assert.ok(eliteHighAcc > coinFlip + 0.30, `expected strong separation, got ${eliteHighAcc} vs ${coinFlip}`);
+});
+
