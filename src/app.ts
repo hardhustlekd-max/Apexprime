@@ -13,6 +13,7 @@ import { publicRouter } from './routes/publicRouter.js';
 import { accountRouter } from './routes/accountRouter.js';
 import { getPersistentStorageInfo, getPersistentVolumeUsage } from './core/dataDir.js';
 import { getRuntimeMemoryStats, recordInboundActivity, runtimeConstraints } from './core/runtimeProfile.js';
+import { getBootReadinessSnapshot } from './core/bootReadiness.js';
 
 const LARGE_PAYLOAD_PATHS = new Set([
   '/api/fixtures/history/export',
@@ -90,6 +91,8 @@ export function createApp(): Express {
 
   const healthHandler = (_req: express.Request, res: express.Response) => {
     const storage = getPersistentStorageInfo();
+    const boot = getBootReadinessSnapshot();
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       status: 'ok',
       engine: 'Poisson Football Prediction & Analytics Engine',
@@ -97,6 +100,14 @@ export function createApp(): Express {
       database: 'Local SQLite (better-sqlite3)',
       storageSource: storage.source,
       railwayVolumeMounted: storage.isRailwayVolume,
+      isRailway: runtimeConstraints.isRailwayRuntime,
+      ready: boot.ready,
+      stage: boot.stage,
+      bootId: boot.bootId,
+      authReady: boot.authReady,
+      sqliteReady: boot.sqliteReady,
+      loadDataEnabled: boot.loadDataEnabled,
+      boot,
       runtime: getRuntimeMemoryStats(),
       volume: getPersistentVolumeUsage(),
     });

@@ -8,6 +8,7 @@ import { ensureAuthSchemaReady } from './src/core/auth.js';
 import { closeAuthDb, pruneAndCheckpointAuthDb } from './src/core/authDb.js';
 import { getPersistentStorageInfo } from './src/core/dataDir.js';
 import { getRuntimeMemoryStats, getIdleMs, runtimeConstraints } from './src/core/runtimeProfile.js';
+import { updateBootReadiness } from './src/core/bootReadiness.js';
 import {
   closeSqliteDb,
   getSqliteGateState,
@@ -99,6 +100,11 @@ async function startServer() {
   } catch (err: any) {
     console.warn('[Server] Gate restore notice:', err?.message || err);
   }
+  updateBootReadiness({
+    stage: 'starting',
+    loadDataEnabled: Boolean(restored.enabled),
+    authReady: !ACCOUNT_MANAGEMENT_ENABLED,
+  });
 
   const isProdEnv = process.env.NODE_ENV === 'production' || (isRailwayEnv && fs.existsSync(distIndexPath));
 
@@ -265,31 +271,52 @@ async function startServer() {
   const bootstrapDelayMs = runtimeConstraints.isLowMemoryMode ? 20_000 : 4000;
   setTimeout(() => {
     void (async () => {
+      let bootError: string | null = null;
       try {
         if (ACCOUNT_MANAGEMENT_ENABLED) {
+          updateBootReadiness({ stage: 'auth' });
           await ensureAuthSchemaReady().catch((err) => {
+            bootError = bootError || String(err?.message || err).slice(0, 140);
             console.warn('[AuthDB] Startup migration notice:', err?.message || err);
           });
+          updateBootReadiness({ authReady: true });
           await yieldEventLoop();
+        } else {
+          updateBootReadiness({ authReady: true });
         }
 
         if (restored.enabled) {
+          updateBootReadiness({ stage: 'database', loadDataEnabled: true });
           await db.init().catch((err) => {
+            bootError = bootError || String(err?.message || err).slice(0, 140);
             console.warn('[SQLite] Deferred db.init notice:', err?.message || err);
           });
           await yieldEventLoop();
           await predictionsDb.init().catch((err) => {
+            bootError = bootError || String(err?.message || err).slice(0, 140);
             console.warn('[SQLite] Deferred predictionsDb.init notice:', err?.message || err);
           });
           await yieldEventLoop();
+          const sqliteReady = isSqliteEnabled();
+          updateBootReadiness({ sqliteReady });
+
           if (!runtimeConstraints.isLowMemoryMode) {
-            void fixturesWorkerService.prewarmCachesOnBoot().catch((err) => {
-              console.warn('[FixturesWorker] Boot pre-warm error:', err?.message || err);
-            });
+            updateBootReadiness({ stage: 'warming' });
+            await Promise.race([
+              fixturesWorkerService.prewarmCachesOnBoot().catch((err) => {
+                console.warn('[FixturesWorker] Boot pre-warm error:', err?.message || err);
+              }),
+              yieldEventLoop(8000),
+            ]);
             await yieldEventLoop();
           } else {
             console.log('[FixturesWorker] Low-memory mode: deferring fixture index pre-warm until first request.');
           }
+          updateBootReadiness({
+            ready: true,
+            stage: bootError ? 'degraded' : 'ready',
+            bootError,
+          });
           pruneAndCheckpointAuthDb();
           lastAuthPruneAt = Date.now();
           await yieldEventLoop();
@@ -315,6 +342,13 @@ async function startServer() {
             `[SQLite] Active primary SQLite storage initialized (sqlite=${restored.sqliteGate.enabled}, scraping=${restored.scrapingGate.enabled}).`
           );
         } else {
+          updateBootReadiness({
+            ready: true,
+            stage: bootError ? 'degraded' : 'ready',
+            sqliteReady: false,
+            loadDataEnabled: false,
+            bootError,
+          });
           pruneAndCheckpointAuthDb();
           const gate = getSqliteGateState();
           console.log(
@@ -322,6 +356,11 @@ async function startServer() {
           );
         }
       } catch (err: any) {
+        updateBootReadiness({
+          ready: true,
+          stage: 'degraded',
+          bootError: String(err?.message || err).slice(0, 140),
+        });
         console.warn('[Server] Deferred startup notice:', err?.message || err);
       }
     })();

@@ -19,7 +19,8 @@ import { TeamProfileDrawer } from './components/TeamProfileDrawer.js';
 import { TeamProfileProvider } from './core/teamProfileContext.js';
 import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
 import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
-import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, Toast } from './components/ui/index.js';
+import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, ServerWakeOverlay, Toast } from './components/ui/index.js';
+import { useRailwayWakeGate } from './hooks/useRailwayWakeGate.js';
 import {
   Fixture,
   LeagueGroupDTO,
@@ -78,6 +79,24 @@ export default function App() {
   const authUser = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.user || null : null;
   const currentSessionId = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.session?.id || null : null;
   const isAuthenticated = PUBLIC_ACCESS_MODE || Boolean(authUser);
+  const isAuthenticatedRef = useRef<boolean>(isAuthenticated);
+  isAuthenticatedRef.current = isAuthenticated;
+  const reloadAllUiDataAfterWakeRef = useRef<(() => Promise<void>) | null>(null);
+  const {
+    isRailwayWakeOverlayOpen,
+    wakeStage,
+    elapsedSeconds,
+    retryWakeCheck,
+  } = useRailwayWakeGate({
+    onServerWoke: async () => {
+      if (ACCOUNT_MANAGEMENT_ENABLED) {
+        await refetchSession().catch(() => {});
+      }
+      if (isAuthenticatedRef.current && reloadAllUiDataAfterWakeRef.current) {
+        await reloadAllUiDataAfterWakeRef.current();
+      }
+    },
+  });
   const isAdmin =
     PUBLIC_ACCESS_MODE ||
     String((authUser as { role?: string | null } | null)?.role || 'user').toLowerCase() === 'admin';
@@ -1246,6 +1265,8 @@ export default function App() {
     });
   }, [activeScope, fetchSettingsAndProviders]);
 
+  reloadAllUiDataAfterWakeRef.current = reloadAllUiDataAfterProcess;
+
   const popularMarketsKey = marketChoiceFilter === 'POPULAR' ? popularMarkets.join(',') : '';
   const activeFavoritesFilterKey =
     selectedLeague === 'FAVORITES'
@@ -2155,6 +2176,12 @@ export default function App() {
   if (ACCOUNT_MANAGEMENT_ENABLED && isAuthPending) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex items-center justify-center font-sans">
+        <ServerWakeOverlay
+          isOpen={isRailwayWakeOverlayOpen}
+          stage={wakeStage}
+          elapsedSeconds={elapsedSeconds}
+          onRetry={retryWakeCheck}
+        />
         <div className="flex items-center gap-2.5 text-sm text-theme-sub">
           <div className="w-4 h-4 rounded-full border-2 border-theme-primary border-t-transparent animate-spin" />
           <span>Verifying session...</span>
@@ -2166,6 +2193,12 @@ export default function App() {
   if (ACCOUNT_MANAGEMENT_ENABLED && (!isAuthenticated || !authUser)) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
+        <ServerWakeOverlay
+          isOpen={isRailwayWakeOverlayOpen}
+          stage={wakeStage}
+          elapsedSeconds={elapsedSeconds}
+          onRetry={retryWakeCheck}
+        />
         <Toast
           message={notification?.message ?? null}
           type={notification?.type ?? 'info'}
@@ -2194,6 +2227,12 @@ export default function App() {
       onClose={() => setOverlayTopLayer('MATCH')}
     >
       <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
+      <ServerWakeOverlay
+        isOpen={isRailwayWakeOverlayOpen}
+        stage={wakeStage}
+        elapsedSeconds={elapsedSeconds}
+        onRetry={retryWakeCheck}
+      />
       {/* Toast Notification */}
       <Toast
         message={notification?.message ?? null}

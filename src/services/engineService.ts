@@ -1,3 +1,4 @@
+import { notifyServerWakeNeeded } from '../hooks/useRailwayWakeGate.js';
 import {
   Fixture,
   FixturesQueryResponse,
@@ -132,9 +133,12 @@ export class EngineService {
 
           // If upstream proxy returns transient 502/503/504 while server is starting/restarting, retry
           const isProxyTransient = res.status === 502 || res.status === 503 || res.status === 504;
-          if (isProxyTransient && attempt <= maxRetries && isGet) {
-            await new Promise((resolve) => setTimeout(resolve, attempt * 600));
-            continue;
+          if (isProxyTransient) {
+            notifyServerWakeNeeded();
+            if (attempt <= maxRetries && isGet) {
+              await new Promise((resolve) => setTimeout(resolve, attempt * 600));
+              continue;
+            }
           }
 
           if (!res.ok) {
@@ -219,6 +223,9 @@ export class EngineService {
           }
 
           if (!isAbort && !url.includes('/api/logs')) {
+            if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+              notifyServerWakeNeeded();
+            }
             loggerService.addLog({
               level: 'WARN',
               category: 'DATA_FETCH',

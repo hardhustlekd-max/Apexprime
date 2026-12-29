@@ -55,6 +55,9 @@ export type { SavedOverlayToastProps } from './SavedOverlayToast.js';
 export { LoadDataOverlayCard } from './LoadDataOverlayCard.js';
 export type { LoadDataOverlayCardProps } from './LoadDataOverlayCard.js';
 
+export { ServerWakeOverlay } from './ServerWakeOverlay.js';
+export type { ServerWakeOverlayProps, ServerWakeStage } from './ServerWakeOverlay.js';
+
 export { AppLogo, LOGO_PALETTES } from './AppLogo.js';
 export type { AppLogoProps, AppLogoVariant } from './AppLogo.js';
 
