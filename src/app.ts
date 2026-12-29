@@ -11,9 +11,14 @@ import { logsRouter } from './routes/logsRouter.js';
 import { betsRouter } from './routes/betsRouter.js';
 import { publicRouter } from './routes/publicRouter.js';
 import { accountRouter } from './routes/accountRouter.js';
-import { getPersistentStorageInfo, getPersistentVolumeUsage } from './core/dataDir.js';
+import {
+  getPersistentStorageInfo,
+  getPersistentVolumeUsage,
+  probePersistentVolumeHealth,
+} from './core/dataDir.js';
 import { getRuntimeMemoryStats, recordInboundActivity, runtimeConstraints } from './core/runtimeProfile.js';
 import { getBootReadinessSnapshot } from './core/bootReadiness.js';
+import { isLoadDataEnabled, isSqliteEnabled, probeSqliteReadiness } from './core/sqliteClient.js';
 
 const LARGE_PAYLOAD_PATHS = new Set([
   '/api/fixtures/history/export',
@@ -92,6 +97,29 @@ export function createApp(): Express {
   const healthHandler = (_req: express.Request, res: express.Response) => {
     const storage = getPersistentStorageInfo();
     const boot = getBootReadinessSnapshot();
+    const volumeHealth = probePersistentVolumeHealth();
+    const sqliteHealth = probeSqliteReadiness();
+    const isRailway = Boolean(runtimeConstraints.isRailwayRuntime || storage.isRailwayVolume);
+    const liveLoadDataEnabled = isLoadDataEnabled();
+    const liveSqliteEnabled = isSqliteEnabled();
+    const effectiveVolumeReady = volumeHealth.ready;
+    const effectiveSqliteReady = liveLoadDataEnabled && liveSqliteEnabled
+      ? Boolean(sqliteHealth.enabled && sqliteHealth.initialized && sqliteHealth.readable)
+      : !liveSqliteEnabled
+      ? true
+      : Boolean(sqliteHealth.initialized && sqliteHealth.readable);
+    const isDegraded = boot.stage === 'degraded';
+    const effectiveReady = isDegraded
+      ? true
+      : Boolean(boot.ready && effectiveVolumeReady && effectiveSqliteReady);
+    const effectiveStage = !boot.ready
+      ? boot.stage
+      : isDegraded
+      ? 'degraded'
+      : !effectiveVolumeReady || (liveSqliteEnabled && !effectiveSqliteReady)
+      ? 'database'
+      : boot.stage;
+
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       status: 'ok',
@@ -100,14 +128,32 @@ export function createApp(): Express {
       database: 'Local SQLite (better-sqlite3)',
       storageSource: storage.source,
       railwayVolumeMounted: storage.isRailwayVolume,
-      isRailway: runtimeConstraints.isRailwayRuntime,
-      ready: boot.ready,
-      stage: boot.stage,
+      volumeMounted: volumeHealth.mounted,
+      volumeWritable: volumeHealth.writable,
+      volumeReady: effectiveVolumeReady,
+      isRailway,
+      ready: effectiveReady,
+      stage: effectiveStage,
       bootId: boot.bootId,
       authReady: boot.authReady,
-      sqliteReady: boot.sqliteReady,
-      loadDataEnabled: boot.loadDataEnabled,
-      boot,
+      sqliteReady: effectiveSqliteReady,
+      sqliteInitialized: sqliteHealth.initialized,
+      sqliteDbExists: sqliteHealth.dbExists,
+      sqliteReadable: sqliteHealth.readable,
+      sqliteSizeBytes: sqliteHealth.sizeBytes,
+      loadDataEnabled: liveLoadDataEnabled,
+      boot: {
+        ...boot,
+        ready: effectiveReady,
+        stage: effectiveStage,
+        loadDataEnabled: liveLoadDataEnabled,
+        volumeMounted: volumeHealth.mounted,
+        volumeReady: effectiveVolumeReady,
+        sqliteReady: effectiveSqliteReady,
+        sqliteInitialized: sqliteHealth.initialized,
+        sqliteDbExists: sqliteHealth.dbExists,
+        sqliteSizeBytes: sqliteHealth.sizeBytes,
+      },
       runtime: getRuntimeMemoryStats(),
       volume: getPersistentVolumeUsage(),
     });

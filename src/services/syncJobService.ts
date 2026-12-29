@@ -3,10 +3,7 @@ import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import {
   checkpointSqliteWal,
-  getAutoOptimizeDbEnabled,
-  getDatabaseStorageReport,
   isSqliteEnabled,
-  runSqliteStorageMaintenance,
 } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
@@ -18,7 +15,7 @@ import { cleanFixtureId, Fixture, SyncJobStepAction, SyncJobStepRecord } from '.
 import { getRelativeDateStr, isMatchStarted } from '../core/dateUtils.js';
 import { isSimulationLeague } from '../core/leagueMapper.js';
 import { LiveScore } from '../providers/types.js';
-import { getIdleMs, getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
+import { getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
 import { invalidatePublicPerformanceCache } from './publicMetricsService.js';
 import { completenessService } from '../core/completenessService.js';
 import { hydrationWorkerService } from './hydrationWorkerService.js';
@@ -1958,16 +1955,7 @@ export class SyncJobService {
           try {
             trimTransientMemory(true);
             await yieldToEventLoop();
-            if (getAutoOptimizeDbEnabled()) {
-              const mem = getRuntimeMemoryStats();
-              runSqliteStorageMaintenance({
-                preserveAllData: true,
-                vacuumIfTight: !runtimeConstraints.isLowMemoryMode && mem.rssMB < mem.ramBudgetMB * 0.65,
-                quiet: true,
-              });
-            } else {
-              checkpointSqliteWal('PASSIVE');
-            }
+            checkpointSqliteWal('PASSIVE');
             await yieldToEventLoop();
             fixturesWorkerService.invalidate('all');
             await fixturesWorkerService.ensureIndexReady(true);
@@ -2562,34 +2550,3 @@ export class SyncJobService {
 }
 
 export const syncJobService = new SyncJobService();
-
-// Lightweight non-destructive background maintenance check (idle-gated & RSS-gated, never deletes records)
-const AUTO_OPTIMIZE_INTERVAL_MS = runtimeConstraints.isLowMemoryMode ? 60 * 60 * 1000 : 30 * 60 * 1000;
-const AUTO_OPTIMIZE_MIN_AGE_MS = runtimeConstraints.isLowMemoryMode ? 12 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000;
-const autoOptimizeTimer = setInterval(() => {
-  try {
-    if (!isSqliteEnabled() || !getAutoOptimizeDbEnabled()) return;
-    if (syncJobService.getActiveJob()) return;
-    if (runtimeConstraints.isLowMemoryMode && getIdleMs() >= runtimeConstraints.idlePauseBackgroundMs) return;
-    const mem = getRuntimeMemoryStats();
-    if (mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio) return;
-    const report = getDatabaseStorageReport();
-    const lastMs = report.lastMaintenance?.ranAt ? Date.parse(report.lastMaintenance.ranAt) : 0;
-    const stale = !lastMs || !Number.isFinite(lastMs) || Date.now() - lastMs >= AUTO_OPTIMIZE_MIN_AGE_MS;
-    const needsSpaceWork = report.reclaimableMB >= 12 || report.walMB >= 16;
-    if (stale || needsSpaceWork) {
-      const allowVacuum =
-        !runtimeConstraints.isLowMemoryMode && mem.rssMB < mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio;
-      runSqliteStorageMaintenance({
-        preserveAllData: true,
-        vacuumIfTight: allowVacuum,
-        skipAnalyze: !stale,
-        minWalBytesForCheckpoint: 4 * 1024 * 1024,
-        quiet: true,
-      });
-    }
-  } catch {}
-}, AUTO_OPTIMIZE_INTERVAL_MS);
-if (typeof autoOptimizeTimer.unref === 'function') {
-  autoOptimizeTimer.unref();
-}

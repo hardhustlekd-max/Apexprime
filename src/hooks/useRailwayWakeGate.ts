@@ -10,8 +10,14 @@ interface HealthPayload {
   stage?: ServerWakeStage;
   bootId?: string;
   sqliteReady?: boolean;
+  sqliteInitialized?: boolean;
+  sqliteReadable?: boolean;
+  sqliteDbExists?: boolean;
   loadDataEnabled?: boolean;
   railwayVolumeMounted?: boolean;
+  volumeMounted?: boolean;
+  volumeWritable?: boolean;
+  volumeReady?: boolean;
 }
 
 /**
@@ -38,6 +44,15 @@ export function isPreviewOrLocalHost(): boolean {
   return false;
 }
 
+/**
+ * Returns true on known Railway hosted domains.
+ */
+export function isRailwayHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host.endsWith('.up.railway.app') || host.endsWith('.railway.app');
+}
+
 export function notifyServerWakeNeeded(): void {
   if (typeof window === 'undefined') return;
   if (isPreviewOrLocalHost()) return;
@@ -51,7 +66,7 @@ async function fetchHealthProbe(signal: AbortSignal): Promise<HealthPayload | nu
   const timeoutId = setTimeout(() => controller.abort(), 5000);
 
   try {
-    const res = await fetch('/api/health', {
+    const res = await fetch(`/api/health?_t=${Date.now()}`, {
       method: 'GET',
       cache: 'no-store',
       credentials: 'omit',
@@ -71,6 +86,29 @@ async function fetchHealthProbe(signal: AbortSignal): Promise<HealthPayload | nu
   }
 }
 
+function getPendingStage(health: HealthPayload): ServerWakeStage | null {
+  if (health.stage === 'degraded') {
+    return null;
+  }
+  if (health.ready !== true) {
+    return health.stage || 'database';
+  }
+  const expectsRailwayVolume = Boolean(health.railwayVolumeMounted || health.isRailway);
+  if (expectsRailwayVolume && health.volumeReady === false) {
+    return 'database';
+  }
+  if (health.loadDataEnabled === true) {
+    if (
+      health.sqliteReady === false ||
+      health.sqliteInitialized === false ||
+      health.sqliteReadable === false
+    ) {
+      return 'database';
+    }
+  }
+  return null;
+}
+
 export interface UseRailwayWakeGateOptions {
   /**
    * Called after the server finishes waking up on Railway with a fresh cold boot
@@ -88,6 +126,7 @@ export interface UseRailwayWakeGateResult {
 }
 
 const BACKOFF_MS = [700, 1000, 1400, 1900, 2500];
+const SLOW_WAKE_OVERLAY_DELAY_MS = 350;
 
 export function useRailwayWakeGate({
   onServerWoke,
@@ -104,6 +143,7 @@ export function useRailwayWakeGate({
   const lastBootIdRef = useRef<string | null>(null);
   const confirmedNonRailwayRef = useRef<boolean>(isPreview);
   const checkInFlightRef = useRef<boolean>(false);
+  const recheckQueuedRef = useRef<boolean>(false);
   const abortRef = useRef<AbortController | null>(null);
   const wakeStartedAtRef = useRef<number | null>(null);
 
@@ -124,13 +164,16 @@ export function useRailwayWakeGate({
     return () => window.clearInterval(timer);
   }, [isOverlayOpen]);
 
-  const runWakeCheck = useCallback(async (forceShowIfUnreachable: boolean) => {
+  const runWakeCheck = useCallback(async (forceShowImmediately: boolean) => {
     if (confirmedNonRailwayRef.current || isPreviewOrLocalHost()) {
       setIsOverlayOpen(false);
       setIsServerReady(true);
       return;
     }
-    if (checkInFlightRef.current) return;
+    if (checkInFlightRef.current) {
+      recheckQueuedRef.current = true;
+      return;
+    }
     checkInFlightRef.current = true;
 
     const controller = new AbortController();
@@ -138,13 +181,32 @@ export function useRailwayWakeGate({
 
     let attempt = 0;
     let showedOverlay = false;
+    let slowRevealTimer: number | null = null;
+
+    const clearSlowRevealTimer = () => {
+      if (slowRevealTimer !== null) {
+        window.clearTimeout(slowRevealTimer);
+        slowRevealTimer = null;
+      }
+    };
 
     const openOverlay = (stage: ServerWakeStage) => {
+      clearSlowRevealTimer();
       showedOverlay = true;
       setWakeStage(stage);
       setIsServerReady(false);
       setIsOverlayOpen(true);
     };
+
+    if (forceShowImmediately) {
+      // Reveal overlay promptly if /api/health takes >350ms (e.g. Railway sleeping/waking)
+      // while avoiding any flash when the server is already awake and responds instantly.
+      slowRevealTimer = window.setTimeout(() => {
+        if (!controller.signal.aborted) {
+          openOverlay('connecting');
+        }
+      }, SLOW_WAKE_OVERLAY_DELAY_MS);
+    }
 
     try {
       while (!controller.signal.aborted) {
@@ -152,34 +214,37 @@ export function useRailwayWakeGate({
         if (controller.signal.aborted) return;
 
         if (!health || health.status !== 'ok') {
-          // Server is unreachable, 502/503/504, or still booting from Railway sleep
-          if (forceShowIfUnreachable || attempt >= 0) {
-            openOverlay('connecting');
-          }
+          openOverlay('connecting');
           const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
           attempt += 1;
           await new Promise((resolve) => setTimeout(resolve, delay));
           continue;
         }
 
-        // If backend explicitly reports this is NOT Railway, permanently disable overlay
-        if (health.isRailway === false) {
+        // Only permanently disable on explicit non-Railway backends with no Railway volume or domain
+        const isBackendRailway = Boolean(
+          health.isRailway === true || health.railwayVolumeMounted === true || isRailwayHost()
+        );
+        if (!isBackendRailway) {
+          clearSlowRevealTimer();
           confirmedNonRailwayRef.current = true;
           setIsOverlayOpen(false);
           setIsServerReady(true);
           return;
         }
 
-        // Health returned ok on Railway — check whether deferred DB/volume init finished
-        if (health.ready !== true) {
-          openOverlay(health.stage || 'database');
+        // Verify server boot, persistent volume mount, and SQLite DB readiness
+        const pendingStage = getPendingStage(health);
+        if (pendingStage !== null) {
+          openOverlay(pendingStage);
           const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
           attempt += 1;
           await new Promise((resolve) => setTimeout(resolve, delay));
           continue;
         }
 
-        // Server is FULLY awake & ready!
+        // Server AND Railway volume database are awake & ready!
+        clearSlowRevealTimer();
         const nextBootId = typeof health.bootId === 'string' && health.bootId ? health.bootId : null;
         const hadPreviousBoot = lastBootIdRef.current !== null;
         const isColdRestart = Boolean(
@@ -189,12 +254,9 @@ export function useRailwayWakeGate({
 
         setIsServerReady(true);
 
-        // If the overlay was shown OR Railway restarted on a brand-new bootId, reload data from volume
         if (showedOverlay || isColdRestart) {
-          if (showedOverlay || isColdRestart) {
-            setWakeStage('syncing');
-            setIsOverlayOpen(true);
-          }
+          setWakeStage('syncing');
+          setIsOverlayOpen(true);
           try {
             await onServerWokeRef.current({ isColdRestart, health });
           } catch {
@@ -207,10 +269,17 @@ export function useRailwayWakeGate({
         return;
       }
     } finally {
+      clearSlowRevealTimer();
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
       checkInFlightRef.current = false;
+      if (recheckQueuedRef.current && !controller.signal.aborted) {
+        recheckQueuedRef.current = false;
+        void runWakeCheck(false);
+      } else {
+        recheckQueuedRef.current = false;
+      }
     }
   }, []);
 

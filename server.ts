@@ -6,16 +6,16 @@ import { app } from './src/app.js';
 import { ACCOUNT_MANAGEMENT_ENABLED } from './src/core/accessConfig.js';
 import { ensureAuthSchemaReady } from './src/core/auth.js';
 import { closeAuthDb, pruneAndCheckpointAuthDb } from './src/core/authDb.js';
-import { getPersistentStorageInfo } from './src/core/dataDir.js';
+import { getPersistentStorageInfo, probePersistentVolumeHealth } from './src/core/dataDir.js';
 import { getRuntimeMemoryStats, getIdleMs, runtimeConstraints } from './src/core/runtimeProfile.js';
 import { updateBootReadiness } from './src/core/bootReadiness.js';
 import {
   closeSqliteDb,
   getSqliteGateState,
   isSqliteEnabled,
+  probeSqliteReadiness,
   restoreLoadDataGateIfPersisted,
   restoreLoggingGateIfPersisted,
-  runSqliteStorageMaintenance,
 } from './src/core/sqliteClient.js';
 import { db } from './src/core/db.js';
 import { predictionsDb } from './src/core/predictionsDb.js';
@@ -82,13 +82,21 @@ async function startServer() {
   const isRailwayEnv = Boolean(
     process.env.RAILWAY_ENVIRONMENT ||
       process.env.RAILWAY_ENVIRONMENT_ID ||
-      process.env.RAILWAY_SERVICE_ID
+      process.env.RAILWAY_SERVICE_ID ||
+      process.env.RAILWAY_PROJECT_ID ||
+      process.env.RAILWAY_PUBLIC_DOMAIN ||
+      process.env.RAILWAY_STATIC_URL ||
+      process.env.RAILWAY_REPLICA_ID ||
+      process.env.RAILWAY_VOLUME_MOUNT_PATH ||
+      process.env.RAILWAY_VOLUME_NAME ||
+      process.env.RAILWAY_VOLUME_ID
   );
   const PORT = resolveServerPort(isRailwayEnv);
 
   const storageInfo = getPersistentStorageInfo();
+  const initialVolumeProbe = probePersistentVolumeHealth();
   console.log(
-    `[Storage] Persistent directory resolved: ${storageInfo.dataDir} (source=${storageInfo.source}, railwayVolume=${storageInfo.isRailwayVolume})`
+    `[Storage] Persistent directory resolved: ${storageInfo.dataDir} (source=${storageInfo.source}, railwayVolume=${storageInfo.isRailwayVolume}, mounted=${initialVolumeProbe.mounted}, dbExists=${initialVolumeProbe.dbExists})`
   );
 
   // Restore persisted Load Data flags synchronously (deferring schema checks) so app.listen binds immediately for healthchecks
@@ -104,6 +112,10 @@ async function startServer() {
     stage: 'starting',
     loadDataEnabled: Boolean(restored.enabled),
     authReady: !ACCOUNT_MANAGEMENT_ENABLED,
+    volumeMounted: initialVolumeProbe.mounted,
+    volumeReady: initialVolumeProbe.ready,
+    sqliteDbExists: initialVolumeProbe.dbExists,
+    sqliteSizeBytes: initialVolumeProbe.dbSizeBytes,
   });
 
   const isProdEnv = process.env.NODE_ENV === 'production' || (isRailwayEnv && fs.existsSync(distIndexPath));
@@ -207,7 +219,6 @@ async function startServer() {
   let lastIdleTrimmedAt = 0;
   let lastPressureTrimAt = 0;
   let lastAuthPruneAt = 0;
-  let lastDbMaintenanceAt = 0;
   const runMemoryTrim = (aggressive: boolean) => {
     const now = Date.now();
     fixturesWorkerService.trimIdleMemory();
@@ -221,15 +232,6 @@ async function startServer() {
     if (aggressive || now - lastAuthPruneAt >= 30 * 60_000) {
       lastAuthPruneAt = now;
       pruneAndCheckpointAuthDb();
-    }
-    if (isSqliteEnabled() && (aggressive || now - lastDbMaintenanceAt >= 6 * 60 * 60_000)) {
-      lastDbMaintenanceAt = now;
-      runSqliteStorageMaintenance({
-        quiet: true,
-        vacuumIfTight: false,
-        skipAnalyze: !aggressive,
-        minWalBytesForCheckpoint: 4 * 1024 * 1024,
-      });
     }
     if (aggressive && typeof global.gc === 'function') {
       try {
@@ -287,6 +289,34 @@ async function startServer() {
 
         if (restored.enabled) {
           updateBootReadiness({ stage: 'database', loadDataEnabled: true });
+
+          // Wait briefly on Railway if the persistent volume is still attaching after sleep/restart
+          let volumeProbe = probePersistentVolumeHealth();
+          if (isRailwayEnv && storageInfo.isRailwayVolume && !volumeProbe.ready) {
+            for (let waitAttempt = 0; waitAttempt < 12; waitAttempt++) {
+              updateBootReadiness({
+                stage: 'database',
+                ready: false,
+                volumeMounted: volumeProbe.mounted,
+                volumeReady: volumeProbe.ready,
+                sqliteDbExists: volumeProbe.dbExists,
+                sqliteSizeBytes: volumeProbe.dbSizeBytes,
+              });
+              await yieldEventLoop(1000);
+              volumeProbe = probePersistentVolumeHealth();
+              if (volumeProbe.ready) break;
+            }
+          }
+          updateBootReadiness({
+            volumeMounted: volumeProbe.mounted,
+            volumeReady: volumeProbe.ready,
+            sqliteDbExists: volumeProbe.dbExists,
+            sqliteSizeBytes: volumeProbe.dbSizeBytes,
+          });
+          if (!volumeProbe.ready) {
+            bootError = bootError || 'Persistent volume is not mounted or writable yet.';
+          }
+
           await db.init().catch((err) => {
             bootError = bootError || String(err?.message || err).slice(0, 140);
             console.warn('[SQLite] Deferred db.init notice:', err?.message || err);
@@ -297,8 +327,21 @@ async function startServer() {
             console.warn('[SQLite] Deferred predictionsDb.init notice:', err?.message || err);
           });
           await yieldEventLoop();
-          const sqliteReady = isSqliteEnabled();
-          updateBootReadiness({ sqliteReady });
+          const sqliteProbe = probeSqliteReadiness();
+          const sqliteReady = Boolean(
+            isSqliteEnabled() && sqliteProbe.initialized && sqliteProbe.readable
+          );
+          if (!sqliteReady && sqliteProbe.error) {
+            bootError = bootError || sqliteProbe.error;
+          }
+          updateBootReadiness({
+            sqliteReady,
+            sqliteInitialized: sqliteProbe.initialized,
+            sqliteDbExists: sqliteProbe.dbExists,
+            sqliteSizeBytes: sqliteProbe.sizeBytes,
+            volumeMounted: volumeProbe.mounted,
+            volumeReady: volumeProbe.ready,
+          });
 
           if (!runtimeConstraints.isLowMemoryMode) {
             updateBootReadiness({ stage: 'warming' });
@@ -312,21 +355,25 @@ async function startServer() {
           } else {
             console.log('[FixturesWorker] Low-memory mode: deferring fixture index pre-warm until first request.');
           }
+          const finalVolumeProbe = probePersistentVolumeHealth();
+          const finalSqliteProbe = probeSqliteReadiness();
+          const finalSqliteReady = Boolean(
+            isSqliteEnabled() && finalSqliteProbe.initialized && finalSqliteProbe.readable
+          );
           updateBootReadiness({
             ready: true,
-            stage: bootError ? 'degraded' : 'ready',
+            stage: bootError || !finalVolumeProbe.ready || !finalSqliteReady ? 'degraded' : 'ready',
+            sqliteReady: finalSqliteReady,
+            sqliteInitialized: finalSqliteProbe.initialized,
+            sqliteDbExists: finalSqliteProbe.dbExists,
+            sqliteSizeBytes: finalSqliteProbe.sizeBytes,
+            volumeMounted: finalVolumeProbe.mounted,
+            volumeReady: finalVolumeProbe.ready,
             bootError,
           });
           pruneAndCheckpointAuthDb();
           lastAuthPruneAt = Date.now();
           await yieldEventLoop();
-          runSqliteStorageMaintenance({
-            quiet: true,
-            vacuumIfTight: false,
-            skipAnalyze: runtimeConstraints.isLowMemoryMode,
-            minWalBytesForCheckpoint: 4 * 1024 * 1024,
-          });
-          lastDbMaintenanceAt = Date.now();
           setTimeout(() => {
             const mem = getRuntimeMemoryStats();
             const hasMemoryHeadroom = mem.rssMB < mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio;

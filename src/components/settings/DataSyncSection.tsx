@@ -5,7 +5,6 @@ import {
   ChevronUp,
   Database,
   Download,
-  Gauge,
   HardDrive,
   RefreshCw,
   Terminal as TerminalIcon,
@@ -60,15 +59,10 @@ export interface DataSyncSectionProps {
   setIsConfirmingReset: (val: boolean) => void;
   onExecuteResetAndSync: () => void;
   storageStatus: any;
-  storageReport: any;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   isUploadingDb: boolean;
   onDownloadDbFile: () => void;
   onUploadDbFile: (file: File) => void | Promise<void>;
-  isTogglingAutoOpt: boolean;
-  onToggleAutoOptimize: () => void;
-  isOptimizingDb: boolean;
-  onOptimizeDatabase: () => void;
   isConfirmingWipeAll: boolean;
   setIsConfirmingWipeAll: (val: boolean) => void;
   isWipingAll: boolean;
@@ -104,15 +98,10 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
   setIsConfirmingReset,
   onExecuteResetAndSync,
   storageStatus,
-  storageReport,
   fileInputRef,
   isUploadingDb,
   onDownloadDbFile,
   onUploadDbFile,
-  isTogglingAutoOpt,
-  onToggleAutoOptimize,
-  isOptimizingDb,
-  onOptimizeDatabase,
   isConfirmingWipeAll,
   setIsConfirmingWipeAll,
   isWipingAll,
@@ -142,7 +131,6 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
   const journalMode =
     storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'DELETE' : 'OFF');
   const storageError = storageStatus?.footballDb?.error || storageStatus?.predictionsDb?.error;
-  const autoOptimizeEnabled = storageReport?.autoOptimizeEnabled !== false;
 
   return (
     <div className="space-y-6">
@@ -362,77 +350,6 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
             </p>
           )}
         </SettingsRow>
-
-        {isAdmin && (
-          <>
-            <SettingsMetricStrip
-              columns={4}
-              items={[
-                {
-                  label: 'DB Size',
-                  value: storageReport ? `${storageReport.dbMB} MB` : '—',
-                  sublabel: storageReport ? `WAL: ${storageReport.walMB} MB` : undefined,
-                },
-                {
-                  label: 'Reclaimable',
-                  value: storageReport ? `${storageReport.reclaimableMB} MB` : '—',
-                  sublabel: storageReport
-                    ? `${storageReport.fragmentationPct}% frag`
-                    : undefined,
-                },
-                {
-                  label: 'Preserved Rows',
-                  value: storageReport
-                    ? Number(storageReport.totalPreservedRows || 0).toLocaleString()
-                    : '—',
-                  sublabel: storageReport ? `${storageReport.indexCount} indexes` : undefined,
-                  tone: 'accent',
-                },
-                {
-                  label: 'Cache / mmap',
-                  value: storageReport
-                    ? `${storageReport.cacheMB} / ${storageReport.mmapMB} MB`
-                    : '—',
-                },
-              ]}
-            />
-
-            <SettingsRow
-              icon={<Gauge className="w-4 h-4" />}
-              label="Non-Destructive Optimization"
-              description={
-                <span className="tabular-nums">
-                  Refreshes planner stats and reclaims free pages · Last run:{' '}
-                  {storageReport?.lastMaintenance?.ranAt
-                    ? `${new Date(storageReport.lastMaintenance.ranAt).toLocaleString()} (${storageReport.lastMaintenance.durationMs} ms)`
-                    : 'Not yet run'}
-                </span>
-              }
-              control={
-                <div className="flex items-center gap-3 flex-wrap sm:flex-nowrap">
-                  <SettingsToggle
-                    checked={autoOptimizeEnabled}
-                    disabled={isTogglingAutoOpt || !isSqliteActive}
-                    onChange={onToggleAutoOptimize}
-                    label="Toggle automatic database optimization"
-                    stateLabel={autoOptimizeEnabled ? 'Auto On' : 'Auto Off'}
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={onOptimizeDatabase}
-                    disabled={isOptimizingDb || !isSqliteActive}
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 shrink-0 ${isOptimizingDb ? 'animate-spin' : ''}`}
-                    />
-                    <span>{isOptimizingDb ? 'Optimizing...' : 'Optimize'}</span>
-                  </Button>
-                </div>
-              }
-            />
-          </>
-        )}
       </SettingsSection>
 
       <SettingsSection

@@ -6,7 +6,12 @@ const isRailwayRuntime = Boolean(
     process.env.RAILWAY_ENVIRONMENT_ID ||
     process.env.RAILWAY_SERVICE_ID ||
     process.env.RAILWAY_PROJECT_ID ||
-    process.env.RAILWAY_PUBLIC_DOMAIN
+    process.env.RAILWAY_PUBLIC_DOMAIN ||
+    process.env.RAILWAY_STATIC_URL ||
+    process.env.RAILWAY_REPLICA_ID ||
+    process.env.RAILWAY_VOLUME_MOUNT_PATH ||
+    process.env.RAILWAY_VOLUME_NAME ||
+    process.env.RAILWAY_VOLUME_ID
 );
 
 function detectContainerMemoryLimitMB(): number | null {

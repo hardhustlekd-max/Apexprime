@@ -86,6 +86,7 @@ export default function App() {
     isRailwayWakeOverlayOpen,
     wakeStage,
     elapsedSeconds,
+    isServerReady,
     retryWakeCheck,
   } = useRailwayWakeGate({
     onServerWoke: async () => {
@@ -361,7 +362,7 @@ export default function App() {
     isCalculatingPredictions ||
     (activeSyncJob && (activeSyncJob.status === 'RUNNING' || activeSyncJob.status === 'PENDING'))
   );
-  const isDataInteractive = isLoadDataEnabled && !isProcessingActive;
+  const isDataInteractive = isServerReady && isLoadDataEnabled && !isProcessingActive;
 
   useEffect(() => {
     EngineService.setClientLoadDataEnabled(isLoadDataEnabled, hasResolvedLoadDataGate);
@@ -1185,13 +1186,20 @@ export default function App() {
     // Evict stale dynamic query caches BEFORE pulling fresh data from Server SQLite
     await ClientCache.clearDynamicData().catch(() => {});
 
+    const gateReady = await fetchSettingsAndProviders();
+    if (signal?.aborted) return;
+    if (!gateReady || EngineService.isClientLoadDataBlocked()) {
+      setIsLoadingFixtures(false);
+      setIsLoadingLivePredictions(false);
+      return;
+    }
+
     const params = latestQueryParamsRef.current;
     const activePopularMarkets =
       params.marketChoiceFilter === 'POPULAR' ? popularMarketsRef.current : undefined;
     const activeDateFilter = params.dateFilter || 'TODAY';
 
-    const [, catalog, fixturesRes, scores, liveRes, , perfRes] = await Promise.all([
-      fetchSettingsAndProviders(),
+    const [catalog, fixturesRes, scores, liveRes, , perfRes] = await Promise.all([
       EngineService.getLeaguesCatalog(true),
       EngineService.queryFixtures(
         {
@@ -1321,6 +1329,9 @@ export default function App() {
       }
       return;
     }
+    if (!isServerReady) {
+      return;
+    }
     if (!hasResolvedLoadDataGate) {
       // Gate still resolving on boot: keep loading indicator (or cached fixtures) without flashing empty
       return;
@@ -1345,6 +1356,7 @@ export default function App() {
   }, [
     isAuthPending,
     isAuthenticated,
+    isServerReady,
     isLoadDataEnabled,
     isProcessingActive,
     hasResolvedLoadDataGate,
@@ -1648,7 +1660,7 @@ export default function App() {
 
     const runStartup = async () => {
       applyColorTheme(getActiveColorThemeId());
-      if (!isAuthenticated) return;
+      if (!isAuthenticated || !isServerReady) return;
 
       await fetchSettingsAndProviders();
       if (isCancelled) return;
@@ -1709,7 +1721,7 @@ export default function App() {
       window.removeEventListener('error', handleWindowError);
       window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
-  }, [isAuthenticated, isAdmin, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError]);
+  }, [isAuthenticated, isAdmin, isServerReady, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError]);
 
   useVisibilityPausedInterval(
     () => {
@@ -1721,7 +1733,7 @@ export default function App() {
   );
 
   const checkAndResumeBackgroundJob = useCallback(async () => {
-    if (!isAuthenticated || !isAdmin || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
+    if (!isAuthenticated || !isAdmin || !isServerReady || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
     if (syncAbortControllerRef.current) return;
 
     const resumeController = new AbortController();
@@ -1813,7 +1825,7 @@ export default function App() {
 
   // Attach to any in-flight or offline-completed background job on startup, reconnect, or tab focus
   useEffect(() => {
-    if (!isAuthenticated || !isAdmin || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
+    if (!isAuthenticated || !isAdmin || !isServerReady || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
 
     if (!hasCheckedResumeJobRef.current) {
       hasCheckedResumeJobRef.current = true;
@@ -1839,6 +1851,7 @@ export default function App() {
   }, [
     isAuthenticated,
     isAdmin,
+    isServerReady,
     hasResolvedLoadDataGate,
     isLoadDataEnabled,
     checkAndResumeBackgroundJob,
@@ -2337,6 +2350,8 @@ export default function App() {
               {/* Central Animated Load Data Gate Card when switched off or loading */}
               <LoadDataOverlayCard
                 isOpen={
+                  isServerReady &&
+                  !isRailwayWakeOverlayOpen &&
                   (isLoadDataBlocked || isTogglingLoadData) &&
                   !isSettingsOpen &&
                   !isTerminalOpen &&
@@ -2374,8 +2389,8 @@ export default function App() {
                       onLiveCountChange={setReportedLiveCount}
                       activeScope={activeScope}
                       onSelectScope={handleSelectScope}
-                      isLoading={isLoadingFixtures}
-                      isLoadingLive={isLoadingLivePredictions}
+                      isLoading={isServerReady && isLoadingFixtures}
+                      isLoadingLive={isServerReady && isLoadingLivePredictions}
                       onSelectDetail={handleSelectFixture}
                       selectedLeague={selectedLeague}
                       onSelectLeague={handleSelectLeague}

@@ -203,9 +203,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [localStats, setLocalStats] = useState<any>(stats);
   const [isRefreshingMetrics, setIsRefreshingMetrics] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
-  const [storageReport, setStorageReport] = useState<any>(null);
-  const [isOptimizingDb, setIsOptimizingDb] = useState<boolean>(false);
-  const [isTogglingAutoOpt, setIsTogglingAutoOpt] = useState<boolean>(false);
 
   const [exportSort, setExportSort] = usePersistedState<'default' | 'desc' | 'asc'>(
     'settings.exportSort',
@@ -283,23 +280,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     if (stats) setLocalStats(stats);
   }, [stats]);
 
-  const fetchStorageReport = async () => {
-    if (!isAdmin) return;
-    try {
-      const data = await EngineService.getStorageStats();
-      if (data?.success && data.report) {
-        setStorageReport(data.report);
-      }
-    } catch (err) {
-      console.error('Error loading database storage report:', err);
-    }
-  };
-
   const fetchStorageStatus = async () => {
     try {
       const data = await EngineService.getStorageStatus();
       if (data) setStorageStatus(data);
-      if (isAdmin) await fetchStorageReport();
     } catch (err) {
       console.error('Error checking database storage status:', err);
     }
@@ -502,54 +486,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       onShowToast?.(err?.message || 'Failed to complete factory reset', 'danger');
     } finally {
       setIsWipingAll(false);
-    }
-  };
-
-  const handleToggleAutoOptimize = async () => {
-    const nextEnabled = !(storageReport?.autoOptimizeEnabled !== false);
-    setIsTogglingAutoOpt(true);
-    try {
-      const res = await EngineService.setAutoOptimizeDb(nextEnabled);
-      if (res.success && res.report) {
-        setStorageReport(res.report);
-        onShowToast?.(
-          nextEnabled
-            ? 'Automatic non-destructive DB optimization enabled.'
-            : 'Automatic DB optimization paused.',
-          'success'
-        );
-      } else {
-        onShowToast?.(res.error || 'Failed to update auto-optimize setting.', 'danger');
-      }
-    } finally {
-      setIsTogglingAutoOpt(false);
-    }
-  };
-
-  const handleOptimizeDatabase = async () => {
-    setIsOptimizingDb(true);
-    try {
-      const res = await EngineService.optimizeDatabase({ forceVacuum: false });
-      if (res.success) {
-        if (res.report) {
-          setStorageReport(res.report);
-        } else {
-          await fetchStorageReport();
-        }
-        const reclaimed = Number(res.reclaimedMB ?? 0).toFixed(2);
-        const rowsDel = Number(res.rowsDeleted ?? 0);
-        const duration = Number(res.durationMs ?? 0);
-        onShowToast?.(
-          `Database optimized in ${duration} ms (${rowsDel} records deleted, ${reclaimed} MB reclaimed).`,
-          'success'
-        );
-      } else {
-        onShowToast?.(res.error || 'Database optimization failed.', 'danger');
-      }
-    } catch (err: any) {
-      onShowToast?.(err?.message || 'Database optimization failed.', 'danger');
-    } finally {
-      setIsOptimizingDb(false);
     }
   };
 
@@ -867,15 +803,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   setIsConfirmingReset={setIsConfirmingReset}
                   onExecuteResetAndSync={handleExecuteResetAndSync}
                   storageStatus={storageStatus}
-                  storageReport={storageReport}
                   fileInputRef={fileInputRef}
                   isUploadingDb={isUploadingDb}
                   onDownloadDbFile={() => void handleDownloadDbFile()}
                   onUploadDbFile={(file) => void handleUploadDbFile(file)}
-                  isTogglingAutoOpt={isTogglingAutoOpt}
-                  onToggleAutoOptimize={() => void handleToggleAutoOptimize()}
-                  isOptimizingDb={isOptimizingDb}
-                  onOptimizeDatabase={() => void handleOptimizeDatabase()}
                   isConfirmingWipeAll={isConfirmingWipeAll}
                   setIsConfirmingWipeAll={setIsConfirmingWipeAll}
                   isWipingAll={isWipingAll}

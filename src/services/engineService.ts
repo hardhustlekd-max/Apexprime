@@ -112,7 +112,11 @@ export class EngineService {
         attempt++;
         const controller = new AbortController();
         const timeoutMs = isGet ? 25000 : 75000;
-        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        let timedOut = false;
+        const timeoutId = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
 
         try {
           const fetchHeaders = buildClientAuthHeaders(options?.headers);
@@ -222,7 +226,7 @@ export class EngineService {
             continue;
           }
 
-          if (!isAbort && !url.includes('/api/logs')) {
+          if ((!isAbort || timedOut) && !url.includes('/api/logs')) {
             if (typeof navigator === 'undefined' || navigator.onLine !== false) {
               notifyServerWakeNeeded();
             }
@@ -959,87 +963,6 @@ export class EngineService {
       return serverData as any;
     }
     return null;
-  }
-
-  public static async getStorageStats(): Promise<{
-    success: boolean;
-    report?: {
-      dbMB: number;
-      walMB: number;
-      reclaimableMB: number;
-      fragmentationPct: number;
-      indexCount: number;
-      mmapMB: number;
-      cacheMB: number;
-      totalPreservedRows: number;
-      autoOptimizeEnabled: boolean;
-      journalMode?: string;
-      sizeMB?: number;
-      tableCounts?: Record<string, number>;
-      lastMaintenance?: {
-        ranAt: string;
-        mode: string;
-        sizeBeforeMB: number;
-        sizeAfterMB: number;
-        walBeforeMB: number;
-        walAfterMB: number;
-        reclaimedMB: number;
-        rowsDeleted: number;
-        analyzed: boolean;
-        vacuumed: boolean;
-        durationMs: number;
-      } | null;
-    };
-    error?: string;
-  } | null> {
-    const serverData = await this.safeJsonFetch('/api/settings/storage-stats', { cache: 'no-store' });
-    if (serverData && serverData.success) return serverData;
-    return null;
-  }
-
-  public static async setAutoOptimizeDb(enabled: boolean): Promise<{
-    success: boolean;
-    autoOptimizeEnabled?: boolean;
-    report?: any;
-    error?: string;
-  }> {
-    const serverData = await this.safeJsonFetch('/api/settings/storage-auto-optimize', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
-    if (serverData && serverData.success) return serverData;
-    return {
-      success: false,
-      error: serverData?.error || 'Failed to update auto-optimize setting.',
-    };
-  }
-
-  public static async optimizeDatabase(options?: { forceVacuum?: boolean }): Promise<{
-    success: boolean;
-    mode?: string;
-    sizeBeforeMB?: number;
-    sizeAfterMB?: number;
-    walBeforeMB?: number;
-    walAfterMB?: number;
-    reclaimedMB?: number;
-    rowsDeleted?: number;
-    analyzed?: boolean;
-    vacuumed?: boolean;
-    durationMs?: number;
-    report?: any;
-    error?: string;
-  }> {
-    const serverData = await this.safeJsonFetch('/api/settings/storage-compact', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ forceVacuum: Boolean(options?.forceVacuum) }),
-    });
-    if (serverData && serverData.success) return serverData;
-    return {
-      success: false,
-      error: serverData?.error || 'Failed to optimize database.',
-    };
   }
 
   public static async toggleLoadData(enabled: boolean): Promise<{

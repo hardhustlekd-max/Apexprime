@@ -220,6 +220,61 @@ export function getPersistentStorageInfo(): {
   };
 }
 
+export interface VolumeHealthProbe {
+  dataDir: string;
+  source: PersistentDataDirSource;
+  isRailwayVolume: boolean;
+  mounted: boolean;
+  writable: boolean;
+  ready: boolean;
+  dbExists: boolean;
+  dbSizeBytes: number;
+}
+
+/**
+ * Lightweight, non-mutating check of the persistent volume mount and database file.
+ * Used by /api/health and startup readiness checks so clients wait until the Railway volume is live.
+ */
+export function probePersistentVolumeHealth(): VolumeHealthProbe {
+  const dbPath = path.join(PERSISTENT_DATA_DIR, 'football_engine.db');
+  let mounted = false;
+  let writable = false;
+  let dbExists = false;
+  let dbSizeBytes = 0;
+
+  try {
+    mounted = fs.existsSync(PERSISTENT_DATA_DIR);
+    if (mounted) {
+      fs.accessSync(PERSISTENT_DATA_DIR, fs.constants.R_OK | fs.constants.W_OK);
+      writable = true;
+    }
+  } catch {
+    writable = false;
+  }
+
+  try {
+    if (mounted && fs.existsSync(dbPath)) {
+      const st = fs.statSync(dbPath);
+      dbExists = st.isFile();
+      dbSizeBytes = st.size;
+    }
+  } catch {
+    dbExists = false;
+    dbSizeBytes = 0;
+  }
+
+  return {
+    dataDir: PERSISTENT_DATA_DIR,
+    source: DATA_DIR_SOURCE,
+    isRailwayVolume: resolved.isRailwayVolume,
+    mounted,
+    writable,
+    ready: mounted && writable,
+    dbExists,
+    dbSizeBytes,
+  };
+}
+
 let cachedVolumeUsage: {
   measuredAt: number;
   value: {

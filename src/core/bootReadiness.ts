@@ -13,6 +13,11 @@ export interface BootReadinessSnapshot {
   ready: boolean;
   authReady: boolean;
   sqliteReady: boolean;
+  sqliteInitialized: boolean;
+  sqliteDbExists: boolean;
+  sqliteSizeBytes: number;
+  volumeMounted: boolean;
+  volumeReady: boolean;
   loadDataEnabled: boolean;
   bootError: string | null;
 }
@@ -24,6 +29,11 @@ const state: BootReadinessSnapshot = {
   ready: false,
   authReady: false,
   sqliteReady: false,
+  sqliteInitialized: false,
+  sqliteDbExists: false,
+  sqliteSizeBytes: 0,
+  volumeMounted: false,
+  volumeReady: false,
   loadDataEnabled: false,
   bootError: null,
 };

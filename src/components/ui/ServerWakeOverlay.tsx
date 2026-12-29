@@ -35,7 +35,7 @@ const STAGE_COPY: Record<ServerWakeStage, { title: string; subtitle: string }> =
   },
   database: {
     title: 'Loading data from volume…',
-    subtitle: 'Opening saved database on persistent storage.',
+    subtitle: 'Waiting for Railway volume and database to be ready.',
   },
   warming: {
     title: 'Loading data from volume…',
@@ -68,7 +68,7 @@ export const ServerWakeOverlay: React.FC<ServerWakeOverlayProps> = React.memo(
         aria-modal="true"
         aria-live="polite"
         aria-label={copy.title}
-        className="fixed inset-0 z-[100] bg-theme-overlay backdrop-blur-sm flex items-center justify-center p-5 popup-backdrop-enter"
+        className="fixed inset-0 z-[200] bg-theme-overlay backdrop-blur-sm flex items-center justify-center p-5 popup-backdrop-enter"
       >
         <div className="bg-theme-card border border-theme-subdued shadow-theme-md rounded-2xl px-7 py-7 flex flex-col items-center gap-4 text-center max-w-xs w-full font-sans popup-card-enter">
           <div className="relative flex items-center justify-center">

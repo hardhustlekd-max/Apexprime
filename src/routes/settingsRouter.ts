@@ -18,8 +18,6 @@ import {
   disableLoadDataManually,
   enableLoadDataManually,
   factoryResetSqliteDb,
-  getAutoOptimizeDbEnabled,
-  getDatabaseStorageReport,
   getLoadDataGateState,
   getSqliteDbStats,
   getSqliteGateState,
@@ -28,8 +26,6 @@ import {
   persistLoggingGateFile,
   readPersistedLoggingGate,
   replaceSqliteDbFromFile,
-  runSqliteStorageMaintenance,
-  setAutoOptimizeDbEnabled,
 } from '../core/sqliteClient.js';
 import { getPersistentStorageInfo, getPersistentVolumeUsage } from '../core/dataDir.js';
 import { getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
@@ -485,67 +481,6 @@ settingsRouter.post(
     }
   }
 );
-
-settingsRouter.get('/storage-stats', requireAdmin, (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  try {
-    return res.json({
-      success: true,
-      report: getDatabaseStorageReport(),
-      runtime: getRuntimeMemoryStats(),
-    });
-  } catch (err: any) {
-    console.error('[SettingsRouter] Failed to read storage report:', err);
-    return res.status(500).json({
-      success: false,
-      error: 'Failed to read database storage report',
-    });
-  }
-});
-
-settingsRouter.post('/storage-auto-optimize', requireAdmin, (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  try {
-    const enabled = Boolean(req.body?.enabled);
-    setAutoOptimizeDbEnabled(enabled);
-    return res.json({
-      success: true,
-      autoOptimizeEnabled: getAutoOptimizeDbEnabled(),
-      report: getDatabaseStorageReport(),
-    });
-  } catch (err: any) {
-    console.error('[SettingsRouter] Failed to update auto-optimize setting:', err);
-    return res.status(500).json({
-      success: false,
-      error: 'Failed to update auto-optimize setting',
-    });
-  }
-});
-
-settingsRouter.post('/storage-compact', requireAdmin, (req, res) => {
-  try {
-    pruneAndCheckpointAuthDb();
-    const forceVacuum = Boolean(req.body?.forceVacuum);
-    const result = runSqliteStorageMaintenance({
-      preserveAllData: true,
-      vacuumIfTight: true,
-      forceVacuum,
-      quiet: false,
-    });
-    return res.json({
-      success: true,
-      ...result,
-      report: getDatabaseStorageReport(),
-      runtime: getRuntimeMemoryStats(),
-    });
-  } catch (err: any) {
-    console.error('[SettingsRouter] Failed to optimize persistent storage:', err);
-    return res.status(500).json({
-      success: false,
-      error: 'Failed to optimize persistent storage',
-    });
-  }
-});
 
 const toggleLoadDataHandler = async (req: any, res: any) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
