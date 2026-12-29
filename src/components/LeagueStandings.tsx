@@ -199,7 +199,14 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     const cachedSnap = !forceRefresh
       ? EngineService.getCachedLeagueStandingsSnapshotSync(cleanCode, queryContext)
       : null;
-    if (cachedSnap && Array.isArray(cachedSnap.table) && cachedSnap.table.length > 0) {
+    const hasRows = (tbl: LeagueStandingTable | null | undefined): tbl is LeagueStandingTable =>
+      Boolean(
+        tbl &&
+          ((Array.isArray(tbl.table) && tbl.table.length > 0) ||
+            (Array.isArray(tbl.groups) && tbl.groups.length > 0))
+      );
+
+    if (hasRows(cachedSnap)) {
       setFetchedStandingsData(cachedSnap);
       setError(null);
       setIsFetchingStandings(false);
@@ -211,7 +218,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
         ...queryContext,
         forceRefresh,
       });
-      if (data && Array.isArray(data.table) && data.table.length > 0) {
+      if (hasRows(data)) {
         setFetchedStandingsData(data);
         setError(null);
         return;
@@ -267,11 +274,16 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     }
     if (!isLoadDataEnabled) {
       setIsFetchingStandings(false);
+      setError('Turn Load Data ON to view standings');
       return;
     }
     if (usingPreloaded) {
       if (!isLoadingPreloaded) {
-        if (preloadedStandings && Array.isArray(preloadedStandings.table) && preloadedStandings.table.length > 0) {
+        if (
+          preloadedStandings &&
+          ((Array.isArray(preloadedStandings.table) && preloadedStandings.table.length > 0) ||
+            (Array.isArray(preloadedStandings.groups) && preloadedStandings.groups.length > 0))
+        ) {
           setError(null);
         } else {
           setError('No standings data found');

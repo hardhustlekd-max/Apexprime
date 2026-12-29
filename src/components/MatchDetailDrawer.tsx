@@ -551,11 +551,22 @@ const MatchDetailDrawerContent: React.FC<{
     });
   }, [fixture.status, fixture.minute, fixture.score?.home, fixture.score?.away, fixture.prediction, fixture.markets, fixture.marketOdds]);
 
-  const lastStandingsReqKeyRef = useRef<string>('');
+  const prevStandingsFixtureIdRef = useRef<string>(fixture.id);
 
   useEffect(() => {
+    const hasValidStandings = (tbl: LeagueStandingTable | null | undefined): tbl is LeagueStandingTable =>
+      Boolean(
+        tbl &&
+          ((Array.isArray(tbl.table) && tbl.table.length > 0) ||
+            (Array.isArray(tbl.groups) && tbl.groups.length > 0))
+      );
+
+    if (prevStandingsFixtureIdRef.current !== fixture.id) {
+      prevStandingsFixtureIdRef.current = fixture.id;
+      setStandingsTable(null);
+    }
+
     if (!isLoadDataEnabled) {
-      lastStandingsReqKeyRef.current = '';
       setStandingsTable(null);
       setIsLoadingStandings(false);
       return;
@@ -563,20 +574,22 @@ const MatchDetailDrawerContent: React.FC<{
 
     const targetLeague = enrichedFixture.league || enrichedFixture.leagueName || 'ALL';
     const standingsCacheKey = buildStandingsCacheKey(enrichedFixture);
-    const reqKey = `${fixture.id}|${standingsCacheKey}`;
 
-    const cachedStandings = matchStandingsMemoryCache.get(standingsCacheKey);
-    if (cachedStandings) {
-      lastStandingsReqKeyRef.current = reqKey;
+    const cachedStandings =
+      matchStandingsMemoryCache.get(standingsCacheKey) ||
+      EngineService.getCachedLeagueStandingsSnapshotSync(targetLeague, {
+        leagueUrl: enrichedFixture.leagueUrl,
+        leagueName: enrichedFixture.leagueName,
+        homeTeam: enrichedFixture.homeTeam,
+        awayTeam: enrichedFixture.awayTeam,
+      });
+
+    if (hasValidStandings(cachedStandings)) {
+      matchStandingsMemoryCache.set(standingsCacheKey, cachedStandings);
       setStandingsTable(cachedStandings);
       setIsLoadingStandings(false);
       return;
     }
-
-    if (lastStandingsReqKeyRef.current === reqKey) {
-      return;
-    }
-    lastStandingsReqKeyRef.current = reqKey;
 
     let isCancelled = false;
 
@@ -590,7 +603,7 @@ const MatchDetailDrawerContent: React.FC<{
           awayTeam: enrichedFixture.awayTeam,
         });
         if (!isCancelled) {
-          const validData = data && Array.isArray(data.table) && data.table.length > 0 ? data : null;
+          const validData = hasValidStandings(data) ? data : null;
           if (validData) {
             matchStandingsMemoryCache.set(standingsCacheKey, validData);
           }

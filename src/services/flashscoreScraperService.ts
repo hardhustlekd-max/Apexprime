@@ -71,6 +71,7 @@ export class FlashscoreScraperService {
   private upcomingMultiDaySyncPromise: Promise<Fixture[]> | null = null;
   private lastMultiDaySyncAt = 0;
   private inFlightH2HRequests = new Map<string, Promise<HeadToHeadMeasurement>>();
+  private inFlightStandingsRequests = new Map<string, Promise<LeagueStandingTable | null>>();
   private countryHubLinksCache = new Map<string, { fetchedAt: number; links: Array<{ path: string; slug: string; text: string }> }>();
 
   /**
@@ -3776,6 +3777,19 @@ export class FlashscoreScraperService {
       return rows.some((r) => r?.teamName && teamMatchScore(team, r.teamName) > 0);
     };
 
+    const getTableRows = (raw: any): any[] => {
+      const tableData = Array.isArray(raw?.table)
+        ? raw.table
+        : Array.isArray(raw?.standings)
+        ? raw.standings
+        : [];
+      if (tableData.length > 0) return tableData;
+      if (Array.isArray(raw?.groups) && raw.groups.length > 0) {
+        return raw.groups.flatMap((g: any) => (Array.isArray(g?.table) ? g.table : []));
+      }
+      return [];
+    };
+
     const formatFound = (raw: any): LeagueStandingTable => {
       const tableData = Array.isArray(raw.table)
         ? raw.table
@@ -3788,6 +3802,10 @@ export class FlashscoreScraperService {
           : tableData.length > 0
           ? [{ name: 'Standings', table: tableData }]
           : [];
+      const effectiveTable =
+        tableData.length > 0
+          ? tableData
+          : groupsData.flatMap((g: any) => (Array.isArray(g?.table) ? g.table : []));
       return {
         leagueCode: raw.leagueCode || cleanCode,
         leagueName: raw.leagueName || cleanCode.replace(/_/g, ' ').toUpperCase(),
@@ -3796,19 +3814,20 @@ export class FlashscoreScraperService {
         season: raw.season || getCurrentSeason(),
         updatedAt: raw.updatedAt || new Date().toISOString(),
         source: 'FLASHSCORE_SCRAPED',
-        table: tableData,
+        table: effectiveTable,
         groups: groupsData,
       };
     };
 
+    const hasTeamMatch = (raw: any): boolean => {
+      if (!homeTarget && !awayTarget) return true;
+      const rows = getTableRows(raw);
+      return hasTeamInTable(rows, homeTarget) || hasTeamInTable(rows, awayTarget);
+    };
+
     const dbStandings = db.getLeagueStandings(cleanCode, ctx?.leagueUrl, ctx?.leagueName);
-    if (dbStandings && Array.isArray(dbStandings.table) && dbStandings.table.length > 0) {
-      if (!homeTarget && !awayTarget) {
-        return formatFound(dbStandings);
-      }
-      if (hasTeamInTable(dbStandings.table, homeTarget) || hasTeamInTable(dbStandings.table, awayTarget)) {
-        return formatFound(dbStandings);
-      }
+    if (dbStandings && getTableRows(dbStandings).length > 0 && hasTeamMatch(dbStandings)) {
+      return formatFound(dbStandings);
     }
 
     // Secondary lookup across all persisted league standings using URL / name / team overlap
@@ -3818,17 +3837,22 @@ export class FlashscoreScraperService {
       const normCtxName = ctx?.leagueName ? ctx.leagueName.trim().toLowerCase() : '';
 
       if (normCtxUrl) {
-        const byUrl = allTables.find(
+        const urlCandidates = allTables.filter(
           (t) => t.leagueUrl && t.leagueUrl.trim().replace(/\/+$/, '').toLowerCase() === normCtxUrl
         );
+        const byUrl =
+          homeTarget || awayTarget
+            ? urlCandidates.find((t) => hasTeamMatch(t))
+            : urlCandidates[0];
         if (byUrl) return formatFound(byUrl);
       }
 
       if (homeTarget && awayTarget) {
         // Prefer table matching leagueName/code where both teams appear
-        const matchingBoth = allTables.filter(
-          (t) => hasTeamInTable(t.table, homeTarget) && hasTeamInTable(t.table, awayTarget)
-        );
+        const matchingBoth = allTables.filter((t) => {
+          const rows = getTableRows(t);
+          return hasTeamInTable(rows, homeTarget) && hasTeamInTable(rows, awayTarget);
+        });
         if (matchingBoth.length === 1) {
           return formatFound(matchingBoth[0]);
         }
@@ -3840,9 +3864,75 @@ export class FlashscoreScraperService {
           return formatFound(nameMatched || matchingBoth[0]);
         }
       }
+
+      if (homeTarget || awayTarget) {
+        const countryToken = (cleanCode.split('_')[0] || '').toLowerCase();
+        const domesticMatches = allTables.filter((t) => {
+          const rows = getTableRows(t);
+          if (!(hasTeamInTable(rows, homeTarget) || hasTeamInTable(rows, awayTarget))) return false;
+          const tCountry = String(t.country || '').toLowerCase().replace(/\s+/g, '_');
+          const tCode = String(t.leagueCode || '').toLowerCase();
+          const sameCountry =
+            Boolean(countryToken && countryToken.length >= 3) &&
+            (tCountry === countryToken || tCode.startsWith(`${countryToken}_`));
+          const isCup = /\b(cup|copa|coupe|pokal|champions|confederation|europa|conference)\b/i.test(
+            `${t.leagueCode} ${t.leagueName}`
+          );
+          return sameCountry && !isCup;
+        });
+        if (domesticMatches.length === 1) {
+          return formatFound(domesticMatches[0]);
+        }
+        if (domesticMatches.length > 1) {
+          const tierMatch = domesticMatches.find((t) => {
+            const ln = (t.leagueName || '').toLowerCase();
+            return (normCtxName && (ln.includes(normCtxName) || normCtxName.includes(ln))) || t.leagueCode.toLowerCase() === cleanCode;
+          });
+          return formatFound(tierMatch || domesticMatches[0]);
+        }
+      }
     }
 
-    if (dbStandings && Array.isArray(dbStandings.table) && dbStandings.table.length > 0) {
+    // On-demand fetch once from Flashscore when missing from SQLite (or when existing row didn't contain either team)
+    const isLikelyNonTableComp =
+      /\b(cup|copa|coupe|pokal|ta[çc]a|coppa|super[_ ]?cup|shield|trophy|friendly|friendlies|qualif)/i.test(
+        `${cleanCode} ${ctx?.leagueName || ''}`
+      );
+    if (isScrapingEnabled() && !isLikelyNonTableComp && cleanCode) {
+      const reqKey = `${cleanCode}|${ctx?.leagueUrl || ''}`;
+      let pending = this.inFlightStandingsRequests.get(reqKey);
+      if (!pending) {
+        pending = (async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          try {
+            return await this.fetchAndSaveLeagueStandings(
+              {
+                leagueCode: cleanCode,
+                leagueName: ctx?.leagueName,
+                leagueUrl: ctx?.leagueUrl,
+              },
+              {
+                signal: controller.signal,
+                allowHtmlDiscovery: true,
+              }
+            );
+          } catch {
+            return null;
+          } finally {
+            clearTimeout(timer);
+            this.inFlightStandingsRequests.delete(reqKey);
+          }
+        })();
+        this.inFlightStandingsRequests.set(reqKey, pending);
+      }
+      const fetched = await pending;
+      if (fetched && getTableRows(fetched).length > 0) {
+        return formatFound(fetched);
+      }
+    }
+
+    if (dbStandings && getTableRows(dbStandings).length > 0) {
       return formatFound(dbStandings);
     }
 

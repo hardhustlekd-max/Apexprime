@@ -150,6 +150,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
 
     --accent-default: #10d484;
+    --logo-ball-base: #061710;
+    --logo-ball-hex: #116645;
+    --logo-ball-rim: #00dc82;
     --accent-hover: #2ce398;
     --accent-text: #04130c;
     --accent-subtle: rgba(16, 212, 132, 0.12);
@@ -191,6 +194,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(17, 22, 25, 0.12);
 
     --accent-default: #057a55;
+    --logo-ball-base: #0c4732;
+    --logo-ball-hex: #cde8dc;
+    --logo-ball-rim: #046c4e;
     --accent-hover: #046c4e;
     --accent-text: #ffffff;
     --accent-subtle: rgba(5, 122, 85, 0.09);
@@ -233,6 +239,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(17, 21, 29, 0.12);
 
     --accent-default: #be123c;
+    --logo-ball-base: #6b1028;
+    --logo-ball-hex: #f5d5dc;
+    --logo-ball-rim: #be123c;
     --accent-hover: #9f1239;
     --accent-text: #ffffff;
     --accent-subtle: rgba(190, 18, 60, 0.09);
@@ -273,6 +282,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
 
     --accent-default: #f43f5e;
+    --logo-ball-base: #1c070e;
+    --logo-ball-hex: #6e1931;
+    --logo-ball-rim: #ff4d6d;
     --accent-hover: #fb7185;
     --accent-text: #ffffff;
     --accent-subtle: rgba(244, 63, 94, 0.12);
@@ -315,6 +327,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(23, 21, 17, 0.12);
 
     --accent-default: #9a4d09;
+    --logo-ball-base: #5c3008;
+    --logo-ball-hex: #f4e6c8;
+    --logo-ball-rim: #9a4d09;
     --accent-hover: #7c3c06;
     --accent-text: #ffffff;
     --accent-subtle: rgba(154, 77, 9, 0.09);
@@ -355,6 +370,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
 
     --accent-default: #eab308;
+    --logo-ball-base: #1a1305;
+    --logo-ball-hex: #6e5210;
+    --logo-ball-rim: #facc15;
     --accent-hover: #facc15;
     --accent-text: #0d0c08;
     --accent-subtle: rgba(234, 179, 8, 0.12);
@@ -397,6 +415,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(20, 23, 18, 0.12);
 
     --accent-default: #3f6212;
+    --logo-ball-base: #2d470d;
+    --logo-ball-hex: #e1eecc;
+    --logo-ball-rim: #3f6212;
     --accent-hover: #365314;
     --accent-text: #ffffff;
     --accent-subtle: rgba(63, 98, 18, 0.09);
@@ -437,6 +458,9 @@
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
 
     --accent-default: #b8ee2d;
+    --logo-ball-base: #121b05;
+    --logo-ball-hex: #44630d;
+    --logo-ball-rim: #ccff00;
     --accent-hover: #c9f552;
     --accent-text: #0b0f06;
     --accent-subtle: rgba(184, 238, 45, 0.12);

@@ -691,6 +691,42 @@ export function clearSqliteStatementCache(targetDb?: Database.Database | null): 
   }
 }
 
+let lastSilentReindexAt = 0;
+const SILENT_REINDEX_COOLDOWN_MS = 60_000;
+
+export function isSqliteMalformedError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  const code = String((err as any)?.code || '').toUpperCase();
+  return (
+    msg.includes('database disk image is malformed') ||
+    code === 'SQLITE_CORRUPT' ||
+    code === 'SQLITE_CORRUPT_INDEX'
+  );
+}
+
+export function trySilentSqliteReindexOnMalformed(err: unknown): boolean {
+  if (!isSqliteEnabled() || !rawDbInstance || !isSqliteMalformedError(err)) {
+    return false;
+  }
+  const now = Date.now();
+  if (now - lastSilentReindexAt < SILENT_REINDEX_COOLDOWN_MS) {
+    return false;
+  }
+  lastSilentReindexAt = now;
+  try {
+    if (rawDbInstance.inTransaction) {
+      try {
+        rawDbInstance.exec('ROLLBACK');
+      } catch {}
+    }
+    clearSqliteStatementCache(rawDbInstance);
+    rawDbInstance.exec('REINDEX;');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function getCachedStatementMap(db: Database.Database): Map<string, Database.Statement> {
   let map = STATEMENT_CACHE.get(db);
   if (!map) {

@@ -30,6 +30,7 @@ import {
   readPersistedLoggingGate,
   registerDbMutationListener,
   registerSqliteCloseHook,
+  trySilentSqliteReindexOnMalformed,
 } from './sqliteClient.js';
 import { CalibrationProfile, setActiveCalibrationProfile } from './calibration.js';
 import { safeJsonParse } from './safeJson.js';
@@ -324,7 +325,7 @@ export class FootballDB {
 
     if (unique.length === 0) return;
 
-    try {
+    const runSaveUpcoming = () => {
       const sqlInsert = `
         INSERT INTO upcoming_fixtures (
           id, provider_id, league, league_name, match_date, kick_off_time, timestamp,
@@ -656,7 +657,26 @@ export class FootballDB {
 
       insertMany(unique);
       notifyDbMutation('upcoming');
+    };
+
+    try {
+      runSaveUpcoming();
     } catch (err: any) {
+      if (trySilentSqliteReindexOnMalformed(err)) {
+        try {
+          runSaveUpcoming();
+          return;
+        } catch (retryErr: any) {
+          console.error('[FootballDB] Error saving upcoming fixtures to SQLite:', retryErr?.message);
+          loggerService.addLog({
+            level: 'ERROR',
+            category: 'DATABASE',
+            source: 'FootballDB',
+            message: `Error saving upcoming fixtures: ${retryErr?.message}`,
+          });
+          return;
+        }
+      }
       console.error('[FootballDB] Error saving upcoming fixtures to SQLite:', err?.message);
       loggerService.addLog({
         level: 'ERROR',
@@ -4271,7 +4291,7 @@ export class FootballDB {
     }>
   ): void {
     if (!isSqliteEnabled() || !entries || entries.length === 0) return;
-    try {
+    const runUpsert = () => {
       const stmt = sqliteDb.prepare(`
         INSERT INTO league_registry (
           league_key, league_code, league_name, country,
@@ -4322,7 +4342,20 @@ export class FootballDB {
         }
       });
       tx(entries);
+    };
+
+    try {
+      runUpsert();
     } catch (err: any) {
+      if (trySilentSqliteReindexOnMalformed(err)) {
+        try {
+          runUpsert();
+          return;
+        } catch (retryErr: any) {
+          console.warn('[FootballDB] Error upserting league_registry batch:', retryErr?.message);
+          return;
+        }
+      }
       console.warn('[FootballDB] Error upserting league_registry batch:', err?.message);
     }
   }
@@ -4393,7 +4426,7 @@ export class FootballDB {
     let upcomingRemoved = 0;
     let registryRemoved = 0;
 
-    try {
+    const runPurge = () => {
       const regRows = sqliteDb
         .prepare('SELECT league_key, league_code, league_name, country FROM league_registry')
         .all() as Array<{ league_key: string; league_code: string; league_name: string; country?: string }>;
@@ -4445,7 +4478,22 @@ export class FootballDB {
       if (upcomingRemoved > 0 || registryRemoved > 0) {
         notifyDbMutation('all');
       }
+    };
+
+    try {
+      runPurge();
     } catch (err: any) {
+      if (trySilentSqliteReindexOnMalformed(err)) {
+        try {
+          upcomingRemoved = 0;
+          registryRemoved = 0;
+          runPurge();
+          return { upcomingRemoved, registryRemoved };
+        } catch (retryErr: any) {
+          console.warn('[FootballDB] Error purging non-Melbet leagues:', retryErr?.message);
+          return { upcomingRemoved, registryRemoved };
+        }
+      }
       console.warn('[FootballDB] Error purging non-Melbet leagues:', err?.message);
     }
 

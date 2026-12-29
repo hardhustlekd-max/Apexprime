@@ -861,7 +861,12 @@ export class EngineService {
     }
     if (serverData && serverData.success && serverData.standings) {
       const table = serverData.standings as LeagueStandingTable;
-      ClientCache.setCachedLeagueStandings(cacheKey, table);
+      const hasRows =
+        (Array.isArray(table.table) && table.table.length > 0) ||
+        (Array.isArray(table.groups) && table.groups.length > 0);
+      if (hasRows) {
+        ClientCache.setCachedLeagueStandings(cacheKey, table);
+      }
       return table;
     }
     return cached?.data || null;
