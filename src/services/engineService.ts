@@ -40,6 +40,16 @@ import {
   persistActiveJobId as persistActiveJobIdHelper,
   pollBackgroundSyncJob,
 } from './engineSyncHelpers.js';
+import { generateUuid } from '../core/localDb.js';
+import {
+  cacheBetsSnapshot,
+  cacheEngineSettingsSnapshot,
+  getLocalBets,
+  getLocalEngineSettings,
+  getLocalLeagueStandings,
+  queueMutation,
+  schedulePullSync,
+} from './syncEngine.js';
 
 let localSettings: EngineSettings = {
   rollingMatchWindow: 15,
@@ -161,21 +171,19 @@ export class EngineService {
               res.status === 409 && Boolean(parsedErrorJson?.sqliteBlocked || parsedErrorJson?.scrapingBlocked);
             const isExpectedAuthBlock = res.status === 401 || res.status === 403;
 
-            // Avoid logging errors when polling logs or expected auth/gate blocks
-            const isLogsQuery = url.includes('/api/logs');
+            // Avoid logging errors when polling errors or expected auth/gate blocks
+            const isErrorsQuery = url.includes('/api/errors');
             const isGatewayError =
               isProxyTransient ||
               errText.includes('Application failed to respond') ||
               errText.includes('Bad Gateway');
 
-            if (!isExpectedGateBlock && !isExpectedAuthBlock && !isLogsQuery) {
+            if (!isExpectedGateBlock && !isExpectedAuthBlock && !isErrorsQuery && !isGatewayError && res.status >= 500) {
               loggerService.addLog({
-                level: isGatewayError ? 'WARN' : (res.status >= 500 ? 'ERROR' : 'WARN'),
+                level: 'ERROR',
                 category: 'DATA_FETCH',
                 source: 'EngineService',
-                message: isGatewayError
-                  ? `Server temporarily reconnecting (${res.status} on ${url})`
-                  : `Data fetch HTTP ${res.status} on ${url}`,
+                message: `Data fetch HTTP ${res.status} on ${url}`,
                 details: {
                   url,
                   status: res.status,
@@ -226,17 +234,10 @@ export class EngineService {
             continue;
           }
 
-          if ((!isAbort || timedOut) && !url.includes('/api/logs')) {
+          if ((!isAbort || timedOut) && !url.includes('/api/errors')) {
             if (typeof navigator === 'undefined' || navigator.onLine !== false) {
               notifyServerWakeNeeded();
             }
-            loggerService.addLog({
-              level: 'WARN',
-              category: 'DATA_FETCH',
-              source: 'EngineService',
-              message: `Network fetch note on ${url}: ${errObj.message}`,
-              details: { url, error: errObj.message },
-            });
           }
           return null;
         }
@@ -880,6 +881,11 @@ export class EngineService {
       }
       return table;
     }
+    const localStanding = await getLocalLeagueStandings(cleanCode);
+    if (localStanding) {
+      ClientCache.setCachedLeagueStandings(cacheKey, localStanding);
+      return localStanding;
+    }
     return cached?.data || null;
   }
 
@@ -891,16 +897,21 @@ export class EngineService {
     const serverData = await this.safeJsonFetch('/api/settings');
     if (serverData && serverData.success && serverData.settings) {
       localSettings = serverData.settings;
-      if (typeof serverData.settings.disableAutoLogging === 'boolean') {
-        loggerService.setAutoLoggingDisabled(serverData.settings.disableAutoLogging, { silent: true });
-      }
       if (!serverData.sqliteBlocked) {
         void ClientCache.setCachedSettings(serverData.settings);
+        void cacheEngineSettingsSnapshot(serverData.settings);
       }
       return serverData.settings;
     }
 
-    // Fallback to IndexedDB cached settings only when Server SQLite is unreachable
+    // Fallback to IndexedDB cached settings when server is unreachable/offline
+    const localDbSettings = await getLocalEngineSettings();
+    if (localDbSettings) {
+      localSettings = localDbSettings;
+      void ClientCache.setCachedSettings(localDbSettings);
+      return localDbSettings;
+    }
+
     const cached = await ClientCache.getCachedSettings();
     if (cached) {
       localSettings = cached;
@@ -912,8 +923,6 @@ export class EngineService {
 
   public static async getStorageStatus(): Promise<{
     loadDataEnabled?: boolean;
-    autoLoggingDisabled?: boolean;
-    autoLoggingEnvForced?: boolean;
     sqliteGate?: SqliteGateState;
     scrapingGate?: ScrapingGateState;
     footballDb: {
@@ -948,10 +957,6 @@ export class EngineService {
   } | null> {
     const serverData = await this.safeJsonFetch('/api/settings/storage-status', { cache: 'no-store' });
     if (serverData && serverData.success) {
-      if (typeof serverData.autoLoggingDisabled === 'boolean') {
-        loggerService.setAutoLoggingDisabled(serverData.autoLoggingDisabled, { silent: true });
-        localSettings = { ...localSettings, disableAutoLogging: serverData.autoLoggingDisabled };
-      }
       const enabled = Boolean(
         serverData.loadDataEnabled ?? (serverData.sqliteGate?.enabled && serverData.scrapingGate?.enabled)
       );
@@ -1015,32 +1020,22 @@ export class EngineService {
   }
 
   public static async updateSettings(newSettings: Partial<EngineSettings>): Promise<EngineSettings> {
-    const includesLoggingToggle = newSettings.disableAutoLogging !== undefined;
-    if (this.isClientLoadDataBlocked() && !includesLoggingToggle) {
+    if (this.isClientLoadDataBlocked()) {
       localSettings = { ...localSettings, ...newSettings };
       return localSettings;
     }
 
-    const serverData = await this.safeJsonFetch('/api/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newSettings),
-    });
-
-    if (serverData && serverData.success && serverData.settings) {
-      localSettings = serverData.settings;
-      if (typeof serverData.settings.disableAutoLogging === 'boolean') {
-        loggerService.setAutoLoggingDisabled(serverData.settings.disableAutoLogging, { silent: true });
-      }
-      return serverData.settings;
-    }
-
-    if (includesLoggingToggle) {
-      throw new Error(serverData?.error || 'Failed to update auto logging setting.');
-    }
-
-    localSettings = { ...localSettings, ...newSettings };
-    return localSettings;
+    const optimisticSettings: EngineSettings = { ...localSettings, ...newSettings };
+    localSettings = optimisticSettings;
+    void ClientCache.setCachedSettings(optimisticSettings);
+    void queueMutation(
+      'app_settings',
+      'engine_settings',
+      'upsert',
+      { key: 'engine_settings', value: newSettings },
+      Date.now()
+    );
+    return optimisticSettings;
   }
 
   public static persistActiveJobId(jobId: string | null): void {
@@ -2000,107 +1995,28 @@ export class EngineService {
     };
   }
 
-  public static async getTerminalLogs(filter?: {
-    category?: string;
-    level?: string;
-    search?: string;
-    limit?: number;
-  }): Promise<TerminalLogEntry[]> {
-    const res = await this.getTerminalLogsDetailed(filter);
-    return res.logs;
+  public static async getErrorLogs(limit = 50): Promise<TerminalLogEntry[]> {
+    const serverData = await this.safeJsonFetch(`/api/errors?limit=${encodeURIComponent(String(limit))}`);
+    if (serverData && serverData.success && Array.isArray(serverData.errors)) {
+      return serverData.errors;
+    }
+    return loggerService.getErrors(limit);
   }
 
-  public static async getTerminalLogsDetailed(filter?: {
-    category?: string;
-    level?: string;
-    search?: string;
-    limit?: number;
-  }): Promise<{ logs: TerminalLogEntry[]; autoLoggingDisabled?: boolean; envForced?: boolean }> {
-    const params = new URLSearchParams();
-    if (filter?.category) params.set('category', filter.category);
-    if (filter?.level) params.set('level', filter.level);
-    if (filter?.search) params.set('search', filter.search);
-    if (filter?.limit) params.set('limit', String(filter.limit));
-
-    const serverData = await this.safeJsonFetch(`/api/logs?${params.toString()}`);
-    if (serverData && serverData.success && Array.isArray(serverData.logs)) {
-      const disabled = Boolean(serverData.autoLoggingDisabled);
-      loggerService.setAutoLoggingDisabled(disabled, { silent: true });
-      localSettings = { ...localSettings, disableAutoLogging: disabled };
-      return {
-        logs: serverData.logs,
-        autoLoggingDisabled: disabled,
-        envForced: Boolean(serverData.envForced),
-      };
-    }
-    return {
-      logs: loggerService.getLogs(filter as any),
-      autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
-      envForced: false,
-    };
-  }
-
-  public static async getTerminalLoggingStatus(): Promise<{ autoLoggingDisabled: boolean; envForced?: boolean }> {
-    const serverData = await this.safeJsonFetch('/api/logs?limit=1');
-    const disabled = Boolean(serverData?.autoLoggingDisabled);
-    if (serverData?.success) {
-      loggerService.setAutoLoggingDisabled(disabled, { silent: true });
-      localSettings = { ...localSettings, disableAutoLogging: disabled };
-    }
-    return {
-      autoLoggingDisabled: disabled,
-      envForced: Boolean(serverData?.envForced),
-    };
-  }
-
-  public static async setAutoLoggingDisabled(
-    disabled: boolean
-  ): Promise<{ success: boolean; autoLoggingDisabled: boolean; envForced?: boolean; error?: string }> {
-    const res = await this.safeJsonFetch('/api/logs/toggle-auto-logging', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ disabled }),
-    });
-    if (res && res.success) {
-      const actualDisabled = Boolean(res.autoLoggingDisabled);
-      loggerService.setAutoLoggingDisabled(actualDisabled, { silent: true });
-      localSettings = { ...localSettings, disableAutoLogging: actualDisabled };
-      return {
-        success: true,
-        autoLoggingDisabled: actualDisabled,
-        envForced: Boolean(res.envForced),
-      };
-    }
-    return {
-      success: false,
-      autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
-      envForced: Boolean(res?.envForced),
-      error: res?.error || 'Failed to update auto logging setting.',
-    };
-  }
-
-  public static async clearTerminalLogs(): Promise<boolean> {
-    const res = await this.safeJsonFetch('/api/logs/clear', { method: 'POST' });
-    if (res && res.success) {
-      loggerService.clearLogs();
-      return true;
-    }
-    loggerService.clearLogs();
+  public static async clearErrorLogs(): Promise<boolean> {
+    await this.safeJsonFetch('/api/errors/clear', { method: 'POST' });
+    loggerService.clearErrors();
     return true;
   }
 
-  public static async recordTerminalLog(entry: {
-    level: 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
+  public static async recordErrorLog(entry: {
     category: 'DATA_FETCH' | 'PREDICTION' | 'SCRAPER' | 'ENGINE' | 'DATABASE';
     source: string;
     message: string;
     details?: any;
   }): Promise<void> {
-    if (loggerService.isAutoLoggingDisabled()) {
-      return;
-    }
-    loggerService.addLog(entry);
-    await this.safeJsonFetch('/api/logs', {
+    loggerService.addLog({ level: 'ERROR', ...entry });
+    await this.safeJsonFetch('/api/errors', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(entry),
@@ -2128,7 +2044,16 @@ export class EngineService {
     if (this.inFlightBetsPromise) {
       return this.inFlightBetsPromise;
     }
-    const existingCache = this.cachedBetsList || ClientCache.getCachedBetsSync()?.data || null;
+    const localSnapshot = await getLocalBets();
+    const existingCache =
+      (localSnapshot.length > 0 ? localSnapshot : null) ||
+      this.cachedBetsList ||
+      ClientCache.getCachedBetsSync()?.data ||
+      null;
+    if (existingCache && !this.cachedBetsList) {
+      this.cachedBetsList = existingCache;
+    }
+    schedulePullSync();
     this.inFlightBetsPromise = (async () => {
       try {
         const serverData = await this.safeJsonFetch('/api/bets', { cache: 'no-store' });
@@ -2136,6 +2061,7 @@ export class EngineService {
           this.cachedBetsList = serverData.bets;
           this.cachedBetsTime = Date.now();
           ClientCache.setCachedBets(serverData.bets);
+          await cacheBetsSnapshot(serverData.bets);
           return serverData.bets;
         }
         return existingCache || [];
@@ -2150,33 +2076,55 @@ export class EngineService {
     if (this.isClientLoadDataBlocked()) {
       return { success: false, error: 'Load Data is switched OFF. Turn on Load Data first.' };
     }
-    // Invalidate client bets cache
-    this.cachedBetsList = null;
-    this.cachedBetsTime = 0;
-    ClientCache.clearCachedBets();
-    const serverData = await this.safeJsonFetch('/api/bets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(bet),
-    });
-    if (serverData && serverData.success) {
+    const normalizedBet: SlipBet = {
+      ...bet,
+      id: bet.id && bet.id.trim().length > 0 ? bet.id.trim() : generateUuid(),
+      placedAt: bet.placedAt || new Date().toISOString(),
+    };
+    const nowMs = Date.now();
+    // Optimistically update RAM & Dexie immediately and queue outbox mutation
+    const prev = this.cachedBetsList || ClientCache.getCachedBetsSync()?.data || [];
+    const nextList = [normalizedBet, ...prev.filter((b) => b.id !== normalizedBet.id)];
+    this.cachedBetsList = nextList;
+    this.cachedBetsTime = nowMs;
+    ClientCache.setCachedBets(nextList);
+
+    try {
+      await queueMutation('bets', normalizedBet.id, 'create', normalizedBet as any, nowMs);
       return { success: true };
+    } catch {
+      const serverData = await this.safeJsonFetch('/api/bets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(normalizedBet),
+      });
+      if (serverData && serverData.success) {
+        return { success: true };
+      }
+      return { success: false, error: serverData?.error || 'Failed to save bet slip' };
     }
-    return { success: false, error: serverData?.error || 'Failed to save bet slip' };
   }
 
   public static async deleteBet(id: string): Promise<boolean> {
     if (this.isClientLoadDataBlocked()) {
       return false;
     }
-    // Invalidate client bets cache
-    this.cachedBetsList = null;
-    this.cachedBetsTime = 0;
-    ClientCache.clearCachedBets();
-    const res = await this.safeJsonFetch(`/api/bets/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    return Boolean(res && res.success);
+    const nowMs = Date.now();
+    const prev = this.cachedBetsList || ClientCache.getCachedBetsSync()?.data || [];
+    const nextList = prev.filter((b) => b.id !== id);
+    this.cachedBetsList = nextList;
+    this.cachedBetsTime = nowMs;
+    ClientCache.setCachedBets(nextList);
+
+    try {
+      await queueMutation('bets', id, 'delete', { id }, nowMs);
+      return true;
+    } catch {
+      const res = await this.safeJsonFetch(`/api/bets/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      return Boolean(res && res.success);
+    }
   }
 
   public static async getLeagueVolatilities(): Promise<{
@@ -2837,12 +2785,19 @@ export class EngineService {
     colorTheme?: string;
     favoriteLeagues?: FavoriteLeagueEntry[];
   }): Promise<boolean> {
+    void queueMutation(
+      'user_preferences',
+      'current_user',
+      'upsert',
+      prefs as Record<string, any>,
+      Date.now()
+    );
     const res = await this.safeJsonFetch('/api/account/preferences', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(prefs),
     });
-    return Boolean(res?.success);
+    return Boolean(res?.success) || (typeof navigator !== 'undefined' && !navigator.onLine);
   }
 
   public static async requestEmailVerificationCode(email: string): Promise<{

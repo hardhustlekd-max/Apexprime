@@ -23,8 +23,6 @@ import {
   getSqliteGateState,
   isLoadDataEnabled,
   isSqliteEnabled,
-  persistLoggingGateFile,
-  readPersistedLoggingGate,
   replaceSqliteDbFromFile,
 } from '../core/sqliteClient.js';
 import { getPersistentStorageInfo, getPersistentVolumeUsage } from '../core/dataDir.js';
@@ -34,42 +32,31 @@ import { flashscoreScraperService } from '../services/flashscoreScraperService.j
 import { melbetOddsService } from '../services/melbetOddsService.js';
 import { syncJobService } from '../services/syncJobService.js';
 import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
-import { loggerService } from '../services/loggerService.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { computeLeagueVolatilities } from '../core/leagueVolatility.js';
 import { invalidatePublicPerformanceCache } from '../services/publicMetricsService.js';
 import { hydrationWorkerService } from '../services/hydrationWorkerService.js';
 import { completenessService } from '../core/completenessService.js';
+import { loggerService } from '../services/loggerService.js';
 
 export const settingsRouter = Router();
 settingsRouter.use(requireAuth);
 
 settingsRouter.get('/', (req, res) => {
   try {
-    const loggingGate = readPersistedLoggingGate();
     if (!isSqliteEnabled()) {
       return res.json({
         success: true,
         sqliteBlocked: true,
         sqliteGate: getSqliteGateState(),
-        autoLoggingEnvForced: loggingGate.envForced,
-        settings: {
-          ...DEFAULT_ENGINE_SETTINGS,
-          disableAutoLogging: loggingGate.disableAutoLogging,
-        },
+        settings: { ...DEFAULT_ENGINE_SETTINGS },
       });
     }
     const settings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
     res.json({
       success: true,
       sqliteBlocked: false,
-      autoLoggingEnvForced: loggingGate.envForced,
-      settings: {
-        ...settings,
-        disableAutoLogging: loggingGate.envForced
-          ? true
-          : (settings.disableAutoLogging ?? loggingGate.disableAutoLogging),
-      },
+      settings,
     });
   } catch (err: any) {
     console.error('[SettingsRouter] Failed to get settings:', err);
@@ -83,7 +70,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
   const stats = getSqliteDbStats();
   const gate = getSqliteGateState();
   const scrapingGate = getScrapingGateState();
-  const loggingGate = readPersistedLoggingGate();
   const storageInfo = getPersistentStorageInfo();
   const volumeUsage = getPersistentVolumeUsage();
   const runtime = getRuntimeMemoryStats();
@@ -91,8 +77,6 @@ const getStorageStatusHandler = (_req: any, res: any) => {
   res.json({
     success: true,
     loadDataEnabled,
-    autoLoggingDisabled: loggerService.isAutoLoggingDisabled(),
-    autoLoggingEnvForced: loggingGate.envForced,
     sqliteGate: gate,
     scrapingGate,
     storage: storageInfo,
@@ -450,13 +434,6 @@ settingsRouter.post(
       flashscoreScraperService.clearCaches();
       invalidatePublicPerformanceCache();
 
-      loggerService.addLog({
-        level: 'SUCCESS',
-        category: 'DATABASE',
-        source: 'BrowserDbSync',
-        message: `Restored SQLite database from browser storage (${(restoreResult.sizeBytes / (1024 * 1024)).toFixed(2)} MB, ${restoreResult.tableCounts['predictions'] || 0} predictions)`,
-      });
-
       return res.json({
         success: true,
         message: 'Database successfully restored from browser storage.',
@@ -489,7 +466,6 @@ const toggleLoadDataHandler = async (req: any, res: any) => {
     const requestedEnabled = Boolean(req.body?.enabled);
 
     if (requestedEnabled) {
-      const gateBefore = getSqliteGateState();
       enableLoadDataManually();
       await db.init();
       db.purgeSimulationLeagues();
@@ -504,15 +480,6 @@ const toggleLoadDataHandler = async (req: any, res: any) => {
       const merged = getLoadDataGateState();
       const stats = getSqliteDbStats();
       invalidatePublicPerformanceCache();
-
-      loggerService.addLog({
-        level: 'SUCCESS',
-        category: 'DATABASE',
-        source: 'LoadDataGate',
-        message: gateBefore.dbExists
-          ? `Load Data switched ON (${stats.sizeMB} MB loaded from ${DB_PATH}; live scraping enabled)`
-          : `Load Data switched ON and SQLite initialized at ${DB_PATH}`,
-      });
 
       return res.json({
         success: true,
@@ -541,13 +508,6 @@ const toggleLoadDataHandler = async (req: any, res: any) => {
       fixturesWorkerService.invalidate();
       flashscoreScraperService.clearCaches();
       fixturesWorkerService.clearLiveCache();
-
-      loggerService.addLog({
-        level: 'INFO',
-        category: 'DATABASE',
-        source: 'LoadDataGate',
-        message: 'Load Data switched OFF (SQLite closed & scraping blocked).',
-      });
 
       return res.json({
         success: true,
@@ -617,9 +577,6 @@ settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
       }
       updated.favoriteLeagues = updated.favoriteLeagues.slice(0, 200);
     }
-    if (updated.disableAutoLogging !== undefined && typeof updated.disableAutoLogging !== 'boolean') {
-      return res.status(400).json({ success: false, error: 'disableAutoLogging must be a boolean.' });
-    }
     const isAdmin = String(req.authUser?.role || 'user').toLowerCase() === 'admin';
 
     // Always persist personal preferences per user in authDb
@@ -639,40 +596,15 @@ settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
       });
     }
 
-    const loggingGate = readPersistedLoggingGate();
-    if (updated.disableAutoLogging === false && loggingGate.envForced) {
-      return res.status(409).json({
-        success: false,
-        envForced: true,
-        autoLoggingDisabled: true,
-        error: 'Auto logging is locked off by DISABLE_AUTO_LOGGING environment variable or CLI flag.',
-      });
-    }
-
     if (!isSqliteEnabled()) {
-      let nextDisabled = loggingGate.disableAutoLogging;
-      if (isAdmin && updated.disableAutoLogging !== undefined) {
-        nextDisabled = loggingGate.envForced ? true : updated.disableAutoLogging;
-        if (!loggingGate.envForced) {
-          persistLoggingGateFile(updated.disableAutoLogging);
-        }
-        loggerService.setAutoLoggingDisabled(nextDisabled);
-      }
       return res.json({
         success: true,
         sqliteBlocked: true,
-        autoLoggingEnvForced: loggingGate.envForced,
         settings: {
           ...DEFAULT_ENGINE_SETTINGS,
           ...updated,
-          disableAutoLogging: nextDisabled,
         },
-        message:
-          updated.disableAutoLogging !== undefined
-            ? nextDisabled
-              ? 'Auto terminal logging disabled (blocked completely).'
-              : 'Auto terminal logging re-enabled.'
-            : 'Personal preferences saved.',
+        message: 'Personal preferences saved.',
       });
     }
 
@@ -680,22 +612,17 @@ settingsRouter.put('/', (req: AuthenticatedRequest, res) => {
     const newSettings: EngineSettings = {
       ...current,
       ...updated,
-      disableAutoLogging: loggingGate.envForced
-        ? true
-        : (updated.disableAutoLogging ?? current.disableAutoLogging ?? loggingGate.disableAutoLogging),
     };
 
     if (isAdmin) {
       db.saveSettings(newSettings);
-      const nonLoggingKeysChanged = updatedKeys.some((k) => k !== 'disableAutoLogging');
-      if (nonLoggingKeysChanged) {
+      if (updatedKeys.length > 0) {
         fixturesWorkerService.invalidate();
       }
     }
 
     res.json({
       success: true,
-      autoLoggingEnvForced: loggingGate.envForced,
       settings: newSettings,
       message: 'Engine settings updated successfully',
     });
@@ -781,13 +708,6 @@ settingsRouter.post('/volatility/calibrate', requireAdmin, async (_req, res) => 
     const calibratedCount = saved.filter((r) => !r.is_fallback).length;
     const fallbackCount = saved.filter((r) => r.is_fallback).length;
 
-    loggerService.addLog({
-      level: 'SUCCESS',
-      category: 'PREDICTION',
-      source: 'VolatilityCalibrator',
-      message: `Calibrated League Volatility (V_L) across ${saved.length} competitions (${calibratedCount} calibrated >=100 matches, ${fallbackCount} neutral fallback V_L=1.00, LL_global=${globalLogLoss.toFixed(4)})`,
-    });
-
     return res.json({
       success: true,
       globalLogLoss,
@@ -825,7 +745,7 @@ settingsRouter.post('/clear-all-data', requireAdmin, async (_req, res) => {
     await db.init();
     await predictionsDb.init().catch(() => {});
     fixturesWorkerService.invalidate();
-    loggerService.clearLogs();
+    loggerService.clearErrors();
 
     return res.json({
       success: true,

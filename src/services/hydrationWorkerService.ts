@@ -1,5 +1,5 @@
 import { db } from '../core/db.js';
-import { isSqliteEnabled } from '../core/sqliteClient.js';
+import { isSqliteEnabled, shrinkSqliteMemory } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { isMatchStarted, getFixtureKickoffMs } from '../core/dateUtils.js';
 import { isHardExcludedMatch } from '../core/leagueMapper.js';
@@ -444,12 +444,14 @@ export class HydrationWorkerService {
       fixturesWorkerService.trimIdleMemory();
       melbetOddsService.trimIdleCaches(true);
       ServerEngine.invalidateHistoricalUniverseCache();
+      completenessService.invalidateCache();
+      shrinkSqliteMemory(true);
       if (typeof global.gc === 'function') {
         try {
           global.gc();
         } catch {}
       }
-      this.scheduleNextTick(15_000);
+      this.scheduleNextTick(20_000);
       return;
     }
 

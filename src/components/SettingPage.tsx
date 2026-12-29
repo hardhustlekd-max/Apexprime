@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Database,
   Palette,
-  Terminal as TerminalIcon,
   TrendingUp,
   Trophy,
 } from 'lucide-react';
@@ -108,13 +107,11 @@ interface SettingPageProps {
   };
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
-  onOpenTerminal?: () => void;
   onRefreshMetrics?: () => void | Promise<void>;
   sqliteGate?: SqliteGateState | null;
   scrapingGate?: ScrapingGateState | null;
   loadDataEnabled?: boolean;
   isTogglingLoadData?: boolean;
-  autoLoggingEnvForced?: boolean;
   onToggleLoadData?: (enabled: boolean) => Promise<void> | void;
   onTriggerSavedOverlay?: (message?: string) => void;
   onShowToast?: (message: string, type?: 'success' | 'info' | 'danger') => void;
@@ -140,13 +137,11 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   stats,
   theme,
   onToggleTheme,
-  onOpenTerminal,
   onRefreshMetrics,
   sqliteGate,
   scrapingGate,
   loadDataEnabled,
   isTogglingLoadData = false,
-  autoLoggingEnvForced = false,
   onToggleLoadData,
   onShowToast,
   authUser,
@@ -212,40 +207,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [isLoadingVolatility, setIsLoadingVolatility] = useState<boolean>(false);
   const [isCalibratingVolatility, setIsCalibratingVolatility] = useState<boolean>(false);
   const [volatilityMessage, setVolatilityMessage] = useState<string | null>(null);
-
-  const [disableAutoLoggingLocal, setDisableAutoLoggingLocal] = useState<boolean>(
-    Boolean(settings?.disableAutoLogging)
-  );
-  const [isTogglingDisableAutoLogging, setIsTogglingDisableAutoLogging] = useState<boolean>(false);
-
-  useEffect(() => {
-    if (settings?.disableAutoLogging !== undefined) {
-      setDisableAutoLoggingLocal(Boolean(settings.disableAutoLogging));
-    }
-  }, [settings?.disableAutoLogging]);
-
-  const handleToggleDisableAutoLogging = async (disabled: boolean) => {
-    if (autoLoggingEnvForced && !disabled) {
-      onShowToast?.(
-        'Auto logging is locked off by DISABLE_AUTO_LOGGING env var or --disable-auto-logging flag.',
-        'info'
-      );
-      return;
-    }
-    const prevValue = disableAutoLoggingLocal;
-    setDisableAutoLoggingLocal(disabled);
-    setIsTogglingDisableAutoLogging(true);
-    try {
-      const result = await onSaveSettings({ disableAutoLogging: disabled }, { skipOverlay: true });
-      if (result === false) {
-        setDisableAutoLoggingLocal(prevValue);
-      }
-    } catch {
-      setDisableAutoLoggingLocal(prevValue);
-    } finally {
-      setIsTogglingDisableAutoLogging(false);
-    }
-  };
   const [volatilitySearch, setVolatilitySearch] = usePersistedState<string>(
     'settings.volatilitySearch',
     ''
@@ -700,18 +661,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
 
             <div className="flex items-center gap-2 shrink-0">
               <PWAInstallButton />
-              {isAdmin && onOpenTerminal && (
-                <Button
-                  id="settings-open-terminal-btn"
-                  variant="secondary"
-                  size="sm"
-                  onClick={onOpenTerminal}
-                  title="Open terminal logs"
-                >
-                  <TerminalIcon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Terminal</span>
-                </Button>
-              )}
             </div>
           </div>
 
@@ -811,10 +760,6 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                   setIsConfirmingWipeAll={setIsConfirmingWipeAll}
                   isWipingAll={isWipingAll}
                   onConfirmFactoryReset={() => void handleClearAllVolumeAndCache()}
-                  disableAutoLogging={disableAutoLoggingLocal}
-                  isTogglingDisableAutoLogging={isTogglingDisableAutoLogging}
-                  autoLoggingEnvForced={autoLoggingEnvForced}
-                  onToggleDisableAutoLogging={(disabled) => void handleToggleDisableAutoLogging(disabled)}
                 />
               )}
 

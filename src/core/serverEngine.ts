@@ -29,8 +29,8 @@ import {
   buildH2HProjectionKey,
   projectSingleH2HMeasurementToHistorical,
 } from './feedParser.js';
-import { checkpointSqliteWal, isSqliteEnabled, sqliteDb } from './sqliteClient.js';
-import { runtimeConstraints } from './runtimeProfile.js';
+import { checkpointSqliteWal, isSqliteEnabled, shrinkSqliteMemory, sqliteDb } from './sqliteClient.js';
+import { isMemoryPressured, runtimeConstraints } from './runtimeProfile.js';
 import {
   buildLeagueVolatilityLookup,
   computeLeagueVolatilities,
@@ -44,7 +44,12 @@ import {
   resolveLeagueRule,
 } from './leagueRules.js';
 import { CalibrationProfile, getActiveCalibrationProfile, setActiveCalibrationProfile } from './calibration.js';
-import { recalibrateAndSaveLiveProfile, recalibrateOddsAnchoredLiveProfile } from './backtestEngine.js';
+import {
+  recalibrateAndSaveLiveProfile,
+  recalibrateAndSaveLiveProfileAsync,
+  recalibrateOddsAnchoredLiveProfile,
+  recalibrateOddsAnchoredLiveProfileAsync,
+} from './backtestEngine.js';
 
 interface StandingsLookupIndex {
   byUrl: Map<string, LeagueStandingTable>;
@@ -332,8 +337,10 @@ export class ServerEngine {
       source: 'ServerEngine',
       message: `Retrieved unified historical universe (last 2 seasons strictly enforced): ${universe.length} matches (from ${totalBeforeFilter} total)`,
     });
-    if (canUseCache && signature) {
+    if (canUseCache && signature && !isMemoryPressured('soft')) {
       this.universeCache = { signature, matches: universe, builtAt: Date.now() };
+    } else if (isMemoryPressured('soft')) {
+      this.universeCache = null;
     }
     return universe;
   }
@@ -672,6 +679,79 @@ export class ServerEngine {
           }
         }
       } catch {}
+      if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
+        global.gc();
+      }
+    }
+
+    if (oddsCalProfile) {
+      setActiveCalibrationProfile(oddsCalProfile);
+    }
+
+    return activeProfile ?? null;
+  }
+
+  public static async ensureCalibrationProfileFreshAsync(
+    matchesOverride?: HistoricalMatch[],
+    options?: {
+      force?: boolean;
+      quiet?: boolean;
+      onProgress?: (text: string) => void;
+      shouldCancel?: () => boolean;
+    }
+  ): Promise<CalibrationProfile | null> {
+    let activeProfile = isSqliteEnabled()
+      ? db.getCalibrationProfile() || getActiveCalibrationProfile()
+      : getActiveCalibrationProfile();
+    const calAgeMs = activeProfile?.fittedAt ? Date.now() - Date.parse(activeProfile.fittedAt) : Infinity;
+    const isStale = !activeProfile || !Number.isFinite(calAgeMs) || calAgeMs > 72 * 60 * 60 * 1000;
+
+    if ((options?.force || isStale) && !options?.shouldCancel?.()) {
+      const allMatches = matchesOverride ?? this.getUnifiedHistoricalUniverse();
+      if (allMatches.length >= 250) {
+        try {
+          options?.onProgress?.('Fitting baseline Platt calibration profile...');
+          const recalibrated = await recalibrateAndSaveLiveProfileAsync(allMatches, {
+            onProgress: (done, total) => {
+              options?.onProgress?.(`Fitting baseline Platt calibration (${done}/${total} samples)...`);
+            },
+            shouldCancel: options?.shouldCancel,
+          });
+          if (recalibrated) {
+            activeProfile = recalibrated;
+          }
+        } catch {}
+        shrinkSqliteMemory(false);
+        if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
+          global.gc();
+        }
+      }
+    }
+
+    if (activeProfile) {
+      setActiveCalibrationProfile(activeProfile);
+    }
+
+    let oddsCalProfile = isSqliteEnabled()
+      ? db.getOddsAnchoredCalibrationProfile() || getActiveCalibrationProfile('ODDS_ANCHORED')
+      : getActiveCalibrationProfile('ODDS_ANCHORED');
+    const oddsCalAgeMs = oddsCalProfile?.fittedAt ? Date.now() - Date.parse(oddsCalProfile.fittedAt) : Infinity;
+    const isOddsCalStale = !oddsCalProfile || !Number.isFinite(oddsCalAgeMs) || oddsCalAgeMs > 72 * 60 * 60 * 1000;
+
+    if (isSqliteEnabled() && (options?.force || isOddsCalStale) && !options?.shouldCancel?.()) {
+      try {
+        options?.onProgress?.('Fitting Melbet odds-anchored calibration profile...');
+        const recalibratedOdds = await recalibrateOddsAnchoredLiveProfileAsync(matchesOverride, {
+          onProgress: (done, total) => {
+            options?.onProgress?.(`Fitting Melbet odds calibration (${done}/${total} settled matches)...`);
+          },
+          shouldCancel: options?.shouldCancel,
+        });
+        if (recalibratedOdds) {
+          oddsCalProfile = recalibratedOdds;
+        }
+      } catch {}
+      shrinkSqliteMemory(false);
       if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
         global.gc();
       }
@@ -1267,7 +1347,10 @@ export class ServerEngine {
     if (options?.precomputedCalibrationProfile !== undefined) {
       activeCalProfile = options.precomputedCalibrationProfile;
     } else {
-      activeCalProfile = this.ensureCalibrationProfileFresh(allMatches, { quiet: false });
+      activeCalProfile = await this.ensureCalibrationProfileFreshAsync(allMatches, {
+        quiet: false,
+        shouldCancel: options?.shouldCancel,
+      });
       await yieldToLoop();
     }
 
@@ -1666,6 +1749,7 @@ export class ServerEngine {
       standingsStrengthIndex = null;
       if (!collectFixtures || runtimeConstraints.isLowMemoryMode) {
         this.invalidateHistoricalUniverseCache();
+        shrinkSqliteMemory(runtimeConstraints.isLowMemoryMode);
         if (typeof global.gc === 'function') {
           global.gc();
         }
@@ -1722,19 +1806,21 @@ export class ServerEngine {
 
     this.calibrationBootstrapInFlight = true;
     setTimeout(() => {
-      try {
-        if (!isSqliteEnabled()) return;
-        const allMatches = this.getUnifiedHistoricalUniverse();
-        if (allMatches.length < 50) return;
+      (async () => {
+        try {
+          if (!isSqliteEnabled() || isMemoryPressured('soft')) return;
+          const allMatches = this.getUnifiedHistoricalUniverse();
+          if (allMatches.length < 50) return;
 
-        const settings = db.getSettings() || { ...DEFAULT_ENGINE_SETTINGS };
-        this.ensureVolatilitiesAndRulesFresh(allMatches, settings);
-        this.ensureCalibrationProfileFresh(allMatches, { quiet: true });
-      } catch (err: any) {
-        console.warn('[ServerEngine] Background calibration bootstrap notice:', err?.message || err);
-      } finally {
-        this.calibrationBootstrapInFlight = false;
-      }
+          const settings = db.getSettings() || { ...DEFAULT_ENGINE_SETTINGS };
+          this.ensureVolatilitiesAndRulesFresh(allMatches, settings);
+          await this.ensureCalibrationProfileFreshAsync(allMatches, { quiet: true });
+        } catch (err: any) {
+          console.warn('[ServerEngine] Background calibration bootstrap notice:', err?.message || err);
+        } finally {
+          this.calibrationBootstrapInFlight = false;
+        }
+      })();
     }, 1200);
   }
 

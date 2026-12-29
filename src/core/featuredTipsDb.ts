@@ -440,7 +440,8 @@ class FeaturedTipsDatabase {
             conviction_tier = ?, conviction_score = ?, league_accuracy = ?,
             steam_delta = ?, tiers_json = ?,
             effective_prob = ?, consensus_gap = ?, completeness_score = ?, market_tier = ?,
-            raw_model_prob = ?, calibrated_prob = ?, devigged_market_prob = ?, overround = ?, regime = ?
+            raw_model_prob = ?, calibrated_prob = ?, devigged_market_prob = ?, overround = ?, regime = ?,
+            updated_at = ?, deleted_at = NULL
         WHERE id = ?
       `);
 
@@ -459,9 +460,16 @@ class FeaturedTipsDatabase {
         UPDATE featured_accumulators
         SET regime = ?, label = ?, target_min_odds = ?, target_max_odds = ?, leg_count = ?,
             total_odds = ?, combined_prob = ?, avg_ev_edge = ?,
-            recommended_stake_fraction = ?, legs_json = ?
+            recommended_stake_fraction = ?, legs_json = ?, updated_at = ?, deleted_at = NULL
         WHERE id = ?
       `);
+      const touchLegSyncStmt = sqliteDb.prepare(
+        'UPDATE featured_tip_legs SET updated_at = ?, deleted_at = NULL WHERE id = ?'
+      );
+      const touchAccaSyncStmt = sqliteDb.prepare(
+        'UPDATE featured_accumulators SET updated_at = ?, deleted_at = NULL WHERE id = ?'
+      );
+      const nowMs = Date.now();
 
       const tx = sqliteDb.transaction(() => {
         for (const leg of legs) {
@@ -515,6 +523,7 @@ class FeaturedTipsDatabase {
               now,
               null
             );
+            touchLegSyncStmt.run(nowMs, leg.id);
             changed = true;
           } else {
             const existingStarted = isMatchStarted({
@@ -550,6 +559,7 @@ class FeaturedTipsDatabase {
                 leg.deviggedMarketProb ?? null,
                 leg.overround ?? null,
                 leg.regime ?? null,
+                nowMs,
                 existing.id
               );
               changed = true;
@@ -588,6 +598,7 @@ class FeaturedTipsDatabase {
               now,
               null
             );
+            touchAccaSyncStmt.run(nowMs, accId);
             changed = true;
           } else if (existing.status === 'PENDING' && !existing.snapshot_locked) {
             const prevLegs = safeParseJson<FeaturedAccumulatorLegItem[]>(existing.legs_json, []);
@@ -611,6 +622,7 @@ class FeaturedTipsDatabase {
                 acc.avgEvEdge,
                 acc.recommendedStakeFraction,
                 legsJson,
+                nowMs,
                 accId
               );
               changed = true;

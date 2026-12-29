@@ -121,7 +121,7 @@ class LeaguePerformanceDatabase {
     if (!isSqliteEnabled()) return map;
     try {
       const row = sqliteDb
-        .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+        .prepare('SELECT value FROM app_settings WHERE key = ? AND deleted_at IS NULL LIMIT 1')
         .get(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY) as { value?: string } | undefined;
       const parsed = safeParseJson<Record<string, ImportedLeagueOutcomeAggregate>>(row?.value, {});
       if (parsed && typeof parsed === 'object') {
@@ -150,9 +150,10 @@ class LeaguePerformanceDatabase {
       for (const [k, v] of map.entries()) {
         obj[k] = v;
       }
+      const nowMs = Date.now();
       sqliteDb
-        .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
-        .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY, JSON.stringify(obj));
+        .prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at, deleted_at) VALUES (?, ?, ?, NULL)')
+        .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY, JSON.stringify(obj), nowMs);
     } catch (err: any) {
       console.warn('[LeaguePerformanceDB] Failed to persist imported league outcomes:', err?.message);
     }
@@ -163,7 +164,7 @@ class LeaguePerformanceDatabase {
     if (!isSqliteEnabled()) return map;
     try {
       const row = sqliteDb
-        .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+        .prepare('SELECT value FROM app_settings WHERE key = ? AND deleted_at IS NULL LIMIT 1')
         .get(MANUAL_LEAGUE_RANKING_OVERRIDES_KEY) as { value?: string } | undefined;
       const parsed = safeParseJson<Record<string, ManualLeagueRankingOverrideEntry>>(row?.value, {});
       if (parsed && typeof parsed === 'object') {
@@ -196,9 +197,10 @@ class LeaguePerformanceDatabase {
       for (const [k, v] of map.entries()) {
         obj[k] = v;
       }
+      const nowMs = Date.now();
       sqliteDb
-        .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
-        .run(MANUAL_LEAGUE_RANKING_OVERRIDES_KEY, JSON.stringify(obj));
+        .prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at, deleted_at) VALUES (?, ?, ?, NULL)')
+        .run(MANUAL_LEAGUE_RANKING_OVERRIDES_KEY, JSON.stringify(obj), nowMs);
     } catch (err: any) {
       console.warn('[LeaguePerformanceDB] Failed to persist manual league overrides:', err?.message);
     }
@@ -413,9 +415,10 @@ class LeaguePerformanceDatabase {
   public clearImportedOutcomes(): PersistedLeaguePerformanceRecord[] {
     if (!isSqliteEnabled()) return [];
     try {
+      const nowMs = Date.now();
       sqliteDb
-        .prepare('DELETE FROM app_settings WHERE key = ?')
-        .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY);
+        .prepare('UPDATE app_settings SET deleted_at = ?, updated_at = ? WHERE key = ? AND deleted_at IS NULL')
+        .run(nowMs, nowMs, IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY);
     } catch {}
     return this.recomputeAndPersistRankings();
   }
@@ -423,13 +426,16 @@ class LeaguePerformanceDatabase {
   public clearAllRankings(): void {
     if (!isSqliteEnabled()) return;
     try {
-      sqliteDb.exec('DELETE FROM league_performance_rankings;');
+      const nowMs = Date.now();
       sqliteDb
-        .prepare('DELETE FROM app_settings WHERE key = ?')
-        .run(IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY);
+        .prepare('UPDATE league_performance_rankings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL')
+        .run(nowMs, nowMs);
       sqliteDb
-        .prepare('DELETE FROM app_settings WHERE key = ?')
-        .run(MANUAL_LEAGUE_RANKING_OVERRIDES_KEY);
+        .prepare('UPDATE app_settings SET deleted_at = ?, updated_at = ? WHERE key = ? AND deleted_at IS NULL')
+        .run(nowMs, nowMs, IMPORTED_LEAGUE_OUTCOMES_SETTINGS_KEY);
+      sqliteDb
+        .prepare('UPDATE app_settings SET deleted_at = ?, updated_at = ? WHERE key = ? AND deleted_at IS NULL')
+        .run(nowMs, nowMs, MANUAL_LEAGUE_RANKING_OVERRIDES_KEY);
       notifyDbMutation();
     } catch (err: any) {
       console.warn('[LeaguePerformanceDB] Failed clearing rankings:', err?.message);
@@ -531,7 +537,10 @@ class LeaguePerformanceDatabase {
 
     if (merged.length === 0) {
       try {
-        sqliteDb.exec('DELETE FROM league_performance_rankings;');
+        const nowMs = Date.now();
+        sqliteDb
+          .prepare('UPDATE league_performance_rankings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL')
+          .run(nowMs, nowMs);
         notifyDbMutation();
       } catch {}
       return [];
@@ -586,15 +595,16 @@ class LeaguePerformanceDatabase {
     }));
 
     try {
-      const insertStmt = sqliteDb.prepare(`
-        INSERT INTO league_performance_rankings (
+      const nowMs = Date.now();
+      const upsertStmt = sqliteDb.prepare(`
+        INSERT OR REPLACE INTO league_performance_rankings (
           league_key, league_code, league_name, country,
           db_won, db_lost, db_void,
           imported_won, imported_lost, imported_void,
           total_won, total_lost, total_void,
           settled_count, win_rate, loss_rate, wilson_score, loss_wilson_score,
           is_top_winning, top_winning_rank, is_most_losing, most_losing_rank,
-          updated_at
+          updated_at, sync_updated_at, deleted_at
         ) VALUES (
           ?, ?, ?, ?,
           ?, ?, ?,
@@ -602,14 +612,16 @@ class LeaguePerformanceDatabase {
           ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?
+          ?, ?, NULL
         )
       `);
 
       const tx = sqliteDb.transaction(() => {
-        sqliteDb.exec('DELETE FROM league_performance_rankings;');
+        sqliteDb
+          .prepare('UPDATE league_performance_rankings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL')
+          .run(nowMs, nowMs);
         for (const rec of records) {
-          insertStmt.run(
+          upsertStmt.run(
             rec.leagueKey,
             rec.leagueCode,
             rec.leagueName,
@@ -632,7 +644,8 @@ class LeaguePerformanceDatabase {
             rec.topWinningRank ?? null,
             rec.isMostLosing ? 1 : 0,
             rec.mostLosingRank ?? null,
-            rec.updatedAt
+            rec.updatedAt,
+            nowMs
           );
         }
       });
@@ -651,6 +664,7 @@ class LeaguePerformanceDatabase {
       const rows = sqliteDb
         .prepare(
           `SELECT * FROM league_performance_rankings
+           WHERE deleted_at IS NULL
            ORDER BY is_top_winning DESC, COALESCE(top_winning_rank, 999) ASC,
                     is_most_losing DESC, COALESCE(most_losing_rank, 999) ASC,
                     win_rate DESC, settled_count DESC`

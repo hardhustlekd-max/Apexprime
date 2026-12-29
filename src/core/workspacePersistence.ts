@@ -24,7 +24,6 @@ export interface WorkspaceRootState {
   viewMode: 'WIREFRAME' | 'CARDS';
   sortBy: WorkspaceSortBy;
   isSettingsOpen: boolean;
-  isTerminalOpen: boolean;
   isLeagueModalOpen: boolean;
   isMobileDetailOpen: boolean;
   betSelections: BetSelection[];

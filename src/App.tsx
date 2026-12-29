@@ -7,7 +7,6 @@ import { LeagueStandings } from './components/LeagueStandings.js';
 import { PredictionHistoryView } from './components/PredictionHistoryView.js';
 import { MatchDetailDrawer, MatchDetailView, clearMatchDetailMemoryCache } from './components/MatchDetailDrawer.js';
 import { SettingPage } from './components/SettingPage.js';
-import { TerminalModal } from './components/TerminalModal.js';
 import { ErrorLogModal } from './components/ErrorLogModal.js';
 import { BottomNavDock } from './components/BottomNavDock.js';
 import { SyncLockOverlay } from './components/SyncLockOverlay.js';
@@ -21,6 +20,7 @@ import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
 import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
 import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, ServerWakeOverlay, Toast } from './components/ui/index.js';
 import { useRailwayWakeGate } from './hooks/useRailwayWakeGate.js';
+import { initSyncEngine, setSyncServerReady } from './services/syncEngine.js';
 import {
   Fixture,
   LeagueGroupDTO,
@@ -96,8 +96,12 @@ export default function App() {
       if (isAuthenticatedRef.current && reloadAllUiDataAfterWakeRef.current) {
         await reloadAllUiDataAfterWakeRef.current();
       }
+      setSyncServerReady(true);
     },
   });
+  useEffect(() => {
+    setSyncServerReady(isServerReady);
+  }, [isServerReady]);
   const isAdmin =
     PUBLIC_ACCESS_MODE ||
     String((authUser as { role?: string | null } | null)?.role || 'user').toLowerCase() === 'admin';
@@ -320,9 +324,6 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(() =>
     getRootWorkspaceState('isSettingsOpen', false)
   );
-  const [isTerminalOpen, setIsTerminalOpen] = useState<boolean>(() =>
-    getRootWorkspaceState('isTerminalOpen', false)
-  );
   const [errorLogs, setErrorLogs] = useState<TerminalLogEntry[]>([]);
   const [isErrorLogModalOpen, setIsErrorLogModalOpen] = useState<boolean>(false);
   const [isLoadingErrorLogs, setIsLoadingErrorLogs] = useState<boolean>(false);
@@ -338,7 +339,6 @@ export default function App() {
   const [scrapingGate, setScrapingGate] = useState<ScrapingGateState | null>(null);
   const [hasResolvedLoadDataGate, setHasResolvedLoadDataGate] = useState<boolean>(false);
   const [isTogglingLoadData, setIsTogglingLoadData] = useState<boolean>(false);
-  const [autoLoggingEnvForced, setAutoLoggingEnvForced] = useState<boolean>(false);
   const [uiReloadEpoch, setUiReloadEpoch] = useState<number>(0);
   const hasCheckedResumeJobRef = useRef<boolean>(false);
   const forceNextFixturesRefreshRef = useRef<boolean>(false);
@@ -469,19 +469,11 @@ export default function App() {
 
   const checkForNewErrorLogs = useCallback(async (silent = false) => {
     if (!isAuthenticated || !isAdmin) return;
-    if (settings?.disableAutoLogging || loggerService.isAutoLoggingDisabled()) {
-      if (lastErrorIdsSigRef.current !== '') {
-        lastErrorIdsSigRef.current = '';
-        setErrorLogs([]);
-      }
-      setIsErrorLogModalOpen(false);
-      return;
-    }
     try {
       if (!silent) {
         setIsLoadingErrorLogs(true);
       }
-      const rawErrs = await EngineService.getTerminalLogs({ level: 'ERROR', limit: 50 });
+      const rawErrs = await EngineService.getErrorLogs(50);
       if (!Array.isArray(rawErrs)) return;
       const errs = rawErrs.filter((e) => !isIgnoredHmrWebSocketError(e.message, e.details));
       const nextSig = errs.map((e) => e.id || `${e.timestamp}:${e.message}`).join('|');
@@ -494,13 +486,13 @@ export default function App() {
         setIsErrorLogModalOpen(true);
       }
     } catch {
-      // Ignore background log polling network hiccups
+      // Ignore background error polling network hiccups
     } finally {
       if (!silent) {
         setIsLoadingErrorLogs(false);
       }
     }
-  }, [isAuthenticated, isAdmin, settings?.disableAutoLogging, isIgnoredHmrWebSocketError]);
+  }, [isAuthenticated, isAdmin, isIgnoredHmrWebSocketError]);
 
   const handleDismissErrorLogModal = useCallback(() => {
     for (const err of errorLogs) {
@@ -1021,35 +1013,17 @@ export default function App() {
         storageData.loadDataEnabled ?? (nextSqliteGate?.enabled && nextScrapingGate?.enabled)
       );
       EngineService.setClientLoadDataEnabled(gateEnabled, true);
-      const storageAutoLoggingDisabled =
-        typeof storageData.autoLoggingDisabled === 'boolean'
-          ? storageData.autoLoggingDisabled
-          : undefined;
-      if (typeof storageData.autoLoggingEnvForced === 'boolean') {
-        setAutoLoggingEnvForced(storageData.autoLoggingEnvForced);
-      }
-      if (storageAutoLoggingDisabled === true) {
-        lastErrorIdsSigRef.current = '';
-        setErrorLogs([]);
-        setIsErrorLogModalOpen(false);
-      }
 
       if (!gateEnabled) {
         setSettings((prev) =>
-          prev
-            ? storageAutoLoggingDisabled !== undefined &&
-              prev.disableAutoLogging !== storageAutoLoggingDisabled
-              ? { ...prev, disableAutoLogging: storageAutoLoggingDisabled }
-              : prev
-            : {
-                rollingMatchWindow: 15,
-                safeWinThreshold: 0.72,
-                homeAdvantageFactor: 1.12,
-                formDecayRate: 0.85,
-                autoSyncDaily: true,
-                disableAutoLogging: Boolean(storageAutoLoggingDisabled),
-                colorTheme: accountPrefs?.colorTheme as EngineSettings['colorTheme'],
-              }
+          prev || {
+            rollingMatchWindow: 15,
+            safeWinThreshold: 0.72,
+            homeAdvantageFactor: 1.12,
+            formDecayRate: 0.85,
+            autoSyncDaily: true,
+            colorTheme: accountPrefs?.colorTheme as EngineSettings['colorTheme'],
+          }
         );
         if (Array.isArray(accountPrefs?.favoriteLeagues)) {
           lastSyncedFavKeyRef.current = accountPrefs.favoriteLeagues
@@ -1078,9 +1052,6 @@ export default function App() {
         ...sData,
         ...(accountPrefs?.colorTheme
           ? { colorTheme: accountPrefs.colorTheme as EngineSettings['colorTheme'] }
-          : {}),
-        ...(storageAutoLoggingDisabled !== undefined && sData?.disableAutoLogging === undefined
-          ? { disableAutoLogging: storageAutoLoggingDisabled }
           : {}),
       };
       setSettings(mergedSettings);
@@ -1388,7 +1359,6 @@ export default function App() {
       viewMode,
       sortBy,
       isSettingsOpen,
-      isTerminalOpen,
       isLeagueModalOpen,
       isMobileDetailOpen,
       betSelections,
@@ -1405,7 +1375,6 @@ export default function App() {
     viewMode,
     sortBy,
     isSettingsOpen,
-    isTerminalOpen,
     isLeagueModalOpen,
     isMobileDetailOpen,
     betSelections,
@@ -1643,7 +1612,6 @@ export default function App() {
     if (!isAuthenticated) {
       clearAllUiData();
       setIsSettingsOpen(false);
-      setIsTerminalOpen(false);
       setIsAccountModalOpen(false);
       setIsErrorLogModalOpen(false);
       setErrorLogs([]);
@@ -1662,6 +1630,7 @@ export default function App() {
       applyColorTheme(getActiveColorThemeId());
       if (!isAuthenticated || !isServerReady) return;
 
+      initSyncEngine();
       await fetchSettingsAndProviders();
       if (isCancelled) return;
 
@@ -1683,8 +1652,7 @@ export default function App() {
         return;
       }
       if (isAuthenticated && isAdmin) {
-        void EngineService.recordTerminalLog({
-          level: 'ERROR',
+        void EngineService.recordErrorLog({
           category: 'ENGINE',
           source: 'BrowserWindow',
           message: event.message || 'Unhandled browser runtime error',
@@ -1702,8 +1670,7 @@ export default function App() {
         return;
       }
       if (isAuthenticated && isAdmin) {
-        void EngineService.recordTerminalLog({
-          level: 'ERROR',
+        void EngineService.recordErrorLog({
           category: 'ENGINE',
           source: 'BrowserPromise',
           message: msg,
@@ -1728,7 +1695,7 @@ export default function App() {
       void checkForNewErrorLogs(true);
     },
     30000,
-    isAuthenticated && isAdmin && !settings?.disableAutoLogging,
+    isAuthenticated && isAdmin,
     { runOnVisible: false }
   );
 
@@ -1884,7 +1851,7 @@ export default function App() {
       }
       return true;
     }
-    if (!isLoadDataEnabled && newSettings.disableAutoLogging === undefined) {
+    if (!isLoadDataEnabled) {
       if (newSettings.colorTheme && !options?.skipOverlay) {
         triggerSavedOverlay('Preferences Saved');
         return true;
@@ -1892,22 +1859,15 @@ export default function App() {
       showNotification('Turn on Load Data before modifying database settings.', 'info');
       return false;
     }
-    const keys = Object.keys(newSettings);
-    const isLoggingOnlyUpdate = keys.length > 0 && keys.every((k) => k === 'disableAutoLogging');
     try {
       const updated = await EngineService.updateSettings(newSettings);
       if (updated) {
         setSettings((prev) => (prev ? { ...prev, ...updated } : updated));
-        if (updated.disableAutoLogging === true) {
-          lastErrorIdsSigRef.current = '';
-          setErrorLogs([]);
-          setIsErrorLogModalOpen(false);
-        }
       }
       if (!options?.skipOverlay) {
         triggerSavedOverlay('Settings Saved');
       }
-      if (!isLoggingOnlyUpdate && isLoadDataEnabled) {
+      if (isLoadDataEnabled) {
         await fetchFixtures({ forceRefresh: true });
         await fetchSettingsAndProviders();
       }
@@ -2160,8 +2120,6 @@ export default function App() {
   }, []);
   const handleOpenSettings = useCallback(() => setIsSettingsOpen(true), []);
   const handleCloseSettings = useCallback(() => setIsSettingsOpen(false), []);
-  const handleOpenTerminal = useCallback(() => setIsTerminalOpen(true), []);
-  const handleCloseTerminal = useCallback(() => setIsTerminalOpen(false), []);
   const handleOpenLeagueModal = useCallback(() => setIsLeagueModalOpen(true), []);
   const handleRefreshErrorLogs = useCallback(() => void checkForNewErrorLogs(false), [checkForNewErrorLogs]);
   const handleCloseMobileDetail = useCallback(() => {
@@ -2174,7 +2132,6 @@ export default function App() {
   const handleSignedOutOrDeleted = useCallback(async () => {
     setIsAccountModalOpen(false);
     setIsSettingsOpen(false);
-    setIsTerminalOpen(false);
     setIsErrorLogModalOpen(false);
     getSharedBackNavigationCoordinator().resetViewHistory();
     clearInMemoryAuthToken();
@@ -2285,7 +2242,6 @@ export default function App() {
           onSelectTab={handleSelectTab}
           selectedLeague={selectedLeague}
           onSelectLeague={handleSelectLeague}
-          onOpenTerminal={isAdmin ? handleOpenTerminal : undefined}
           onOpenLeagueModal={handleOpenLeagueModal}
           theme={theme}
           onToggleTheme={toggleTheme}
@@ -2354,7 +2310,6 @@ export default function App() {
                   !isRailwayWakeOverlayOpen &&
                   (isLoadDataBlocked || isTogglingLoadData) &&
                   !isSettingsOpen &&
-                  !isTerminalOpen &&
                   !isErrorLogModalOpen &&
                   !isAccountModalOpen &&
                   !isProcessingActive
@@ -2529,26 +2484,7 @@ export default function App() {
         />
       )}
 
-      {/* Terminal Logs Modal (Mounted Only When Open) */}
-      {isTerminalOpen && (
-        <TerminalModal
-          isOpen={isTerminalOpen}
-          onClose={handleCloseTerminal}
-          onAutoLoggingChanged={(disabled, envForced) => {
-            setSettings((prev) => (prev ? { ...prev, disableAutoLogging: disabled } : prev));
-            if (typeof envForced === 'boolean') {
-              setAutoLoggingEnvForced(envForced);
-            }
-            if (disabled) {
-              lastErrorIdsSigRef.current = '';
-              setErrorLogs([]);
-              setIsErrorLogModalOpen(false);
-            }
-          }}
-        />
-      )}
-
-      {/* Auto-Bound Error Log Modal (surfaces SQLite/database/runtime errors immediately) */}
+      {/* Auto-Bound Error Log Modal (surfaces application/database/runtime errors) */}
       {isErrorLogModalOpen && (
         <ErrorLogModal
           isOpen={isErrorLogModalOpen}
@@ -2557,15 +2493,11 @@ export default function App() {
           isLoading={isLoadingErrorLogs}
           onRefresh={handleRefreshErrorLogs}
           onClearErrors={async () => {
-            await EngineService.clearTerminalLogs();
+            await EngineService.clearErrorLogs();
             acknowledgedErrorIdsRef.current.clear();
             lastErrorIdsSigRef.current = '';
             setErrorLogs([]);
             setIsErrorLogModalOpen(false);
-          }}
-          onOpenTerminal={() => {
-            handleDismissErrorLogModal();
-            setIsTerminalOpen(true);
           }}
         />
       )}
@@ -2585,20 +2517,11 @@ export default function App() {
           onToggleTheme={toggleTheme}
           isSyncingData={isProcessingActive}
           onCalculatePredictions={handleCalculatePredictions}
-          onOpenTerminal={
-            isAdmin
-              ? () => {
-                  setIsSettingsOpen(false);
-                  setIsTerminalOpen(true);
-                }
-              : undefined
-          }
           onRefreshMetrics={handleRefresh}
           sqliteGate={sqliteGate}
           scrapingGate={scrapingGate}
           loadDataEnabled={isLoadDataEnabled}
           isTogglingLoadData={isTogglingLoadData}
-          autoLoggingEnvForced={autoLoggingEnvForced}
           onToggleLoadData={handleToggleLoadData}
           onTriggerSavedOverlay={triggerSavedOverlay}
           onShowToast={showNotification}

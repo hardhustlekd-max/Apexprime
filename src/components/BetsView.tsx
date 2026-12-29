@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import { Fixture, SlipBet } from '../core/types.js';
+import { hasIndexedDbSupport, localDb } from '../core/localDb.js';
 import { EngineService } from '../services/engineService.js';
 import { formatBirr } from '../core/formatters.js';
 import { usePersistedState, useVisibilityPausedInterval } from '../core/workspacePersistence.js';
@@ -34,11 +36,31 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
   }
   const initialBets = initialBetsRef.current;
 
+  const liveDbBets = useLiveQuery(async () => {
+    if (!hasIndexedDbSupport() || !isLoadDataEnabled) return undefined;
+    try {
+      const rows = await localDb.bets.toArray();
+      return rows
+        .filter((r) => r.deleted_at === null || r.deleted_at === undefined)
+        .sort((a, b) => String(b.placedAt || '').localeCompare(String(a.placedAt || '')));
+    } catch {
+      return undefined;
+    }
+  }, [isLoadDataEnabled]);
+
   const [bets, setBets] = useState<SlipBet[]>(() => initialBets || []);
   const [isLoading, setIsLoading] = useState<boolean>(
     () => Boolean(isLoadDataEnabled && initialBets === null)
   );
   const [isLiveSyncing, setIsLiveSyncing] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (Array.isArray(liveDbBets)) {
+      hasLoadedOnceRef.current = true;
+      setBets(liveDbBets);
+      setIsLoading(false);
+    }
+  }, [liveDbBets]);
   const [filterStatus, setFilterStatus] = usePersistedState<'ALL' | 'PENDING' | 'WON' | 'LOST' | 'VOID'>(
     'bets.filterStatus',
     'ALL'

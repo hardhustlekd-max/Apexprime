@@ -7,13 +7,13 @@ import {
   Download,
   HardDrive,
   RefreshCw,
-  Terminal as TerminalIcon,
   Trash2,
   Upload,
   User as UserIcon,
 } from 'lucide-react';
 import { SqliteGateState } from '../../core/types.js';
 import { ACCOUNT_MANAGEMENT_ENABLED } from '../../core/accessConfig.js';
+import { useSyncStatus } from '../../services/syncEngine.js';
 import { Button, ConfirmModal } from '../ui/index.js';
 import {
   SettingsMetricStrip,
@@ -67,10 +67,6 @@ export interface DataSyncSectionProps {
   setIsConfirmingWipeAll: (val: boolean) => void;
   isWipingAll: boolean;
   onConfirmFactoryReset: () => void;
-  disableAutoLogging?: boolean;
-  isTogglingDisableAutoLogging?: boolean;
-  autoLoggingEnvForced?: boolean;
-  onToggleDisableAutoLogging?: (disabled: boolean) => void;
 }
 
 export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
@@ -106,13 +102,29 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
   setIsConfirmingWipeAll,
   isWipingAll,
   onConfirmFactoryReset,
-  disableAutoLogging,
-  isTogglingDisableAutoLogging = false,
-  autoLoggingEnvForced = false,
-  onToggleDisableAutoLogging,
 }) => {
   const [showMirrors, setShowMirrors] = useState(false);
   const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
+  const syncStatus = useSyncStatus();
+
+  const syncBadgeLabel =
+    syncStatus.status === 'syncing'
+      ? 'Syncing...'
+      : syncStatus.status === 'offline'
+      ? 'Offline'
+      : 'Synced';
+  const syncDotClass =
+    syncStatus.status === 'syncing'
+      ? 'bg-[var(--accent-primary)] animate-pulse'
+      : syncStatus.status === 'offline'
+      ? 'bg-[var(--accent-warning)]'
+      : 'bg-[var(--accent-success)]';
+  const syncTextClass =
+    syncStatus.status === 'syncing'
+      ? 'text-theme-primary'
+      : syncStatus.status === 'offline'
+      ? 'text-theme-warning'
+      : 'text-theme-success';
 
   const formatCount = (value: number | string | undefined) => {
     if (value === undefined || value === null || value === '—') return '—';
@@ -129,7 +141,7 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
   const dbPath = storageStatus?.storageEngine?.dbPath || 'data/football_engine.db';
   const sizeMB = storageStatus?.storageEngine?.sizeMB ?? 0;
   const journalMode =
-    storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'DELETE' : 'OFF');
+    storageStatus?.storageEngine?.journalMode || (isSqliteActive ? 'WAL' : 'OFF');
   const storageError = storageStatus?.footballDb?.error || storageStatus?.predictionsDb?.error;
 
   return (
@@ -165,16 +177,33 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
         title="Data Pipeline & Sync"
         description="Control live database reads, scraper feeds, and full ingestion cycles."
         action={
-          <Button
-            variant="secondary"
-            size="xs"
-            onClick={onRefreshMetrics}
-            disabled={isRefreshingMetrics}
-            title="Refresh live metrics, storage, and scraper status"
-          >
-            <RefreshCw className={`w-3 h-3 shrink-0 ${isRefreshingMetrics ? 'animate-spin' : ''}`} />
-            <span>{isRefreshingMetrics ? 'Refreshing...' : 'Refresh'}</span>
-          </Button>
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border border-theme-subdued bg-theme-subtle/60 ${syncTextClass}`}
+              title={
+                syncStatus.pendingCount > 0
+                  ? `${syncStatus.pendingCount} pending offline change${syncStatus.pendingCount === 1 ? '' : 's'}`
+                  : 'Local IndexedDB cache status'
+              }
+              data-testid="sync-status-badge"
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${syncDotClass}`} />
+              <span>{syncBadgeLabel}</span>
+              {syncStatus.pendingCount > 0 && (
+                <span className="text-theme-dim tabular-nums">({syncStatus.pendingCount})</span>
+              )}
+            </span>
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={onRefreshMetrics}
+              disabled={isRefreshingMetrics}
+              title="Refresh live metrics, storage, and scraper status"
+            >
+              <RefreshCw className={`w-3 h-3 shrink-0 ${isRefreshingMetrics ? 'animate-spin' : ''}`} />
+              <span>{isRefreshingMetrics ? 'Refreshing...' : 'Refresh'}</span>
+            </Button>
+          </div>
         }
       >
         <SettingsRow
@@ -350,52 +379,6 @@ export const DataSyncSection: React.FC<DataSyncSectionProps> = ({
             </p>
           )}
         </SettingsRow>
-      </SettingsSection>
-
-      <SettingsSection
-        title="Terminal & Diagnostic Logging"
-        description="Configure diagnostic log capture and terminal console verbosity."
-      >
-        <SettingsRow
-          icon={<TerminalIcon className="w-4 h-4" />}
-          label="Disable Auto Logging"
-          meta={
-            <span
-              className={`text-xs font-medium ${
-                disableAutoLogging ? 'text-theme-warning' : 'text-theme-success'
-              }`}
-            >
-              {autoLoggingEnvForced && disableAutoLogging
-                ? 'Locked Off (Env/CLI)'
-                : disableAutoLogging
-                ? 'Logging Blocked'
-                : 'Logging Active'}
-            </span>
-          }
-          description={
-            autoLoggingEnvForced && disableAutoLogging
-              ? 'Locked off at startup by DISABLE_AUTO_LOGGING or --disable-auto-logging. Remove that flag and restart to re-enable logging.'
-              : 'Blocks terminal and diagnostic auto-logging completely from app initialization to eliminate stdout, memory, and CPU overhead.'
-          }
-          control={
-            isAdmin && onToggleDisableAutoLogging ? (
-              <SettingsToggle
-                id="disable-auto-logging-toggle"
-                checked={Boolean(disableAutoLogging)}
-                disabled={
-                  isOperating ||
-                  isTogglingDisableAutoLogging ||
-                  Boolean(autoLoggingEnvForced && disableAutoLogging)
-                }
-                onChange={onToggleDisableAutoLogging}
-                label="Disable auto terminal logging"
-                stateLabel={disableAutoLogging ? 'Logging Blocked' : 'Logging Active'}
-              />
-            ) : (
-              <span className="text-xs font-medium text-theme-dim">Admin controlled</span>
-            )
-          }
-        />
       </SettingsSection>
 
       {isAdmin && (

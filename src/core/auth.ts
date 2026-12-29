@@ -80,7 +80,12 @@ export const auth = betterAuth({
         if (isSqliteEnabled()) {
           try {
             const db = getSqliteDb();
-            db.prepare('DELETE FROM bets WHERE user_id = ?').run(user.id);
+            const nowMs = Date.now();
+            db.prepare('UPDATE bets SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL').run(
+              nowMs,
+              nowMs,
+              user.id
+            );
           } catch (err: any) {
             console.warn('[Auth] Non-fatal cleanup of user bets during account deletion:', err?.message);
           }

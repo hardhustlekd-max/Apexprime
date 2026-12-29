@@ -5,7 +5,7 @@ import path from 'path';
 import { app } from './src/app.js';
 import { ACCOUNT_MANAGEMENT_ENABLED } from './src/core/accessConfig.js';
 import { ensureAuthSchemaReady } from './src/core/auth.js';
-import { closeAuthDb, pruneAndCheckpointAuthDb } from './src/core/authDb.js';
+import { authDb, closeAuthDb, pruneAndCheckpointAuthDb } from './src/core/authDb.js';
 import { getPersistentStorageInfo, probePersistentVolumeHealth } from './src/core/dataDir.js';
 import { getRuntimeMemoryStats, getIdleMs, runtimeConstraints } from './src/core/runtimeProfile.js';
 import { updateBootReadiness } from './src/core/bootReadiness.js';
@@ -15,7 +15,7 @@ import {
   isSqliteEnabled,
   probeSqliteReadiness,
   restoreLoadDataGateIfPersisted,
-  restoreLoggingGateIfPersisted,
+  shrinkSqliteMemory,
 } from './src/core/sqliteClient.js';
 import { db } from './src/core/db.js';
 import { predictionsDb } from './src/core/predictionsDb.js';
@@ -24,6 +24,7 @@ import { fixturesWorkerService } from './src/services/fixturesWorkerService.js';
 import { flashscoreScraperService } from './src/services/flashscoreScraperService.js';
 import { melbetOddsService } from './src/services/melbetOddsService.js';
 import { hydrationWorkerService } from './src/services/hydrationWorkerService.js';
+import { completenessService } from './src/core/completenessService.js';
 import { syncJobService } from './src/services/syncJobService.js';
 
 // Top-level crash guards: log unhandled rejections, and fail fast on uncaught exceptions so a
@@ -74,7 +75,6 @@ const yieldEventLoop = (ms = 25): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
 async function startServer() {
-  restoreLoggingGateIfPersisted();
   loggerService.setMaxLogs(runtimeConstraints.loggerMaxEntries);
 
   const distPath = path.join(process.cwd(), 'dist');
@@ -219,21 +219,26 @@ async function startServer() {
   let lastIdleTrimmedAt = 0;
   let lastPressureTrimAt = 0;
   let lastAuthPruneAt = 0;
-  const runMemoryTrim = (aggressive: boolean) => {
+  const runMemoryTrim = (aggressive: boolean, includeFixturesIndex = aggressive) => {
     const now = Date.now();
-    fixturesWorkerService.trimIdleMemory();
     melbetOddsService.trimIdleCaches(aggressive);
     ServerEngine.invalidateHistoricalUniverseCache();
     predictionsDb.trimMemoryCache();
-    syncJobService.trimCompletedJobs(aggressive ? 0 : 2);
-    if (aggressive) {
+    completenessService.invalidateCache();
+    shrinkSqliteMemory(aggressive);
+    try {
+      authDb.pragma('shrink_memory');
+    } catch {}
+    if (includeFixturesIndex) {
+      fixturesWorkerService.trimIdleMemory();
+      syncJobService.trimCompletedJobs(aggressive ? 0 : 1);
       flashscoreScraperService.clearCaches();
     }
-    if (aggressive || now - lastAuthPruneAt >= 30 * 60_000) {
+    if (aggressive || now - lastAuthPruneAt >= 20 * 60_000) {
       lastAuthPruneAt = now;
       pruneAndCheckpointAuthDb();
     }
-    if (aggressive && typeof global.gc === 'function') {
+    if ((aggressive || runtimeConstraints.isLowMemoryMode) && typeof global.gc === 'function') {
       try {
         global.gc();
       } catch {}
@@ -244,24 +249,31 @@ async function startServer() {
     const now = Date.now();
     const idleMs = getIdleMs();
     const mem = getRuntimeMemoryStats();
+    const isCriticalPressure = mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.criticalRssRatio;
     const isHardPressure = mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.hardTrimRssRatio;
     const isSoftPressure = mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio;
 
-    if (isHardPressure && now - lastPressureTrimAt >= 30_000) {
+    if (isCriticalPressure && now - lastPressureTrimAt >= 8_000) {
       lastPressureTrimAt = now;
-      runMemoryTrim(true);
+      runMemoryTrim(true, true);
       return;
     }
 
-    if (isSoftPressure && now - lastPressureTrimAt >= 60_000) {
+    if (isHardPressure && now - lastPressureTrimAt >= 15_000) {
       lastPressureTrimAt = now;
-      runMemoryTrim(false);
+      runMemoryTrim(true, true);
+      return;
+    }
+
+    if (isSoftPressure && now - lastPressureTrimAt >= 30_000) {
+      lastPressureTrimAt = now;
+      runMemoryTrim(false, runtimeConstraints.isLowMemoryMode);
       return;
     }
 
     if (idleMs >= runtimeConstraints.idleCacheTrimMs && now - lastIdleTrimmedAt >= runtimeConstraints.idleCacheTrimMs) {
       lastIdleTrimmedAt = now;
-      runMemoryTrim(runtimeConstraints.isLowMemoryMode);
+      runMemoryTrim(runtimeConstraints.isLowMemoryMode, true);
     }
   }, runtimeConstraints.pressureCheckIntervalMs);
   if (typeof memoryGovernor.unref === 'function') {

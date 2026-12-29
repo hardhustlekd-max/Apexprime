@@ -7,10 +7,11 @@ import { fixturesRouter } from './routes/fixturesRouter.js';
 import { settingsRouter } from './routes/settingsRouter.js';
 import { providersRouter } from './routes/providersRouter.js';
 import { statsRouter } from './routes/statsRouter.js';
-import { logsRouter } from './routes/logsRouter.js';
+import { errorsRouter } from './routes/errorsRouter.js';
 import { betsRouter } from './routes/betsRouter.js';
 import { publicRouter } from './routes/publicRouter.js';
 import { accountRouter } from './routes/accountRouter.js';
+import { syncRouter } from './routes/syncRouter.js';
 import {
   getPersistentStorageInfo,
   getPersistentVolumeUsage,
@@ -171,8 +172,9 @@ export function createApp(): Express {
   app.use('/api/settings', settingsRouter);
   app.use('/api/providers', providersRouter);
   app.use('/api/stats', statsRouter);
-  app.use('/api/logs', logsRouter);
+  app.use('/api/errors', errorsRouter);
   app.use('/api/bets', betsRouter);
+  app.use('/api/sync', syncRouter);
 
   // Express global error handler
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

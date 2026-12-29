@@ -4,7 +4,9 @@ import { predictionsDb } from '../core/predictionsDb.js';
 import {
   checkpointSqliteWal,
   isSqliteEnabled,
+  shrinkSqliteMemory,
 } from '../core/sqliteClient.js';
+import { authDb } from '../core/authDb.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
@@ -393,6 +395,7 @@ export class SyncJobService {
 
   private failStaleJob(job: SyncJobState, reason: string): void {
     const now = Date.now();
+    const prevUpdatedAt = job.lastUpdatedAt || job.startTime;
     job.status = 'FAILED';
     job.timedOut = true;
     job.error = reason;
@@ -425,7 +428,7 @@ export class SyncJobService {
         stepIndex: job.stepIndex,
         currentStep: job.currentStep,
         elapsedMs: now - job.startTime,
-        inactiveMs: now - (job.lastUpdatedAt || job.startTime),
+        inactiveMs: Math.max(0, now - prevUpdatedAt),
         memoryRssMB: getRuntimeMemoryStats().rssMB,
         lastStageActions,
       },
@@ -955,13 +958,18 @@ export class SyncJobService {
       try {
         flashscoreScraperService.clearCaches();
         melbetOddsService.trimIdleCaches(aggressive);
+        completenessService.invalidateCache();
+        shrinkSqliteMemory(aggressive);
+        try {
+          authDb.pragma('shrink_memory');
+        } catch {}
         if (aggressive) {
           predictionsDb.trimMemoryCache();
           ServerEngine.invalidateHistoricalUniverseCache();
         }
-        if (runtimeConstraints.isLowMemoryMode && typeof global.gc === 'function') {
-          const mem = getRuntimeMemoryStats();
-          if (aggressive || mem.rssMB > mem.ramBudgetMB * 0.55) {
+        const mem = getRuntimeMemoryStats();
+        if (aggressive || mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio) {
+          if (typeof global.gc === 'function') {
             global.gc();
           }
         }
@@ -1775,10 +1783,13 @@ export class SyncJobService {
 
         if (this.isTerminated(jobId)) return;
 
+        // Release Stage 2/3 upcoming fixture array before loading historical universe & running calibration
+        upcoming.length = 0;
+
         let stage4Matches: Awaited<ReturnType<typeof ServerEngine.ensureVolatilitiesAndRulesFresh>>['allMatches'] | undefined;
         let stage4VolRecords: Awaited<ReturnType<typeof ServerEngine.ensureVolatilitiesAndRulesFresh>>['volatilityRecords'] | undefined;
         let stage4LeagueRules: Awaited<ReturnType<typeof ServerEngine.ensureVolatilitiesAndRulesFresh>>['leagueRules'] | undefined;
-        let stage4CalProfile: ReturnType<typeof ServerEngine.ensureCalibrationProfileFresh> | undefined;
+        let stage4CalProfile: Awaited<ReturnType<typeof ServerEngine.ensureCalibrationProfileFreshAsync>> | undefined;
 
         if (isSqliteEnabled()) {
           trimTransientMemory(true);
@@ -1828,7 +1839,20 @@ export class SyncJobService {
               'running'
             );
             await yieldToEventLoop();
-            stage4CalProfile = ServerEngine.ensureCalibrationProfileFresh(freshVol.allMatches);
+            stage4CalProfile = await this.runStepWithTimeout(
+              jobId,
+              'Probability calibration',
+              110_000,
+              () =>
+                ServerEngine.ensureCalibrationProfileFreshAsync(freshVol.allMatches, {
+                  onProgress: (text) => {
+                    if (this.isTerminated(jobId)) return;
+                    this.recordStepAction(jobId, 4, 'calibration', text, 'running');
+                    this.touchHeartbeat(jobId);
+                  },
+                  shouldCancel: () => this.isTerminated(jobId),
+                })
+            );
           } catch (err: any) {
             logSyncError('WARN', 'ENGINE', 'Stage 4 Volatilities & Calibration', err);
           }
@@ -1853,7 +1877,6 @@ export class SyncJobService {
         }
 
         if (options.autoCalculatePredictions !== false && isSqliteEnabled() && !this.isTerminated(jobId)) {
-          upcoming.length = 0;
           let unpredictedUpcoming = getUnstartedUpcomingFixturesForPrediction();
           await yieldToEventLoop();
           if (unpredictedUpcoming.length > 0) {
@@ -1937,6 +1960,11 @@ export class SyncJobService {
               );
             }
           }
+          stage4Matches = undefined;
+          stage4VolRecords = undefined;
+          stage4LeagueRules = undefined;
+          stage4CalProfile = undefined;
+        } else {
           stage4Matches = undefined;
           stage4VolRecords = undefined;
           stage4LeagueRules = undefined;

@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { BetSelection, Fixture, SlipBet } from '../core/types.js';
+import { generateUuid } from '../core/localDb.js';
 import { EngineService } from '../services/engineService.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import { formatBirr } from '../core/formatters.js';
@@ -54,7 +55,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
     }
 
     const bet: SlipBet = {
-      id: `bet_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      id: generateUuid(),
       stake: numericStake,
       totalOdds: Number(totalOdds.toFixed(2)),
       potentialWin: Number(potentialWin.toFixed(2)),

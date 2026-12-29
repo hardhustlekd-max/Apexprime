@@ -2,7 +2,6 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
-import { isAutoLoggingForcedByEnv, loggerService } from '../services/loggerService.js';
 import { DEFAULT_ENGINE_SETTINGS } from './types.js';
 import { PERSISTENT_DATA_DIR, getPersistentVolumeUsage, ensurePersistentDataDir, seedPersistentVolumeIfNeeded } from './dataDir.js';
 import { runtimeConstraints } from './runtimeProfile.js';
@@ -46,57 +45,6 @@ export function notifyDbMutation(domain: DbMutationDomain = 'all'): void {
 export const DATA_DIR = PERSISTENT_DATA_DIR;
 export const DB_PATH = path.join(DATA_DIR, 'football_engine.db');
 const GATE_STATE_PATH = path.join(DATA_DIR, '.load_data_gate.json');
-const LOGGING_GATE_PATH = path.join(DATA_DIR, '.logging_gate.json');
-
-export function persistLoggingGateFile(disableAutoLogging: boolean): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    const payload = JSON.stringify({
-      disableAutoLogging: Boolean(disableAutoLogging),
-      updatedAt: new Date().toISOString(),
-    });
-    const tmpPath = `${LOGGING_GATE_PATH}.tmp.${process.pid}`;
-    try {
-      fs.writeFileSync(tmpPath, payload, 'utf-8');
-      fs.renameSync(tmpPath, LOGGING_GATE_PATH);
-    } catch {
-      try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      } catch {}
-      fs.writeFileSync(LOGGING_GATE_PATH, payload, 'utf-8');
-    }
-  } catch (err: any) {
-    console.warn('[SQLite] Failed to persist Logging gate state:', err?.message || err);
-  }
-}
-
-export function readPersistedLoggingGate(): { disableAutoLogging: boolean; envForced: boolean } {
-  const envForced = isAutoLoggingForcedByEnv();
-  if (envForced) {
-    return { disableAutoLogging: true, envForced: true };
-  }
-  try {
-    if (!fs.existsSync(LOGGING_GATE_PATH)) {
-      return { disableAutoLogging: false, envForced: false };
-    }
-    const raw = fs.readFileSync(LOGGING_GATE_PATH, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return {
-      disableAutoLogging: Boolean(parsed?.disableAutoLogging),
-      envForced: false,
-    };
-  } catch {
-    return { disableAutoLogging: false, envForced: false };
-  }
-}
-
-export function restoreLoggingGateIfPersisted(): boolean {
-  const gate = readPersistedLoggingGate();
-  loggerService.setAutoLoggingDisabled(gate.disableAutoLogging, { silent: true });
-  return gate.disableAutoLogging;
-}
 
 function persistLoadDataGateFile(enabled: boolean, scrapingEnabled: boolean): void {
   try {
@@ -340,22 +288,21 @@ function isWalJournalMode(db: Database.Database | null): boolean {
 
 function applySafeDbPragmas(db: Database.Database): void {
   db.pragma('busy_timeout = 20000');
-  // Use rollback journal (DELETE) by default in this single-process better-sqlite3 app
-  // so SQLite never relies on a memory-mapped -shm index file (which tears pages on OverlayFS).
-  const requestedMode = (process.env.SQLITE_JOURNAL_MODE || 'DELETE').trim().toUpperCase();
+  // Default to WAL mode for concurrent reads, fast atomic commits, and delta-sync responsiveness.
+  const requestedMode = (process.env.SQLITE_JOURNAL_MODE || 'WAL').trim().toUpperCase();
   const safeMode =
     requestedMode === 'WAL' ||
     requestedMode === 'DELETE' ||
     requestedMode === 'TRUNCATE' ||
     requestedMode === 'PERSIST'
       ? requestedMode
-      : 'DELETE';
+      : 'WAL';
   db.pragma(`journal_mode = ${safeMode}`);
   // FULL guarantees fsynced commits across abrupt container restarts/deploys,
   // and mmap_size = 0 prevents OverlayFS page-cache tearing (btreeInitPage error 11).
   db.pragma('synchronous = FULL');
   if (safeMode === 'WAL') {
-    db.pragma('wal_autocheckpoint = 1000');
+    db.pragma('wal_autocheckpoint = 200');
   }
   db.pragma(`temp_store = ${runtimeConstraints.sqliteTempStore}`);
   db.pragma(`cache_size = -${runtimeConstraints.sqlitePageCacheKB}`);
@@ -378,15 +325,289 @@ function applyPendingDbSwapIfPresent(): void {
   }
 }
 
+export function verifyDbIntegrityQuick(targetDb: Database.Database | null): boolean {
+  if (!targetDb) return false;
+  try {
+    targetDb.prepare('SELECT COUNT(*) AS cnt FROM sqlite_master').get();
+    const res = targetDb.pragma('quick_check(1)', { simple: true });
+    return String(res || '').trim().toLowerCase() === 'ok';
+  } catch {
+    return false;
+  }
+}
+
+function removeVolatileShmFile(): void {
+  const shmPath = `${DB_PATH}-shm`;
+  try {
+    if (fs.existsSync(shmPath)) {
+      fs.unlinkSync(shmPath);
+    }
+  } catch {}
+}
+
+function pruneOldCorruptBackups(): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) return;
+    const entries = fs.readdirSync(DATA_DIR, { withFileTypes: true });
+    const corruptFiles = entries
+      .filter((e) => e.isFile() && e.name.includes('.corrupt.'))
+      .map((e) => {
+        const full = path.join(DATA_DIR, e.name);
+        let mtime = 0;
+        try {
+          mtime = fs.statSync(full).mtimeMs;
+        } catch {}
+        return { full, mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+
+    for (let i = 1; i < corruptFiles.length; i++) {
+      try {
+        fs.unlinkSync(corruptFiles[i].full);
+      } catch {}
+    }
+
+    for (const e of entries) {
+      if (e.isFile() && (e.name.includes('.repaired.') || e.name.includes('.pre_restore.'))) {
+        try {
+          fs.unlinkSync(path.join(DATA_DIR, e.name));
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+function salvageSqliteDatabaseFile(): boolean {
+  if (!fs.existsSync(DB_PATH)) return false;
+  const ts = Date.now();
+  const repairedPath = `${DB_PATH}.repaired.${ts}`;
+  const corruptBackupPath = `${DB_PATH}.corrupt.${ts}`;
+  let sourceDb: Database.Database | null = null;
+  let destDb: Database.Database | null = null;
+
+  try {
+    sourceDb = new Database(DB_PATH, { timeout: 10000 });
+    try {
+      sourceDb.pragma('busy_timeout = 10000');
+      sourceDb.pragma('mmap_size = 0');
+    } catch {}
+
+    // Strategy A: Clean VACUUM INTO when table B-trees are readable
+    try {
+      sourceDb.pragma('wal_checkpoint(PASSIVE)');
+    } catch {}
+    try {
+      sourceDb.prepare('VACUUM INTO ?').run(repairedPath);
+      const checkDb = new Database(repairedPath, { timeout: 10000 });
+      const ok = verifyDbIntegrityQuick(checkDb);
+      checkDb.close();
+      if (ok) {
+        try {
+          sourceDb.close();
+        } catch {}
+        sourceDb = null;
+        try {
+          fs.renameSync(DB_PATH, corruptBackupPath);
+        } catch {}
+        for (const ext of ['-wal', '-shm', '-journal']) {
+          try {
+            if (fs.existsSync(`${DB_PATH}${ext}`)) fs.unlinkSync(`${DB_PATH}${ext}`);
+          } catch {}
+        }
+        fs.renameSync(repairedPath, DB_PATH);
+        pruneOldCorruptBackups();
+        console.warn('[SQLite] Auto-salvaged database cleanly via VACUUM INTO.');
+        return true;
+      }
+    } catch {}
+
+    if (fs.existsSync(repairedPath)) {
+      try {
+        fs.unlinkSync(repairedPath);
+      } catch {}
+    }
+
+    // Strategy B: Table-by-table rescue into a pristine new SQLite file with rebuilt schema & indexes
+    destDb = new Database(repairedPath, { timeout: 20000 });
+    applySafeDbPragmas(destDb);
+    initSqliteSchemaInternal(destDb);
+
+    let tables: Array<{ name: string }> = [];
+    try {
+      tables = sourceDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>;
+    } catch {
+      tables = [];
+    }
+
+    let copiedRows = 0;
+    for (const t of tables) {
+      const tableName = String(t.name || '').trim();
+      if (!tableName || !/^[a-zA-Z0-9_]+$/.test(tableName)) continue;
+      try {
+        const destCols = (destDb.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>).map(
+          (c) => c.name
+        );
+        const srcCols = (sourceDb.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>).map(
+          (c) => c.name
+        );
+        const sharedCols = srcCols.filter((c) => destCols.includes(c));
+        if (sharedCols.length === 0) continue;
+
+        const colList = sharedCols.map((c) => `"${c}"`).join(', ');
+        const placeholders = sharedCols.map(() => '?').join(', ');
+        const insertStmt = destDb.prepare(
+          `INSERT OR IGNORE INTO "${tableName}" (${colList}) VALUES (${placeholders})`
+        );
+        const selectIter = sourceDb.prepare(`SELECT ${colList} FROM "${tableName}"`).iterate() as IterableIterator<
+          Record<string, any>
+        >;
+
+        let batch: any[][] = [];
+        const flushBatch = destDb.transaction((rows: any[][]) => {
+          for (const vals of rows) {
+            insertStmt.run(...vals);
+          }
+        });
+
+        try {
+          for (const row of selectIter) {
+            batch.push(sharedCols.map((c) => row[c]));
+            if (batch.length >= 400) {
+              flushBatch(batch);
+              copiedRows += batch.length;
+              batch = [];
+            }
+          }
+        } catch {}
+
+        if (batch.length > 0) {
+          flushBatch(batch);
+          copiedRows += batch.length;
+        }
+      } catch {}
+    }
+
+    try {
+      destDb.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {}
+    const destOk = verifyDbIntegrityQuick(destDb);
+    destDb.close();
+    destDb = null;
+
+    if (sourceDb) {
+      try {
+        sourceDb.close();
+      } catch {}
+      sourceDb = null;
+    }
+
+    if (destOk) {
+      try {
+        fs.renameSync(DB_PATH, corruptBackupPath);
+      } catch {}
+      for (const ext of ['-wal', '-shm', '-journal']) {
+        try {
+          if (fs.existsSync(`${DB_PATH}${ext}`)) fs.unlinkSync(`${DB_PATH}${ext}`);
+        } catch {}
+      }
+      fs.renameSync(repairedPath, DB_PATH);
+      pruneOldCorruptBackups();
+      console.warn(`[SQLite] Salvaged ${copiedRows} intact rows into a clean rebuilt SQLite database.`);
+      return true;
+    }
+  } catch (err: any) {
+    console.warn('[SQLite] Salvage attempt notice:', err?.message || err);
+  } finally {
+    if (destDb) {
+      try {
+        destDb.close();
+      } catch {}
+    }
+    if (sourceDb) {
+      try {
+        sourceDb.close();
+      } catch {}
+    }
+    if (fs.existsSync(repairedPath)) {
+      try {
+        fs.unlinkSync(repairedPath);
+      } catch {}
+    }
+  }
+  return false;
+}
+
+function openVerifiedDatabaseHandle(): Database.Database {
+  const tryOpenAndVerify = (reindexFirst: boolean): Database.Database | null => {
+    let candidate: Database.Database | null = null;
+    try {
+      candidate = new Database(DB_PATH, { timeout: 20000 });
+      applySafeDbPragmas(candidate);
+      if (reindexFirst) {
+        try {
+          candidate.exec('REINDEX;');
+        } catch {}
+        try {
+          candidate.pragma('wal_checkpoint(TRUNCATE)');
+        } catch {}
+      }
+      if (verifyDbIntegrityQuick(candidate)) {
+        return candidate;
+      }
+      try {
+        candidate.exec('REINDEX;');
+        candidate.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {}
+      if (verifyDbIntegrityQuick(candidate)) {
+        console.warn('[SQLite] Repaired index/WAL consistency cleanly during open.');
+        return candidate;
+      }
+      try {
+        candidate.close();
+      } catch {}
+      return null;
+    } catch {
+      if (candidate) {
+        try {
+          candidate.close();
+        } catch {}
+      }
+      return null;
+    }
+  };
+
+  // Pass 1: Fast standard open + quick_check(1)
+  const firstTry = tryOpenAndVerify(false);
+  if (firstTry) return firstTry;
+
+  // Pass 2: Close, clear volatile -shm hash cache (reconstructed safely from -wal), reopen + REINDEX
+  console.warn('[SQLite] Startup integrity check failed; clearing volatile -shm cache and reindexing...');
+  removeVolatileShmFile();
+  const secondTry = tryOpenAndVerify(true);
+  if (secondTry) return secondTry;
+
+  // Pass 3: Salvage intact tables into a clean rebuilt DB
+  console.warn('[SQLite] Persisting corruption detected on startup; salvaging intact database tables...');
+  salvageSqliteDatabaseFile();
+
+  const thirdTry = tryOpenAndVerify(false);
+  if (thirdTry) return thirdTry;
+
+  // Last resort: open directly so callers get a usable handle
+  const fallback = new Database(DB_PATH, { timeout: 20000 });
+  applySafeDbPragmas(fallback);
+  return fallback;
+}
+
 function createRawDbInstance(): Database.Database {
   assertSqliteAllowed();
   ensurePersistentDataDir();
   applyPendingDbSwapIfPresent();
   seedPersistentVolumeIfNeeded(DATA_DIR);
 
-  const db = new Database(DB_PATH, { timeout: 20000 });
-  applySafeDbPragmas(db);
-  return db;
+  return openVerifiedDatabaseHandle();
 }
 
 /**
@@ -399,6 +620,22 @@ export function checkpointSqliteWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUN
   } catch (err: any) {
     console.warn(`[SQLite] WAL checkpoint (${mode}) notice:`, err?.message);
   }
+}
+
+/**
+ * Releases native SQLite page-cache and statement allocations back to the OS.
+ */
+export function shrinkSqliteMemory(aggressive = false): void {
+  if (!rawDbInstance) return;
+  try {
+    rawDbInstance.pragma('shrink_memory');
+    if (aggressive) {
+      clearSqliteStatementCache(rawDbInstance);
+      if (isWalJournalMode(rawDbInstance) && !rawDbInstance.inTransaction) {
+        rawDbInstance.pragma('wal_checkpoint(PASSIVE)');
+      }
+    }
+  } catch {}
 }
 
 /**
@@ -459,7 +696,7 @@ export function getSqliteDb(): Database.Database {
   return rawDbInstance;
 }
 
-const MAX_CACHED_STATEMENTS_PER_DB = 200;
+const MAX_CACHED_STATEMENTS_PER_DB = runtimeConstraints.isLowMemoryMode ? 64 : 200;
 const STATEMENT_CACHE = new WeakMap<Database.Database, Map<string, Database.Statement>>();
 
 export function clearSqliteStatementCache(targetDb?: Database.Database | null): void {
@@ -470,39 +707,116 @@ export function clearSqliteStatementCache(targetDb?: Database.Database | null): 
 }
 
 let lastSilentReindexAt = 0;
-const SILENT_REINDEX_COOLDOWN_MS = 60_000;
+let lastFullRebuildAt = 0;
+let isRecoveringCorruptDb = false;
+let activeTransactionDepth = 0;
+const SILENT_REINDEX_COOLDOWN_MS = 5_000;
+const FULL_REBUILD_COOLDOWN_MS = 15_000;
 
 export function isSqliteMalformedError(err: unknown): boolean {
   const msg = String((err as any)?.message || err || '').toLowerCase();
   const code = String((err as any)?.code || '').toUpperCase();
   return (
     msg.includes('database disk image is malformed') ||
+    msg.includes('file is not a database') ||
+    msg.includes('malformed database schema') ||
     code === 'SQLITE_CORRUPT' ||
-    code === 'SQLITE_CORRUPT_INDEX'
+    code === 'SQLITE_CORRUPT_INDEX' ||
+    code === 'SQLITE_CORRUPT_VTAB' ||
+    code === 'SQLITE_NOTADB'
   );
 }
 
-export function trySilentSqliteReindexOnMalformed(err: unknown): boolean {
-  if (!isSqliteEnabled() || !rawDbInstance || !isSqliteMalformedError(err)) {
+export function recoverCorruptSqliteDb(
+  err?: unknown,
+  options?: { forceRebuildIfNeeded?: boolean }
+): boolean {
+  if (!isSqliteEnabled() || isShuttingDownSqlite || isRecoveringCorruptDb) {
+    return false;
+  }
+  if (err !== undefined && !isSqliteMalformedError(err)) {
     return false;
   }
   const now = Date.now();
-  if (now - lastSilentReindexAt < SILENT_REINDEX_COOLDOWN_MS) {
+  if (!options?.forceRebuildIfNeeded && now - lastSilentReindexAt < SILENT_REINDEX_COOLDOWN_MS) {
     return false;
   }
+
+  isRecoveringCorruptDb = true;
   lastSilentReindexAt = now;
+
   try {
-    if (rawDbInstance.inTransaction) {
+    // Step 1: In-place REINDEX + WAL checkpoint if handle is intact and outside a transaction
+    if (rawDbInstance && !rawDbInstance.inTransaction) {
       try {
-        rawDbInstance.exec('ROLLBACK');
+        clearSqliteStatementCache(rawDbInstance);
+        rawDbInstance.exec('REINDEX;');
+        rawDbInstance.pragma('wal_checkpoint(TRUNCATE)');
+        if (verifyDbIntegrityQuick(rawDbInstance)) {
+          console.warn('[SQLite] Recovered from malformed index/WAL via REINDEX + WAL checkpoint.');
+          return true;
+        }
       } catch {}
     }
-    clearSqliteStatementCache(rawDbInstance);
-    rawDbInstance.exec('REINDEX;');
-    return true;
-  } catch {
+
+    // Step 2: Close poisoned handle, clear volatile -shm index cache, reopen & verify
+    try {
+      if (rawDbInstance) {
+        clearSqliteStatementCache(rawDbInstance);
+        if (rawDbInstance.inTransaction) {
+          try {
+            rawDbInstance.exec('ROLLBACK');
+          } catch {}
+        }
+        try {
+          rawDbInstance.close();
+        } catch {}
+        rawDbInstance = null;
+      }
+      isSchemaInitialized = false;
+      removeVolatileShmFile();
+
+      const reopened = new Database(DB_PATH, { timeout: 20000 });
+      applySafeDbPragmas(reopened);
+      try {
+        reopened.exec('REINDEX;');
+        reopened.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {}
+
+      if (verifyDbIntegrityQuick(reopened)) {
+        rawDbInstance = reopened;
+        console.warn('[SQLite] Recovered cleanly by reopening DB and rebuilding volatile WAL-index (-shm).');
+        return true;
+      }
+      try {
+        reopened.close();
+      } catch {}
+    } catch {}
+
+    // Step 3: Full table-by-table salvage rebuild (rate-limited)
+    if (options?.forceRebuildIfNeeded || now - lastFullRebuildAt >= FULL_REBUILD_COOLDOWN_MS) {
+      lastFullRebuildAt = now;
+      if (salvageSqliteDatabaseFile()) {
+        const rebuilt = new Database(DB_PATH, { timeout: 20000 });
+        applySafeDbPragmas(rebuilt);
+        if (verifyDbIntegrityQuick(rebuilt)) {
+          rawDbInstance = rebuilt;
+          isSchemaInitialized = false;
+          return true;
+        }
+        try {
+          rebuilt.close();
+        } catch {}
+      }
+    }
     return false;
+  } finally {
+    isRecoveringCorruptDb = false;
   }
+}
+
+export function trySilentSqliteReindexOnMalformed(err: unknown): boolean {
+  return recoverCorruptSqliteDb(err);
 }
 
 function getCachedStatementMap(db: Database.Database): Map<string, Database.Statement> {
@@ -514,7 +828,7 @@ function getCachedStatementMap(db: Database.Database): Map<string, Database.Stat
   return map;
 }
 
-const prepareFn = (sql: string): Database.Statement => {
+const prepareRawStmt = (sql: string): Database.Statement => {
   const db = getSqliteDb();
   const stmtCache = getCachedStatementMap(db);
   const cached = stmtCache.get(sql);
@@ -530,9 +844,85 @@ const prepareFn = (sql: string): Database.Statement => {
   return stmt;
 };
 
+const prepareFn = (sql: string): Database.Statement => {
+  let activeStmt = prepareRawStmt(sql);
+  const wrappedMethods = new Set(['get', 'all', 'run', 'iterate']);
+
+  return new Proxy(activeStmt, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && wrappedMethods.has(prop)) {
+        return (...args: any[]) => {
+          try {
+            const current = prepareRawStmt(sql);
+            activeStmt = current;
+            return (current as any)[prop](...args);
+          } catch (err: any) {
+            if (
+              activeTransactionDepth === 0 &&
+              !rawDbInstance?.inTransaction &&
+              !isRecoveringCorruptDb &&
+              isSqliteMalformedError(err) &&
+              recoverCorruptSqliteDb(err)
+            ) {
+              if (!isSchemaInitialized && !isInitializingSchema && sqliteManualEnabled && !isShuttingDownSqlite) {
+                initSqliteSchema();
+              }
+              const freshStmt = prepareRawStmt(sql);
+              activeStmt = freshStmt;
+              return (freshStmt as any)[prop](...args);
+            }
+            throw err;
+          }
+        };
+      }
+      const value = Reflect.get(activeStmt || target, prop, receiver);
+      if (typeof value === 'function') {
+        return value.bind(activeStmt || target);
+      }
+      return value;
+    },
+  });
+};
+
 const transactionFn = (fn: (...args: any[]) => any) => {
-  const db = getSqliteDb();
-  return db.transaction(fn);
+  const invokeTx = (mode: 'default' | 'deferred' | 'immediate' | 'exclusive', args: any[]) => {
+    const runOnce = () => {
+      const db = getSqliteDb();
+      const baseTx = db.transaction(fn);
+      const runner = mode === 'default' ? baseTx : baseTx[mode];
+      activeTransactionDepth++;
+      try {
+        return runner(...args);
+      } finally {
+        activeTransactionDepth = Math.max(0, activeTransactionDepth - 1);
+      }
+    };
+
+    try {
+      return runOnce();
+    } catch (err: any) {
+      if (
+        activeTransactionDepth === 0 &&
+        !rawDbInstance?.inTransaction &&
+        !isRecoveringCorruptDb &&
+        isSqliteMalformedError(err) &&
+        recoverCorruptSqliteDb(err)
+      ) {
+        if (!isSchemaInitialized && !isInitializingSchema && sqliteManualEnabled && !isShuttingDownSqlite) {
+          initSqliteSchema();
+        }
+        return runOnce();
+      }
+      throw err;
+    }
+  };
+
+  const wrapper = ((...args: any[]) => invokeTx('default', args)) as Database.Transaction<any>;
+  wrapper.default = (...args: any[]) => invokeTx('default', args);
+  wrapper.deferred = (...args: any[]) => invokeTx('deferred', args);
+  wrapper.immediate = (...args: any[]) => invokeTx('immediate', args);
+  wrapper.exclusive = (...args: any[]) => invokeTx('exclusive', args);
+  return wrapper;
 };
 
 /**
@@ -548,6 +938,24 @@ export const sqliteDb: Database.Database = new Proxy({} as any, {
     }
     if (prop === 'transaction') {
       return transactionFn;
+    }
+    if (prop === 'exec') {
+      return (sql: string) => {
+        try {
+          return getSqliteDb().exec(sql);
+        } catch (err: any) {
+          if (
+            activeTransactionDepth === 0 &&
+            !rawDbInstance?.inTransaction &&
+            !isRecoveringCorruptDb &&
+            isSqliteMalformedError(err) &&
+            recoverCorruptSqliteDb(err)
+          ) {
+            return getSqliteDb().exec(sql);
+          }
+          throw err;
+        }
+      };
     }
     const db = getSqliteDb();
     const value = Reflect.get(db, prop, receiver);
@@ -1001,7 +1409,109 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       targetDb.exec('ALTER TABLE sync_jobs ADD COLUMN steps_json TEXT');
     }
   } catch {}
+  ensureDeltaSyncSchema(targetDb);
   ensurePerformanceIndexes(targetDb);
+}
+
+/**
+ * Safely migrates user-facing and delta-synced tables to include numeric Unix-ms
+ * change-tracking timestamps and nullable soft-delete tombstones (`deleted_at`).
+ * Tables that already store an ISO TEXT `updated_at` column keep it untouched for
+ * backwards compatibility and receive `sync_updated_at` (INTEGER Unix ms) instead.
+ */
+export function ensureDeltaSyncSchema(dbInstance?: Database.Database): void {
+  const db = dbInstance || sqliteDb;
+  if (!db) return;
+
+  const nowMs = Date.now();
+  const tableConfigs: Array<{
+    table: string;
+    tsColumn: 'updated_at' | 'sync_updated_at';
+    backfillIsoCol?: string;
+    indexName: string;
+    deletedIndexName: string;
+  }> = [
+    {
+      table: 'bets',
+      tsColumn: 'updated_at',
+      backfillIsoCol: 'placed_at',
+      indexName: 'idx_bets_updated_at',
+      deletedIndexName: 'idx_bets_deleted_at',
+    },
+    {
+      table: 'app_settings',
+      tsColumn: 'updated_at',
+      indexName: 'idx_app_settings_updated_at',
+      deletedIndexName: 'idx_app_settings_deleted_at',
+    },
+    {
+      table: 'featured_tip_legs',
+      tsColumn: 'updated_at',
+      backfillIsoCol: 'created_at',
+      indexName: 'idx_featured_legs_updated_at',
+      deletedIndexName: 'idx_featured_legs_deleted_at',
+    },
+    {
+      table: 'featured_accumulators',
+      tsColumn: 'updated_at',
+      backfillIsoCol: 'created_at',
+      indexName: 'idx_featured_accas_updated_at',
+      deletedIndexName: 'idx_featured_accas_deleted_at',
+    },
+    {
+      table: 'league_standings',
+      tsColumn: 'sync_updated_at',
+      backfillIsoCol: 'updated_at',
+      indexName: 'idx_league_standings_sync_ts',
+      deletedIndexName: 'idx_league_standings_deleted_at',
+    },
+    {
+      table: 'league_performance_rankings',
+      tsColumn: 'sync_updated_at',
+      backfillIsoCol: 'updated_at',
+      indexName: 'idx_lpr_sync_ts',
+      deletedIndexName: 'idx_lpr_deleted_at',
+    },
+  ];
+
+  for (const cfg of tableConfigs) {
+    try {
+      const cols = db.prepare(`PRAGMA table_info(${cfg.table})`).all() as Array<{ name: string; type?: string }>;
+      if (!cols || cols.length === 0) continue;
+      const colNames = new Set(cols.map((c) => c.name));
+
+      if (!colNames.has(cfg.tsColumn)) {
+        db.exec(`ALTER TABLE ${cfg.table} ADD COLUMN ${cfg.tsColumn} INTEGER NOT NULL DEFAULT 0;`);
+        if (cfg.backfillIsoCol && colNames.has(cfg.backfillIsoCol)) {
+          db.prepare(
+            `UPDATE ${cfg.table}
+             SET ${cfg.tsColumn} = COALESCE(
+               CAST(strftime('%s', ${cfg.backfillIsoCol}) AS INTEGER) * 1000,
+               ?
+             )
+             WHERE ${cfg.tsColumn} IS NULL OR ${cfg.tsColumn} = 0`
+          ).run(nowMs);
+        } else {
+          db.prepare(
+            `UPDATE ${cfg.table} SET ${cfg.tsColumn} = ? WHERE ${cfg.tsColumn} IS NULL OR ${cfg.tsColumn} = 0`
+          ).run(nowMs);
+        }
+      } else {
+        db.prepare(
+          `UPDATE ${cfg.table} SET ${cfg.tsColumn} = ? WHERE ${cfg.tsColumn} IS NULL OR ${cfg.tsColumn} = 0`
+        ).run(nowMs);
+      }
+
+      if (!colNames.has('deleted_at')) {
+        db.exec(`ALTER TABLE ${cfg.table} ADD COLUMN deleted_at INTEGER;`);
+      }
+
+      db.exec(`CREATE INDEX IF NOT EXISTS ${cfg.indexName} ON ${cfg.table}(${cfg.tsColumn});`);
+      db.exec(`CREATE INDEX IF NOT EXISTS ${cfg.deletedIndexName} ON ${cfg.table}(deleted_at);`);
+    } catch (err: any) {
+      console.warn(`[SQLite] Delta-sync migration note for ${cfg.table}:`, err?.message || err);
+    }
+  }
 }
 
 /**
@@ -1063,6 +1573,157 @@ export function ensureUpcomingFixturesColumns(dbInstance?: Database.Database): v
   }
 }
 
+function runSqliteSchemaMigrations(db: Database.Database): void {
+  initSqliteSchemaInternal(db);
+
+  // Schema Migration: Ensure halftime columns exist in historical_matches
+  try {
+    const hmCols = db.prepare("PRAGMA table_info(historical_matches)").all() as any[];
+    const hmColNames = hmCols.map((c) => c.name);
+    if (!hmColNames.includes('hthg')) {
+      db.exec("ALTER TABLE historical_matches ADD COLUMN hthg INTEGER;");
+    }
+    if (!hmColNames.includes('htag')) {
+      db.exec("ALTER TABLE historical_matches ADD COLUMN htag INTEGER;");
+    }
+  } catch (err: any) {
+    if (isSqliteMalformedError(err)) throw err;
+  }
+
+  // Schema Migration: Ensure new columns exist in upcoming_fixtures
+  ensureUpcomingFixturesColumns(db);
+
+  // Schema Migration: Ensure league_standings supports groups_json, league_url, season
+  try {
+    const stCols = db.prepare("PRAGMA table_info(league_standings)").all() as any[];
+    const stColNames = stCols.map((c) => c.name);
+    if (!stColNames.includes('league_url')) {
+      db.exec("ALTER TABLE league_standings ADD COLUMN league_url TEXT;");
+    }
+    if (!stColNames.includes('season')) {
+      db.exec("ALTER TABLE league_standings ADD COLUMN season TEXT;");
+    }
+    if (!stColNames.includes('groups_json')) {
+      db.exec("ALTER TABLE league_standings ADD COLUMN groups_json TEXT;");
+    }
+  } catch (migErr: any) {
+    if (isSqliteMalformedError(migErr)) throw migErr;
+    console.warn('[SQLite] Migration note for league_standings:', migErr?.message);
+  }
+
+  // Schema Migration: Handle transition to unified predictions table
+  try {
+    const tableCheck = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='predictions'").get();
+    if (!tableCheck) {
+      console.log('[SQLite] Creating unified predictions table and migrating data if possible...');
+      db.exec("DROP TABLE IF EXISTS upcoming_predictions;");
+      db.exec("DROP TABLE IF EXISTS live_predictions;");
+      db.exec("DROP TABLE IF EXISTS historical_predictions;");
+    } else {
+      const predCols = db.prepare("PRAGMA table_info(predictions)").all() as any[];
+      if (!predCols.map(c => c.name).includes('timestamp')) {
+        console.log('[SQLite] Migrating predictions: Adding timestamp column');
+        db.exec("ALTER TABLE predictions ADD COLUMN timestamp INTEGER;");
+        db.exec("UPDATE predictions SET timestamp = CAST(strftime('%s', match_date || ' ' || substr(kick_off_time, 1, 5) || ':00') AS INTEGER) WHERE timestamp IS NULL AND kick_off_time GLOB '[0-2][0-9]:[0-5][0-9]*' AND match_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]';");
+      }
+    }
+  } catch (migErr: any) {
+    if (isSqliteMalformedError(migErr)) throw migErr;
+    console.warn('[SQLite] Migration note for unified predictions:', migErr?.message);
+  }
+
+  // Ensure flashscore_scraped_matches also has these columns
+  try {
+    const columns = db.prepare("PRAGMA table_info(flashscore_scraped_matches)").all() as any[];
+    const columnNames = columns.map(c => c.name);
+    if (!columnNames.includes('information_json')) {
+      db.exec("ALTER TABLE flashscore_scraped_matches ADD COLUMN information_json TEXT;");
+    }
+    if (!columnNames.includes('statistics_json')) {
+      db.exec("ALTER TABLE flashscore_scraped_matches ADD COLUMN statistics_json TEXT;");
+    }
+  } catch (err: any) {
+    if (isSqliteMalformedError(err)) throw err;
+  }
+
+  // Ensure league_volatility has dixon_coles_rho column
+  try {
+    const volCols = db.prepare("PRAGMA table_info(league_volatility)").all() as any[];
+    if (!volCols.some((c) => c.name === 'dixon_coles_rho')) {
+      db.exec("ALTER TABLE league_volatility ADD COLUMN dixon_coles_rho REAL;");
+    }
+  } catch (err: any) {
+    if (isSqliteMalformedError(err)) throw err;
+  }
+
+  // Ensure delta-sync timestamps and soft-delete columns exist on existing databases
+  ensureDeltaSyncSchema(db);
+
+  // Ensure league_rules has O/U rule telemetry & gate columns
+  try {
+    const ruleCols = db.prepare("PRAGMA table_info(league_rules)").all() as any[];
+    const ruleColSet = new Set(ruleCols.map((c) => String(c.name || '')));
+    if (!ruleColSet.has('over_under_hit_rate')) {
+      db.exec("ALTER TABLE league_rules ADD COLUMN over_under_hit_rate REAL;");
+    }
+    if (!ruleColSet.has('over_under_goal_bias')) {
+      db.exec("ALTER TABLE league_rules ADD COLUMN over_under_goal_bias REAL DEFAULT 0.0;");
+    }
+    if (!ruleColSet.has('over_under_penalty')) {
+      db.exec("ALTER TABLE league_rules ADD COLUMN over_under_penalty REAL DEFAULT 0.01;");
+    }
+    if (!ruleColSet.has('over_under_min_prob')) {
+      db.exec("ALTER TABLE league_rules ADD COLUMN over_under_min_prob REAL DEFAULT 0.62;");
+    }
+  } catch (err: any) {
+    if (isSqliteMalformedError(err)) throw err;
+  }
+
+  // Ensure bets table has user_id column and index for multi-user ownership
+  try {
+    const betCols = db.prepare("PRAGMA table_info(bets)").all() as any[];
+    if (!betCols.some((c) => c.name === 'user_id')) {
+      db.exec("ALTER TABLE bets ADD COLUMN user_id TEXT;");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_bets_user ON bets(user_id, placed_at DESC);");
+  } catch (err: any) {
+    if (isSqliteMalformedError(err)) throw err;
+  }
+
+  // Ensure default engine_settings row exists in app_settings
+  try {
+    db.prepare("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('engine_settings', ?)").run(
+      JSON.stringify(DEFAULT_ENGINE_SETTINGS)
+    );
+  } catch (err: any) {
+    if (isSqliteMalformedError(err)) throw err;
+  }
+
+  // Version-gated one-time legacy data purge so warm/persistent volume reboots avoid full-table LIKE scans
+  const SCHEMA_HYGIENE_VERSION = 'v4_20261228';
+  try {
+    const hygieneRow = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
+      .get() as { value?: string } | undefined;
+    if (hygieneRow?.value !== SCHEMA_HYGIENE_VERSION) {
+      db.exec(`
+        -- Purge synthetic / fake betting specials and placeholders only (real Melbet football leagues are kept)
+        DELETE FROM upcoming_fixtures WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
+        DELETE FROM predictions WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
+
+        DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
+        UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';
+      `);
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schema_hygiene_version', ?)").run(
+        SCHEMA_HYGIENE_VERSION
+      );
+    }
+  } catch (hygieneErr: any) {
+    if (isSqliteMalformedError(hygieneErr)) throw hygieneErr;
+    console.warn('[SQLite] Schema hygiene note:', hygieneErr?.message);
+  }
+}
+
 /**
  * Initializes all database tables and indexes for the unified 5-Pillar Football Engine
  */
@@ -1072,142 +1733,31 @@ export function initSqliteSchema(): void {
   isInitializingSchema = true;
 
   try {
-    const db = getSqliteDb();
-    initSqliteSchemaInternal(db);
-
-    // Schema Migration: Ensure halftime columns exist in historical_matches
+    let db = getSqliteDb();
     try {
-      const hmCols = db.prepare("PRAGMA table_info(historical_matches)").all() as any[];
-      const hmColNames = hmCols.map((c) => c.name);
-      if (!hmColNames.includes('hthg')) {
-        db.exec("ALTER TABLE historical_matches ADD COLUMN hthg INTEGER;");
-      }
-      if (!hmColNames.includes('htag')) {
-        db.exec("ALTER TABLE historical_matches ADD COLUMN htag INTEGER;");
-      }
-    } catch {}
-
-    // Schema Migration: Ensure new columns exist in upcoming_fixtures
-    ensureUpcomingFixturesColumns(db);
-
-    // Schema Migration: Ensure league_standings supports groups_json, league_url, season
-    try {
-      const stCols = db.prepare("PRAGMA table_info(league_standings)").all() as any[];
-      const stColNames = stCols.map((c) => c.name);
-      if (!stColNames.includes('league_url')) {
-        db.exec("ALTER TABLE league_standings ADD COLUMN league_url TEXT;");
-      }
-      if (!stColNames.includes('season')) {
-        db.exec("ALTER TABLE league_standings ADD COLUMN season TEXT;");
-      }
-      if (!stColNames.includes('groups_json')) {
-        db.exec("ALTER TABLE league_standings ADD COLUMN groups_json TEXT;");
-      }
-    } catch (migErr: any) {
-      console.warn('[SQLite] Migration note for league_standings:', migErr?.message);
-    }
-
-    // Schema Migration: Handle transition to unified predictions table
-    try {
-      const tableCheck = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='predictions'").get();
-      if (!tableCheck) {
-        console.log('[SQLite] Creating unified predictions table and migrating data if possible...');
-        // Temporary: drop old tables if they exist to avoid confusion
-        db.exec("DROP TABLE IF EXISTS upcoming_predictions;");
-        db.exec("DROP TABLE IF EXISTS live_predictions;");
-        db.exec("DROP TABLE IF EXISTS historical_predictions;");
-      } else {
-        const predCols = db.prepare("PRAGMA table_info(predictions)").all() as any[];
-        if (!predCols.map(c => c.name).includes('timestamp')) {
-          console.log('[SQLite] Migrating predictions: Adding timestamp column');
-          db.exec("ALTER TABLE predictions ADD COLUMN timestamp INTEGER;");
-          db.exec("UPDATE predictions SET timestamp = CAST(strftime('%s', match_date || ' ' || substr(kick_off_time, 1, 5) || ':00') AS INTEGER) WHERE timestamp IS NULL AND kick_off_time GLOB '[0-2][0-9]:[0-5][0-9]*' AND match_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]';");
+      runSqliteSchemaMigrations(db);
+      isSchemaInitialized = true;
+    } catch (err: any) {
+      if (isSqliteMalformedError(err) && !isRecoveringCorruptDb) {
+        console.warn('[SQLite] Schema init detected malformed DB; attempting automatic recovery...');
+        isInitializingSchema = false;
+        const recovered = recoverCorruptSqliteDb(err, { forceRebuildIfNeeded: true });
+        if (recovered) {
+          isInitializingSchema = true;
+          db = getSqliteDb();
+          runSqliteSchemaMigrations(db);
+          isSchemaInitialized = true;
+          return;
         }
       }
-    } catch (migErr: any) {
-      console.warn('[SQLite] Migration note for unified predictions:', migErr?.message);
+      throw err;
     }
-
-    // Ensure flashscore_scraped_matches also has these columns
-    try {
-      const columns = db.prepare("PRAGMA table_info(flashscore_scraped_matches)").all() as any[];
-      const columnNames = columns.map(c => c.name);
-      if (!columnNames.includes('information_json')) {
-        db.exec("ALTER TABLE flashscore_scraped_matches ADD COLUMN information_json TEXT;");
-      }
-      if (!columnNames.includes('statistics_json')) {
-        db.exec("ALTER TABLE flashscore_scraped_matches ADD COLUMN statistics_json TEXT;");
-      }
-    } catch {}
-
-    // Ensure league_volatility has dixon_coles_rho column
-    try {
-      const volCols = db.prepare("PRAGMA table_info(league_volatility)").all() as any[];
-      if (!volCols.some((c) => c.name === 'dixon_coles_rho')) {
-        db.exec("ALTER TABLE league_volatility ADD COLUMN dixon_coles_rho REAL;");
-      }
-    } catch {}
-
-    // Ensure league_rules has O/U rule telemetry & gate columns
-    try {
-      const ruleCols = db.prepare("PRAGMA table_info(league_rules)").all() as any[];
-      const ruleColSet = new Set(ruleCols.map((c) => String(c.name || '')));
-      if (!ruleColSet.has('over_under_hit_rate')) {
-        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_hit_rate REAL;");
-      }
-      if (!ruleColSet.has('over_under_goal_bias')) {
-        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_goal_bias REAL DEFAULT 0.0;");
-      }
-      if (!ruleColSet.has('over_under_penalty')) {
-        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_penalty REAL DEFAULT 0.01;");
-      }
-      if (!ruleColSet.has('over_under_min_prob')) {
-        db.exec("ALTER TABLE league_rules ADD COLUMN over_under_min_prob REAL DEFAULT 0.62;");
-      }
-    } catch {}
-
-    // Ensure bets table has user_id column and index for multi-user ownership
-    try {
-      const betCols = db.prepare("PRAGMA table_info(bets)").all() as any[];
-      if (!betCols.some((c) => c.name === 'user_id')) {
-        db.exec("ALTER TABLE bets ADD COLUMN user_id TEXT;");
-      }
-      db.exec("CREATE INDEX IF NOT EXISTS idx_bets_user ON bets(user_id, placed_at DESC);");
-    } catch {}
-
-    // Ensure default engine_settings row exists in app_settings
-    try {
-      db.prepare("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('engine_settings', ?)").run(
-        JSON.stringify(DEFAULT_ENGINE_SETTINGS)
-      );
-    } catch {}
-
-    // Version-gated one-time legacy data purge so warm/persistent volume reboots avoid full-table LIKE scans
-    const SCHEMA_HYGIENE_VERSION = 'v4_20261228';
-    try {
-      const hygieneRow = db
-        .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
-        .get() as { value?: string } | undefined;
-      if (hygieneRow?.value !== SCHEMA_HYGIENE_VERSION) {
-        db.exec(`
-          -- Purge synthetic / fake betting specials and placeholders only (real Melbet football leagues are kept)
-          DELETE FROM upcoming_fixtures WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
-          DELETE FROM predictions WHERE lower(home_team) IN ('home', 'away', 'home team', 'away team') OR lower(away_team) IN ('home', 'away', 'home team', 'away team') OR lower(home_team) LIKE '%special bets%' OR lower(away_team) LIKE '%special bets%' OR lower(home_team) LIKE '%statistics%' OR lower(away_team) LIKE '%statistics%' OR lower(home_team) = lower(away_team);
-
-          DELETE FROM match_odds_cache WHERE odds_json NOT LIKE '%"provider":"MELBET"%';
-          UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE market_odds_json IS NOT NULL AND market_odds_json NOT LIKE '%"provider":"MELBET"%';
-        `);
-        db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schema_hygiene_version', ?)").run(
-          SCHEMA_HYGIENE_VERSION
-        );
-      }
-    } catch (hygieneErr: any) {
-      console.warn('[SQLite] Schema hygiene note:', hygieneErr?.message);
-    }
-
-    isSchemaInitialized = true;
   } catch (err: any) {
+    isSchemaInitialized = false;
     console.warn('[SQLite] Error during schema init:', err?.message);
+    if (isSqliteMalformedError(err)) {
+      closeSqliteDb();
+    }
   } finally {
     isInitializingSchema = false;
   }
@@ -1475,21 +2025,6 @@ export async function replaceSqliteDbFromFile(
     enableScrapingManually();
     initSqliteSchema();
     persistLoadDataGateFile(true, true);
-    try {
-      const restoredSettingsRow = getSqliteDb()
-        .prepare("SELECT value FROM app_settings WHERE key = 'engine_settings' LIMIT 1")
-        .get() as { value?: string } | undefined;
-      if (restoredSettingsRow?.value) {
-        const parsed = JSON.parse(restoredSettingsRow.value);
-        if (typeof parsed?.disableAutoLogging === 'boolean') {
-          persistLoggingGateFile(parsed.disableAutoLogging);
-          loggerService.setAutoLoggingDisabled(
-            isAutoLoggingForcedByEnv() || parsed.disableAutoLogging,
-            { silent: true }
-          );
-        }
-      }
-    } catch {}
 
     // Remove temporary pre-restore copy after verified init
     if (movedOldDb && fs.existsSync(backupPrevPath)) {
@@ -1543,7 +2078,6 @@ export function factoryResetSqliteDb(): {
     `${DB_PATH}-shm`,
     `${DB_PATH}-journal`,
     GATE_STATE_PATH,
-    LOGGING_GATE_PATH,
   ];
   for (const target of primaryTargets) {
     try {
@@ -1601,7 +2135,6 @@ export function factoryResetSqliteDb(): {
   enableScrapingManually();
   isSchemaInitialized = true;
   persistLoadDataGateFile(true, true);
-  loggerService.setAutoLoggingDisabled(isAutoLoggingForcedByEnv(), { silent: true });
   checkpointSqliteWal('TRUNCATE');
   notifyDbMutation();
 

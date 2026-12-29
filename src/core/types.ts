@@ -1125,7 +1125,6 @@ export interface EngineSettings {
   kellyBaseFraction?: number; // Baseline fractional Kelly before 1/V_L scaling (default 0.25)
   monteCarloSigmaBase?: number; // Baseline xG shock std dev before * V_L (default 0.22)
   favoriteLeagues?: FavoriteLeagueEntry[];
-  disableAutoLogging?: boolean; // When true, blocks terminal and diagnostic auto-logging completely from app initialization
 }
 
 export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
@@ -1138,7 +1137,6 @@ export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
   minEvBase: 0.03,
   kellyBaseFraction: 0.25,
   monteCarloSigmaBase: 0.22,
-  disableAutoLogging: false,
 };
 
 export function cleanFixtureId(id?: string): string {

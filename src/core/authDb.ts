@@ -51,28 +51,102 @@ function initializeAuthTables(db: Database.Database, isInMemory = false): void {
       updated_at TEXT NOT NULL
     );
   `);
+
+  try {
+    const cols = db.prepare('PRAGMA table_info(user_preferences)').all() as Array<{ name: string }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (cols.length > 0 && !colNames.has('sync_updated_at')) {
+      db.exec('ALTER TABLE user_preferences ADD COLUMN sync_updated_at INTEGER NOT NULL DEFAULT 0;');
+      db.prepare(
+        `UPDATE user_preferences
+         SET sync_updated_at = COALESCE(CAST(strftime('%s', updated_at) AS INTEGER) * 1000, ?)
+         WHERE sync_updated_at IS NULL OR sync_updated_at = 0`
+      ).run(Date.now());
+    }
+    if (cols.length > 0 && !colNames.has('deleted_at')) {
+      db.exec('ALTER TABLE user_preferences ADD COLUMN deleted_at INTEGER;');
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_user_prefs_sync_ts ON user_preferences(sync_updated_at);');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_user_prefs_deleted_at ON user_preferences(deleted_at);');
+  } catch (err: any) {
+    console.warn('[AuthDB] Notice migrating user_preferences sync columns:', err?.message);
+  }
+}
+
+function verifyAuthDbQuick(db: Database.Database): boolean {
+  try {
+    db.prepare('SELECT COUNT(*) AS cnt FROM sqlite_master').get();
+    const chk = db.pragma('quick_check(1)', { simple: true });
+    return String(chk || '').trim().toLowerCase() === 'ok';
+  } catch {
+    return false;
+  }
 }
 
 function createAuthDb(): Database.Database {
-  try {
-    const db = new Database(AUTH_DB_PATH, { timeout: 10000 });
-    initializeAuthTables(db, false);
-    return db;
-  } catch (primaryErr: any) {
-    console.warn(`[AuthDB] Failed to open ${AUTH_DB_PATH}:`, primaryErr?.message || primaryErr);
-
-    const fallbackPath = path.join(os.tmpdir(), 'football-engine-auth.db');
+  const tryOpenPrimary = (clearShm: boolean): Database.Database | null => {
+    let db: Database.Database | null = null;
     try {
-      const fallbackDb = new Database(fallbackPath, { timeout: 10000 });
-      initializeAuthTables(fallbackDb, false);
-      console.warn(`[AuthDB] Using temporary fallback database at ${fallbackPath}`);
-      return fallbackDb;
-    } catch (tmpErr: any) {
-      console.warn('[AuthDB] Using in-memory fallback database:', tmpErr?.message || tmpErr);
-      const memDb = new Database(':memory:');
-      initializeAuthTables(memDb, true);
-      return memDb;
+      if (clearShm) {
+        const shmPath = `${AUTH_DB_PATH}-shm`;
+        if (fs.existsSync(shmPath)) {
+          try {
+            fs.unlinkSync(shmPath);
+          } catch {}
+        }
+      }
+      db = new Database(AUTH_DB_PATH, { timeout: 10000 });
+      initializeAuthTables(db, false);
+      if (clearShm) {
+        try {
+          db.exec('REINDEX;');
+          db.pragma('wal_checkpoint(TRUNCATE)');
+        } catch {}
+      }
+      if (verifyAuthDbQuick(db)) {
+        return db;
+      }
+      try {
+        db.exec('REINDEX;');
+        db.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {}
+      if (verifyAuthDbQuick(db)) {
+        return db;
+      }
+      try {
+        db.close();
+      } catch {}
+      return null;
+    } catch (err: any) {
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
+      if (!clearShm) {
+        console.warn(`[AuthDB] Failed primary open (${AUTH_DB_PATH}), attempting volatile -shm reset:`, err?.message || err);
+      }
+      return null;
     }
+  };
+
+  const primary = tryOpenPrimary(false) || tryOpenPrimary(true);
+  if (primary) {
+    return primary;
+  }
+
+  console.warn(`[AuthDB] Falling back after primary ${AUTH_DB_PATH} could not be recovered.`);
+  const fallbackPath = path.join(os.tmpdir(), 'football-engine-auth.db');
+  try {
+    const fallbackDb = new Database(fallbackPath, { timeout: 10000 });
+    initializeAuthTables(fallbackDb, false);
+    console.warn(`[AuthDB] Using temporary fallback database at ${fallbackPath}`);
+    return fallbackDb;
+  } catch (tmpErr: any) {
+    console.warn('[AuthDB] Using in-memory fallback database:', tmpErr?.message || tmpErr);
+    const memDb = new Database(':memory:');
+    initializeAuthTables(memDb, true);
+    return memDb;
   }
 }
 
@@ -153,9 +227,9 @@ export function getUserPreferences(userId: string): UserPreferencesRecord {
   if (!userId) return {};
   try {
     const row = authDb
-      .prepare('SELECT color_theme, favorite_leagues_json, updated_at FROM user_preferences WHERE user_id = ?')
+      .prepare('SELECT color_theme, favorite_leagues_json, updated_at, deleted_at FROM user_preferences WHERE user_id = ?')
       .get(userId) as
-      | { color_theme?: string | null; favorite_leagues_json?: string | null; updated_at?: string }
+      | { color_theme?: string | null; favorite_leagues_json?: string | null; updated_at?: string; deleted_at?: number | null }
       | undefined;
     if (!row) return {};
     let favoriteLeagues: FavoriteLeagueEntry[] | undefined;
@@ -164,6 +238,9 @@ export function getUserPreferences(userId: string): UserPreferencesRecord {
         const parsed = JSON.parse(row.favorite_leagues_json);
         if (Array.isArray(parsed)) favoriteLeagues = parsed;
       } catch {}
+    }
+    if (row.deleted_at !== null && row.deleted_at !== undefined) {
+      return {};
     }
     return {
       colorTheme: row.color_theme || undefined,
@@ -177,28 +254,33 @@ export function getUserPreferences(userId: string): UserPreferencesRecord {
 
 export function saveUserPreferences(
   userId: string,
-  prefs: { colorTheme?: string; favoriteLeagues?: FavoriteLeagueEntry[] }
+  prefs: { colorTheme?: string; favoriteLeagues?: FavoriteLeagueEntry[] },
+  syncTimestampMs?: number
 ): UserPreferencesRecord {
   const existing = getUserPreferences(userId);
   const nextColorTheme = prefs.colorTheme !== undefined ? prefs.colorTheme : existing.colorTheme ?? null;
   const nextFavorites =
     prefs.favoriteLeagues !== undefined ? prefs.favoriteLeagues : existing.favoriteLeagues ?? null;
-  const updatedAt = new Date().toISOString();
+  const nowMs = typeof syncTimestampMs === 'number' && Number.isFinite(syncTimestampMs) ? Math.floor(syncTimestampMs) : Date.now();
+  const updatedAt = new Date(nowMs).toISOString();
 
   authDb
     .prepare(
-      `INSERT INTO user_preferences (user_id, color_theme, favorite_leagues_json, updated_at)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO user_preferences (user_id, color_theme, favorite_leagues_json, updated_at, sync_updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, NULL)
        ON CONFLICT(user_id) DO UPDATE SET
          color_theme = excluded.color_theme,
          favorite_leagues_json = excluded.favorite_leagues_json,
-         updated_at = excluded.updated_at`
+         updated_at = excluded.updated_at,
+         sync_updated_at = excluded.sync_updated_at,
+         deleted_at = NULL`
     )
     .run(
       userId,
       nextColorTheme,
       nextFavorites ? JSON.stringify(nextFavorites) : null,
-      updatedAt
+      updatedAt,
+      nowMs
     );
 
   return {
@@ -208,10 +290,15 @@ export function saveUserPreferences(
   };
 }
 
-export function deleteUserPreferences(userId: string): void {
+export function deleteUserPreferences(userId: string, syncTimestampMs?: number): void {
   if (!userId) return;
   try {
-    authDb.prepare('DELETE FROM user_preferences WHERE user_id = ?').run(userId);
+    const nowMs = typeof syncTimestampMs === 'number' && Number.isFinite(syncTimestampMs) ? Math.floor(syncTimestampMs) : Date.now();
+    authDb
+      .prepare(
+        'UPDATE user_preferences SET deleted_at = ?, sync_updated_at = ?, updated_at = ? WHERE user_id = ?'
+      )
+      .run(nowMs, nowMs, new Date(nowMs).toISOString(), userId);
   } catch (err: any) {
     console.warn('[AuthDB] Error deleting user preferences:', err?.message);
   }

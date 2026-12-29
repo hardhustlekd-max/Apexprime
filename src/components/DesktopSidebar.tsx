@@ -1,5 +1,5 @@
 import React from 'react';
-import { Ban, Star, Terminal, Trophy } from 'lucide-react';
+import { Ban, Star, Trophy } from 'lucide-react';
 import {
   formatFavoriteLeagueDisplayName,
   isLeagueFavorited,
@@ -13,7 +13,6 @@ interface DesktopSidebarProps {
   onSelectTab: (tab: 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS') => void;
   selectedLeague: string;
   onSelectLeague: (league: string) => void;
-  onOpenTerminal?: () => void;
   onOpenLeagueModal: () => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
@@ -37,7 +36,6 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
   onSelectTab,
   selectedLeague,
   onSelectLeague,
-  onOpenTerminal,
   onOpenLeagueModal,
   theme,
   onToggleTheme,
@@ -346,18 +344,6 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
           >
             <span>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
           </button>
-
-          {onOpenTerminal && (
-            <button
-              type="button"
-              onClick={onOpenTerminal}
-              className="h-[2rem] w-[2rem] rounded-lg bg-theme-card border border-theme-subdued text-theme-sub hover:bg-theme-subtle hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors duration-150 cursor-pointer flex items-center justify-center shrink-0"
-              title="System Terminal & Logs"
-              aria-label="Open Terminal Logs"
-            >
-              <Terminal className="w-3.5 h-3.5" />
-            </button>
-          )}
         </div>
       </div>
     </aside>

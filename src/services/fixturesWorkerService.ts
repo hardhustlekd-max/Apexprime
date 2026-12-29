@@ -418,7 +418,23 @@ class FixturesWorkerService {
 
         const upcomingList = db.getUpcomingFixtures({ skipSort: true, listProjection: true });
         const predictionsList = predictionsDb.getUpcomingPredictionsForIndex();
-        const oddsMap = db.getActiveMatchOddsCache();
+        const targetOddsIds = new Set<string>();
+        for (const f of upcomingList) {
+          if (f.id) {
+            targetOddsIds.add(f.id);
+            const cId = cleanFixtureId(f.id);
+            if (cId) targetOddsIds.add(cId);
+          }
+        }
+        for (const p of predictionsList) {
+          if (p.id) {
+            targetOddsIds.add(p.id);
+            const cId = cleanFixtureId(p.id);
+            if (cId) targetOddsIds.add(cId);
+          }
+        }
+        const oddsMap = db.getActiveMatchOddsCache(targetOddsIds);
+        targetOddsIds.clear();
         const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
 
         const getDateWindow = (dateStr?: string): string[] => {

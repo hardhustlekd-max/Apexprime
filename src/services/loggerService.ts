@@ -1,15 +1,18 @@
 export type LogLevel = 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
 export type LogCategory = 'DATA_FETCH' | 'PREDICTION' | 'SCRAPER' | 'ENGINE' | 'DATABASE';
 
-export interface TerminalLogEntry {
+export interface ErrorLogEntry {
   id: string;
   timestamp: string;
-  level: LogLevel;
+  level: 'ERROR';
   category: LogCategory;
   source: string;
   message: string;
   details?: any;
 }
+
+// Keep alias exported for backwards compatibility with internal error modal props
+export type TerminalLogEntry = ErrorLogEntry;
 
 export function formatErrorDetails(
   err: unknown,
@@ -60,218 +63,28 @@ export function formatErrorDetails(
   return details;
 }
 
-export function isAutoLoggingForcedByEnv(): boolean {
-  if (typeof process === 'undefined') return false;
-  return (
-    process.env?.DISABLE_AUTO_LOGGING === 'true' ||
-    process.env?.DISABLE_AUTO_LOGGING === '1' ||
-    (Array.isArray(process.argv) && process.argv.includes('--disable-auto-logging'))
-  );
-}
+/**
+ * Error-only recorder backing the in-app Error Log popup modal.
+ * Terminal logging (INFO/SUCCESS/WARN logs, console mirroring, verbose mode,
+ * and auto-logging disable gates) has been completely removed.
+ */
+class ErrorLoggerService {
+  private errors: ErrorLogEntry[] = [];
+  private maxErrors = 150;
 
-function getNodeBuiltin<T = any>(name: string): T | null {
-  try {
-    const proc = (globalThis as any).process;
-    if (proc && typeof proc.getBuiltinModule === 'function') {
-      return proc.getBuiltinModule(name) as T;
-    }
-  } catch {}
-  return null;
-}
-
-function isWritableExistingDir(fs: any, dirPath: string): boolean {
-  try {
-    if (!dirPath || !fs.existsSync(dirPath)) return false;
-    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function resolveLoggingGateCandidates(): string[] {
-  const fs = getNodeBuiltin('fs');
-  const path = getNodeBuiltin('path');
-  const os = getNodeBuiltin('os');
-  if (!fs || !path || typeof process === 'undefined') return [];
-
-  const env = process.env || {};
-  const hasRailwayEnv = Boolean(
-    env.RAILWAY_ENVIRONMENT || env.RAILWAY_SERVICE_ID || env.RAILWAY_PROJECT_ID
-  );
-
-  const orderedDirs: string[] = [];
-  const pushUnique = (dir?: string) => {
-    if (!dir) return;
-    const resolved = path.resolve(dir);
-    if (!orderedDirs.includes(resolved)) orderedDirs.push(resolved);
-  };
-
-  if (env.DB_DIR?.trim() && isWritableExistingDir(fs, path.resolve(env.DB_DIR.trim()))) {
-    pushUnique(env.DB_DIR.trim());
-  }
-  if (env.DATA_DIR?.trim() && isWritableExistingDir(fs, path.resolve(env.DATA_DIR.trim()))) {
-    pushUnique(env.DATA_DIR.trim());
-  }
-  if (
-    env.RAILWAY_VOLUME_MOUNT_PATH?.trim() &&
-    isWritableExistingDir(fs, path.resolve(env.RAILWAY_VOLUME_MOUNT_PATH.trim()))
-  ) {
-    pushUnique(env.RAILWAY_VOLUME_MOUNT_PATH.trim());
-  }
-  if (hasRailwayEnv && isWritableExistingDir(fs, '/data')) {
-    pushUnique('/data');
-  }
-  if (typeof process.cwd === 'function') {
-    const localData = path.resolve(process.cwd(), 'data');
-    if (isWritableExistingDir(fs, localData)) {
-      pushUnique(localData);
-    }
-  }
-  if (os && typeof os.tmpdir === 'function') {
-    const tmpData = path.resolve(os.tmpdir(), 'football-engine-data');
-    if (isWritableExistingDir(fs, tmpData)) {
-      pushUnique(tmpData);
-    }
-  }
-
-  // Only inspect the highest-priority resolved data directory (exact match with dataDir.ts).
-  return orderedDirs.length > 0 ? [path.join(orderedDirs[0], '.logging_gate.json')] : [];
-}
-
-function tryReadLoggingGateSync(): boolean {
-  if (typeof process === 'undefined') return false;
-  if (isAutoLoggingForcedByEnv()) return true;
-  try {
-    const fs = getNodeBuiltin('fs');
-    if (!fs) return false;
-    const candidates = resolveLoggingGateCandidates();
-    for (const gateFile of candidates) {
-      if (fs.existsSync(gateFile)) {
-        const content = JSON.parse(fs.readFileSync(gateFile, 'utf-8'));
-        if (typeof content?.disableAutoLogging === 'boolean') {
-          return content.disableAutoLogging;
-        }
-      }
-    }
-  } catch {}
-  return false;
-}
-
-type ConsoleMethods = {
-  log: typeof console.log;
-  info: typeof console.info;
-  debug: typeof console.debug;
-  warn: typeof console.warn;
-  error: typeof console.error;
-};
-
-const ORIGINAL_CONSOLE_KEY = '__apexOriginalConsoleMethods__';
-const noopConsole = () => {};
-
-function isNodeServerRuntime(): boolean {
-  return typeof process !== 'undefined' && Boolean(process.versions?.node);
-}
-
-function getOrCaptureOriginalConsole(): ConsoleMethods {
-  const g = globalThis as Record<string, any>;
-  if (!g[ORIGINAL_CONSOLE_KEY]) {
-    g[ORIGINAL_CONSOLE_KEY] = {
-      log: console.log.bind(console),
-      info: console.info.bind(console),
-      debug: console.debug.bind(console),
-      warn: console.warn.bind(console),
-      error: console.error.bind(console),
-    } satisfies ConsoleMethods;
-  }
-  return g[ORIGINAL_CONSOLE_KEY] as ConsoleMethods;
-}
-
-function applyServerConsoleSuppression(disabled: boolean): void {
-  if (!isNodeServerRuntime()) return;
-  const originals = getOrCaptureOriginalConsole();
-  if (disabled) {
-    console.log = noopConsole;
-    console.info = noopConsole;
-    console.debug = noopConsole;
-    console.warn = noopConsole;
-    console.error = noopConsole;
-  } else {
-    console.log = originals.log;
-    console.info = originals.info;
-    console.debug = originals.debug;
-    console.warn = originals.warn;
-    console.error = originals.error;
-  }
-}
-
-class LoggerService {
-  private logs: TerminalLogEntry[] = [];
-  private maxLogs = 600;
-  private syncVerboseDepth = 0;
-  private autoLoggingDisabled = tryReadLoggingGateSync();
-
-  constructor() {
-    applyServerConsoleSuppression(this.autoLoggingDisabled);
-    if (!this.autoLoggingDisabled) {
-      this.addLog({
-        level: 'INFO',
-        category: 'ENGINE',
-        source: 'System',
-        message: 'Apex Prediction Engine and Terminal Logger initialized',
-      });
-    }
-  }
-
-  public isAutoLoggingDisabled(): boolean {
-    return this.autoLoggingDisabled;
-  }
-
-  public setAutoLoggingDisabled(disabled: boolean, options?: { silent?: boolean }): void {
-    const nextDisabled = Boolean(disabled);
-    const prev = this.autoLoggingDisabled;
-    this.autoLoggingDisabled = nextDisabled;
-    applyServerConsoleSuppression(nextDisabled);
-    if (nextDisabled) {
-      this.logs = [];
-    } else if (prev && !options?.silent) {
-      this.addLog({
-        level: 'INFO',
-        category: 'ENGINE',
-        source: 'System',
-        message: 'Auto terminal logging re-enabled',
-      });
-    }
-  }
-
-  public setSyncVerboseMode(enabled: boolean): void {
-    if (enabled) {
-      this.syncVerboseDepth++;
-    } else {
-      this.syncVerboseDepth = Math.max(0, this.syncVerboseDepth - 1);
-    }
+  public setSyncVerboseMode(_enabled: boolean): void {
+    // Terminal verbose logging removed
   }
 
   public isSyncVerboseMode(): boolean {
-    if (this.autoLoggingDisabled) return false;
-    return this.syncVerboseDepth > 0;
+    return false;
   }
 
   public setMaxLogs(limit: number): void {
-    const normalized = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 600;
-    this.maxLogs = normalized;
-    if (this.logs.length > this.maxLogs) {
-      this.logs = this.logs.slice(0, this.maxLogs);
-    }
-  }
-
-  private formatConsoleDetails(details: unknown): string {
-    if (details === undefined || details === null || details === '') return '';
-    if (typeof details === 'string') return details;
-    try {
-      return JSON.stringify(details);
-    } catch {
-      return String(details);
+    const normalized = Number.isFinite(limit) && limit > 0 ? Math.min(250, Math.floor(limit)) : 150;
+    this.maxErrors = normalized;
+    if (this.errors.length > this.maxErrors) {
+      this.errors = this.errors.slice(0, this.maxErrors);
     }
   }
 
@@ -281,48 +94,47 @@ class LoggerService {
     source: string;
     message: string;
     details?: any;
-  }): TerminalLogEntry {
-    if (this.autoLoggingDisabled) {
+  }): ErrorLogEntry {
+    // Only record ERROR entries for the error popup modal
+    if (entry.level !== 'ERROR') {
       return {
         id: '',
         timestamp: '',
-        ...entry,
+        level: 'ERROR',
+        category: entry.category,
+        source: entry.source,
+        message: entry.message,
       };
     }
 
-    const fullEntry: TerminalLogEntry = {
-      id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    const fullEntry: ErrorLogEntry = {
+      id: `err_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       timestamp: new Date().toISOString(),
-      ...entry,
+      level: 'ERROR',
+      category: entry.category,
+      source: entry.source,
+      message: entry.message,
+      details: entry.details,
     };
 
-    this.logs.unshift(fullEntry);
-    if (this.logs.length > this.maxLogs) {
-      this.logs = this.logs.slice(0, this.maxLogs);
+    this.errors.unshift(fullEntry);
+    if (this.errors.length > this.maxErrors) {
+      this.errors = this.errors.slice(0, this.maxErrors);
     }
 
-    const verboseProd =
-      (typeof process !== 'undefined' && process.env?.DEBUG_VERBOSE_LOGS === '1') ||
-      this.syncVerboseDepth > 0;
-    const isProd =
-      typeof process !== 'undefined' &&
-      (process.env?.NODE_ENV === 'production' || Boolean(process.env?.RAILWAY_ENVIRONMENT));
-    const prefix = `[${fullEntry.timestamp.slice(11, 19)}] [${fullEntry.category}] [${fullEntry.source}]`;
-    if (fullEntry.level === 'ERROR') {
-      console.error(prefix, fullEntry.message, this.formatConsoleDetails(fullEntry.details));
-    } else if (fullEntry.level === 'WARN') {
-      console.warn(prefix, fullEntry.message, this.formatConsoleDetails(fullEntry.details));
-    } else if (!isProd || verboseProd) {
-      const includeDetailsInStdout =
-        typeof process !== 'undefined' && process.env?.DEBUG_VERBOSE_LOGS === '1';
-      console.log(
-        prefix,
-        fullEntry.message,
-        includeDetailsInStdout ? this.formatConsoleDetails(fullEntry.details) : ''
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      console.error(
+        `[${fullEntry.timestamp.slice(11, 19)}] [${fullEntry.category}] [${fullEntry.source}]`,
+        fullEntry.message
       );
     }
 
     return fullEntry;
+  }
+
+  public getErrors(limit = 50): ErrorLogEntry[] {
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+    return this.errors.slice(0, safeLimit);
   }
 
   public getLogs(filter?: {
@@ -330,56 +142,31 @@ class LoggerService {
     level?: LogLevel;
     search?: string;
     limit?: number;
-  }): TerminalLogEntry[] {
-    if (this.autoLoggingDisabled) {
-      return [];
-    }
-    let result = this.logs;
-
+  }): ErrorLogEntry[] {
+    let result = this.errors;
     if (filter?.category) {
       result = result.filter((l) => l.category === filter.category);
     }
-
-    if (filter?.level) {
-      result = result.filter((l) => l.level === filter.level);
-    }
-
     if (filter?.search) {
       const q = filter.search.toLowerCase();
-      result = result.filter((l) => {
-        if (
+      result = result.filter(
+        (l) =>
           l.message.toLowerCase().includes(q) ||
           l.source.toLowerCase().includes(q) ||
           l.category.toLowerCase().includes(q)
-        ) {
-          return true;
-        }
-        if (l.details) {
-          try {
-            const raw = typeof l.details === 'string' ? l.details : JSON.stringify(l.details);
-            return raw.toLowerCase().includes(q);
-          } catch {
-            return false;
-          }
-        }
-        return false;
-      });
+      );
     }
-
-    const limit = filter?.limit || 200;
+    const limit = filter?.limit && filter.limit > 0 ? Math.floor(filter.limit) : 50;
     return result.slice(0, limit);
   }
 
+  public clearErrors(): void {
+    this.errors = [];
+  }
+
   public clearLogs(): void {
-    this.logs = [];
-    if (this.autoLoggingDisabled) return;
-    this.addLog({
-      level: 'INFO',
-      category: 'ENGINE',
-      source: 'Terminal',
-      message: 'Terminal logs cleared',
-    });
+    this.errors = [];
   }
 }
 
-export const loggerService = new LoggerService();
+export const loggerService = new ErrorLoggerService();

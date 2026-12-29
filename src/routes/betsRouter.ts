@@ -22,6 +22,11 @@ let lastEvaluatedBetsResponse: { count: number; bets: any[] } | null = null;
 let lastEvaluatedBetsTime = 0;
 const BETS_CACHE_TTL_MS = 5000;
 
+export function invalidateBetsEvaluationCache(): void {
+  lastEvaluatedBetsResponse = null;
+  lastEvaluatedBetsTime = 0;
+}
+
 const isTerminalMatchStatus = (st?: string): boolean =>
   st === 'FINISHED' || st === 'CANCELLED' || st === 'POSTPONED';
 

@@ -1,6 +1,6 @@
 import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, TeamFormMatch, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, LeagueRuleTier, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection, LeagueRegistryEntry, HydrationTask, HydrationTaskType, HydrationTaskStatus } from './types.js';
 import { getCurrentSeason, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
-import { isAutoLoggingForcedByEnv, loggerService } from '../services/loggerService.js';
+import { loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import {
   CompetitionContext,
@@ -26,8 +26,6 @@ import {
   getSqliteDbStats,
   checkpointSqliteWal,
   notifyDbMutation,
-  persistLoggingGateFile,
-  readPersistedLoggingGate,
   registerDbMutationListener,
   registerSqliteCloseHook,
   trySilentSqliteReindexOnMalformed,
@@ -92,24 +90,10 @@ export class FootballDB {
             ...DEFAULT_ENGINE_SETTINGS,
             ...(parsed && typeof parsed === 'object' ? parsed : {}),
           };
-          if (typeof parsed?.disableAutoLogging === 'boolean') {
-            persistLoggingGateFile(parsed.disableAutoLogging);
-            merged.disableAutoLogging = isAutoLoggingForcedByEnv() ? true : parsed.disableAutoLogging;
-            loggerService.setAutoLoggingDisabled(merged.disableAutoLogging, { silent: true });
-          } else {
-            const gate = readPersistedLoggingGate();
-            merged.disableAutoLogging = gate.disableAutoLogging;
-            loggerService.setAutoLoggingDisabled(gate.disableAutoLogging, { silent: true });
-          }
           this.fallbackSettings = merged;
         } catch {}
       } else {
-        const gate = readPersistedLoggingGate();
-        this.fallbackSettings = {
-          ...DEFAULT_ENGINE_SETTINGS,
-          disableAutoLogging: gate.disableAutoLogging,
-        };
-        loggerService.setAutoLoggingDisabled(gate.disableAutoLogging, { silent: true });
+        this.fallbackSettings = { ...DEFAULT_ENGINE_SETTINGS };
       }
 
       const calProfile = this.getCalibrationProfile();
@@ -174,11 +158,16 @@ export class FootballDB {
         sqliteDb.exec('DELETE FROM predictions;');
         sqliteDb.exec('DELETE FROM prediction_measurements_cache;');
         sqliteDb.exec('DELETE FROM match_odds_cache;');
-        sqliteDb.exec('DELETE FROM league_standings;');
-        sqliteDb.exec('DELETE FROM league_performance_rankings;');
+        const resetTs = Date.now();
+        sqliteDb.prepare('UPDATE league_standings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL').run(resetTs, resetTs);
+        sqliteDb.prepare('UPDATE league_performance_rankings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL').run(resetTs, resetTs);
         sqliteDb.exec('DELETE FROM melbet_value_edge_recommendations;');
         sqliteDb.exec('DELETE FROM hydration_queue;');
-        sqliteDb.prepare('DELETE FROM app_settings WHERE key = ?').run('imported_league_evaluation_outcomes');
+        sqliteDb.prepare('UPDATE app_settings SET deleted_at = ?, updated_at = ? WHERE key = ? AND deleted_at IS NULL').run(
+          resetTs,
+          resetTs,
+          'imported_league_evaluation_outcomes'
+        );
         if (clearRaw) {
           sqliteDb.exec('DELETE FROM raw_feed_data;');
           sqliteDb.exec("UPDATE league_registry SET last_archive_synced_at = NULL, last_fixtures_synced_at = NULL, last_standings_synced_at = NULL, archive_matches_count = 0, standings_teams_count = 0;");
@@ -983,12 +972,15 @@ export class FootballDB {
         }
 
         const standingRows = sqliteDb
-          .prepare('SELECT league_code, league_name, country, league_url FROM league_standings')
+          .prepare('SELECT league_code, league_name, country, league_url FROM league_standings WHERE deleted_at IS NULL')
           .all() as any[];
-        const delStanding = sqliteDb.prepare('DELETE FROM league_standings WHERE league_code = ?');
+        const cleanTs = Date.now();
+        const delStanding = sqliteDb.prepare(
+          'UPDATE league_standings SET deleted_at = ?, sync_updated_at = ? WHERE league_code = ? AND deleted_at IS NULL'
+        );
         for (const r of standingRows) {
           if (isSimulationLeague(r.league_code, r.league_name, r.country, r.league_url)) {
-            delStanding.run(r.league_code);
+            delStanding.run(cleanTs, cleanTs, r.league_code);
             removed++;
           }
         }
@@ -1676,42 +1668,27 @@ export class FootballDB {
   }
 
   getSettings(): EngineSettings {
-    const gate = readPersistedLoggingGate();
     if (!isSqliteEnabled()) {
-      return {
-        ...DEFAULT_ENGINE_SETTINGS,
-        disableAutoLogging: gate.disableAutoLogging,
-      };
+      return { ...DEFAULT_ENGINE_SETTINGS };
     }
     return {
       ...DEFAULT_ENGINE_SETTINGS,
       ...this.fallbackSettings,
-      disableAutoLogging: gate.envForced
-        ? true
-        : (this.fallbackSettings.disableAutoLogging ?? gate.disableAutoLogging),
     };
   }
 
   saveSettings(settings: EngineSettings): void {
-    const envForced = isAutoLoggingForcedByEnv();
     const nextSettings: EngineSettings = {
       ...DEFAULT_ENGINE_SETTINGS,
       ...settings,
     };
-    if (settings.disableAutoLogging !== undefined) {
-      const requestedDisabled = Boolean(settings.disableAutoLogging);
-      nextSettings.disableAutoLogging = envForced ? true : requestedDisabled;
-      if (!envForced) {
-        persistLoggingGateFile(requestedDisabled);
-      }
-      loggerService.setAutoLoggingDisabled(nextSettings.disableAutoLogging);
-    }
     this.fallbackSettings = nextSettings;
     if (!isSqliteEnabled()) return;
     try {
-      sqliteDb.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('engine_settings', ?)").run(
-        JSON.stringify(nextSettings)
-      );
+      const nowMs = Date.now();
+      sqliteDb
+        .prepare("INSERT OR REPLACE INTO app_settings (key, value, updated_at, deleted_at) VALUES ('engine_settings', ?, ?, NULL)")
+        .run(JSON.stringify(nextSettings), nowMs);
     } catch (err: any) {
       console.error('[FootballDB] Error saving settings:', err?.message);
       loggerService.addLog({
@@ -1773,8 +1750,8 @@ export class FootballDB {
     if (!isSqliteEnabled()) return;
     try {
       sqliteDb
-        .prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('calibration_profile', ?)")
-        .run(JSON.stringify(profile));
+        .prepare("INSERT OR REPLACE INTO app_settings (key, value, updated_at, deleted_at) VALUES ('calibration_profile', ?, ?, NULL)")
+        .run(JSON.stringify(profile), Date.now());
     } catch (err: any) {
       console.warn('[FootballDB] Error saving calibration profile:', err?.message);
     }
@@ -1784,7 +1761,7 @@ export class FootballDB {
     if (!isSqliteEnabled() || !key) return null;
     try {
       const row = sqliteDb
-        .prepare('SELECT value FROM app_settings WHERE key = ? LIMIT 1')
+        .prepare('SELECT value FROM app_settings WHERE key = ? AND deleted_at IS NULL LIMIT 1')
         .get(key) as { value?: string } | undefined;
       if (!row?.value) return null;
       return safeJsonParse<T | null>(row.value, null);
@@ -3295,29 +3272,42 @@ export class FootballDB {
     return oddsMap;
   }
 
-  getActiveMatchOddsCache(): Map<string, ScrapedMarketOdds> {
+  getActiveMatchOddsCache(targetFixtureIds?: Set<string>): Map<string, ScrapedMarketOdds> {
     const oddsMap = new Map<string, ScrapedMarketOdds>();
     if (!isSqliteEnabled()) return oddsMap;
+    if (targetFixtureIds && targetFixtureIds.size === 0) return oddsMap;
+
+    const shouldIncludeId = (rawId: string, cleanId: string): boolean => {
+      if (!targetFixtureIds) return true;
+      return (
+        targetFixtureIds.has(rawId) ||
+        (cleanId.length > 0 && targetFixtureIds.has(cleanId)) ||
+        (cleanId.length > 0 && targetFixtureIds.has(`mb_${cleanId}`)) ||
+        (cleanId.length > 0 && targetFixtureIds.has(`fs_${cleanId}`))
+      );
+    };
+
     try {
-      const cacheRows = sqliteDb
+      const cacheIter = sqliteDb
         .prepare(
           `SELECT fixture_id, odds_json
            FROM match_odds_cache
            WHERE fetched_at >= datetime('now', '-7 days')
            LIMIT 50000`
         )
-        .all() as Array<{ fixture_id: string; odds_json: string }>;
-      for (const row of cacheRows) {
+        .iterate() as IterableIterator<{ fixture_id: string; odds_json: string }>;
+      for (const row of cacheIter) {
+        const rawId = String(row.fixture_id || '').trim();
+        const cleanId = cleanFixtureId(rawId);
+        if (!shouldIncludeId(rawId, cleanId)) continue;
         const parsed = parseMelbetOdds(row.odds_json);
         if (parsed) {
-          const rawId = String(row.fixture_id || '').trim();
-          const cleanId = cleanFixtureId(rawId);
           if (rawId) oddsMap.set(rawId, parsed);
           if (cleanId && !oddsMap.has(cleanId)) oddsMap.set(cleanId, parsed);
         }
       }
 
-      const upRows = sqliteDb
+      const upIter = sqliteDb
         .prepare(
           `SELECT id, market_odds_json
            FROM upcoming_fixtures
@@ -3325,13 +3315,15 @@ export class FootballDB {
              AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')
            LIMIT 50000`
         )
-        .all() as Array<{ id: string; market_odds_json: string }>;
-      for (const row of upRows) {
+        .iterate() as IterableIterator<{ id: string; market_odds_json: string }>;
+      for (const row of upIter) {
+        const rawId = String(row.id || '').trim();
+        const cleanId = cleanFixtureId(rawId);
+        if (!shouldIncludeId(rawId, cleanId)) continue;
+        if (oddsMap.has(rawId) || (cleanId && oddsMap.has(cleanId))) continue;
         const parsed = parseMelbetOdds(row.market_odds_json);
         if (parsed) {
-          const rawId = String(row.id || '').trim();
-          const cleanId = cleanFixtureId(rawId);
-          if (rawId && !oddsMap.has(rawId)) oddsMap.set(rawId, parsed);
+          if (rawId) oddsMap.set(rawId, parsed);
           if (cleanId && !oddsMap.has(cleanId)) oddsMap.set(cleanId, parsed);
         }
       }
@@ -3585,10 +3577,11 @@ export class FootballDB {
     if (!leagueCode || isSimulationLeague(leagueCode, name, ctry, leagueUrl)) return;
 
     try {
+      const nowMs = Date.now();
       sqliteDb.prepare(`
         INSERT OR REPLACE INTO league_standings (
-          league_code, league_name, country, league_url, season, standings_json, groups_json, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          league_code, league_name, country, league_url, season, standings_json, groups_json, source, updated_at, sync_updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
       `).run(
         leagueCode,
         name || leagueCode,
@@ -3598,7 +3591,8 @@ export class FootballDB {
         JSON.stringify(tableData),
         groupsData ? JSON.stringify(groupsData) : null,
         source,
-        new Date().toISOString()
+        new Date(nowMs).toISOString(),
+        nowMs
       );
       notifyDbMutation('standings');
     } catch (err: any) {
@@ -3655,7 +3649,7 @@ export class FootballDB {
       if (leagueUrl && leagueUrl.trim()) {
         const cleanUrl = leagueUrl.trim().replace(/\/+$/, '').toLowerCase();
         const urlRows = sqliteDb
-          .prepare("SELECT * FROM league_standings WHERE league_url IS NOT NULL")
+          .prepare("SELECT * FROM league_standings WHERE league_url IS NOT NULL AND deleted_at IS NULL")
           .all() as any[];
         for (const row of urlRows) {
           const rowUrl = String(row.league_url || '').trim().replace(/\/+$/, '').toLowerCase();
@@ -3686,7 +3680,7 @@ export class FootballDB {
 
       for (const code of candidates) {
         const row = sqliteDb
-          .prepare("SELECT * FROM league_standings WHERE LOWER(league_code) = LOWER(?) LIMIT 1")
+          .prepare("SELECT * FROM league_standings WHERE LOWER(league_code) = LOWER(?) AND deleted_at IS NULL LIMIT 1")
           .get(code) as any;
         if (row && row.standings_json) {
           if (isSimulationLeague(row.league_code, row.league_name, row.country, row.league_url)) return null;
@@ -3704,7 +3698,7 @@ export class FootballDB {
     if (!isSqliteEnabled()) return [];
     try {
       const rows = sqliteDb
-        .prepare("SELECT * FROM league_standings WHERE standings_json IS NOT NULL")
+        .prepare("SELECT * FROM league_standings WHERE standings_json IS NOT NULL AND deleted_at IS NULL")
         .all() as any[];
       return rows
         .filter((row) => !isSimulationLeague(row.league_code, row.league_name, row.country, row.league_url))
@@ -3729,7 +3723,7 @@ export class FootballDB {
     if (!isSqliteEnabled()) return [];
     try {
       const rows = sqliteDb
-        .prepare("SELECT league_code, league_name, country, league_url, season, standings_json, groups_json, updated_at FROM league_standings")
+        .prepare("SELECT league_code, league_name, country, league_url, season, standings_json, groups_json, updated_at FROM league_standings WHERE deleted_at IS NULL")
         .all() as any[];
 
       return rows
@@ -4139,13 +4133,17 @@ export class FootballDB {
     return collected;
   }
 
-  saveBet(bet: SlipBet): void {
+  saveBet(bet: SlipBet, updatedAtMs?: number): void {
     if (!isSqliteEnabled()) return;
     try {
+      const nowMs =
+        typeof updatedAtMs === 'number' && Number.isFinite(updatedAtMs)
+          ? Math.floor(updatedAtMs)
+          : Date.now();
       const stmt = sqliteDb.prepare(`
         INSERT OR REPLACE INTO bets (
-          id, user_id, stake, total_odds, potential_win, currency, status, selections_json, placed_at, evaluated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, user_id, stake, total_odds, potential_win, currency, status, selections_json, placed_at, evaluated_at, updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
       `);
       stmt.run(
         bet.id,
@@ -4156,8 +4154,9 @@ export class FootballDB {
         bet.currency || 'Birr',
         bet.status || 'PENDING',
         JSON.stringify(bet.selections || []),
-        bet.placedAt || new Date().toISOString(),
-        bet.evaluatedAt || null
+        bet.placedAt || new Date(nowMs).toISOString(),
+        bet.evaluatedAt || null,
+        nowMs
       );
     } catch (err: any) {
       console.error('[FootballDB] Error saving bet slip:', err?.message);
@@ -4168,8 +4167,8 @@ export class FootballDB {
     if (!isSqliteEnabled()) return [];
     try {
       const rows = (userId
-        ? sqliteDb.prepare("SELECT * FROM bets WHERE user_id = ? ORDER BY placed_at DESC").all(userId)
-        : sqliteDb.prepare("SELECT * FROM bets ORDER BY placed_at DESC").all()) as any[];
+        ? sqliteDb.prepare("SELECT * FROM bets WHERE user_id = ? AND deleted_at IS NULL ORDER BY placed_at DESC").all(userId)
+        : sqliteDb.prepare("SELECT * FROM bets WHERE deleted_at IS NULL ORDER BY placed_at DESC").all()) as any[];
       return rows.map((r) => ({
         id: String(r.id),
         userId: r.user_id ? String(r.user_id) : undefined,
@@ -4188,12 +4187,20 @@ export class FootballDB {
     }
   }
 
-  deleteBet(id: string, userId?: string): boolean {
+  deleteBet(id: string, userId?: string, deletedAtMs?: number): boolean {
     if (!isSqliteEnabled()) return false;
     try {
+      const nowMs =
+        typeof deletedAtMs === 'number' && Number.isFinite(deletedAtMs)
+          ? Math.floor(deletedAtMs)
+          : Date.now();
       const info = userId
-        ? sqliteDb.prepare("DELETE FROM bets WHERE id = ? AND user_id = ?").run(id, userId)
-        : sqliteDb.prepare("DELETE FROM bets WHERE id = ?").run(id);
+        ? sqliteDb
+            .prepare("UPDATE bets SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL")
+            .run(nowMs, nowMs, id, userId)
+        : sqliteDb
+            .prepare("UPDATE bets SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
+            .run(nowMs, nowMs, id);
       if (info.changes > 0) {
         return true;
       }

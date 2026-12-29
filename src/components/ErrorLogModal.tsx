@@ -10,7 +10,6 @@ interface ErrorLogModalProps {
   isLoading?: boolean;
   onRefresh?: () => void | Promise<void>;
   onClearErrors?: () => void | Promise<void>;
-  onOpenTerminal?: () => void;
 }
 
 const ErrorLogRow = React.memo<{ err: TerminalLogEntry }>(({ err }) => {
@@ -78,7 +77,6 @@ export const ErrorLogModal: React.FC<ErrorLogModalProps> = React.memo(({
   isLoading = false,
   onRefresh,
   onClearErrors,
-  onOpenTerminal,
 }) => {
   const [copied, setCopied] = useState(false);
   const [isConfirmingClear, setIsConfirmingClear] = useState(false);
@@ -157,11 +155,6 @@ export const ErrorLogModal: React.FC<ErrorLogModalProps> = React.memo(({
       footer={
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {onOpenTerminal && (
-              <Button variant="secondary" size="sm" onClick={onOpenTerminal}>
-                <span>Full Terminal</span>
-              </Button>
-            )}
             {onClearErrors && errors.length > 0 && (
               <Button variant="subtle" size="sm" onClick={() => setIsConfirmingClear(true)}>
                 <span>Clear Logs</span>

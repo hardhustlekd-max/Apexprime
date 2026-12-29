@@ -49,33 +49,34 @@ const isLowMemoryMode =
   (envLowMem !== '0' && envLowMem !== 'false' && (isRailwayRuntime || effectiveRamMB <= 1024));
 
 const ramBudgetMB = isLowMemoryMode
-  ? Math.max(256, Math.min(512, effectiveRamMB))
+  ? Math.max(256, Math.min(380, effectiveRamMB))
   : Math.max(512, Math.min(2048, effectiveRamMB));
 
 export const runtimeConstraints = {
   isRailwayRuntime,
   isLowMemoryMode,
   ramBudgetMB,
-  loggerMaxEntries: isLowMemoryMode ? 80 : 300,
-  idleCacheTrimMs: isLowMemoryMode ? 2 * 60 * 1000 : 3 * 60 * 1000,
-  idlePauseBackgroundMs: isLowMemoryMode ? 5 * 60 * 1000 : 15 * 60 * 1000,
-  pressureCheckIntervalMs: 45_000,
-  softTrimRssRatio: isLowMemoryMode ? 0.6 : 0.65,
-  hardTrimRssRatio: isLowMemoryMode ? 0.72 : 0.78,
-  workerQueryCacheMax: isLowMemoryMode ? 6 : 32,
-  workerHistoryQueryCacheMax: isLowMemoryMode ? 3 : 12,
-  workerLiveQueryCacheMax: isLowMemoryMode ? 3 : 16,
-  workerResponseCacheMaxBytes: isLowMemoryMode ? 4 * 1024 * 1024 : 24 * 1024 * 1024,
-  workerMaxSingleEntryBytes: isLowMemoryMode ? 1.5 * 1024 * 1024 : 8 * 1024 * 1024,
-  historicalUniverseTtlMs: isLowMemoryMode ? 60 * 1000 : 10 * 60 * 1000,
+  loggerMaxEntries: isLowMemoryMode ? 50 : 150,
+  idleCacheTrimMs: isLowMemoryMode ? 90 * 1000 : 3 * 60 * 1000,
+  idlePauseBackgroundMs: isLowMemoryMode ? 4 * 60 * 1000 : 15 * 60 * 1000,
+  pressureCheckIntervalMs: isLowMemoryMode ? 10_000 : 25_000,
+  softTrimRssRatio: isLowMemoryMode ? 0.56 : 0.65,
+  hardTrimRssRatio: isLowMemoryMode ? 0.68 : 0.78,
+  criticalRssRatio: isLowMemoryMode ? 0.78 : 0.88,
+  workerQueryCacheMax: isLowMemoryMode ? 4 : 32,
+  workerHistoryQueryCacheMax: isLowMemoryMode ? 2 : 12,
+  workerLiveQueryCacheMax: isLowMemoryMode ? 2 : 16,
+  workerResponseCacheMaxBytes: isLowMemoryMode ? 2 * 1024 * 1024 : 24 * 1024 * 1024,
+  workerMaxSingleEntryBytes: isLowMemoryMode ? 768 * 1024 : 8 * 1024 * 1024,
+  historicalUniverseTtlMs: isLowMemoryMode ? 25 * 1000 : 10 * 60 * 1000,
   scraperMaxConcurrency: isLowMemoryMode ? 1 : 6,
   hydrationBatchLimit: isLowMemoryMode ? 1 : 6,
-  sqlitePageCacheKB: isLowMemoryMode ? 6144 : 49152,
+  sqlitePageCacheKB: isLowMemoryMode ? 3072 : 49152,
   sqliteMmapBytes: 0,
   sqliteTempStore: isLowMemoryMode ? 'FILE' : 'MEMORY',
-  authSqlitePageCacheKB: isLowMemoryMode ? 512 : 2048,
-  workerChunkSize: isLowMemoryMode ? 30 : 100,
-  zlibMemLevel: isLowMemoryMode ? 3 : 7,
+  authSqlitePageCacheKB: isLowMemoryMode ? 256 : 2048,
+  workerChunkSize: isLowMemoryMode ? 20 : 100,
+  zlibMemLevel: isLowMemoryMode ? 2 : 7,
   zlibLevel: isLowMemoryMode ? 4 : 6,
 } as const;
 
@@ -102,4 +103,16 @@ export function getRuntimeMemoryStats() {
     isLowMemoryMode,
     isRailwayRuntime,
   };
+}
+
+export function isMemoryPressured(level: 'soft' | 'hard' | 'critical' = 'hard'): boolean {
+  const mem = process.memoryUsage();
+  const rssMB = mem.rss / (1024 * 1024);
+  const ratio =
+    level === 'soft'
+      ? runtimeConstraints.softTrimRssRatio
+      : level === 'critical'
+      ? runtimeConstraints.criticalRssRatio
+      : runtimeConstraints.hardTrimRssRatio;
+  return rssMB >= ramBudgetMB * ratio;
 }
