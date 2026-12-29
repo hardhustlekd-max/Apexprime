@@ -63,6 +63,16 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   const authPanelRef = useRef<HTMLDivElement | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current) {
+        clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -94,8 +104,10 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
     setAuthMode(mode);
     setAuthError(null);
     authPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setTimeout(() => {
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = setTimeout(() => {
       document.getElementById('auth-email-input')?.focus();
+      focusTimerRef.current = null;
     }, 150);
   };
 

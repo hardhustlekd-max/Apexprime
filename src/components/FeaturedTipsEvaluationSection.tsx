@@ -188,17 +188,29 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
 
   const lastSyncedKeyRef = useRef<string>('');
   const prevRefreshKeyRef = useRef<number>(refreshKey);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const loadReport = useCallback(async (force = false) => {
     if (isLoadDataBlocked) {
-      setReport(null);
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (isMountedRef.current) {
+        setReport(null);
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
       return;
     }
     if (!isLoadDataEnabled) {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
       return;
     }
     if (force) {
@@ -208,14 +220,16 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
     }
     try {
       const res = await EngineService.getFeaturedTipsEvaluation(force);
-      if (res && res.summary) {
+      if (isMountedRef.current && res && res.summary) {
         setReport(res);
       }
     } catch (err) {
       console.error('Failed to load featured tips evaluation:', err);
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, [isLoadDataEnabled, isLoadDataBlocked]);
 

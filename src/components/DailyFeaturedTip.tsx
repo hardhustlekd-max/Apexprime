@@ -138,18 +138,30 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
 
   const lastLoadKeyRef = useRef<string>('');
   const prevRefreshKeyRef = useRef<number>(refreshKey);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const loadFeaturedTips = useCallback(
     async (force = false) => {
       if (isLoadDataBlocked) {
-        setData(null);
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (isMountedRef.current) {
+          setData(null);
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
         return;
       }
       if (!isLoadDataEnabled) {
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (isMountedRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
         return;
       }
       if (force) {
@@ -159,14 +171,16 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       }
       try {
         const res = await EngineService.getFeaturedTips(force);
-        if (res) {
+        if (isMountedRef.current && res) {
           setData(res);
         }
       } catch (err) {
         console.error('Failed to load accumulators:', err);
       } finally {
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (isMountedRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       }
     },
     [isLoadDataEnabled, isLoadDataBlocked]

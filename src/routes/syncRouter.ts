@@ -190,19 +190,11 @@ router.get('/', (req: AuthenticatedRequest, res: Response) => {
 
   // Always sync user_preferences from authDb (available even when main SQLite DB is paused)
   try {
-    const prefRows = (
-      isPublicMode
-        ? authDb
-            .prepare(
-              'SELECT * FROM user_preferences WHERE user_id = ? AND (sync_updated_at > ? OR deleted_at > ?)'
-            )
-            .all(userId, since, since)
-        : authDb
-            .prepare(
-              'SELECT * FROM user_preferences WHERE user_id = ? AND (sync_updated_at > ? OR deleted_at > ?)'
-            )
-            .all(userId, since, since)
-    ) as any[];
+    const prefRows = authDb
+      .prepare(
+        'SELECT * FROM user_preferences WHERE user_id = ? AND (sync_updated_at > ? OR deleted_at > ?)'
+      )
+      .all(userId, since, since) as any[];
     changes.user_preferences = prefRows.map(mapUserPrefRowForSync);
   } catch (err: any) {
     console.warn('[SyncRouter] Non-fatal user_preferences delta read error:', err?.message);

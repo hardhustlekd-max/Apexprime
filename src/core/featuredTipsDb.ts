@@ -645,6 +645,7 @@ class FeaturedTipsDatabase {
     let updatedLegs = 0;
     let updatedSlips = 0;
     const now = new Date().toISOString();
+    const nowMs = Date.now();
 
     try {
       const pendingLegs = sqliteDb
@@ -653,11 +654,11 @@ class FeaturedTipsDatabase {
 
       const updateLegResultStmt = sqliteDb.prepare(`
         UPDATE featured_tip_legs
-        SET status = ?, home_score = ?, away_score = ?, snapshot_locked = 1, settled_at = ?
+        SET status = ?, home_score = ?, away_score = ?, snapshot_locked = 1, settled_at = ?, updated_at = ?
         WHERE id = ?
       `);
       const lockLegStmt = sqliteDb.prepare(
-        `UPDATE featured_tip_legs SET snapshot_locked = 1 WHERE id = ? AND snapshot_locked = 0`
+        `UPDATE featured_tip_legs SET snapshot_locked = 1, updated_at = ? WHERE id = ? AND snapshot_locked = 0`
       );
 
       for (const row of pendingLegs) {
@@ -674,10 +675,10 @@ class FeaturedTipsDatabase {
               outcome.homeScore,
               outcome.awayScore
             );
-            updateLegResultStmt.run(graded, outcome.homeScore, outcome.awayScore, now, row.id);
+            updateLegResultStmt.run(graded, outcome.homeScore, outcome.awayScore, now, nowMs, row.id);
             updatedLegs++;
           } else {
-            updateLegResultStmt.run('VOID', null, null, now, row.id);
+            updateLegResultStmt.run('VOID', null, null, now, nowMs, row.id);
             updatedLegs++;
           }
         } else if (
@@ -687,7 +688,7 @@ class FeaturedTipsDatabase {
             timestamp: row.timestamp !== null && row.timestamp !== undefined ? Number(row.timestamp) : undefined,
           })
         ) {
-          lockLegStmt.run(row.id);
+          lockLegStmt.run(nowMs, row.id);
         }
       }
 
@@ -707,7 +708,7 @@ class FeaturedTipsDatabase {
       const updateSlipStmt = sqliteDb.prepare(`
         UPDATE featured_accumulators
         SET legs_json = ?, status = ?, won_legs = ?, lost_legs = ?, void_legs = ?,
-            effective_settled_odds = ?, settled_return_units = ?, snapshot_locked = ?, settled_at = ?
+            effective_settled_odds = ?, settled_return_units = ?, snapshot_locked = ?, settled_at = ?, updated_at = ?
         WHERE id = ?
       `);
 
@@ -849,6 +850,7 @@ class FeaturedTipsDatabase {
             settledReturnUnits,
             anyStarted ? 1 : 0,
             settledAt,
+            nowMs,
             slipRow.id
           );
           updatedSlips++;

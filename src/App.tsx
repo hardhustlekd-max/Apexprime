@@ -20,7 +20,7 @@ import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
 import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
 import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, ServerWakeOverlay, Toast } from './components/ui/index.js';
 import { useRailwayWakeGate } from './hooks/useRailwayWakeGate.js';
-import { initSyncEngine, setSyncServerReady } from './services/syncEngine.js';
+import { flushAndSync, getLocalEngineSettings, initSyncEngine, setSyncServerReady } from './services/syncEngine.js';
 import {
   Fixture,
   LeagueGroupDTO,
@@ -82,6 +82,7 @@ export default function App() {
   const isAuthenticatedRef = useRef<boolean>(isAuthenticated);
   isAuthenticatedRef.current = isAuthenticated;
   const reloadAllUiDataAfterWakeRef = useRef<(() => Promise<void>) | null>(null);
+  const isWakeReloadInProgressRef = useRef<boolean>(false);
   const {
     isRailwayWakeOverlayOpen,
     wakeStage,
@@ -90,13 +91,19 @@ export default function App() {
     retryWakeCheck,
   } = useRailwayWakeGate({
     onServerWoke: async () => {
-      if (ACCOUNT_MANAGEMENT_ENABLED) {
-        await refetchSession().catch(() => {});
+      if (isWakeReloadInProgressRef.current) return;
+      isWakeReloadInProgressRef.current = true;
+      try {
+        if (ACCOUNT_MANAGEMENT_ENABLED) {
+          await refetchSession().catch(() => {});
+        }
+        if (isAuthenticatedRef.current && reloadAllUiDataAfterWakeRef.current) {
+          await reloadAllUiDataAfterWakeRef.current();
+        }
+        setSyncServerReady(true);
+      } finally {
+        isWakeReloadInProgressRef.current = false;
       }
-      if (isAuthenticatedRef.current && reloadAllUiDataAfterWakeRef.current) {
-        await reloadAllUiDataAfterWakeRef.current();
-      }
-      setSyncServerReady(true);
     },
   });
   useEffect(() => {
@@ -1156,6 +1163,7 @@ export default function App() {
     lastLiveScoresSigRef.current = '';
     // Evict stale dynamic query caches BEFORE pulling fresh data from Server SQLite
     await ClientCache.clearDynamicData().catch(() => {});
+    await flushAndSync({ force: true, signal }).catch(() => {});
 
     const gateReady = await fetchSettingsAndProviders();
     if (signal?.aborted) return;
@@ -1551,18 +1559,20 @@ export default function App() {
     };
   }, [isAuthPending, isAuthenticated, isLoadDataBlocked, isDataInteractive, dataRefreshVersion]);
 
-  const handleLeaguePerformanceUpdated = useCallback(() => {
+  const handleLeaguePerformanceUpdated = useCallback((rankings?: LeaguePerformanceRankingsResponse) => {
     if (!isAuthenticated || !isDataInteractive) return;
     forceNextFixturesRefreshRef.current = true;
     void ClientCache.invalidateFixturesCaches().catch(() => {});
-    const cachedRankings = EngineService.getCachedLeaguePerformanceRankingsSnapshotSync();
-    if (cachedRankings?.success) {
-      setLeagueRankings(cachedRankings);
+    const targetRankings = rankings?.success
+      ? rankings
+      : EngineService.getCachedLeaguePerformanceRankingsSnapshotSync();
+    if (targetRankings?.success) {
+      setLeagueRankings(targetRankings);
     }
     void Promise.all([
       EngineService.getLeaguesCatalog(true),
-      cachedRankings?.success
-        ? Promise.resolve(cachedRankings)
+      targetRankings?.success
+        ? Promise.resolve(targetRankings)
         : EngineService.getLeaguePerformanceRankings(false).catch(() => null),
     ])
       .then(([catalog, perfRes]) => {
@@ -1622,6 +1632,30 @@ export default function App() {
     }
   }, [isAuthPending, isAuthenticated, clearAllUiData]);
 
+  // Dedicated sync engine lifecycle and IndexedDB remote update listener
+  useEffect(() => {
+    const cleanupSync = initSyncEngine();
+    const onDexieSyncUpdated = (evt: Event) => {
+      const customEvt = evt as CustomEvent<{ tables?: string[] }>;
+      const tables = customEvt?.detail?.tables || [];
+      if (tables.includes('app_settings') || tables.includes('user_preferences')) {
+        void getLocalEngineSettings().then((local) => {
+          if (local) {
+            setSettings((prev) => (prev ? { ...prev, ...local } : local));
+          }
+        });
+      }
+      if (tables.includes('bets')) {
+        setDataRefreshVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('dexie-sync-updated', onDexieSyncUpdated);
+    return () => {
+      cleanupSync();
+      window.removeEventListener('dexie-sync-updated', onDexieSyncUpdated);
+    };
+  }, []);
+
   // Mount & auth-gated initialization
   useEffect(() => {
     let isCancelled = false;
@@ -1630,7 +1664,6 @@ export default function App() {
       applyColorTheme(getActiveColorThemeId());
       if (!isAuthenticated || !isServerReady) return;
 
-      initSyncEngine();
       await fetchSettingsAndProviders();
       if (isCancelled) return;
 

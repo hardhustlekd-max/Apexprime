@@ -3,7 +3,7 @@ import { normalizeDateStr } from './dateUtils.js';
 import { CompetitionContext, getTeamJoinKey } from './feedParser.js';
 import { resolveDisplayCompetitionName } from './leagueMapper.js';
 import { safeJsonParse } from './safeJson.js';
-import { sqliteDb } from './sqliteClient.js';
+import { notifyDbMutation, sqliteDb } from './sqliteClient.js';
 import { extractTeamQueryTokens } from './dbRowMappers.js';
 
 export interface LiveScoreOverride {
@@ -502,11 +502,14 @@ export function evaluateBetSlips(
   };
 
   const updateStmt = sqliteDb.prepare(
-    'UPDATE bets SET status = ?, total_odds = ?, potential_win = ?, selections_json = ?, evaluated_at = ? WHERE id = ?'
+    'UPDATE bets SET status = ?, total_odds = ?, potential_win = ?, selections_json = ?, evaluated_at = ?, updated_at = ? WHERE id = ?'
   );
+
+  let updatedBetsCount = 0;
 
   const evalTx = sqliteDb.transaction((betsList: SlipBet[]) => {
     const now = new Date().toISOString();
+    const nowMs = Date.now();
     for (const bet of betsList) {
       if (!Array.isArray(bet.selections) || bet.selections.length === 0) {
         continue;
@@ -630,11 +633,16 @@ export function evaluateBetSlips(
           nextPotentialWin,
           nextSelectionsJson,
           nextEvaluatedAt,
+          nowMs,
           bet.id
         );
+        updatedBetsCount++;
       }
     }
   });
 
   evalTx(betsToCheck);
+  if (updatedBetsCount > 0) {
+    notifyDbMutation('bets');
+  }
 }

@@ -143,6 +143,16 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     () => preloadedStandings === undefined && isLoadDataEnabled && !initialStandingsSnap
   );
   const [error, setError] = useState<string | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const standingsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      standingsAbortRef.current?.abort();
+    };
+  }, []);
 
   const usingPreloaded = preloadedStandings !== undefined;
   const standingsData = usingPreloaded ? preloadedStandings : fetchedStandingsData;
@@ -150,20 +160,25 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
 
   const fetchCatalog = useCallback(async (forceRefresh = false) => {
     if (isLoadDataBlocked) {
-      setCatalog([]);
-      setSyncedCount(0);
-      setIsLoadingCatalog(false);
+      if (isMountedRef.current) {
+        setCatalog([]);
+        setSyncedCount(0);
+        setIsLoadingCatalog(false);
+      }
       return;
     }
     if (compact || !isLoadDataEnabled) {
-      setIsLoadingCatalog(false);
+      if (isMountedRef.current) {
+        setIsLoadingCatalog(false);
+      }
       return;
     }
     try {
-      if (catalogLengthRef.current === 0) {
+      if (catalogLengthRef.current === 0 && isMountedRef.current) {
         setIsLoadingCatalog(true);
       }
       const res = await EngineService.getStandingsCatalog(forceRefresh);
+      if (!isMountedRef.current) return;
       if (res.leagues.length > 0 || catalogLengthRef.current === 0) {
         setCatalog(res.leagues);
         setSyncedCount(res.syncedCount);
@@ -174,21 +189,31 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     } catch {
       // Non-fatal; active league query still executes
     } finally {
-      setIsLoadingCatalog(false);
+      if (isMountedRef.current) {
+        setIsLoadingCatalog(false);
+      }
     }
   }, [compact, isLoadDataEnabled, isLoadDataBlocked]);
 
   const fetchStandings = useCallback(async (leagueCode: string, forceRefresh = false) => {
     if (isLoadDataBlocked) {
-      setFetchedStandingsData(null);
-      setIsFetchingStandings(false);
-      setError(null);
+      if (isMountedRef.current) {
+        setFetchedStandingsData(null);
+        setIsFetchingStandings(false);
+        setError(null);
+      }
       return;
     }
     if (!isLoadDataEnabled) {
-      setIsFetchingStandings(false);
+      if (isMountedRef.current) {
+        setIsFetchingStandings(false);
+      }
       return;
     }
+    standingsAbortRef.current?.abort();
+    const controller = new AbortController();
+    standingsAbortRef.current = controller;
+
     const cleanCode = (leagueCode || 'england_premier_league').trim();
     const queryContext = {
       leagueUrl: leagueContext?.leagueUrl,
@@ -207,17 +232,21 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
       );
 
     if (hasRows(cachedSnap)) {
-      setFetchedStandingsData(cachedSnap);
-      setError(null);
-      setIsFetchingStandings(false);
-    } else if (!fetchedStandingsRef.current) {
+      if (isMountedRef.current) {
+        setFetchedStandingsData(cachedSnap);
+        setError(null);
+        setIsFetchingStandings(false);
+      }
+    } else if (!fetchedStandingsRef.current && isMountedRef.current) {
       setIsFetchingStandings(true);
     }
     try {
       const data = await EngineService.getLeagueStandings(cleanCode, {
         ...queryContext,
         forceRefresh,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted || !isMountedRef.current) return;
       if (hasRows(data)) {
         setFetchedStandingsData(data);
         setError(null);
@@ -229,12 +258,17 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
         setFetchedStandingsData(data);
       }
     } catch {
-      if (!fetchedStandingsRef.current) {
+      if (!controller.signal.aborted && isMountedRef.current && !fetchedStandingsRef.current) {
         setError('No standings data found');
         setFetchedStandingsData(null);
       }
     } finally {
-      setIsFetchingStandings(false);
+      if (standingsAbortRef.current === controller) {
+        standingsAbortRef.current = null;
+      }
+      if (isMountedRef.current && !controller.signal.aborted) {
+        setIsFetchingStandings(false);
+      }
     }
   }, [
     isLoadDataEnabled,

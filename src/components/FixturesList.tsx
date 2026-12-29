@@ -235,9 +235,10 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     if (hasPropLeaguesCatalog) {
       return;
     }
+    let cancelled = false;
     const fetchCatalog = (force = false) => {
       EngineService.getLeaguesCatalog(force).then((list) => {
-        if (Array.isArray(list)) {
+        if (!cancelled && Array.isArray(list)) {
           setFetchedLeaguesCatalog(list);
         }
       });
@@ -246,6 +247,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     const handlePerfUpdated = () => fetchCatalog(true);
     window.addEventListener('league-performance-updated', handlePerfUpdated);
     return () => {
+      cancelled = true;
       window.removeEventListener('league-performance-updated', handlePerfUpdated);
     };
   }, [isLoadDataEnabled, isLoadDataBlocked, hasPropLeaguesCatalog, refreshKey]);

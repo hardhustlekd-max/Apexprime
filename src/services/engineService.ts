@@ -44,11 +44,11 @@ import { generateUuid } from '../core/localDb.js';
 import {
   cacheBetsSnapshot,
   cacheEngineSettingsSnapshot,
+  flushAndSync,
   getLocalBets,
   getLocalEngineSettings,
   getLocalLeagueStandings,
   queueMutation,
-  schedulePullSync,
 } from './syncEngine.js';
 
 let localSettings: EngineSettings = {
@@ -100,15 +100,25 @@ export class EngineService {
   private static cachedCalibrationData: any = null;
   private static cachedCalibrationTime = 0;
   private static inFlightLeaguesCatalogPromise: Promise<LeagueOptionDTO[]> | null = null;
+  private static inFlightStandingsCatalogPromise: Promise<{ syncedCount: number; leagues: StandingsCatalogItem[] }> | null = null;
+  private static inFlightLeagueStandingsPromises = new Map<string, Promise<LeagueStandingTable | null>>();
   private static inFlightFeaturedTipsPromise: Promise<FeaturedTipsResponse> | null = null;
+  private static inFlightFeaturedTipsEvalPromise: Promise<FeaturedTipsEvaluationResponse> | null = null;
+  private static inFlightValueEdgeEvalPromises = new Map<string, Promise<ValueEdgeEvaluationResponse>>();
+  private static inFlightLeagueRankingsPromise: Promise<LeaguePerformanceRankingsResponse> | null = null;
   private static inFlightLiveScoresPromise: Promise<LiveScore[]> | null = null;
   private static inFlightLiveFixturesPromises = new Map<string, Promise<LiveFixturesResponse>>();
   private static inFlightMatchDetailPromises = new Map<string, Promise<Fixture | null>>();
+  private static inFlightMatchH2HPromises = new Map<string, Promise<HeadToHeadMeasurement | null>>();
   private static inFlightHistoryPromises = new Map<string, Promise<any>>();
 
   private static async safeJsonFetch(url: string, options?: RequestInit): Promise<any> {
+    if (options?.signal?.aborted) {
+      return null;
+    }
+
     const isGet = !options?.method || options.method.toUpperCase() === 'GET';
-    const canDeduplicate = isGet && options?.cache !== 'no-store';
+    const canDeduplicate = isGet && options?.cache !== 'no-store' && !options?.signal;
 
     if (canDeduplicate && this.inFlightGetRequests.has(url)) {
       return this.inFlightGetRequests.get(url)!;
@@ -117,10 +127,18 @@ export class EngineService {
     const fetchPromise = (async () => {
       const maxRetries = isGet ? 2 : 0;
       let attempt = 0;
+      const externalSignal = options?.signal;
 
       while (attempt <= maxRetries) {
+        if (externalSignal?.aborted) {
+          return null;
+        }
         attempt++;
         const controller = new AbortController();
+        const onExternalAbort = () => controller.abort();
+        if (externalSignal) {
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
         const timeoutMs = isGet ? 25000 : 75000;
         let timedOut = false;
         const timeoutId = setTimeout(() => {
@@ -149,7 +167,7 @@ export class EngineService {
           const isProxyTransient = res.status === 502 || res.status === 503 || res.status === 504;
           if (isProxyTransient) {
             notifyServerWakeNeeded();
-            if (attempt <= maxRetries && isGet) {
+            if (attempt <= maxRetries && isGet && !externalSignal?.aborted) {
               await new Promise((resolve) => setTimeout(resolve, attempt * 600));
               continue;
             }
@@ -204,7 +222,7 @@ export class EngineService {
           }
 
           if (contentType.includes('text/html') || text.trim().startsWith('<')) {
-            if (attempt <= maxRetries && isGet) {
+            if (attempt <= maxRetries && isGet && !externalSignal?.aborted) {
               await new Promise((resolve) => setTimeout(resolve, 500));
               continue;
             }
@@ -225,6 +243,9 @@ export class EngineService {
           }
         } catch (err: any) {
           clearTimeout(timeoutId);
+          if (externalSignal?.aborted) {
+            return null;
+          }
           const errObj = err instanceof Error ? err : new Error(String(err));
           const isAbort = errObj.name === 'AbortError' || errObj.message.toLowerCase().includes('abort');
 
@@ -240,20 +261,27 @@ export class EngineService {
             }
           }
           return null;
+        } finally {
+          clearTimeout(timeoutId);
+          if (externalSignal) {
+            externalSignal.removeEventListener('abort', onExternalAbort);
+          }
         }
       }
       return null;
     })();
 
-  if (canDeduplicate) {
-    this.inFlightGetRequests.set(url, fetchPromise);
-    fetchPromise.finally(() => {
-      this.inFlightGetRequests.delete(url);
-    });
-  }
+    if (canDeduplicate) {
+      this.inFlightGetRequests.set(url, fetchPromise);
+      fetchPromise.finally(() => {
+        if (this.inFlightGetRequests.get(url) === fetchPromise) {
+          this.inFlightGetRequests.delete(url);
+        }
+      });
+    }
 
-  return fetchPromise;
-}
+    return fetchPromise;
+  }
 
   public static buildQueryFixturesCacheKey(params?: {
     league?: string;
@@ -465,12 +493,15 @@ export class EngineService {
         headers['If-None-Match'] = cached.etag;
       }
 
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30_000);
       try {
         const res = await fetch(url, {
           method: 'GET',
           credentials: 'include',
           headers: buildClientAuthHeaders(headers),
           cache: forceRefresh ? 'no-store' : 'no-cache',
+          signal: controller.signal,
         });
         if (res.status === 304 && cached?.data) {
           return cached.data;
@@ -488,7 +519,11 @@ export class EngineService {
           }
         }
       } catch (err: any) {
-        console.warn('[EngineService] Featured tips fetch notice:', err?.message);
+        if (err?.name !== 'AbortError') {
+          console.warn('[EngineService] Featured tips fetch notice:', err?.message);
+        }
+      } finally {
+        clearTimeout(timeoutId);
       }
 
       return cached?.data || { success: false, count: 0, totalOdds: 1.0, tips: [], accumulators: [] };
@@ -513,104 +548,121 @@ export class EngineService {
       return this.buildBlockedFeaturedTipsEvaluation();
     }
 
-    const cached = await ClientCache.getCachedFeaturedTipsEvaluation();
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (!forceRefresh && cached?.etag) {
-      headers['If-None-Match'] = cached.etag;
+    if (!forceRefresh && this.inFlightFeaturedTipsEvalPromise) {
+      return this.inFlightFeaturedTipsEvalPromise;
     }
 
-    const url = forceRefresh
-      ? '/api/fixtures/featured-tips/evaluation?force=1'
-      : '/api/fixtures/featured-tips/evaluation';
+    const requestPromise = (async (): Promise<FeaturedTipsEvaluationResponse> => {
+      const cached = await ClientCache.getCachedFeaturedTipsEvaluation();
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (!forceRefresh && cached?.etag) {
+        headers['If-None-Match'] = cached.etag;
+      }
 
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), 12_000) : null;
-    try {
-      const res = await fetch(url, {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(headers),
-        cache: forceRefresh ? 'no-store' : 'no-cache',
-        signal: controller?.signal,
-      });
-      if (res.status === 304 && cached?.data) {
+      const url = forceRefresh
+        ? '/api/fixtures/featured-tips/evaluation?force=1'
+        : '/api/fixtures/featured-tips/evaluation';
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders(headers),
+          cache: forceRefresh ? 'no-store' : 'no-cache',
+          signal: controller?.signal,
+        });
+        if (res.status === 304 && cached?.data) {
+          return cached.data;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.sqliteBlocked) {
+            void ClientCache.clearDynamicData();
+            return { ...this.buildBlockedFeaturedTipsEvaluation(), ...data, success: true, sqliteBlocked: true };
+          }
+          if (data && data.success && data.summary) {
+            const etag = res.headers.get('ETag') || undefined;
+            void ClientCache.setCachedFeaturedTipsEvaluation(data as FeaturedTipsEvaluationResponse, etag);
+            return data as FeaturedTipsEvaluationResponse;
+          }
+        }
+      } catch {} finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+
+      if (cached?.data) {
         return cached.data;
       }
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.sqliteBlocked) {
-          void ClientCache.clearDynamicData();
-          return { ...this.buildBlockedFeaturedTipsEvaluation(), ...data, success: true, sqliteBlocked: true };
+
+      return {
+        success: false,
+        summary: {
+          totalLegs: 0,
+          settledLegs: 0,
+          wonLegs: 0,
+          lostLegs: 0,
+          voidLegs: 0,
+          pendingLegs: 0,
+          legHitRate: 0,
+          avgLegModelProb: 0,
+          avgLegOdds: 0,
+          legFlatRoiPct: 0,
+          totalSlips: 0,
+          settledSlips: 0,
+          wonSlips: 0,
+          lostSlips: 0,
+          voidSlips: 0,
+          pendingSlips: 0,
+          slipWinRate: 0,
+          slipFlatRoiPct: 0,
+          byTier: {
+            ODDS_4_8: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            ODDS_8_20: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            ODDS_20_50: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            ODDS_50_100: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            ODDS_100_300: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            ODDS_300_600: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            ODDS_600_1200: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            ODDS_1200_PLUS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            SAFE_TREBLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            FOLD_5: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            FOLD_10: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            FOLD_15: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            FOLD_20: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            SAFE_SINGLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            SAFE_DOUBLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            LOW: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            MEDIUM: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            MEGA: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            MEGA_50_200: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            MEGA_200_400: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            MEGA_400_800: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            MEGA_800_2000: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          },
+          byRegime: {
+            TOTAL_ODDS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            VALUE_PRECISION: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            PRECISION_90: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+            LEGACY: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
+          },
+        },
+        accumulators: [],
+        legs: [],
+      };
+    })();
+
+    if (!forceRefresh) {
+      this.inFlightFeaturedTipsEvalPromise = requestPromise.finally(() => {
+        if (this.inFlightFeaturedTipsEvalPromise === requestPromise) {
+          this.inFlightFeaturedTipsEvalPromise = null;
         }
-        if (data && data.success && data.summary) {
-          const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setCachedFeaturedTipsEvaluation(data as FeaturedTipsEvaluationResponse, etag);
-          return data as FeaturedTipsEvaluationResponse;
-        }
-      }
-    } catch {} finally {
-      if (timeoutId) clearTimeout(timeoutId);
+      });
+      return this.inFlightFeaturedTipsEvalPromise;
     }
 
-    if (cached?.data) {
-      return cached.data;
-    }
-
-    return {
-      success: false,
-      summary: {
-        totalLegs: 0,
-        settledLegs: 0,
-        wonLegs: 0,
-        lostLegs: 0,
-        voidLegs: 0,
-        pendingLegs: 0,
-        legHitRate: 0,
-        avgLegModelProb: 0,
-        avgLegOdds: 0,
-        legFlatRoiPct: 0,
-        totalSlips: 0,
-        settledSlips: 0,
-        wonSlips: 0,
-        lostSlips: 0,
-        voidSlips: 0,
-        pendingSlips: 0,
-        slipWinRate: 0,
-        slipFlatRoiPct: 0,
-        byTier: {
-          ODDS_4_8: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          ODDS_8_20: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          ODDS_20_50: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          ODDS_50_100: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          ODDS_100_300: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          ODDS_300_600: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          ODDS_600_1200: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          ODDS_1200_PLUS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          SAFE_TREBLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          FOLD_5: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          FOLD_10: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          FOLD_15: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          FOLD_20: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          SAFE_SINGLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          SAFE_DOUBLE: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          LOW: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          MEDIUM: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          MEGA: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          MEGA_50_200: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          MEGA_200_400: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          MEGA_400_800: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          MEGA_800_2000: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-        },
-        byRegime: {
-          TOTAL_ODDS: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          VALUE_PRECISION: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          PRECISION_90: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-          LEGACY: { total: 0, settled: 0, won: 0, lost: 0, voidCount: 0, pending: 0, winRate: 0, flatRoiPct: 0, avgTotalOdds: 0 },
-        },
-      },
-      accumulators: [],
-      legs: [],
-    };
+    return requestPromise;
   }
 
   public static getCachedFeaturedTipsEvaluationSnapshotSync(): FeaturedTipsEvaluationResponse | null {
@@ -657,12 +709,6 @@ export class EngineService {
       return this.buildBlockedValueEdgeEvaluation();
     }
 
-    const cached = await ClientCache.getCachedValueEdgeEvaluation();
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (!forceRefresh && cached?.etag) {
-      headers['If-None-Match'] = cached.etag;
-    }
-
     const query = new URLSearchParams();
     if (forceRefresh) query.set('force', '1');
     if (filters?.tier && filters.tier !== 'ALL') query.set('tier', filters.tier);
@@ -675,40 +721,63 @@ export class EngineService {
     const queryString = query.toString();
     const url = `/api/fixtures/value-bets/evaluation${queryString ? `?${queryString}` : ''}`;
 
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), 12_000) : null;
-    try {
-      const res = await fetch(url, {
-        method: 'GET',
-        credentials: 'include',
-        headers: buildClientAuthHeaders(headers),
-        cache: forceRefresh ? 'no-store' : 'no-cache',
-        signal: controller?.signal,
-      });
-      if (res.status === 304 && cached?.data) {
+    if (!forceRefresh && this.inFlightValueEdgeEvalPromises.has(url)) {
+      return this.inFlightValueEdgeEvalPromises.get(url)!;
+    }
+
+    const requestPromise = (async (): Promise<ValueEdgeEvaluationResponse> => {
+      const cached = await ClientCache.getCachedValueEdgeEvaluation();
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (!forceRefresh && cached?.etag) {
+        headers['If-None-Match'] = cached.etag;
+      }
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders(headers),
+          cache: forceRefresh ? 'no-store' : 'no-cache',
+          signal: controller?.signal,
+        });
+        if (res.status === 304 && cached?.data) {
+          return cached.data;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.sqliteBlocked) {
+            void ClientCache.clearDynamicData();
+            return { ...this.buildBlockedValueEdgeEvaluation(), ...data, success: true, sqliteBlocked: true };
+          }
+          if (data && data.success && data.summary) {
+            const etag = res.headers.get('ETag') || undefined;
+            void ClientCache.setCachedValueEdgeEvaluation(data as ValueEdgeEvaluationResponse, etag);
+            return data as ValueEdgeEvaluationResponse;
+          }
+        }
+      } catch {} finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+
+      if (cached?.data) {
         return cached.data;
       }
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.sqliteBlocked) {
-          void ClientCache.clearDynamicData();
-          return { ...this.buildBlockedValueEdgeEvaluation(), ...data, success: true, sqliteBlocked: true };
+
+      return this.buildBlockedValueEdgeEvaluation();
+    })();
+
+    if (!forceRefresh) {
+      this.inFlightValueEdgeEvalPromises.set(url, requestPromise);
+      requestPromise.finally(() => {
+        if (this.inFlightValueEdgeEvalPromises.get(url) === requestPromise) {
+          this.inFlightValueEdgeEvalPromises.delete(url);
         }
-        if (data && data.success && data.summary) {
-          const etag = res.headers.get('ETag') || undefined;
-          void ClientCache.setCachedValueEdgeEvaluation(data as ValueEdgeEvaluationResponse, etag);
-          return data as ValueEdgeEvaluationResponse;
-        }
-      }
-    } catch {} finally {
-      if (timeoutId) clearTimeout(timeoutId);
+      });
     }
 
-    if (cached?.data) {
-      return cached.data;
-    }
-
-    return this.buildBlockedValueEdgeEvaluation();
+    return requestPromise;
   }
 
   public static async reconcileValueEdgeOutcomes(): Promise<ValueEdgeEvaluationResponse> {
@@ -746,12 +815,15 @@ export class EngineService {
         headers['If-None-Match'] = cached.etag;
       }
 
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20_000);
       try {
         const res = await fetch('/api/fixtures/leagues', {
           method: 'GET',
           credentials: 'include',
           headers: buildClientAuthHeaders(headers),
           cache: forceRefresh ? 'no-store' : 'no-cache',
+          signal: controller.signal,
         });
         if (res.status === 304 && cached?.data) {
           return cached.data;
@@ -768,7 +840,9 @@ export class EngineService {
             return data.leagues;
           }
         }
-      } catch {}
+      } catch {} finally {
+        clearTimeout(timeoutId);
+      }
 
       return cached?.data || [];
     })();
@@ -794,20 +868,35 @@ export class EngineService {
     if (this.isClientLoadDataBlocked()) {
       return { syncedCount: 0, leagues: [] };
     }
-    const cached = ClientCache.getCachedStandingsCatalogSync();
-    const serverData = await this.safeJsonFetch('/api/fixtures/standings/catalog', forceRefresh ? { cache: 'no-store' } : undefined);
-    if (serverData?.sqliteBlocked) {
-      return { syncedCount: 0, leagues: [] };
+    if (!forceRefresh && this.inFlightStandingsCatalogPromise) {
+      return this.inFlightStandingsCatalogPromise;
     }
-    if (serverData && serverData.success && Array.isArray(serverData.leagues)) {
-      const result = {
-        syncedCount: serverData.syncedCount ?? serverData.leagues.filter((l: StandingsCatalogItem) => l.hasStandings).length,
-        leagues: serverData.leagues,
-      };
-      ClientCache.setCachedStandingsCatalog(result);
-      return result;
+    const task = (async () => {
+      const cached = ClientCache.getCachedStandingsCatalogSync();
+      const serverData = await this.safeJsonFetch('/api/fixtures/standings/catalog', forceRefresh ? { cache: 'no-store' } : undefined);
+      if (serverData?.sqliteBlocked) {
+        return { syncedCount: 0, leagues: [] };
+      }
+      if (serverData && serverData.success && Array.isArray(serverData.leagues)) {
+        const result = {
+          syncedCount: serverData.syncedCount ?? serverData.leagues.filter((l: StandingsCatalogItem) => l.hasStandings).length,
+          leagues: serverData.leagues,
+        };
+        ClientCache.setCachedStandingsCatalog(result);
+        return result;
+      }
+      return cached?.data || { syncedCount: 0, leagues: [] };
+    })();
+
+    if (!forceRefresh) {
+      this.inFlightStandingsCatalogPromise = task.finally(() => {
+        if (this.inFlightStandingsCatalogPromise === task) {
+          this.inFlightStandingsCatalogPromise = null;
+        }
+      });
+      return this.inFlightStandingsCatalogPromise;
     }
-    return cached?.data || { syncedCount: 0, leagues: [] };
+    return task;
   }
 
   private static buildLeagueStandingsCacheKey(
@@ -852,41 +941,69 @@ export class EngineService {
       homeTeam?: string;
       awayTeam?: string;
       forceRefresh?: boolean;
+      signal?: AbortSignal;
     }
   ): Promise<LeagueStandingTable | null> {
-    if (this.isClientLoadDataBlocked()) {
+    if (this.isClientLoadDataBlocked() || context?.signal?.aborted) {
       return null;
     }
     const cleanCode = (leagueCode || 'england_premier_league').trim();
     const cacheKey = this.buildLeagueStandingsCacheKey(cleanCode, context);
-    const cached = ClientCache.getCachedLeagueStandingsSync(cacheKey);
-    const params = new URLSearchParams();
-    if (context?.leagueUrl) params.set('leagueUrl', context.leagueUrl);
-    if (context?.leagueName) params.set('leagueName', context.leagueName);
-    if (context?.homeTeam) params.set('homeTeam', context.homeTeam);
-    if (context?.awayTeam) params.set('awayTeam', context.awayTeam);
-    const qs = params.toString();
-    const url = `/api/fixtures/standings/${encodeURIComponent(cleanCode)}${qs ? `?${qs}` : ''}`;
-    const serverData = await this.safeJsonFetch(url, context?.forceRefresh ? { cache: 'no-store' } : undefined);
-    if (serverData?.sqliteBlocked) {
-      return null;
+    if (!context?.forceRefresh && !context?.signal && this.inFlightLeagueStandingsPromises.has(cacheKey)) {
+      return this.inFlightLeagueStandingsPromises.get(cacheKey)!;
     }
-    if (serverData && serverData.success && serverData.standings) {
-      const table = serverData.standings as LeagueStandingTable;
-      const hasRows =
-        (Array.isArray(table.table) && table.table.length > 0) ||
-        (Array.isArray(table.groups) && table.groups.length > 0);
-      if (hasRows) {
-        ClientCache.setCachedLeagueStandings(cacheKey, table);
+
+    const task = (async (): Promise<LeagueStandingTable | null> => {
+      const cached = ClientCache.getCachedLeagueStandingsSync(cacheKey);
+      const params = new URLSearchParams();
+      if (context?.leagueUrl) params.set('leagueUrl', context.leagueUrl);
+      if (context?.leagueName) params.set('leagueName', context.leagueName);
+      if (context?.homeTeam) params.set('homeTeam', context.homeTeam);
+      if (context?.awayTeam) params.set('awayTeam', context.awayTeam);
+      const qs = params.toString();
+      const url = `/api/fixtures/standings/${encodeURIComponent(cleanCode)}${qs ? `?${qs}` : ''}`;
+      const serverData = await this.safeJsonFetch(
+        url,
+        context?.forceRefresh || context?.signal
+          ? {
+              cache: context?.forceRefresh ? 'no-store' : 'default',
+              signal: context?.signal,
+            }
+          : undefined
+      );
+      if (context?.signal?.aborted) {
+        return null;
       }
-      return table;
+      if (serverData?.sqliteBlocked) {
+        return null;
+      }
+      if (serverData && serverData.success && serverData.standings) {
+        const table = serverData.standings as LeagueStandingTable;
+        const hasRows =
+          (Array.isArray(table.table) && table.table.length > 0) ||
+          (Array.isArray(table.groups) && table.groups.length > 0);
+        if (hasRows) {
+          ClientCache.setCachedLeagueStandings(cacheKey, table);
+        }
+        return table;
+      }
+      const localStanding = await getLocalLeagueStandings(cleanCode);
+      if (localStanding) {
+        ClientCache.setCachedLeagueStandings(cacheKey, localStanding);
+        return localStanding;
+      }
+      return cached?.data || null;
+    })();
+
+    if (!context?.forceRefresh && !context?.signal) {
+      this.inFlightLeagueStandingsPromises.set(cacheKey, task);
+      task.finally(() => {
+        if (this.inFlightLeagueStandingsPromises.get(cacheKey) === task) {
+          this.inFlightLeagueStandingsPromises.delete(cacheKey);
+        }
+      });
     }
-    const localStanding = await getLocalLeagueStandings(cleanCode);
-    if (localStanding) {
-      ClientCache.setCachedLeagueStandings(cacheKey, localStanding);
-      return localStanding;
-    }
-    return cached?.data || null;
+    return task;
   }
 
   public static async getSettings(): Promise<EngineSettings> {
@@ -1027,15 +1144,18 @@ export class EngineService {
 
     const optimisticSettings: EngineSettings = { ...localSettings, ...newSettings };
     localSettings = optimisticSettings;
-    void ClientCache.setCachedSettings(optimisticSettings);
-    void queueMutation(
-      'app_settings',
-      'engine_settings',
-      'upsert',
-      { key: 'engine_settings', value: newSettings },
-      Date.now()
-    );
-    return optimisticSettings;
+    await Promise.all([
+      ClientCache.setCachedSettings(optimisticSettings),
+      queueMutation(
+        'app_settings',
+        'engine_settings',
+        'upsert',
+        { key: 'engine_settings', value: newSettings },
+        Date.now()
+      ),
+    ]);
+    await flushAndSync({ force: true }).catch(() => {});
+    return localSettings;
   }
 
   public static persistActiveJobId(jobId: string | null): void {
@@ -1412,11 +1532,14 @@ export class EngineService {
     };
   }
 
-  public static async getMatchDetail(fixtureId: string): Promise<Fixture | null> {
-    if (this.isClientLoadDataBlocked()) {
+  public static async getMatchDetail(
+    fixtureId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<Fixture | null> {
+    if (this.isClientLoadDataBlocked() || options?.signal?.aborted) {
       return null;
     }
-    const existing = this.inFlightMatchDetailPromises.get(fixtureId);
+    const existing = !options?.signal ? this.inFlightMatchDetailPromises.get(fixtureId) : undefined;
     if (existing) {
       return existing;
     }
@@ -1424,8 +1547,9 @@ export class EngineService {
     const promise = (async () => {
       const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}`, {
         cache: 'no-store',
+        signal: options?.signal,
       });
-      if (serverData?.sqliteBlocked) {
+      if (serverData?.sqliteBlocked || options?.signal?.aborted) {
         return null;
       }
       if (serverData && serverData.success && serverData.fixture) {
@@ -1438,49 +1562,70 @@ export class EngineService {
       }
     });
 
-    this.inFlightMatchDetailPromises.set(fixtureId, promise);
+    if (!options?.signal) {
+      this.inFlightMatchDetailPromises.set(fixtureId, promise);
+    }
     return promise;
   }
 
   public static async getMatchHeadToHead(
     fixtureId: string,
     homeTeam?: string,
-    awayTeam?: string
+    awayTeam?: string,
+    options?: { signal?: AbortSignal }
   ): Promise<HeadToHeadMeasurement | null> {
-    if (this.isClientLoadDataBlocked()) {
+    if (this.isClientLoadDataBlocked() || options?.signal?.aborted) {
       return null;
     }
     const params = new URLSearchParams();
     if (homeTeam) params.set('home', homeTeam);
     if (awayTeam) params.set('away', awayTeam);
     const query = params.toString() ? `?${params.toString()}` : '';
+    const h2hKey = `${fixtureId}::${query}`;
+    const existing = !options?.signal ? this.inFlightMatchH2HPromises.get(h2hKey) : undefined;
+    if (existing) {
+      return existing;
+    }
 
-    const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}/h2h${query}`, {
-      cache: 'no-store',
+    const promise = (async () => {
+      const serverData = await this.safeJsonFetch(`/api/fixtures/${encodeURIComponent(fixtureId)}/h2h${query}`, {
+        cache: 'no-store',
+        signal: options?.signal,
+      });
+      if (serverData?.sqliteBlocked || options?.signal?.aborted) {
+        return null;
+      }
+      const h2h = serverData?.success ? (serverData.h2h as HeadToHeadMeasurement | null) : null;
+      const hasPopulatedH2H = Boolean(
+        h2h &&
+          (h2h.matchesCount > 0 ||
+            (h2h.homeRecentMatches?.length ?? 0) > 0 ||
+            (h2h.awayRecentMatches?.length ?? 0) > 0 ||
+            (h2h.recentH2H?.length ?? 0) > 0)
+      );
+      if (hasPopulatedH2H) {
+        return h2h;
+      }
+
+      if (options?.signal?.aborted) return null;
+      const detailFixture = await this.getMatchDetail(fixtureId, options);
+      const detailH2H =
+        detailFixture?.measurements?.h2h || detailFixture?.prediction?.measurements?.h2h;
+      if (detailH2H) {
+        return detailH2H;
+      }
+
+      return h2h || null;
+    })().finally(() => {
+      if (this.inFlightMatchH2HPromises.get(h2hKey) === promise) {
+        this.inFlightMatchH2HPromises.delete(h2hKey);
+      }
     });
-    if (serverData?.sqliteBlocked) {
-      return null;
-    }
-    const h2h = serverData?.success ? (serverData.h2h as HeadToHeadMeasurement | null) : null;
-    const hasPopulatedH2H = Boolean(
-      h2h &&
-        (h2h.matchesCount > 0 ||
-          (h2h.homeRecentMatches?.length ?? 0) > 0 ||
-          (h2h.awayRecentMatches?.length ?? 0) > 0 ||
-          (h2h.recentH2H?.length ?? 0) > 0)
-    );
-    if (hasPopulatedH2H) {
-      return h2h;
-    }
 
-    const detailFixture = await this.getMatchDetail(fixtureId);
-    const detailH2H =
-      detailFixture?.measurements?.h2h || detailFixture?.prediction?.measurements?.h2h;
-    if (detailH2H) {
-      return detailH2H;
+    if (!options?.signal) {
+      this.inFlightMatchH2HPromises.set(h2hKey, promise);
     }
-
-    return h2h || null;
+    return promise;
   }
 
   public static getCachedLiveFixturesSnapshotSync(params?: {
@@ -1548,12 +1693,15 @@ export class EngineService {
         headers['If-None-Match'] = cached.etag;
       }
 
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 20_000) : null;
       try {
         const res = await fetch(`/api/fixtures/live?${urlParams.toString()}`, {
           method: 'GET',
           credentials: 'include',
           headers: buildClientAuthHeaders(headers),
           cache: 'no-cache',
+          signal: controller?.signal,
         });
         if (res.status === 304 && cached?.data) {
           return cached.data;
@@ -1570,7 +1718,9 @@ export class EngineService {
             return data;
           }
         }
-      } catch {}
+      } catch {} finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
 
       return cached?.data || { success: false, provider: 'FLASHSCORE', count: 0, fixtures: [], groups: [] };
     })();
@@ -1605,12 +1755,15 @@ export class EngineService {
         headers['If-None-Match'] = cached.etag;
       }
 
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
       try {
         const res = await fetch('/api/providers/live-scores', {
           method: 'GET',
           credentials: 'include',
           headers: buildClientAuthHeaders(headers),
           cache: 'no-cache',
+          signal: controller?.signal,
         });
         if (res.status === 304 && cached?.data) {
           return cached.data;
@@ -1627,7 +1780,9 @@ export class EngineService {
             return data.scores;
           }
         }
-      } catch {}
+      } catch {} finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
 
       return cached?.data || [];
     })();
@@ -2033,15 +2188,15 @@ export class EngineService {
     return cached;
   }
 
-  public static async getBets(force = false): Promise<SlipBet[]> {
-    if (this.isClientLoadDataBlocked()) {
+  public static async getBets(force = false, options?: { signal?: AbortSignal }): Promise<SlipBet[]> {
+    if (this.isClientLoadDataBlocked() || options?.signal?.aborted) {
       return [];
     }
     const now = Date.now();
     if (!force && this.cachedBetsList && (now - this.cachedBetsTime < 2500)) {
       return this.cachedBetsList;
     }
-    if (this.inFlightBetsPromise) {
+    if (!options?.signal && this.inFlightBetsPromise) {
       return this.inFlightBetsPromise;
     }
     const localSnapshot = await getLocalBets();
@@ -2053,10 +2208,15 @@ export class EngineService {
     if (existingCache && !this.cachedBetsList) {
       this.cachedBetsList = existingCache;
     }
-    schedulePullSync();
-    this.inFlightBetsPromise = (async () => {
+    const promise = (async () => {
       try {
-        const serverData = await this.safeJsonFetch('/api/bets', { cache: 'no-store' });
+        const serverData = await this.safeJsonFetch('/api/bets', {
+          cache: 'no-store',
+          signal: options?.signal,
+        });
+        if (options?.signal?.aborted) {
+          return existingCache || [];
+        }
         if (serverData && serverData.success && Array.isArray(serverData.bets)) {
           this.cachedBetsList = serverData.bets;
           this.cachedBetsTime = Date.now();
@@ -2066,10 +2226,16 @@ export class EngineService {
         }
         return existingCache || [];
       } finally {
-        this.inFlightBetsPromise = null;
+        if (this.inFlightBetsPromise === promise) {
+          this.inFlightBetsPromise = null;
+        }
       }
     })();
-    return this.inFlightBetsPromise;
+
+    if (!options?.signal) {
+      this.inFlightBetsPromise = promise;
+    }
+    return promise;
   }
 
   public static async saveBet(bet: SlipBet): Promise<{ success: boolean; error?: string }> {
@@ -2091,6 +2257,7 @@ export class EngineService {
 
     try {
       await queueMutation('bets', normalizedBet.id, 'create', normalizedBet as any, nowMs);
+      void flushAndSync({ force: true });
       return { success: true };
     } catch {
       const serverData = await this.safeJsonFetch('/api/bets', {
@@ -2118,6 +2285,7 @@ export class EngineService {
 
     try {
       await queueMutation('bets', id, 'delete', { id }, nowMs);
+      void flushAndSync({ force: true });
       return true;
     } catch {
       const res = await this.safeJsonFetch(`/api/bets/${encodeURIComponent(id)}`, {
@@ -2441,46 +2609,62 @@ export class EngineService {
       };
     }
 
-    const cached = await ClientCache.getCachedLeaguePerformanceRankings();
-    const url = forceRefresh
-      ? '/api/stats/league-rankings?refresh=1'
-      : '/api/stats/league-rankings';
-    const res = await this.safeJsonFetch(url, {
-      cache: forceRefresh ? 'no-store' : 'default',
-    });
-    if (res && res.success) {
-      const rankings: PersistedLeaguePerformanceRecord[] = Array.isArray(res.rankings)
-        ? res.rankings
-        : Array.isArray(res.leagues)
-        ? res.leagues
-        : [];
-      const mapped: LeaguePerformanceRankingsResponse = {
-        success: true,
-        sqliteBlocked: Boolean(res.sqliteBlocked),
-        totalLeagues: Number(res.totalLeagues ?? res.count ?? rankings.length),
-        topWinningCount: Number(res.topWinningCount || 0),
-        mostLosingCount: Number(res.mostLosingCount || 0),
-        importedLeaguesCount: Number(res.importedLeaguesCount || 0),
-        manualOverridesCount: Number(res.manualOverridesCount || 0),
-        rankings,
-      };
-      if (!mapped.sqliteBlocked) {
-        void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+    if (!forceRefresh && this.inFlightLeagueRankingsPromise) {
+      return this.inFlightLeagueRankingsPromise;
+    }
+
+    const task = (async (): Promise<LeaguePerformanceRankingsResponse> => {
+      const cached = await ClientCache.getCachedLeaguePerformanceRankings();
+      const url = forceRefresh
+        ? '/api/stats/league-rankings?refresh=1'
+        : '/api/stats/league-rankings';
+      const res = await this.safeJsonFetch(url, {
+        cache: forceRefresh ? 'no-store' : 'default',
+      });
+      if (res && res.success) {
+        const rankings: PersistedLeaguePerformanceRecord[] = Array.isArray(res.rankings)
+          ? res.rankings
+          : Array.isArray(res.leagues)
+          ? res.leagues
+          : [];
+        const mapped: LeaguePerformanceRankingsResponse = {
+          success: true,
+          sqliteBlocked: Boolean(res.sqliteBlocked),
+          totalLeagues: Number(res.totalLeagues ?? res.count ?? rankings.length),
+          topWinningCount: Number(res.topWinningCount || 0),
+          mostLosingCount: Number(res.mostLosingCount || 0),
+          importedLeaguesCount: Number(res.importedLeaguesCount || 0),
+          manualOverridesCount: Number(res.manualOverridesCount || 0),
+          rankings,
+        };
+        if (!mapped.sqliteBlocked) {
+          void ClientCache.setCachedLeaguePerformanceRankings(mapped);
+        }
+        return mapped;
       }
-      return mapped;
+      if (cached?.data) {
+        return cached.data;
+      }
+      return {
+        success: false,
+        sqliteBlocked: Boolean(res?.sqliteBlocked),
+        totalLeagues: 0,
+        topWinningCount: 0,
+        mostLosingCount: 0,
+        importedLeaguesCount: 0,
+        rankings: [],
+      };
+    })();
+
+    if (!forceRefresh) {
+      this.inFlightLeagueRankingsPromise = task.finally(() => {
+        if (this.inFlightLeagueRankingsPromise === task) {
+          this.inFlightLeagueRankingsPromise = null;
+        }
+      });
+      return this.inFlightLeagueRankingsPromise;
     }
-    if (cached?.data) {
-      return cached.data;
-    }
-    return {
-      success: false,
-      sqliteBlocked: Boolean(res?.sqliteBlocked),
-      totalLeagues: 0,
-      topWinningCount: 0,
-      mostLosingCount: 0,
-      importedLeaguesCount: 0,
-      rankings: [],
-    };
+    return task;
   }
 
   public static async recomputeLeaguePerformanceRankings(): Promise<LeaguePerformanceRankingsResponse> {

@@ -2,7 +2,7 @@ import { Router, Response } from 'express';
 import { PUBLIC_ACCESS_MODE, PUBLIC_WORKSPACE_USER } from '../core/accessConfig.js';
 import { AuthenticatedRequest, requireAuth } from '../core/auth.js';
 import { db } from '../core/db.js';
-import { getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
+import { getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanFixtureId } from '../core/types.js';
 import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
@@ -26,6 +26,12 @@ export function invalidateBetsEvaluationCache(): void {
   lastEvaluatedBetsResponse = null;
   lastEvaluatedBetsTime = 0;
 }
+
+registerDbMutationListener((domain) => {
+  if (domain === 'bets' || domain === 'all') {
+    invalidateBetsEvaluationCache();
+  }
+});
 
 const isTerminalMatchStatus = (st?: string): boolean =>
   st === 'FINISHED' || st === 'CANCELLED' || st === 'POSTPONED';

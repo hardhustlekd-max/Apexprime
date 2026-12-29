@@ -70,21 +70,38 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
   const [isDeletingPendingBet, setIsDeletingPendingBet] = useState<boolean>(false);
   const hasLoadedOnceRef = useRef<boolean>(Boolean(initialBets !== null));
   const isFetchingRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+  const betsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      betsAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadBets = useCallback(async (isSilent = false) => {
     if (!isLoadDataEnabled) {
-      setIsLoading(false);
-      setIsLiveSyncing(false);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+        setIsLiveSyncing(false);
+      }
       return;
     }
     if (isFetchingRef.current) return;
     isFetchingRef.current = true;
+    betsAbortRef.current?.abort();
+    const controller = new AbortController();
+    betsAbortRef.current = controller;
+
     try {
       const showSkeleton = !isSilent && !hasLoadedOnceRef.current;
-      if (showSkeleton) setIsLoading(true);
-      else setIsLiveSyncing(true);
+      if (showSkeleton && isMountedRef.current) setIsLoading(true);
+      else if (isMountedRef.current) setIsLiveSyncing(true);
 
-      const list = await EngineService.getBets();
+      const list = await EngineService.getBets(false, { signal: controller.signal });
+      if (controller.signal.aborted || !isMountedRef.current) return;
       const safeList = Array.isArray(list) ? list : [];
       hasLoadedOnceRef.current = true;
 
@@ -120,12 +137,19 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
         }
         return prev;
       });
-    } catch (err) {
-      console.error('Failed to load bets:', err);
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.error('Failed to load bets:', err);
+      }
     } finally {
+      if (betsAbortRef.current === controller) {
+        betsAbortRef.current = null;
+      }
       isFetchingRef.current = false;
-      setIsLoading(false);
-      setIsLiveSyncing(false);
+      if (isMountedRef.current && !controller.signal.aborted) {
+        setIsLoading(false);
+        setIsLiveSyncing(false);
+      }
     }
   }, [isLoadDataEnabled]);
 

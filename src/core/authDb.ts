@@ -150,7 +150,38 @@ function createAuthDb(): Database.Database {
   }
 }
 
-export const authDb = createAuthDb();
+const rawAuthDb = createAuthDb();
+const AUTH_STATEMENT_CACHE = new Map<string, Database.Statement>();
+const MAX_AUTH_STATEMENT_CACHE = 64;
+
+export function clearAuthDbStatementCache(): void {
+  AUTH_STATEMENT_CACHE.clear();
+}
+
+export const authDb: Database.Database = new Proxy(rawAuthDb, {
+  get(target, prop, receiver) {
+    if (prop === 'prepare') {
+      return (sql: string) => {
+        const cached = AUTH_STATEMENT_CACHE.get(sql);
+        if (cached) {
+          return cached;
+        }
+        const stmt = target.prepare(sql);
+        if (AUTH_STATEMENT_CACHE.size >= MAX_AUTH_STATEMENT_CACHE) {
+          const oldest = AUTH_STATEMENT_CACHE.keys().next().value;
+          if (oldest !== undefined) AUTH_STATEMENT_CACHE.delete(oldest);
+        }
+        AUTH_STATEMENT_CACHE.set(sql, stmt);
+        return stmt;
+      };
+    }
+    const value = Reflect.get(target, prop, receiver);
+    if (typeof value === 'function') {
+      return value.bind(target);
+    }
+    return value;
+  },
+});
 
 export interface UserPreferencesRecord {
   colorTheme?: string;
@@ -489,6 +520,7 @@ export function resetAuthDbToDefaults(): void {
 export function closeAuthDb(): void {
   try {
     pruneAndCheckpointAuthDb();
+    clearAuthDbStatementCache();
     authDb.close();
   } catch {}
 }

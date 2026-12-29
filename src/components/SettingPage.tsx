@@ -122,7 +122,7 @@ interface SettingPageProps {
     role?: string | null;
   } | null;
   onOpenAccount?: () => void;
-  onLeaguePerformanceUpdated?: () => void;
+  onLeaguePerformanceUpdated?: (rankings?: LeaguePerformanceRankingsResponse) => void;
 }
 
 export const SettingPage: React.FC<SettingPageProps> = ({
@@ -236,6 +236,24 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const [isConfirmingWipeAll, setIsConfirmingWipeAll] = useState<boolean>(false);
   const [internalTogglingLoadData, setInternalTogglingLoadData] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const wipeReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshMetricsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (wipeReloadTimerRef.current) {
+        clearTimeout(wipeReloadTimerRef.current);
+        wipeReloadTimerRef.current = null;
+      }
+      if (refreshMetricsTimerRef.current) {
+        clearTimeout(refreshMetricsTimerRef.current);
+        refreshMetricsTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (stats) setLocalStats(stats);
@@ -244,7 +262,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const fetchStorageStatus = async () => {
     try {
       const data = await EngineService.getStorageStatus();
-      if (data) setStorageStatus(data);
+      if (isMountedRef.current && data) setStorageStatus(data);
     } catch (err) {
       console.error('Error checking database storage status:', err);
     }
@@ -253,7 +271,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const fetchScraperStatus = async () => {
     try {
       const data = await EngineService.getScraperStatus();
-      if (data) setScraperStatus(data);
+      if (isMountedRef.current && data) setScraperStatus(data);
     } catch (err) {
       console.error('Error checking Scraper status:', err);
     }
@@ -262,7 +280,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   const fetchFreshStats = async () => {
     try {
       const s = await EngineService.getStats();
-      if (s) setLocalStats(s);
+      if (isMountedRef.current && s) setLocalStats(s);
     } catch (err) {
       console.error('Error fetching fresh stats:', err);
     }
@@ -272,9 +290,9 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     setIsLoadingVolatility(true);
     try {
       const res = await EngineService.getLeagueVolatilities();
-      if (res.success) setLeagueVolatilities(res.leagues);
+      if (isMountedRef.current && res.success) setLeagueVolatilities(res.leagues);
     } finally {
-      setIsLoadingVolatility(false);
+      if (isMountedRef.current) setIsLoadingVolatility(false);
     }
   };
 
@@ -283,15 +301,18 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     setRankingsError(null);
     try {
       const res = await EngineService.getLeaguePerformanceRankings(forceRefresh);
+      if (!isMountedRef.current) return;
       if (res.success) {
         setLeagueRankings(res);
       } else {
         setRankingsError('Failed to load league performance rankings.');
       }
     } catch (err: any) {
-      setRankingsError(err?.message || 'Failed to load league performance rankings.');
+      if (isMountedRef.current) {
+        setRankingsError(err?.message || 'Failed to load league performance rankings.');
+      }
     } finally {
-      setIsLoadingRankings(false);
+      if (isMountedRef.current) setIsLoadingRankings(false);
     }
   };
 
@@ -302,7 +323,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       const res = await EngineService.recomputeLeaguePerformanceRankings();
       if (res.success) {
         setLeagueRankings(res);
-        onLeaguePerformanceUpdated?.();
+        onLeaguePerformanceUpdated?.(res);
         onShowToast?.(
           `Updated rankings: ${res.topWinningCount} top winning · ${res.mostLosingCount} most losing.`,
           'success'
@@ -315,7 +336,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       setRankingsError(err?.message || 'Failed to recompute league rankings.');
       onShowToast?.(err?.message || 'Failed to recompute league rankings.', 'danger');
     } finally {
-      setIsRecomputingRankings(false);
+      if (isMountedRef.current) setIsRecomputingRankings(false);
     }
   };
 
@@ -326,7 +347,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       const res = await EngineService.clearImportedLeagueOutcomes();
       if (res.success) {
         setLeagueRankings(res);
-        onLeaguePerformanceUpdated?.();
+        onLeaguePerformanceUpdated?.(res);
         onShowToast?.('Cleared imported league outcomes and rebuilt DB rankings.', 'success');
       } else {
         setRankingsError('Failed to clear imported league outcomes.');
@@ -336,7 +357,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       setRankingsError(err?.message || 'Failed to clear imported league outcomes.');
       onShowToast?.(err?.message || 'Failed to clear imported league outcomes.', 'danger');
     } finally {
-      setIsClearingImportedRankings(false);
+      if (isMountedRef.current) setIsClearingImportedRankings(false);
     }
   };
 
@@ -349,7 +370,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       const res = await EngineService.setLeagueRankingOverride(payload);
       if (res.success) {
         setLeagueRankings(res);
-        onLeaguePerformanceUpdated?.();
+        onLeaguePerformanceUpdated?.(res);
         const msg =
           payload.tier === 'TOP_WINNING'
             ? `Added ${payload.leagueName} to Top Winning.`
@@ -370,7 +391,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       onShowToast?.(msg, 'danger');
       return false;
     } finally {
-      setMutatingLeagueKey(null);
+      if (isMountedRef.current) setMutatingLeagueKey(null);
     }
   };
 
@@ -440,13 +461,14 @@ export const SettingPage: React.FC<SettingPageProps> = ({
         res.message || 'Factory reset complete: Railway SQLite DB and browser caches wiped.',
         'success'
       );
-      setTimeout(() => {
+      if (wipeReloadTimerRef.current) clearTimeout(wipeReloadTimerRef.current);
+      wipeReloadTimerRef.current = setTimeout(() => {
         window.location.reload();
       }, 1200);
     } catch (err: any) {
       onShowToast?.(err?.message || 'Failed to complete factory reset', 'danger');
     } finally {
-      setIsWipingAll(false);
+      if (isMountedRef.current) setIsWipingAll(false);
     }
   };
 
@@ -490,7 +512,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     } catch (err) {
       console.error('Error refreshing live database & feed metrics:', err);
     } finally {
-      setTimeout(() => setIsRefreshingMetrics(false), 300);
+      if (refreshMetricsTimerRef.current) clearTimeout(refreshMetricsTimerRef.current);
+      refreshMetricsTimerRef.current = setTimeout(() => {
+        if (isMountedRef.current) setIsRefreshingMetrics(false);
+      }, 300);
     }
   };
 

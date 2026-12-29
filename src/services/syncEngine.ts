@@ -6,6 +6,7 @@ import {
   SyncOutboxItem,
   SyncTableName,
 } from '../core/localDb.js';
+import { buildClientAuthHeaders } from '../lib/authClient.js';
 import { EngineSettings, FavoriteLeagueEntry, LeagueStandingTable, SlipBet } from '../core/types.js';
 
 export type SyncStatusState = 'synced' | 'syncing' | 'offline';
@@ -20,6 +21,8 @@ const META_LAST_SYNC_TS = 'last_sync_timestamp';
 const META_LAST_SYNC_WALL_TIME = 'last_synced_at';
 const SYNC_PULL_DEBOUNCE_MS = 1200;
 const SYNC_PUSH_DEBOUNCE_MS = 250;
+const SYNC_REQUEST_TIMEOUT_MS = 20_000;
+const MAX_OUTBOX_ATTEMPTS = 8;
 
 type SyncListener = (snapshot: SyncStatusSnapshot) => void;
 
@@ -32,10 +35,17 @@ let currentSnapshot: SyncStatusSnapshot = {
 
 let initialized = false;
 let serverReadyFlag = true;
+let isSyncing = false;
 let inFlightSync: Promise<void> | null = null;
+let pendingFlushAfterCurrent = false;
+let activeSyncController: AbortController | null = null;
 let pullTimer: ReturnType<typeof setTimeout> | null = null;
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 let lastPullCompletedAt = 0;
+
+let onlineHandler: (() => void) | null = null;
+let offlineHandler: (() => void) | null = null;
+let visibilityHandler: (() => void) | null = null;
 
 function emitStatus(partial: Partial<SyncStatusSnapshot>): void {
   currentSnapshot = {
@@ -49,8 +59,19 @@ function emitStatus(partial: Partial<SyncStatusSnapshot>): void {
   }
 }
 
+function notifyTablesUpdated(tables: SyncTableName[]): void {
+  if (typeof window === 'undefined' || tables.length === 0) return;
+  try {
+    window.dispatchEvent(new CustomEvent('dexie-sync-updated', { detail: { tables } }));
+  } catch {}
+}
+
 export function getSyncStatusSnapshot(): SyncStatusSnapshot {
   return currentSnapshot;
+}
+
+export function isSyncMutexLocked(): boolean {
+  return isSyncing;
 }
 
 export function subscribeSyncStatus(listener: SyncListener): () => void {
@@ -168,8 +189,8 @@ async function applyAuthoritativeRows(
   table: SyncTableName,
   rows: Record<string, any>[],
   pendingKeys?: Map<string, number>
-): Promise<void> {
-  if (!hasIndexedDbSupport() || !Array.isArray(rows) || rows.length === 0) return;
+): Promise<boolean> {
+  if (!hasIndexedDbSupport() || !Array.isArray(rows) || rows.length === 0) return false;
 
   const targetTable = getDexieTable(table) as any;
   const toPut: any[] = [];
@@ -202,30 +223,67 @@ async function applyAuthoritativeRows(
   if (toDelete.length > 0) {
     await targetTable.bulkDelete(toDelete);
   }
+  return toPut.length > 0 || toDelete.length > 0;
+}
+
+function createTimedSyncSignal(externalSignal?: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const prevController = activeSyncController;
+  if (prevController && prevController !== controller) {
+    // Only one active network step at a time inside the mutex
+  }
+  activeSyncController = controller;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => controller.abort(), SYNC_REQUEST_TIMEOUT_MS);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      if (activeSyncController === controller) {
+        activeSyncController = null;
+      }
+    },
+  };
 }
 
 /**
- * Flushes all queued mutations from sync_outbox to POST /api/sync in FIFO order
- * and reconciles authoritative server records back into IndexedDB.
+ * Internal outbox push routine (always invoked inside inFlightSync mutex).
  */
-export async function pushOutbox(): Promise<boolean> {
+async function runPushOutboxInternal(signal?: AbortSignal): Promise<boolean> {
   if (!hasIndexedDbSupport()) return true;
   if (!isBrowserOnline()) {
     emitStatus({ status: 'offline' });
     return false;
   }
-  if (!serverReadyFlag) return false;
+  if (!serverReadyFlag || signal?.aborted) return false;
 
   const queued = await localDb.sync_outbox.orderBy('id').toArray();
   emitStatus({ pendingCount: queued.length });
   if (queued.length === 0) return true;
 
   emitStatus({ status: 'syncing' });
+  const reqCtrl = createTimedSyncSignal(signal);
   try {
     const res = await fetch('/api/sync', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildClientAuthHeaders({ 'Content-Type': 'application/json' }),
       credentials: 'include',
+      signal: reqCtrl.signal,
       body: JSON.stringify({
         mutations: queued.map((item) => ({
           id: item.id,
@@ -240,16 +298,20 @@ export async function pushOutbox(): Promise<boolean> {
     if (!res.ok) {
       if (res.status === 0 || res.status >= 500) {
         emitStatus({ status: 'offline' });
+      } else {
+        emitStatus({ status: isBrowserOnline() ? 'synced' : 'offline' });
       }
       return false;
     }
 
     const data = await res.json();
     if (!data?.success) {
+      emitStatus({ status: isBrowserOnline() ? 'synced' : 'offline' });
       return false;
     }
 
     const ackedIds: number[] = [];
+    const retryUpdates: SyncOutboxItem[] = [];
     const skippedReasons = new Map<string, string>();
     for (const sk of Array.isArray(data.skipped) ? data.skipped : []) {
       if (sk?.mutationId !== undefined) {
@@ -260,22 +322,30 @@ export async function pushOutbox(): Promise<boolean> {
     for (const item of queued) {
       if (item.id === undefined) continue;
       const reason = skippedReasons.get(String(item.id));
-      // Keep sqlite_disabled mutations queued so they replay once SQLite is switched back ON
-      if (reason === 'sqlite_disabled') continue;
+      // Keep sqlite_disabled mutations queued up to MAX_OUTBOX_ATTEMPTS so they replay cleanly
+      if (reason === 'sqlite_disabled' && (item.attempts || 0) < MAX_OUTBOX_ATTEMPTS) {
+        retryUpdates.push({ ...item, attempts: (item.attempts || 0) + 1 });
+        continue;
+      }
       ackedIds.push(item.id);
     }
 
     if (ackedIds.length > 0) {
       await localDb.sync_outbox.bulkDelete(ackedIds);
     }
+    if (retryUpdates.length > 0) {
+      await localDb.sync_outbox.bulkPut(retryUpdates);
+    }
 
     // Reconcile authoritative server records (handles LWW losers & timestamps)
     const remainingPending = await getPendingOutboxKeys();
     const serverRecords = data.records || {};
+    const changedTables: SyncTableName[] = [];
     for (const table of Object.keys(serverRecords) as SyncTableName[]) {
       const rows = serverRecords[table];
       if (Array.isArray(rows) && rows.length > 0) {
-        await applyAuthoritativeRows(table, rows, remainingPending);
+        const applied = await applyAuthoritativeRows(table, rows, remainingPending);
+        if (applied) changedTables.push(table);
       }
     }
 
@@ -284,35 +354,44 @@ export async function pushOutbox(): Promise<boolean> {
       status: isBrowserOnline() ? 'synced' : 'offline',
       pendingCount: remainingCount,
     });
+    if (changedTables.length > 0) {
+      notifyTablesUpdated(changedTables);
+    }
     return true;
-  } catch {
-    emitStatus({ status: 'offline' });
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      emitStatus({ status: isBrowserOnline() ? 'synced' : 'offline' });
+    }
     return false;
+  } finally {
+    reqCtrl.cleanup();
   }
 }
 
 /**
- * Pulls delta changes from GET /api/sync?since=<last_sync_timestamp>
- * and upserts updated rows / deletes soft-deleted rows in IndexedDB.
+ * Internal delta-pull routine (always invoked inside inFlightSync mutex).
  */
-export async function pullSync(options?: { force?: boolean }): Promise<boolean> {
+async function runPullSyncInternal(options?: { force?: boolean; signal?: AbortSignal }): Promise<boolean> {
   if (!hasIndexedDbSupport()) return false;
   if (!isBrowserOnline()) {
     emitStatus({ status: 'offline' });
     return false;
   }
-  if (!serverReadyFlag) return false;
+  if (!serverReadyFlag || options?.signal?.aborted) return false;
   if (!options?.force && Date.now() - lastPullCompletedAt < 800) {
     return true;
   }
 
   emitStatus({ status: 'syncing' });
+  const reqCtrl = createTimedSyncSignal(options?.signal);
   try {
     const since = await getLastSyncTimestamp();
     const res = await fetch(`/api/sync?since=${encodeURIComponent(String(since))}`, {
       method: 'GET',
       credentials: 'include',
+      headers: buildClientAuthHeaders({ Accept: 'application/json' }),
       cache: 'no-store',
+      signal: reqCtrl.signal,
     });
 
     if (!res.ok) {
@@ -332,6 +411,8 @@ export async function pullSync(options?: { force?: boolean }): Promise<boolean> 
 
     const pendingKeys = await getPendingOutboxKeys();
     const tables = Object.keys(data.changes) as SyncTableName[];
+    const changedTables: SyncTableName[] = [];
+
     await localDb.transaction(
       'rw',
       [
@@ -347,7 +428,8 @@ export async function pullSync(options?: { force?: boolean }): Promise<boolean> 
         for (const table of tables) {
           const rows = data.changes[table];
           if (Array.isArray(rows) && rows.length > 0) {
-            await applyAuthoritativeRows(table, rows, pendingKeys);
+            const changed = await applyAuthoritativeRows(table, rows, pendingKeys);
+            if (changed) changedTables.push(table);
           }
         }
       }
@@ -359,33 +441,104 @@ export async function pullSync(options?: { force?: boolean }): Promise<boolean> 
     lastPullCompletedAt = Date.now();
     await refreshPendingCount();
     emitStatus({ status: isBrowserOnline() ? 'synced' : 'offline' });
+    if (changedTables.length > 0) {
+      notifyTablesUpdated(changedTables);
+    }
     return true;
-  } catch {
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      emitStatus({ status: isBrowserOnline() ? 'synced' : 'offline' });
+    }
+    return false;
+  } finally {
+    reqCtrl.cleanup();
+  }
+}
+
+export async function pushOutbox(signal?: AbortSignal): Promise<boolean> {
+  if (!hasIndexedDbSupport()) return true;
+  if (!isBrowserOnline()) {
     emitStatus({ status: 'offline' });
     return false;
   }
+  if (!serverReadyFlag) return false;
+  if (inFlightSync) {
+    await inFlightSync;
+    return true;
+  }
+
+  let ok = false;
+  isSyncing = true;
+  inFlightSync = (async () => {
+    ok = await runPushOutboxInternal(signal);
+  })().finally(() => {
+    isSyncing = false;
+    inFlightSync = null;
+  });
+  await inFlightSync;
+  return ok;
+}
+
+/**
+ * Pulls delta changes from GET /api/sync?since=<last_sync_timestamp>
+ * inside the shared concurrency mutex so pull and push never overlap.
+ */
+export async function pullSync(options?: { force?: boolean; signal?: AbortSignal }): Promise<boolean> {
+  if (!hasIndexedDbSupport()) return false;
+  if (!isBrowserOnline()) {
+    emitStatus({ status: 'offline' });
+    return false;
+  }
+  if (!serverReadyFlag) return false;
+
+  if (inFlightSync) {
+    await inFlightSync;
+    if (!options?.force) return true;
+  }
+
+  let ok = false;
+  isSyncing = true;
+  inFlightSync = (async () => {
+    ok = await runPullSyncInternal(options);
+  })().finally(() => {
+    isSyncing = false;
+    inFlightSync = null;
+  });
+  await inFlightSync;
+  return ok;
 }
 
 /**
  * Atomically serializes outbox push followed by delta pull so local writes
  * always win against server deltas on reconnect.
  */
-export async function flushAndSync(options?: { force?: boolean }): Promise<void> {
+export async function flushAndSync(options?: { force?: boolean; signal?: AbortSignal }): Promise<void> {
   if (!hasIndexedDbSupport()) return;
   if (!isBrowserOnline()) {
     emitStatus({ status: 'offline' });
     return;
   }
   if (!serverReadyFlag) return;
+
   if (inFlightSync) {
+    if (options?.force) {
+      pendingFlushAfterCurrent = true;
+    }
     return inFlightSync;
   }
 
+  isSyncing = true;
   inFlightSync = (async () => {
     try {
-      await pushOutbox();
-      await pullSync(options);
+      do {
+        pendingFlushAfterCurrent = false;
+        await runPushOutboxInternal(options?.signal);
+        if (options?.signal?.aborted) break;
+        await runPullSyncInternal(options);
+      } while (pendingFlushAfterCurrent && isBrowserOnline() && serverReadyFlag && !options?.signal?.aborted);
     } finally {
+      pendingFlushAfterCurrent = false;
+      isSyncing = false;
       inFlightSync = null;
     }
   })();
@@ -489,7 +642,7 @@ export async function getLocalEngineSettings(): Promise<EngineSettings | null> {
   if (!hasIndexedDbSupport()) return null;
   try {
     const row = await localDb.app_settings.get('engine_settings');
-    if (!row || row.deleted_at !== null && row.deleted_at !== undefined) return null;
+    if (!row || (row.deleted_at !== null && row.deleted_at !== undefined)) return null;
     return row.value && typeof row.value === 'object' ? (row.value as EngineSettings) : null;
   } catch {
     return null;
@@ -543,12 +696,41 @@ export async function getLocalLeagueStandings(leagueCode: string): Promise<Leagu
   }
 }
 
+export function cleanupSyncEngine(): void {
+  if (typeof window === 'undefined') return;
+  if (pullTimer) {
+    clearTimeout(pullTimer);
+    pullTimer = null;
+  }
+  if (pushTimer) {
+    clearTimeout(pushTimer);
+    pushTimer = null;
+  }
+  activeSyncController?.abort();
+  activeSyncController = null;
+  if (onlineHandler) {
+    window.removeEventListener('online', onlineHandler);
+    onlineHandler = null;
+  }
+  if (offlineHandler) {
+    window.removeEventListener('offline', offlineHandler);
+    offlineHandler = null;
+  }
+  if (visibilityHandler) {
+    document.removeEventListener('visibilitychange', visibilityHandler);
+    visibilityHandler = null;
+  }
+  initialized = false;
+}
+
 /**
  * Registers browser online/offline and visibility listeners to keep Dexie
  * synchronized and auto-retry queued outbox mutations whenever connectivity returns.
+ * Returns a cleanup callback for safe unmount teardown.
  */
-export function initSyncEngine(): void {
-  if (initialized || typeof window === 'undefined') return;
+export function initSyncEngine(): () => void {
+  if (typeof window === 'undefined') return () => {};
+  if (initialized) return cleanupSyncEngine;
   initialized = true;
 
   void (async () => {
@@ -569,20 +751,25 @@ export function initSyncEngine(): void {
     } catch {}
   })();
 
-  window.addEventListener('online', () => {
+  onlineHandler = () => {
     emitStatus({ status: 'syncing' });
     if (serverReadyFlag) {
       void flushAndSync({ force: true });
     }
-  });
-
-  window.addEventListener('offline', () => {
+  };
+  offlineHandler = () => {
+    activeSyncController?.abort();
     emitStatus({ status: 'offline' });
-  });
-
-  document.addEventListener('visibilitychange', () => {
+  };
+  visibilityHandler = () => {
     if (document.visibilityState === 'visible' && isBrowserOnline() && serverReadyFlag) {
       void flushAndSync();
     }
-  });
+  };
+
+  window.addEventListener('online', onlineHandler);
+  window.addEventListener('offline', offlineHandler);
+  document.addEventListener('visibilitychange', visibilityHandler);
+
+  return cleanupSyncEngine;
 }

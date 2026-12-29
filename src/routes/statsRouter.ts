@@ -4,7 +4,7 @@ import { db } from '../core/db.js';
 import { predictionsDb } from '../core/predictionsDb.js';
 import { getPersistentStorageInfo } from '../core/dataDir.js';
 import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
-import { getSqliteDbStats, getSqliteGateState, isSqliteEnabled } from '../core/sqliteClient.js';
+import { getSqliteDbStats, getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from '../core/sqliteClient.js';
 import { collectEngineStatsSummary } from '../services/syncJobService.js';
 import {
   auditSettledPredictions,
@@ -23,6 +23,30 @@ let cachedCalibration: any = null;
 let cachedCalibrationTime = 0;
 const CALIBRATION_CACHE_TTL_MS = 60_000;
 let inFlightCalibration: Promise<any> | null = null;
+let isRefreshingLeagueRulesBg = false;
+
+function scheduleBackgroundLeagueRulesRefresh(): void {
+  if (isRefreshingLeagueRulesBg) return;
+  isRefreshingLeagueRulesBg = true;
+  setImmediate(() => {
+    try {
+      ServerEngine.refreshAndPersistLeagueRules();
+      cachedCalibration = null;
+      cachedCalibrationTime = 0;
+    } catch (err: any) {
+      console.warn('[StatsRouter] Background league rules computation notice:', err?.message);
+    } finally {
+      isRefreshingLeagueRulesBg = false;
+    }
+  });
+}
+
+registerDbMutationListener((domain) => {
+  if (domain === 'all' || domain === 'metadata' || domain === 'history' || domain === 'predictions') {
+    cachedCalibration = null;
+    cachedCalibrationTime = 0;
+  }
+});
 
 statsRouter.get('/', async (_req, res) => {
   try {
@@ -134,14 +158,7 @@ statsRouter.get('/calibration', async (req, res) => {
       if (recomputeRules) {
         leagueRules = ServerEngine.refreshAndPersistLeagueRules();
       } else if (leagueRules.length === 0) {
-        // Run rule generation in background without blocking this request
-        setImmediate(() => {
-          try {
-            ServerEngine.refreshAndPersistLeagueRules();
-          } catch (err: any) {
-            console.warn('[StatsRouter] Background league rules computation notice:', err?.message);
-          }
-        });
+        scheduleBackgroundLeagueRulesRefresh();
       }
 
       const history = db.getModelBacktestHistory(10);
@@ -195,14 +212,7 @@ statsRouter.get('/league-rules', async (_req, res) => {
     await predictionsDb.init().catch(() => {});
     let leagueRules = db.getAllLeagueRules();
     if (leagueRules.length === 0) {
-      // Return empty rules immediately and calculate in background to avoid blocking route
-      setImmediate(() => {
-        try {
-          ServerEngine.refreshAndPersistLeagueRules();
-        } catch (err: any) {
-          console.warn('[StatsRouter] Background league rules computation notice:', err?.message);
-        }
-      });
+      scheduleBackgroundLeagueRulesRefresh();
     }
     res.json({
       success: true,

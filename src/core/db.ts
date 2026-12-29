@@ -4158,6 +4158,7 @@ export class FootballDB {
         bet.evaluatedAt || null,
         nowMs
       );
+      notifyDbMutation('bets');
     } catch (err: any) {
       console.error('[FootballDB] Error saving bet slip:', err?.message);
     }
@@ -4202,6 +4203,7 @@ export class FootballDB {
             .prepare("UPDATE bets SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
             .run(nowMs, nowMs, id);
       if (info.changes > 0) {
+        notifyDbMutation('bets');
         return true;
       }
       return false;

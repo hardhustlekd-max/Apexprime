@@ -350,7 +350,17 @@ const MatchDetailDrawerContent: React.FC<{
   }, []);
 
   useEffect(() => {
-    let isCancelled = false;
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
 
     const cached = fixture.id ? matchDetailMemoryCache.get(fixture.id) : undefined;
     const activeSameIdDetail =
@@ -411,8 +421,8 @@ const MatchDetailDrawerContent: React.FC<{
         ? (async () => {
             setIsParsing(true);
             try {
-              const detail = await EngineService.getMatchDetail(fixture.id);
-              if (!isCancelled) {
+              const detail = await EngineService.getMatchDetail(fixture.id, { signal });
+              if (!signal.aborted) {
                 const existing = matchDetailMemoryCache.get(fixture.id);
                 if (detail) {
                   const detailH2H = detail.measurements?.h2h || detail.prediction?.measurements?.h2h;
@@ -447,7 +457,7 @@ const MatchDetailDrawerContent: React.FC<{
             } catch (err) {
               console.warn('[MatchDetail] Detail fetch failed:', err);
             } finally {
-              if (!isCancelled) setIsParsing(false);
+              if (!signal.aborted) setIsParsing(false);
             }
           })()
         : Promise.resolve();
@@ -458,9 +468,10 @@ const MatchDetailDrawerContent: React.FC<{
               const data = await EngineService.getMatchHeadToHead(
                 fixture.id,
                 fixture.homeTeam,
-                fixture.awayTeam
+                fixture.awayTeam,
+                { signal }
               );
-              if (!isCancelled) {
+              if (!signal.aborted) {
                 const existing = matchDetailMemoryCache.get(fixture.id);
                 if (hasAnyH2HData(data)) {
                   const merged = pickRicherH2H(
@@ -495,7 +506,7 @@ const MatchDetailDrawerContent: React.FC<{
             } catch (err) {
               console.warn('Unable to load live H2H:', err);
             } finally {
-              if (!isCancelled) {
+              if (!signal.aborted) {
                 setIsLoadingH2H(false);
               }
             }
@@ -503,7 +514,7 @@ const MatchDetailDrawerContent: React.FC<{
         : Promise.resolve();
 
       await Promise.allSettled([detailTask, h2hTask]);
-      if (!isCancelled) {
+      if (!signal.aborted) {
         setIsLoadingH2H(false);
       }
     }
@@ -511,7 +522,7 @@ const MatchDetailDrawerContent: React.FC<{
     void loadDetailsAndH2H();
 
     return () => {
-      isCancelled = true;
+      controller.abort();
     };
   }, [isLoadDataEnabled, fixture.id, fixture.homeTeam, fixture.awayTeam]);
 
@@ -591,7 +602,8 @@ const MatchDetailDrawerContent: React.FC<{
       return;
     }
 
-    let isCancelled = false;
+    const controller = new AbortController();
+    const signal = controller.signal;
 
     async function loadFixtureStandings() {
       try {
@@ -601,8 +613,9 @@ const MatchDetailDrawerContent: React.FC<{
           leagueName: enrichedFixture.leagueName,
           homeTeam: enrichedFixture.homeTeam,
           awayTeam: enrichedFixture.awayTeam,
+          signal,
         });
-        if (!isCancelled) {
+        if (!signal.aborted) {
           const validData = hasValidStandings(data) ? data : null;
           if (validData) {
             matchStandingsMemoryCache.set(standingsCacheKey, validData);
@@ -610,11 +623,11 @@ const MatchDetailDrawerContent: React.FC<{
           setStandingsTable(validData);
         }
       } catch {
-        if (!isCancelled) {
+        if (!signal.aborted) {
           setStandingsTable(null);
         }
       } finally {
-        if (!isCancelled) {
+        if (!signal.aborted) {
           setIsLoadingStandings(false);
         }
       }
@@ -623,7 +636,7 @@ const MatchDetailDrawerContent: React.FC<{
     void loadFixtureStandings();
 
     return () => {
-      isCancelled = true;
+      controller.abort();
     };
   }, [
     isLoadDataEnabled,

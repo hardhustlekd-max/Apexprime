@@ -144,17 +144,29 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
   const lastSyncedKeyRef = useRef<string>('');
   const prevRefreshKeyRef = useRef<number>(refreshKey);
 
+  const isMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const loadReport = useCallback(
     async (mode: 'mount_or_reopen' | 'reconcile' | 'force_refresh') => {
       if (isLoadDataBlocked) {
-        setReport(null);
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (isMountedRef.current) {
+          setReport(null);
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
         return;
       }
       if (!isLoadDataEnabled) {
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (isMountedRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
         return;
       }
 
@@ -169,14 +181,16 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
           mode === 'reconcile'
             ? await EngineService.reconcileValueEdgeOutcomes()
             : await EngineService.getValueEdgeEvaluation(mode === 'force_refresh');
-        if (res && res.summary) {
+        if (isMountedRef.current && res && res.summary) {
           setReport(res);
         }
       } catch (err) {
         console.error('Failed to load Melbet value edge evaluation:', err);
       } finally {
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (isMountedRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       }
     },
     [isLoadDataEnabled, isLoadDataBlocked]
@@ -254,7 +268,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
       if (dateCmp !== 0) return dateCmp;
       return (b.timestamp ?? 0) - (a.timestamp ?? 0) || b.evEdge - a.evEdge;
     });
-  }, [recommendations, tierFilter, statusFilter, categoryFilter, sortBy, searchQuery]);
+  }, [recommendations, tierFilter, statusFilter, categoryFilter, probabilityRange, sortBy, searchQuery]);
 
   const totalItems = filteredPicks.length;
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));

@@ -73,6 +73,45 @@ describe('delta-sync schema & UUID utilities', () => {
     assert.equal(verifyDbIntegrityQuick(mem), false);
   });
 
+  it('preserves updated_at timestamps on bet updates for delta sync propagation', () => {
+    const mem = new Database(':memory:');
+    mem.exec(`
+      CREATE TABLE bets (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        total_odds REAL NOT NULL,
+        potential_win REAL NOT NULL,
+        selections_json TEXT NOT NULL,
+        placed_at TEXT NOT NULL,
+        evaluated_at TEXT,
+        updated_at INTEGER,
+        deleted_at INTEGER
+      );
+      INSERT INTO bets (id, status, total_odds, potential_win, selections_json, placed_at, evaluated_at, updated_at)
+      VALUES ('bet_test_1', 'PENDING', 2.5, 250, '[]', '2026-01-01T00:00:00Z', NULL, 1000);
+    `);
+
+    const beforeRow = mem.prepare('SELECT updated_at FROM bets WHERE id = ?').get('bet_test_1') as any;
+    assert.equal(beforeRow.updated_at, 1000);
+
+    const nowMs = 1750000000000;
+    const nowIso = new Date(nowMs).toISOString();
+    mem.prepare(
+      'UPDATE bets SET status = ?, total_odds = ?, potential_win = ?, selections_json = ?, evaluated_at = ?, updated_at = ? WHERE id = ?'
+    ).run('WON', 2.5, 250, '[]', nowIso, nowMs, 'bet_test_1');
+
+    const afterRow = mem.prepare('SELECT status, updated_at, evaluated_at FROM bets WHERE id = ?').get('bet_test_1') as any;
+    assert.equal(afterRow.status, 'WON');
+    assert.equal(afterRow.updated_at, nowMs);
+    assert.equal(afterRow.evaluated_at, nowIso);
+
+    // Ensure delta queries locate the updated bet
+    const changed = mem.prepare('SELECT id FROM bets WHERE updated_at > ?').all(1000) as any[];
+    assert.equal(changed.length, 1);
+    assert.equal(changed[0].id, 'bet_test_1');
+    mem.close();
+  });
+
   it('detects SQLite corruption/malformed errors accurately', () => {
     assert.equal(isSqliteMalformedError(new Error('database disk image is malformed')), true);
     assert.equal(isSqliteMalformedError({ code: 'SQLITE_CORRUPT_INDEX', message: 'idx failure' }), true);

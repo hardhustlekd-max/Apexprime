@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { AlertCircle, Copy, Check, RefreshCw, Database } from 'lucide-react';
 import { TerminalLogEntry } from '../services/loggerService.js';
 import { Badge, Button, Card, ConfirmModal, Modal } from './ui/index.js';
@@ -81,6 +81,16 @@ export const ErrorLogModal: React.FC<ErrorLogModalProps> = React.memo(({
   const [copied, setCopied] = useState(false);
   const [isConfirmingClear, setIsConfirmingClear] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const hasDatabaseError = useMemo(
     () =>
@@ -109,7 +119,11 @@ export const ErrorLogModal: React.FC<ErrorLogModalProps> = React.memo(({
         .join('\n\n');
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       // Fallback ignored if clipboard permissions are restricted
     }
