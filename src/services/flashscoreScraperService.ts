@@ -843,6 +843,80 @@ export class FlashscoreScraperService {
     return all;
   }
 
+  private static readonly FLASHSCORE_COUNTRY_ALIASES: Record<string, string> = {
+    'united-states': 'usa',
+    'us': 'usa',
+    'uae': 'united-arab-emirates',
+    'cote-d-ivoire': 'ivory-coast',
+    'bosnia-herzegovina': 'bosnia-and-herzegovina',
+    'czechia': 'czech-republic',
+    'korea-republic': 'south-korea',
+    'turkiye': 'turkey',
+    'east-timor': 'timor-leste',
+    'n-ireland': 'northern-ireland',
+    'rep-of-ireland': 'ireland',
+    'republic-of-ireland': 'ireland',
+    'china-pr': 'china',
+    'congo-dr': 'dr-congo',
+    'f-y-r-macedonia': 'north-macedonia',
+    'cabo-verde': 'cape-verde',
+    'swaziland': 'eswatini',
+    'burma': 'myanmar',
+    'ksa': 'saudi-arabia',
+    'saudi': 'saudi-arabia',
+    'uk': 'england',
+  };
+
+  private resolveFlashscoreCountrySlug(rawCountry?: string, leagueCode?: string): string {
+    const cleanCode = String(leagueCode || '').toLowerCase().trim();
+    const rawSlug = this.slugifySegment(rawCountry);
+
+    if (rawSlug && rawSlug !== 'international' && rawSlug !== 'worldwide') {
+      return FlashscoreScraperService.FLASHSCORE_COUNTRY_ALIASES[rawSlug] || rawSlug;
+    }
+
+    // Derive multi-word country prefix from normalized Melbet/Flashscore league codes
+    const knownCodePrefixes: Array<[string, string]> = [
+      ['united_arab_emirates_', 'united-arab-emirates'],
+      ['bosnia_and_herzegovina_', 'bosnia-and-herzegovina'],
+      ['bosnia_herzegovina_', 'bosnia-and-herzegovina'],
+      ['trinidad_and_tobago_', 'trinidad-and-tobago'],
+      ['northern_ireland_', 'northern-ireland'],
+      ['republic_of_ireland_', 'ireland'],
+      ['saudi_arabia_', 'saudi-arabia'],
+      ['south_africa_', 'south-africa'],
+      ['south_korea_', 'south-korea'],
+      ['south_america_', 'south-america'],
+      ['north_macedonia_', 'north-macedonia'],
+      ['costa_rica_', 'costa-rica'],
+      ['ivory_coast_', 'ivory-coast'],
+      ['cote_d_ivoire_', 'ivory-coast'],
+      ['czech_republic_', 'czech-republic'],
+      ['east_timor_', 'timor-leste'],
+      ['timor_leste_', 'timor-leste'],
+      ['hong_kong_', 'hong-kong'],
+      ['cape_verde_', 'cape-verde'],
+      ['dr_congo_', 'dr-congo'],
+      ['congo_dr_', 'dr-congo'],
+      ['united_states_', 'usa'],
+      ['usa_', 'usa'],
+      ['uae_', 'united-arab-emirates'],
+    ];
+    for (const [prefix, slug] of knownCodePrefixes) {
+      if (cleanCode.startsWith(prefix)) return slug;
+    }
+
+    const firstToken = cleanCode.split('_')[0];
+    if (
+      firstToken &&
+      firstToken.length >= 3 &&
+      !['e0', 'e1', 'sp1', 'd1', 'd2', 'i1', 'f1', 'n1', 'nl1', 'p1', 'po1', 'ucl', 'uel', 'uecl'].includes(firstToken)
+    ) {
+      return FlashscoreScraperService.FLASHSCORE_COUNTRY_ALIASES[firstToken] || firstToken;
+    }
+    return 'europe';
+  }
+
   private slugifySegment(raw?: string): string {
     return String(raw || '')
       .toLowerCase()
@@ -854,19 +928,46 @@ export class FlashscoreScraperService {
 
   private parseCountryAndTournament(leagueName?: string, country?: string): { country: string; tournament: string } {
     const rawName = String(leagueName || '').trim();
-    const rawCountry = String(country || '').trim();
-    if (rawName.includes(':')) {
-      const idx = rawName.indexOf(':');
-      const prefix = rawName.slice(0, idx).trim();
-      const suffix = rawName.slice(idx + 1).trim();
-      return {
-        country: rawCountry || prefix || 'International',
-        tournament: suffix || rawName,
-      };
+    let resolvedCountry = String(country || '').trim();
+    let tournament = rawName;
+
+    if (tournament.includes(':')) {
+      const idx = tournament.indexOf(':');
+      const prefix = tournament.slice(0, idx).trim();
+      const suffix = tournament.slice(idx + 1).trim();
+      if (!resolvedCountry || resolvedCountry.toLowerCase() === 'international') {
+        resolvedCountry = prefix || 'International';
+      }
+      tournament = suffix || tournament;
     }
+
+    // Handle Melbet dot-separated names like "UAE. Division 3" or "Saudi Arabia. Division 1"
+    const dotMatch = tournament.match(/^([A-Za-z][A-Za-z\s.'-]{1,34})\.\s+(.+)$/);
+    if (dotMatch) {
+      const dotPrefix = dotMatch[1].trim();
+      const dotSuffix = dotMatch[2].trim();
+      const dotPrefixSlug = this.slugifySegment(dotPrefix);
+      const resolvedCountrySlug = this.slugifySegment(resolvedCountry);
+      const canonicalDotSlug = FlashscoreScraperService.FLASHSCORE_COUNTRY_ALIASES[dotPrefixSlug] || dotPrefixSlug;
+      const canonicalCountrySlug = FlashscoreScraperService.FLASHSCORE_COUNTRY_ALIASES[resolvedCountrySlug] || resolvedCountrySlug;
+      const isCountryPrefix =
+        (!resolvedCountry || resolvedCountry.toLowerCase() === 'international') ||
+        canonicalDotSlug === canonicalCountrySlug ||
+        dotPrefixSlug === 'uae' && canonicalCountrySlug === 'united-arab-emirates' ||
+        dotPrefixSlug === 'ksa' && canonicalCountrySlug === 'saudi-arabia' ||
+        dotPrefixSlug === 'usa' && canonicalCountrySlug === 'usa';
+
+      if (dotSuffix && isCountryPrefix && !/^\d+$/.test(dotPrefix)) {
+        if (!resolvedCountry || resolvedCountry.toLowerCase() === 'international') {
+          resolvedCountry = dotPrefix;
+        }
+        tournament = dotSuffix;
+      }
+    }
+
     return {
-      country: rawCountry || 'International',
-      tournament: rawName,
+      country: resolvedCountry || 'International',
+      tournament,
     };
   }
 
@@ -1092,37 +1193,33 @@ export class FlashscoreScraperService {
     }
 
     const parsed = this.parseCountryAndTournament(leagueName, country);
-    let countrySlug = this.slugifySegment(parsed.country);
-    if (!countrySlug || countrySlug === 'international' || countrySlug === 'worldwide') {
-      const prefix = cleanCode.split('_')[0];
-      if (prefix && prefix.length >= 3 && !['e0', 'e1', 'sp1', 'd1', 'd2', 'i1', 'f1', 'n1', 'p1', 'ucl', 'uel'].includes(prefix)) {
-        countrySlug = prefix;
-      } else {
-        countrySlug = 'europe';
-      }
+    const rawCountrySlug = this.slugifySegment(parsed.country);
+    const primaryCountrySlug = this.resolveFlashscoreCountrySlug(parsed.country, cleanCode);
+    const candidateCountrySlugs: string[] = [primaryCountrySlug];
+    if (rawCountrySlug && rawCountrySlug !== primaryCountrySlug && rawCountrySlug !== 'international' && rawCountrySlug !== 'worldwide') {
+      candidateCountrySlugs.push(rawCountrySlug);
     }
-    const countryAliases: Record<string, string> = {
-      'united-states': 'usa',
-      'united-arab-emirates': 'uae',
-      'bosnia-herzegovina': 'bosnia-and-herzegovina',
-      'czechia': 'czech-republic',
-      'korea-republic': 'south-korea',
-      'ivory-coast': 'cote-d-ivoire',
-      'turkiye': 'turkey',
-    };
-    countrySlug = countryAliases[countrySlug] || countrySlug;
 
-    const cacheEntry = this.countryHubLinksCache.get(countrySlug);
-    const cacheTtlMs = cacheEntry && cacheEntry.links.length > 0 ? 30 * 60_000 : 5 * 60_000;
+    let countrySlug = primaryCountrySlug;
     let links: Array<{ path: string; slug: string; text: string }> = [];
-    if (cacheEntry && Date.now() - cacheEntry.fetchedAt < cacheTtlMs) {
-      links = cacheEntry.links;
-    } else {
+
+    for (const attemptSlug of candidateCountrySlugs) {
+      countrySlug = attemptSlug;
+      const cacheEntry = this.countryHubLinksCache.get(attemptSlug);
+      const cacheTtlMs = cacheEntry && cacheEntry.links.length > 0 ? 30 * 60_000 : 5 * 60_000;
+      if (cacheEntry && Date.now() - cacheEntry.fetchedAt < cacheTtlMs) {
+        links = cacheEntry.links;
+        if (links.length > 0) break;
+        continue;
+      }
+
       if (options?.signal?.aborted) return null;
       const scoped = this.createLinkedAbortController(4_500, options?.signal);
       let shouldNegativeCache = false;
+      let attemptLinks: Array<{ path: string; slug: string; text: string }> = [];
+      let got404 = false;
       try {
-        const res = await fetch(`https://www.flashscore.com/football/${countrySlug}/`, {
+        const res = await fetch(`https://www.flashscore.com/football/${attemptSlug}/`, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -1132,7 +1229,7 @@ export class FlashscoreScraperService {
         });
         if (res.ok) {
           const html = await this.readResponseTextWithLimit(res, 1_200_000);
-          const escapedCountry = countrySlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const escapedCountry = attemptSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const linkRegex = new RegExp(
             `href=["'](\\/football\\/${escapedCountry}\\/([a-z0-9-]+)\\/)["'][^>]*>([^<]{0,80})`,
             'gi'
@@ -1145,29 +1242,31 @@ export class FlashscoreScraperService {
             const text = (m[3] || slug.replace(/-/g, ' ')).trim();
             if (!p || !slug || seenPaths.has(p)) continue;
             seenPaths.add(p);
-            links.push({ path: p, slug, text });
+            attemptLinks.push({ path: p, slug, text });
           }
           // Fallback bare href scan without anchor text
-          if (links.length === 0) {
+          if (attemptLinks.length === 0) {
             const bareRegex = new RegExp(`(\\/football\\/${escapedCountry}\\/([a-z0-9-]+)\\/)`, 'gi');
             while ((m = bareRegex.exec(html)) !== null) {
               const p = m[1];
               const slug = m[2];
               if (!p || !slug || seenPaths.has(p)) continue;
               seenPaths.add(p);
-              links.push({ path: p, slug, text: slug.replace(/-/g, ' ') });
+              attemptLinks.push({ path: p, slug, text: slug.replace(/-/g, ' ') });
             }
           }
-          shouldNegativeCache = links.length === 0;
+          shouldNegativeCache = attemptLinks.length === 0;
         } else if (!options?.signal?.aborted) {
           shouldNegativeCache = true;
-          if (loggerService.isSyncVerboseMode()) {
+          got404 = res.status === 404;
+          const hasFallbackSlug = attemptSlug !== candidateCountrySlugs[candidateCountrySlugs.length - 1];
+          if ((!got404 || !hasFallbackSlug) && loggerService.isSyncVerboseMode()) {
             loggerService.addLog({
               level: res.status === 403 || res.status === 429 ? 'ERROR' : 'WARN',
               category: 'SCRAPER',
               source: 'FlashscoreDiscovery',
-              message: `Country hub HTTP ${res.status} for /football/${countrySlug}/ (${cleanCode || leagueName || 'unknown'})`,
-              details: { countrySlug, leagueCode: cleanCode, leagueName, httpStatus: res.status },
+              message: `Country hub HTTP ${res.status} for /football/${attemptSlug}/ (${cleanCode || leagueName || 'unknown'})`,
+              details: { countrySlug: attemptSlug, leagueCode: cleanCode, leagueName, httpStatus: res.status },
             });
           }
         }
@@ -1179,33 +1278,86 @@ export class FlashscoreScraperService {
               level: 'WARN',
               category: 'SCRAPER',
               source: 'FlashscoreDiscovery',
-              message: `Country hub fetch failed for /football/${countrySlug}/: ${err?.message || err}`,
-              details: formatErrorDetails(err, { countrySlug, leagueCode: cleanCode, leagueName }),
+              message: `Country hub fetch failed for /football/${attemptSlug}/: ${err?.message || err}`,
+              details: formatErrorDetails(err, { countrySlug: attemptSlug, leagueCode: cleanCode, leagueName }),
             });
           }
         }
       } finally {
         scoped.cleanup();
       }
-      if (links.length > 0 || shouldNegativeCache) {
+
+      if (attemptLinks.length > 0 || shouldNegativeCache) {
         const maxCountryHubEntries = runtimeConstraints.isLowMemoryMode ? 20 : 60;
-        if (this.countryHubLinksCache.has(countrySlug)) {
-          this.countryHubLinksCache.delete(countrySlug);
+        if (this.countryHubLinksCache.has(attemptSlug)) {
+          this.countryHubLinksCache.delete(attemptSlug);
         } else if (this.countryHubLinksCache.size >= maxCountryHubEntries) {
           const oldest = this.countryHubLinksCache.keys().next().value;
           if (oldest !== undefined) this.countryHubLinksCache.delete(oldest);
         }
-        this.countryHubLinksCache.set(countrySlug, { fetchedAt: Date.now(), links });
+        this.countryHubLinksCache.set(attemptSlug, { fetchedAt: Date.now(), links: attemptLinks });
       }
+
+      if (attemptLinks.length > 0) {
+        links = attemptLinks;
+        break;
+      }
+      if (!got404) break;
     }
 
     if (links.length === 0) return null;
 
+    const WORD_NUMBER_MAP: Record<string, string> = {
+      first: '1',
+      one: '1',
+      second: '2',
+      two: '2',
+      third: '3',
+      three: '3',
+      fourth: '4',
+      four: '4',
+      fifth: '5',
+      five: '5',
+    };
+    const GENERIC_TOKENS = new Set([
+      'league',
+      'liga',
+      'ligue',
+      'championship',
+      'division',
+      'cup',
+      'football',
+      'soccer',
+      'pro',
+      'professional',
+      'the',
+      'of',
+      'and',
+    ]);
+    const countryTokenSet = new Set(
+      [...countrySlug.split('-'), ...rawCountrySlug.split('-'), 'uae', 'usa', 'ksa'].filter(Boolean)
+    );
+    const tokenizeComp = (raw: string): { all: string[]; numbers: Set<string>; meaningful: Set<string> } => {
+      const normalized = this.slugifySegment(raw)
+        .split('-')
+        .filter(Boolean)
+        .map((t) => WORD_NUMBER_MAP[t] || t);
+      const all = normalized.filter((t) => t.length >= 2 || /^\d+$/.test(t));
+      const numbers = new Set(normalized.filter((t) => /^\d+$/.test(t)));
+      const meaningful = new Set(
+        all.filter((t) => !GENERIC_TOKENS.has(t) && !countryTokenSet.has(t))
+      );
+      return { all, numbers, meaningful };
+    };
+
     const targetName = (parsed.tournament || cleanCode.replace(/_/g, ' ')).trim();
     const targetSlug = this.slugifySegment(targetName);
-    const targetTokens = new Set(targetSlug.split('-').filter((t) => t.length >= 2));
+    const targetParsed = tokenizeComp(targetName);
     const targetIsWomen = /\b(?:women|fem|frauen|vrouwen|damer|w)\b/i.test(targetName);
     const targetIsYouth = /\b(?:u\d{2}|youth|reserves|junior)\b/i.test(targetName);
+    const targetIsSuperCup = /\bsuper\b/i.test(targetName) && /\bcup\b/i.test(targetName);
+    const targetIsCup = /\bcup\b/i.test(targetName);
+    const targetIsNational = /\bnational\b/i.test(targetName);
 
     let bestPath: string | null = null;
     let bestScore = 0;
@@ -1215,24 +1367,73 @@ export class FlashscoreScraperService {
       if (!targetIsWomen && /\b(?:women|feminin|frauen|vrouwen)\b/i.test(candStr)) continue;
       if (!targetIsYouth && /\b(?:u1\d|u2\d|youth|reserves)\b/i.test(candStr)) continue;
 
+      const candIsSuperCup = /\bsuper\b/i.test(candStr) && /\bcup\b/i.test(candStr);
+      const candIsCup = /\bcup\b/i.test(candStr);
+      if (targetIsSuperCup !== candIsSuperCup && (targetIsCup || candIsCup)) continue;
+      if (targetIsCup && !candIsCup) continue;
+      if (!targetIsNational && /\bnational\b/i.test(candStr) && /\bleague\b/i.test(candStr)) continue;
+
+      const candParsed = tokenizeComp(cand.slug);
+
+      // Hard-reject conflicting tier/division numbers (e.g. Division 3 vs Division 1, 2. Bundesliga vs Bundesliga)
+      if (targetParsed.numbers.size > 0 || candParsed.numbers.size > 0) {
+        let sameNumbers = targetParsed.numbers.size === candParsed.numbers.size;
+        if (sameNumbers) {
+          for (const n of targetParsed.numbers) {
+            if (!candParsed.numbers.has(n)) {
+              sameNumbers = false;
+              break;
+            }
+          }
+        }
+        if (!sameNumbers) continue;
+      }
+
+      const targetNormSlug = targetParsed.all.join('-');
+      const candNormSlug = candParsed.all.join('-');
+      const candTextNormSlug = tokenizeComp(cand.text).all.join('-');
+
       let score = 0;
-      if (cand.slug === targetSlug) score = 1000;
-      else if (this.slugifySegment(cand.text) === targetSlug) score = 950;
-      else {
-        const candTokens = new Set(cand.slug.split('-').filter((t) => t.length >= 2));
+      if (cand.slug === targetSlug || (targetNormSlug && candNormSlug === targetNormSlug)) {
+        score = 1000;
+      } else if (
+        this.slugifySegment(cand.text) === targetSlug ||
+        (targetNormSlug && candTextNormSlug === targetNormSlug)
+      ) {
+        score = 950;
+      } else {
+        const targetSet = new Set(targetParsed.all);
+        const candSet = new Set(candParsed.all);
         let overlap = 0;
-        for (const t of targetTokens) {
-          if (candTokens.has(t)) overlap++;
+        let meaningfulOverlap = 0;
+        for (const t of targetSet) {
+          if (candSet.has(t)) {
+            overlap++;
+            if (targetParsed.meaningful.has(t)) meaningfulOverlap++;
+          }
         }
-        if (overlap > 0 && targetTokens.size > 0) {
-          score = (overlap / Math.max(targetTokens.size, candTokens.size)) * 700 + overlap * 40;
+        // Reject matches based solely on generic words like "league" or "division"
+        if (
+          targetParsed.meaningful.size > 0 &&
+          meaningfulOverlap === 0 &&
+          targetParsed.numbers.size === 0
+        ) {
+          continue;
         }
-        if (cand.slug.includes(targetSlug) || targetSlug.includes(cand.slug)) {
-          score = Math.max(score, 500);
+        if (overlap > 0 && targetSet.size > 0) {
+          const ratio = overlap / Math.max(targetSet.size, candSet.size);
+          score = ratio * 750 + meaningfulOverlap * 120;
+        }
+        if (
+          targetNormSlug.length >= 6 &&
+          candNormSlug.length >= 6 &&
+          (candNormSlug.includes(targetNormSlug) || targetNormSlug.includes(candNormSlug))
+        ) {
+          score = Math.max(score, 580);
         }
       }
 
-      if (score > bestScore && score >= 250) {
+      if (score > bestScore && score >= 550) {
         bestScore = score;
         bestPath = cand.path;
       }
@@ -2746,10 +2947,12 @@ export class FlashscoreScraperService {
     clean = clean.replace(/\/{2,}/g, '/');
     clean = clean.replace(/\/+(?:standings|results|fixtures|archive)\/?$/i, '/');
     if (!clean.endsWith('/')) clean = `${clean}/`;
-    if (!/^\/football\/[a-z0-9-]+(?:\/[a-z0-9-]+){1,3}\/$/i.test(clean)) {
+    const match = clean.toLowerCase().match(/^\/football\/([a-z0-9-]+)((?:\/[a-z0-9-]+){1,3}\/)$/);
+    if (!match) {
       return undefined;
     }
-    return clean.toLowerCase();
+    const normalizedCountry = FlashscoreScraperService.FLASHSCORE_COUNTRY_ALIASES[match[1]] || match[1];
+    return `/football/${normalizedCountry}${match[2]}`;
   }
 
   private getKnownStandingsUrlMap(): Record<string, { path: string; name: string; country: string }> {
@@ -2809,11 +3012,20 @@ export class FlashscoreScraperService {
       'japan_j1_league': { path: '/football/japan/j1-league/', name: 'J1 League', country: 'Japan' },
       'south_korea_k_league_1': { path: '/football/south-korea/k-league-1/', name: 'K League 1', country: 'South Korea' },
       'england_football_league_trophy': { path: '/football/england/efl-trophy/', name: 'EFL Trophy', country: 'England' },
+      'england_league_cup': { path: '/football/england/efl-cup/', name: 'EFL Cup', country: 'England' },
       'albania_division_1': { path: '/football/albania/kategoria-e-pare/', name: 'First Division', country: 'Albania' },
       'international_oman_professional_league': { path: '/football/oman/professional-league/', name: 'Professional League', country: 'Oman' },
       'nigeria_premier_league': { path: '/football/nigeria/npfl/', name: 'NPFL', country: 'Nigeria' },
       'south_africa_premier_soccer_league': { path: '/football/south-africa/betway-premiership/', name: 'Betway Premiership', country: 'South Africa' },
       'united_arab_emirates_uae_pro_league': { path: '/football/united-arab-emirates/uae-league/', name: 'UAE Pro League', country: 'United Arab Emirates' },
+      'united_arab_emirates_division_1': { path: '/football/united-arab-emirates/division-1/', name: 'Division 1', country: 'United Arab Emirates' },
+      'saudi_arabia_saudi_professional_league': { path: '/football/saudi-arabia/saudi-professional-league/', name: 'Saudi Professional League', country: 'Saudi Arabia' },
+      'saudi_arabia_division_1': { path: '/football/saudi-arabia/division-1/', name: 'Division 1', country: 'Saudi Arabia' },
+      'saudi_arabia_division_2': { path: '/football/saudi-arabia/division-2/', name: 'Division 2', country: 'Saudi Arabia' },
+      'israel_premier_league': { path: '/football/israel/ligat-ha-al/', name: 'Ligat ha\'Al', country: 'Israel' },
+      'turkey_turkish_super_cup': { path: '/football/turkey/super-cup/', name: 'Super Cup', country: 'Turkey' },
+      'russia_russian_championship_league_1': { path: '/football/russia/fnl/', name: 'FNL', country: 'Russia' },
+      'india_super_league': { path: '/football/india/isl/', name: 'ISL', country: 'India' },
     };
   }
 
@@ -3205,19 +3417,23 @@ export class FlashscoreScraperService {
         })) || undefined;
     }
 
+    let isGuessedFallbackUrl = false;
     if (!baseLeagueUrl) {
-      const countrySlug = this.slugifySegment(resolvedCountry);
+      const countrySlug = this.resolveFlashscoreCountrySlug(resolvedCountry, cleanCode);
       const parts = cleanCode.split('_');
-      if (countrySlug && countrySlug !== 'international') {
+      if (countrySlug && countrySlug !== 'europe') {
         const prefixCheck = `${countrySlug.replace(/-/g, '_')}_`;
         const slugRemainder = cleanCode.startsWith(prefixCheck)
           ? cleanCode.slice(prefixCheck.length).replace(/_/g, '-')
           : this.slugifySegment(resolvedName);
         if (slugRemainder) {
           baseLeagueUrl = `/football/${countrySlug}/${slugRemainder}/`;
+          isGuessedFallbackUrl = true;
         }
       } else if (parts.length >= 2) {
-        baseLeagueUrl = `/football/${parts[0]}/${parts.slice(1).join('-')}/`;
+        const guessedCountry = FlashscoreScraperService.FLASHSCORE_COUNTRY_ALIASES[parts[0]] || parts[0];
+        baseLeagueUrl = `/football/${guessedCountry}/${parts.slice(1).join('-')}/`;
+        isGuessedFallbackUrl = true;
       }
     }
 
@@ -3295,7 +3511,8 @@ export class FlashscoreScraperService {
             leagueCode: cleanCode,
             leagueName: resolvedName,
             country: resolvedCountry,
-            flashscoreUrl: baseLeagueUrl,
+            // Do not persist unverified fallback guesses that returned 404
+            flashscoreUrl: isGuessedFallbackUrl && lastOutcome === 'not_found' ? undefined : baseLeagueUrl,
             flashscoreTournamentId: resolvedTid,
             flashscoreStageId: resolvedSid,
             noStandingsUntil: new Date(Date.now() + 6 * 3600_000).toISOString(),
