@@ -146,30 +146,6 @@ export const AppearanceSection: React.FC<AppearanceSectionProps> = ({
                     )}
                   </div>
 
-                  {/* Swatch preview: canvas + card + accent dot (section 3.8) */}
-                  <div
-                    className="rounded-lg border border-black/10 p-2"
-                    style={{
-                      backgroundColor:
-                        theme === 'dark' ? t.previewColors.surfaceDark : t.previewColors.surfaceLight,
-                    }}
-                    aria-hidden="true"
-                  >
-                    <div
-                      className="rounded-md border border-black/5 p-2 flex items-center justify-between gap-2"
-                      style={{
-                        backgroundColor:
-                          theme === 'dark' ? t.previewColors.cardDark : t.previewColors.cardLight,
-                      }}
-                    >
-                      <span className="h-1.5 w-12 rounded-full bg-black/15 dark:bg-white/20" />
-                      <span
-                        className="w-3 h-3 rounded-full shrink-0"
-                        style={{ backgroundColor: t.previewColors.primary }}
-                      />
-                    </div>
-                  </div>
-
                   <div className="flex items-center justify-between gap-2 pt-1">
                     <div className="flex items-center gap-1.5" aria-hidden="true">
                       <span

@@ -177,7 +177,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="text-xs font-medium text-theme-sub hover:text-theme-main cursor-pointer"
+              className="text-2xs font-medium text-theme-sub hover:text-theme-main cursor-pointer"
             >
               Clear search
             </button>
@@ -209,7 +209,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
             <button
               type="button"
               onClick={() => setSelectedLeague('ALL')}
-              className="text-xs font-medium text-theme-sub hover:text-theme-main cursor-pointer"
+              className="text-2xs font-medium text-theme-sub hover:text-theme-main cursor-pointer"
             >
               Reset to all
             </button>
@@ -380,7 +380,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
                 setMarketCategory('ALL');
                 setSpecificMarket('AUTO');
               }}
-              className="text-xs font-medium text-theme-sub hover:text-theme-main cursor-pointer"
+              className="text-2xs font-medium text-theme-sub hover:text-theme-main cursor-pointer"
             >
               Reset market
             </button>
@@ -411,7 +411,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
               >
                 <span className="whitespace-nowrap">{item.label}</span>
                 <span
-                  className={`text-xs tabular-nums ${
+                  className={`text-2xs tabular-nums ${
                     isSelected ? 'text-theme-primary' : 'text-theme-dim'
                   }`}
                 >
@@ -425,7 +425,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
         <div className="min-w-0">
           <label
             htmlFor="history-specific-market"
-            className="text-xs font-medium text-theme-dim block mb-1"
+            className="text-2xs font-medium text-theme-dim block mb-1"
           >
             Specific market within {activeCategoryLabel}
           </label>
@@ -463,7 +463,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
           <div className="min-w-0">
             <label
               htmlFor="history-date-filter"
-              className="text-xs font-medium text-theme-dim block mb-1"
+              className="text-2xs font-medium text-theme-dim block mb-1"
             >
               Date filter
             </label>
@@ -489,7 +489,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
           <div className="min-w-0">
             <label
               htmlFor="history-outcome-filter"
-              className="text-xs font-medium text-theme-dim block mb-1"
+              className="text-2xs font-medium text-theme-dim block mb-1"
             >
               Result status
             </label>
@@ -531,7 +531,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
           <div className="min-w-0">
             <label
               htmlFor="history-prob-filter"
-              className="text-xs font-medium text-theme-dim block mb-1"
+              className="text-2xs font-medium text-theme-dim block mb-1"
             >
               Probability %
             </label>
@@ -557,7 +557,7 @@ export const HistoryEvaluationFilterModal: React.FC<HistoryEvaluationFilterModal
           <div className="min-w-0">
             <label
               htmlFor="history-sort-mode"
-              className="text-xs font-medium text-theme-dim block mb-1"
+              className="text-2xs font-medium text-theme-dim block mb-1"
             >
               Sort order
             </label>

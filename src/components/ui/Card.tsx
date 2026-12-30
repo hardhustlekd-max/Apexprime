@@ -30,20 +30,11 @@ const PADDING_CLASSES: Record<CardPadding, string> = {
   lg: 'p-4 sm:p-5',
 };
 
-/* Phase 1 (quiet pitch) radius remap — the prop names are kept so call sites
-   don't change, but they now resolve to the new scale (sm 8 / md 12 / lg 16 /
-   xl 20 / 2xl 24 / 3xl 28px):
-   - 'lg'  -> rounded-lg  (16px, was 7px)
-   - 'xl'  -> rounded-xl  (20px — the card radius, was 9px)
-   - '2xl' -> rounded-xl  (20px — the default Card radius is 2xl, and cards
-                            are 20px per the plan, so 2xl deliberately maps
-                            to rounded-xl, not rounded-2xl)
-   - '3xl' -> rounded-2xl (24px, sheets / large surfaces, was 14px) */
 const RADIUS_CLASSES: Record<CardRadius, string> = {
   lg: 'rounded-lg',
   xl: 'rounded-xl',
-  '2xl': 'rounded-xl',
-  '3xl': 'rounded-2xl',
+  '2xl': 'rounded-2xl',
+  '3xl': 'rounded-3xl',
 };
 
 export const Card: React.FC<CardProps> = ({

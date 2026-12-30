@@ -1008,7 +1008,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           id="subtab-filters-btn"
           type="button"
           onClick={() => setIsFilterOpen(true)}
-          className={`h-11 px-3.5 rounded-xl border text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+          className={`h-[2.45rem] px-3.5 rounded-xl border text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
             activeFilterCount > 0
               ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
               : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-subtle font-medium'
@@ -1075,7 +1075,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => setViewMode(opt.id)}
-                className={`min-h-11 px-3.5 rounded-lg text-sm whitespace-nowrap cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`min-h-9 px-3 rounded-lg text-sm whitespace-nowrap cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   isActive
                     ? 'bg-theme-subtle text-theme-main font-semibold shadow-theme-sm'
                     : 'text-theme-dim hover:text-theme-main font-medium'
@@ -1154,7 +1154,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                       return next;
                     });
                   }}
-                  className="min-h-11 inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                  className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                 >
                   <span>
                     {paginatedCardsLeagues.length > 0 &&
@@ -1250,7 +1250,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                   <div className="accordion-inner">
                     {isExpanded && (
                       <>
-                        <div className="px-3 pt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-theme-dim">
+                        <div className="px-3 pt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-theme-dim">
                           {group.subDivision && group.subDivision !== group.leagueName && (
                             <span className="truncate">{group.subDivision}</span>
                           )}
@@ -1334,7 +1334,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             <button
               type="button"
               onClick={() => setCardsLeaguesPage(safeCardsLeaguesPage + 1)}
-              className="w-full min-h-11 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+              className="w-full min-h-10 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
             >
               Load more leagues · {groupedByLeague.length - safeCardsLeaguesPage * cardsLeaguesPageSize} remaining
             </button>

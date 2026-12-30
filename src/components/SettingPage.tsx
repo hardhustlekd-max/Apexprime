@@ -776,12 +776,9 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                     <h2 className="text-xl font-semibold text-theme-main tracking-[-0.02em]">
                       Appearance
                     </h2>
-                    <p className="text-sm text-theme-sub mt-1">
-                      Display mode and color palette — applied instantly.
-                    </p>
                   </div>
 
-                  <div className="space-y-6">
+                  <div className="space-y-4">
                     <AppearanceSection
                       theme={theme}
                       onToggleTheme={onToggleTheme}
@@ -789,14 +786,8 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                       onSelectColorTheme={handleSelectColorTheme}
                     />
 
-                    <SettingsSection
-                      title="Notifications"
-                      description="How the app tells you about settled bets and sync results."
-                    >
-                      <SettingsRow
-                        label="In-app alerts"
-                        description="Settled bets and sync results appear as in-app alerts. No push notification channel is set up yet."
-                      />
+                    <SettingsSection title="Notifications">
+                      <SettingsRow label="In-app alerts" />
                     </SettingsSection>
 
                     {ACCOUNT_MANAGEMENT_ENABLED && authUser && (
@@ -827,10 +818,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                     )}
 
                     <SettingsSection title="About">
-                      <SettingsRow
-                        label="ApexTips"
-                        description="Football predictions from a model. Picks are probabilities, not guarantees. 18+. Bet responsibly."
-                      />
+                      <SettingsRow label="ApexTips" description="18+. Bet responsibly." />
                     </SettingsSection>
                   </div>
                 </>

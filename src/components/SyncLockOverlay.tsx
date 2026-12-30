@@ -167,9 +167,7 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
     job?.mode === 'reset' ? 'Clean reset' : job?.mode === 'merge' ? 'Merge mode' : null;
   const displaySubtitle =
     subtitle ||
-    (isBlockingReset
-      ? 'Full reset in progress — rebuilding all data from scratch. This usually takes a few minutes; the app is paused until it finishes.'
-      : isPredictionJob
+    (isPredictionJob
       ? '3-stage database prediction engine'
       : `4-stage parallel sync${modeLabel ? ` · ${modeLabel}` : ''}`);
 
@@ -196,13 +194,9 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
     ];
   }, [isPredictionJob, job]);
 
-  // Section 4.3: background jobs get a slim progress strip under the header —
-  // the app must NOT be dimmed or blocked while they run. Only a blocking
-  // full reset (job.mode === 'reset') keeps the detailed panel, and it must
-  // say what is happening. NOTE: App.tsx still applies
-  // `pointer-events-none opacity-40` to the main views while isProcessingActive
-  // (App.tsx:2447,2508,2522,2535,2553) — that dimming has to be removed there
-  // (parent-owned) for the strip to actually leave the app usable.
+  // Background jobs get a slim progress strip under the header so the app
+  // stays usable while they run. Only a blocking full reset keeps the
+  // detailed panel below.
   if (!isBlockingReset) {
     return (
       <div
@@ -210,7 +204,7 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
         aria-label={`${displayTitle} in progress`}
         className="sticky top-[3.25rem] z-30 w-full bg-theme-card border-b border-theme-subdued"
       >
-        <div className="max-w-3xl mx-auto w-full px-4 py-2 flex items-center gap-3">
+        <div className="max-w-3xl mx-auto w-full px-3.5 py-1.5 flex items-center gap-2.5">
           <span className="inline-flex items-center gap-2 min-w-0 flex-1 text-xs font-medium text-theme-main truncate">
             {job?.connectionLost ? (
               <WifiOff className="w-3.5 h-3.5 text-theme-warning shrink-0" aria-hidden="true" />
@@ -221,7 +215,7 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
               {displayTitle}: {activeHeadline}
             </span>
           </span>
-          <span className="text-xs font-mono font-bold text-theme-main tabular-nums shrink-0">
+          <span className="text-xs font-bold text-theme-main tabular-nums shrink-0">
             {progress}%
           </span>
           {etaLabel && (

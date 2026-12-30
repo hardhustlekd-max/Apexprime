@@ -78,16 +78,8 @@ function computeLocalTeamRank(teamNameLower: string, queryLower: string): number
   return 0;
 }
 
-const TAB_TITLES: Record<HeaderProps['activeTab'], string> = {
-  FIXTURES: 'Today',
-  ACCAS: 'Tips',
-  STANDINGS: 'Table',
-  HISTORY: 'History',
-  BETS: 'Bets',
-};
-
 export const Header: React.FC<HeaderProps> = React.memo(({
-  activeTab,
+  activeTab: _activeTab,
   onOpenSettings,
   authUser,
   onOpenAccount,
@@ -510,8 +502,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         {/* Zone 1: Brand Title */}
         <div className="flex items-center gap-2.5 min-w-0 shrink-0">
           <AppLogo size={28} title="Apex predictions" />
-          <span className="font-semibold text-base tracking-[-0.02em] text-theme-main whitespace-nowrap truncate">
-            {TAB_TITLES[activeTab]}
+          <span className="font-semibold text-[0.95rem] tracking-[-0.02em] text-theme-main whitespace-nowrap truncate hidden sm:inline">
+            Apex predictions
           </span>
         </div>
 
@@ -537,13 +529,13 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                   setIsOpen(true);
                 }
               }}
-              className="w-full h-11 pl-9 pr-11 bg-theme-card border border-theme-subdued rounded-xl text-base text-theme-main placeholder:text-theme-dim focus:outline-none focus:ring-1 focus:ring-theme-accent focus:border-theme-accent transition-colors"
+              className="w-full h-[2.125rem] pl-8.5 pr-7 bg-theme-card border border-theme-subdued rounded-xl text-xs text-theme-main placeholder:text-theme-dim focus:outline-none focus:ring-1 focus:ring-theme-accent focus:border-theme-accent transition-colors"
             />
             {draftQuery && draftQuery.length > 0 && (
               <button
                 type="button"
                 onClick={handleClear}
-                className="absolute right-0 top-1/2 -translate-y-1/2 w-11 h-11 rounded-xl text-theme-dim hover:text-theme-main flex items-center justify-center cursor-pointer"
+                className="absolute right-2 w-4 h-4 rounded-md text-theme-dim hover:text-theme-main flex items-center justify-center cursor-pointer"
                 title="Clear search"
                 aria-label="Clear search"
               >
@@ -713,7 +705,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                         <div className="flex items-center gap-2 shrink-0">
                           {isLiveMatch ? (
                             <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-live tabular-nums uppercase tracking-[0.04em]">
-                              <span className="live-dot w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
+                              <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
                               LIVE
                             </span>
                           ) : matchCountText ? (
@@ -779,7 +771,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               id="open-account-modal-btn"
               type="button"
               onClick={onOpenAccount}
-              className="h-11 px-2.5 rounded-xl bg-theme-card hover:bg-theme-subtle border border-theme-subdued flex items-center gap-1.5 text-theme-main hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer max-w-[8.5rem]"
+              className="h-[2rem] px-2.5 rounded-xl bg-theme-card hover:bg-theme-subtle border border-theme-subdued flex items-center gap-1.5 text-theme-main hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95 max-w-[8.5rem]"
               title={`Account (${authUser.email})`}
               aria-label="Manage account"
             >
@@ -793,7 +785,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             id="open-settings-modal-btn"
             type="button"
             onClick={onOpenSettings}
-            className="w-11 h-11 rounded-xl hover:bg-theme-subtle flex items-center justify-center text-theme-sub hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer"
+            className="w-[2rem] h-[2rem] rounded-xl hover:bg-theme-subtle flex items-center justify-center text-theme-sub hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95"
             title="Settings"
             aria-label="Settings"
           >

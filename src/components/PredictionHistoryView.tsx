@@ -1759,7 +1759,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <div className="text-xs font-semibold text-theme-main">
                           Export Full Match &amp; Team Data
                         </div>
-                        <div className="text-xs text-theme-dim tabular-nums">
+                        <div className="text-2xs text-theme-dim tabular-nums">
                           {filteredRows.length !== totalRawCount
                             ? `${exportScope === 'filtered' ? filteredRows.length : totalRawCount} matches selected`
                             : `${totalRawCount} matches ready`}
@@ -1767,7 +1767,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                       </div>
 
                       {filteredRows.length !== totalRawCount && (
-                        <div className="inline-flex items-center rounded-lg border border-theme-subdued bg-theme-surface p-0.5 text-xs shrink-0">
+                        <div className="inline-flex items-center rounded-lg border border-theme-subdued bg-theme-surface p-0.5 text-2xs shrink-0">
                           <button
                             type="button"
                             onClick={() => setExportScope('filtered')}
@@ -1810,7 +1810,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                             Recommended
                           </Badge>
                         </div>
-                        <div className="text-xs text-theme-sub leading-snug mt-0.5">
+                        <div className="text-2xs text-theme-sub leading-snug mt-0.5">
                           Lossless match, full team profiles, H2H, stats &amp; re-importable
                         </div>
                       </div>
@@ -1827,7 +1827,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <div className="text-xs font-semibold text-theme-main">
                           SQLite Database (.db)
                         </div>
-                        <div className="text-xs text-theme-sub leading-snug mt-0.5">
+                        <div className="text-2xs text-theme-sub leading-snug mt-0.5">
                           Normalized 11-table relational DB with indexed queries &amp; summary view
                         </div>
                       </div>
@@ -1844,7 +1844,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <div className="text-xs font-semibold text-theme-main">
                           CSV Spreadsheet (.csv)
                         </div>
-                        <div className="text-xs text-theme-sub leading-snug mt-0.5">
+                        <div className="text-2xs text-theme-sub leading-snug mt-0.5">
                           Flattened columns for Excel/Sheets with team metrics &amp; rules
                         </div>
                       </div>
@@ -1994,7 +1994,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           >
             <SlidersHorizontal className="w-4 h-4 shrink-0" />
             {activeFilterCount > 0 && (
-              <span className="h-[1.125rem] min-w-[1.125rem] px-1 rounded-md bg-theme-primary text-theme-primary-text text-xs font-bold tabular-nums inline-flex items-center justify-center leading-none">
+              <span className="h-[1.125rem] min-w-[1.125rem] px-1 rounded-md bg-theme-primary text-theme-primary-text text-2xs font-bold tabular-nums inline-flex items-center justify-center leading-none">
                 {activeFilterCount}
               </span>
             )}
@@ -2287,12 +2287,12 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <span className="text-xs font-semibold text-theme-main">
                           Learned League Rules Inspector
                         </span>
-                        <span className="text-xs text-theme-sub tabular-nums">
+                        <span className="text-2xs text-theme-sub tabular-nums">
                           {leagueRules.filter((r) => r.source === 'EMPIRICAL_BLENDED').length} Empirical ·{' '}
                           {leagueRules.filter((r) => r.source === 'TIER_PRIOR').length} Tier Prior
                         </span>
                         {leagueRulesImpact && (
-                          <span className="text-xs text-theme-dim tabular-nums">
+                          <span className="text-2xs text-theme-dim tabular-nums">
                             · Walk-Forward Tip {(leagueRulesImpact.baselineTipHitRate * 100).toFixed(1)}% →{' '}
                             <strong className="text-theme-success font-semibold">
                               {(leagueRulesImpact.ruleTipHitRate * 100).toFixed(1)}%
@@ -2373,7 +2373,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                   ) : (
                     <div className="overflow-x-auto max-h-[22rem]">
                       <table className="w-full text-left border-collapse text-xs tabular-nums">
-                        <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-xs font-semibold text-theme-sub uppercase tracking-wide">
+                        <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-2xs font-semibold text-theme-sub uppercase tracking-wide">
                           <tr>
                             <th className="py-2 px-3">League</th>
                             <th className="py-2 px-2">Tier</th>
@@ -2398,7 +2398,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                                   <div className="font-medium text-theme-main truncate max-w-[14rem]">
                                     {rule.league_name}
                                   </div>
-                                  <div className="text-xs text-theme-dim">{rule.league_id}</div>
+                                  <div className="text-2xs text-theme-dim">{rule.league_id}</div>
                                 </td>
                                 <td className="py-2 px-2 whitespace-nowrap">
                                   <Badge variant={badgeVariant} size="xs">
@@ -2455,7 +2455,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         </tbody>
                       </table>
                       {filteredLeagueRules.length > 20 && (
-                        <div className="px-3 py-1.5 text-xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
+                        <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
                           <span>
                             Showing {showAllLeagueRules ? filteredLeagueRules.length : 20} of {filteredLeagueRules.length} leagues.
                           </span>
@@ -2511,7 +2511,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                       <span className="text-xs font-semibold text-theme-main">
                         Win / Loss League Rankings Inspector
                       </span>
-                      <span className="text-xs text-theme-sub tabular-nums">
+                      <span className="text-2xs text-theme-sub tabular-nums">
                         {persistedRankings?.topWinningCount ?? 0} Top Winning ·{' '}
                         {persistedRankings?.mostLosingCount ?? 0} Most Losing ·{' '}
                         {persistedRankings?.totalLeagues ?? 0} Tracked
@@ -2584,7 +2584,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                             }`}
                           >
                             <span className="whitespace-nowrap">{item.label}</span>
-                            <span className="text-xs tabular-nums opacity-80">{item.count}</span>
+                            <span className="text-2xs tabular-nums opacity-80">{item.count}</span>
                           </button>
                         );
                       })}
@@ -2611,7 +2611,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 ) : (
                   <div className="overflow-x-auto max-h-[22rem]">
                     <table className="w-full text-left border-collapse text-xs tabular-nums">
-                      <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-xs font-semibold text-theme-sub uppercase tracking-wide">
+                      <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-2xs font-semibold text-theme-sub uppercase tracking-wide">
                         <tr>
                           <th className="py-2 px-3">Rank</th>
                           <th className="py-2 px-2">League</th>
@@ -2673,7 +2673,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                                 <div className="font-medium text-theme-main truncate max-w-[15rem]">
                                   {row.leagueName}
                                 </div>
-                                <div className="text-xs text-theme-dim">
+                                <div className="text-2xs text-theme-dim">
                                   {row.leagueCode}
                                   {row.country ? ` · ${row.country}` : ''}
                                 </div>
@@ -2712,7 +2712,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                       </tbody>
                     </table>
                     {filteredPersistedRankings.length > 20 && (
-                      <div className="px-3 py-1.5 text-xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
+                      <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
                         <span>
                           Showing {showAllPersistedRankings ? filteredPersistedRankings.length : 20} of {filteredPersistedRankings.length} leagues.
                         </span>

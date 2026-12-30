@@ -290,7 +290,7 @@ export default function App() {
     getRootWorkspaceState('searchQuery', '')
   );
   const [viewMode, setViewMode] = useState<'WIREFRAME' | 'CARDS'>(() =>
-    getRootWorkspaceState('viewMode', 'CARDS')
+    getRootWorkspaceState('viewMode', 'WIREFRAME')
   );
   const [isLeagueModalOpen, setIsLeagueModalOpen] = useState<boolean>(() =>
     getRootWorkspaceState('isLeagueModalOpen', false)
@@ -2567,7 +2567,6 @@ export default function App() {
                 <div className={`max-w-4xl mx-auto w-full ${activeTab !== 'BETS' ? 'hidden' : ''}`}>
                   <Suspense fallback={<LazyViewFallback />}>
                     <BetsView
-                      onGoToFixtures={() => handleSelectTab('FIXTURES')}
                       onSelectDetail={handleSelectFixture}
                       refreshKey={betsRefreshVersion}
                       isLoadDataEnabled={isDataInteractive}

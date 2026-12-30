@@ -1113,7 +1113,7 @@ const MatchDetailDrawerContent: React.FC<{
                 onClick={() => void handleCopyText(fixture.homeTeam, 'HOME')}
                 title={`Copy ${fixture.homeTeam}`}
                 aria-label={`Copy ${fixture.homeTeam}`}
-                className="w-[1.125rem] h-[1.125rem] rounded-md text-theme-sub hover:text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer inline-flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                className="w-[1.125rem] h-[1.125rem] rounded-md text-theme-dim hover:text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer inline-flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               >
                 {copiedKey === 'HOME' ? (
                   <Check className="w-3 h-3 text-theme-success stroke-[2.25]" />
@@ -1145,11 +1145,11 @@ const MatchDetailDrawerContent: React.FC<{
                 FT
               </span>
             ) : (currentFixture.status || fixture.status) === 'POSTPONED' ? (
-              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-amber-500/12 text-theme-warning mt-1 uppercase tracking-[0.04em] whitespace-nowrap">
+              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-2xs font-semibold bg-amber-500/12 text-theme-warning mt-1 uppercase tracking-[0.04em] whitespace-nowrap">
                 Postponed
               </span>
             ) : (currentFixture.status || fixture.status) === 'CANCELLED' ? (
-              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-rose-500/12 text-theme-danger mt-1 uppercase tracking-[0.04em] whitespace-nowrap">
+              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-2xs font-semibold bg-rose-500/12 text-theme-danger mt-1 uppercase tracking-[0.04em] whitespace-nowrap">
                 Cancelled
               </span>
             ) : (
@@ -1178,7 +1178,7 @@ const MatchDetailDrawerContent: React.FC<{
                 onClick={() => void handleCopyText(fixture.awayTeam, 'AWAY')}
                 title={`Copy ${fixture.awayTeam}`}
                 aria-label={`Copy ${fixture.awayTeam}`}
-                className="w-[1.125rem] h-[1.125rem] rounded-md text-theme-sub hover:text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer inline-flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                className="w-[1.125rem] h-[1.125rem] rounded-md text-theme-dim hover:text-theme-main hover:bg-theme-subtle transition-colors cursor-pointer inline-flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               >
                 {copiedKey === 'AWAY' ? (
                   <Check className="w-3 h-3 text-theme-success stroke-[2.25]" />
@@ -1195,40 +1195,13 @@ const MatchDetailDrawerContent: React.FC<{
           </div>
         </div>
 
-        {/* Pick-first hero: the pick, its probability and fair odds, then why — above the tabs */}
+        {/* Pick-first hero: the pick, its probability and fair odds — above the tabs */}
         {recommendedPick && (() => {
           const pickKey = recommendedPick.key;
-          const { odds: pickOdds, isMelbet: pickIsMelbet } = getOddsForMarket(pickKey, recommendedPick.probability);
+          const { odds: pickOdds } = getOddsForMarket(pickKey, recommendedPick.probability);
           const isPickSelected = isSel(pickKey);
           const isSkipSpot = recommendedPick.convictionTier === 'SKIP' || recommendedPick.probability < 0.55;
           const modelPct = recommendedPick.probabilityPercent ?? getProbValue(recommendedPick.probability, 1);
-          const impliedPct = pickIsMelbet && pickOdds > 1 ? (1 / pickOdds) * 100 : null;
-          const edgePts = impliedPct !== null ? modelPct - impliedPct : null;
-          const reasons: string[] = [];
-          const homeElo = pred?.eloRatings?.homeElo ?? null;
-          const awayElo = pred?.eloRatings?.awayElo ?? null;
-          if (homeElo !== null && awayElo !== null) {
-            const eloDiff = Math.round(homeElo - awayElo);
-            if (eloDiff > 0) reasons.push(`${fixture.homeTeam} rated ${eloDiff} Elo points above ${fixture.awayTeam}`);
-            else if (eloDiff < 0) reasons.push(`${fixture.awayTeam} rated ${Math.abs(eloDiff)} Elo points above ${fixture.homeTeam}`);
-          }
-          const homeWins5 = homeRecentFormList.slice(0, 5).filter((r) => r === 'W').length;
-          const awayWins5 = awayRecentFormList.slice(0, 5).filter((r) => r === 'W').length;
-          if (homeWins5 > awayWins5) reasons.push(`${fixture.homeTeam} won ${homeWins5} of their last 5, ${fixture.awayTeam} won ${awayWins5}`);
-          else if (awayWins5 > homeWins5) reasons.push(`${fixture.awayTeam} won ${awayWins5} of their last 5, ${fixture.homeTeam} won ${homeWins5}`);
-          const homeXgNum = Number(pred?.homeXG ?? NaN);
-          const awayXgNum = Number(pred?.awayXG ?? NaN);
-          if (Number.isFinite(homeXgNum) && Number.isFinite(awayXgNum) && Math.abs(homeXgNum - awayXgNum) >= 0.3) {
-            reasons.push(
-              homeXgNum > awayXgNum
-                ? `Expected goals favour ${fixture.homeTeam} (${homeXgNum} vs ${awayXgNum})`
-                : `Expected goals favour ${fixture.awayTeam} (${awayXgNum} vs ${homeXgNum})`
-            );
-          }
-          if (edgePts !== null && edgePts >= 1) {
-            reasons.push(`Market prices this at ${impliedPct!.toFixed(0)}% \u2014 below the model's ${modelPct.toFixed(0)}%`);
-          }
-          const whyReasons = reasons.slice(0, 3);
           return (
             <div className="mt-2 rounded-xl border border-theme-subdued bg-theme-card px-3 py-2.5">
               <div className="flex items-start justify-between gap-3">
@@ -1241,33 +1214,18 @@ const MatchDetailDrawerContent: React.FC<{
                       <div className="text-base font-bold text-theme-main mt-0.5">
                         No bet recommended
                       </div>
-                      {recommendedPick.selectionReason && (
-                        <p className="text-xs leading-snug text-theme-sub mt-0.5">
-                          {recommendedPick.selectionReason}
-                        </p>
-                      )}
                     </>
                   ) : (
                     <>
-                      <div className="text-lg font-bold text-theme-main tracking-[-0.01em] mt-0.5">
+                      <div className="text-base font-bold text-theme-main tracking-[-0.01em] mt-0.5">
                         {recommendedPick.label}
                       </div>
-                      <div className="font-mono text-sm tabular-nums text-theme-main mt-0.5">
+                      <div className="text-sm tabular-nums text-theme-main mt-0.5">
                         {modelPct.toFixed(1)}%
                         <span className="text-theme-sub font-sans text-xs">
                           {' '}· Fair @{pickOdds.toFixed(2)}
                         </span>
                       </div>
-                      <p className="text-xs leading-snug text-theme-sub mt-0.5">
-                        Model probability {modelPct.toFixed(1)}%
-                        {impliedPct !== null && (
-                          <> vs market-implied {impliedPct.toFixed(1)}%</>
-                        )}
-                        {edgePts !== null && (
-                          <> — value edge {edgePts >= 0 ? '+' : ''}{edgePts.toFixed(1)}pts</>
-                        )}
-                        .
-                      </p>
                     </>
                   )}
                 </div>
@@ -1285,19 +1243,6 @@ const MatchDetailDrawerContent: React.FC<{
                   </Button>
                 )}
               </div>
-              {!isSkipSpot && whyReasons.length > 0 && (
-                <div className="mt-2 border-t border-theme-subdued pt-2">
-                  <span className="text-xs font-semibold text-theme-sub">Why this pick</span>
-                  <ul className="mt-1 space-y-0.5">
-                    {whyReasons.map((reason) => (
-                      <li key={reason} className="text-xs leading-snug text-theme-sub flex gap-1.5">
-                        <span aria-hidden="true" className="text-theme-primary shrink-0">•</span>
-                        <span>{reason}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
             </div>
           );
         })()}
@@ -1396,7 +1341,7 @@ const MatchDetailDrawerContent: React.FC<{
                               </span>
                               <span className="text-xs font-medium text-theme-dim truncate">Home xG</span>
                             </div>
-                            <span className="text-xs font-medium text-theme-dim uppercase tracking-[0.06em] shrink-0">
+                            <span className="text-2xs font-medium text-theme-dim uppercase tracking-[0.06em] shrink-0">
                               Expected Goals
                             </span>
                             <div className="flex items-baseline gap-1.5 min-w-0 justify-end">
@@ -1459,7 +1404,7 @@ const MatchDetailDrawerContent: React.FC<{
                       {topScores.length > 0 && (
                         <div className="border-t border-[var(--border-subdued)]">
                           <div className="px-3 pt-2 pb-1 flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold uppercase tracking-[0.06em] text-theme-dim">
+                            <span className="text-2xs font-semibold uppercase tracking-[0.06em] text-theme-dim">
                               {showAllScores ? 'All Projected Scores' : 'Top 5 Projected Scores'}
                             </span>
                             {(pred.topCorrectScores?.length ?? 0) > 5 && (
@@ -1582,7 +1527,7 @@ const MatchDetailDrawerContent: React.FC<{
                               </div>
                               <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 text-xs tabular-nums">
                                 <div className="flex items-center justify-between gap-1">
-                                  <span className="text-theme-dim">Expected goals</span>
+                                  <span className="text-theme-dim">xG / HA Scale</span>
                                   <span className="font-semibold text-theme-main">
                                     {activeLeagueRule.goalScale.toFixed(2)}× / {activeLeagueRule.homeAdvScale.toFixed(2)}×
                                   </span>
@@ -1600,13 +1545,13 @@ const MatchDetailDrawerContent: React.FC<{
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-1">
-                                  <span className="text-theme-dim">Model checks</span>
+                                  <span className="text-theme-dim">1X2 Gate</span>
                                   <span className="font-semibold text-theme-primary">
                                     ≥{Math.round(activeLeagueRule.straight1X2MinProb * 100)}%
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-1">
-                                  <span className="text-theme-dim">Minimum confidence</span>
+                                  <span className="text-theme-dim">Skip Floor</span>
                                   <span className="font-semibold text-theme-warning">
                                     &lt;{Math.round(activeLeagueRule.minActionableProb * 100)}% · D≥{activeLeagueRule.minTeamDepth}
                                   </span>
@@ -1622,7 +1567,7 @@ const MatchDetailDrawerContent: React.FC<{
                                   )}
                               </div>
                               {activeLeagueRule.ruleNotes && activeLeagueRule.ruleNotes.length > 0 && (
-                                <div className="text-xs text-theme-dim leading-snug pt-0.5">
+                                <div className="text-2xs text-theme-dim leading-snug pt-0.5">
                                   {activeLeagueRule.ruleNotes.slice(0, 2).join(' · ')}
                                 </div>
                               )}
@@ -2016,7 +1961,7 @@ const MatchDetailDrawerContent: React.FC<{
                                 {side.info.entry.form.slice(0, 5).map((r, idx) => (
                                   <span
                                     key={idx}
-                                    className={`w-[1rem] h-[1rem] rounded-full inline-flex items-center justify-center text-xs leading-none font-bold ${
+                                    className={`w-[1rem] h-[1rem] rounded-full inline-flex items-center justify-center text-2xs leading-none font-bold ${
                                       r === 'W'
                                         ? side.winBgClass
                                         : r === 'D'
@@ -2116,7 +2061,7 @@ const MatchDetailDrawerContent: React.FC<{
                     className="w-full"
                   />
                   {activeH2HFilter !== 'ALL' && (
-                    <span className="text-xs font-medium text-theme-primary shrink-0 truncate max-w-[9rem]">
+                    <span className="text-2xs font-medium text-theme-primary shrink-0 truncate max-w-[9rem]">
                       {activeH2HFilter}
                     </span>
                   )}
@@ -2162,7 +2107,7 @@ const MatchDetailDrawerContent: React.FC<{
                 <div className="min-h-[2.125rem] px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
                   <SectionHeader title="Past Meetings" size="sm" className="w-full" />
                   {allH2HEncounters.length > 0 && (
-                    <span className="text-xs tabular-nums text-theme-dim shrink-0">
+                    <span className="text-2xs tabular-nums text-theme-dim shrink-0">
                       {visibleH2HEncounters.length} matches
                     </span>
                   )}
@@ -2173,7 +2118,7 @@ const MatchDetailDrawerContent: React.FC<{
                     <button
                       type="button"
                       onClick={() => setH2HLeagueFilter('ALL')}
-                      className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                      className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                         activeH2HFilter === 'ALL'
                           ? 'bg-theme-primary text-theme-primary-text'
                           : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
@@ -2188,7 +2133,7 @@ const MatchDetailDrawerContent: React.FC<{
                           key={compName}
                           type="button"
                           onClick={() => setH2HLeagueFilter(compName)}
-                          className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                          className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                             active
                               ? 'bg-theme-primary text-theme-primary-text'
                               : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
@@ -2282,7 +2227,7 @@ const MatchDetailDrawerContent: React.FC<{
                   <button
                     type="button"
                     onClick={() => setTeamMatchesViewMode('LIST')}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-md text-2xs font-semibold transition-colors cursor-pointer ${
                       teamMatchesViewMode === 'LIST'
                         ? 'bg-theme-primary text-theme-primary-text'
                         : 'text-theme-sub hover:text-theme-main'
@@ -2293,7 +2238,7 @@ const MatchDetailDrawerContent: React.FC<{
                   <button
                     type="button"
                     onClick={() => setTeamMatchesViewMode('BY_LEAGUE')}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-md text-2xs font-semibold transition-colors cursor-pointer ${
                       teamMatchesViewMode === 'BY_LEAGUE'
                         ? 'bg-theme-primary text-theme-primary-text'
                         : 'text-theme-sub hover:text-theme-main'
@@ -2370,7 +2315,7 @@ const MatchDetailDrawerContent: React.FC<{
                         leagueName={fixture.leagueName || fixture.stage}
                         className="font-semibold text-base text-theme-main truncate block tracking-[-0.01em]"
                       />
-                      <span className="text-xs text-theme-sub uppercase tracking-[0.06em] font-medium shrink-0">{side.sideLabel}</span>
+                      <span className="text-2xs text-theme-sub uppercase tracking-[0.06em] font-medium shrink-0">{side.sideLabel}</span>
                     </div>
 
                     {displayedForm.length > 0 && (
@@ -2387,7 +2332,7 @@ const MatchDetailDrawerContent: React.FC<{
                           {displayedForm.map((r, i) => (
                             <span
                               key={i}
-                              className={`w-[1.1875rem] h-[1.1875rem] rounded-full text-xs leading-none font-bold flex items-center justify-center shrink-0 ${
+                              className={`w-[1.1875rem] h-[1.1875rem] rounded-full text-2xs leading-none font-bold flex items-center justify-center shrink-0 ${
                                 r === 'W'
                                   ? side.winBgClass
                                   : r === 'D'
@@ -2432,7 +2377,7 @@ const MatchDetailDrawerContent: React.FC<{
                             size="sm"
                             className="w-full"
                           />
-                          <span className="text-xs tabular-nums text-theme-dim shrink-0">
+                          <span className="text-2xs tabular-nums text-theme-dim shrink-0">
                             {teamMatchesViewMode === 'BY_LEAGUE'
                               ? `${leagueGroups.length} ${leagueGroups.length === 1 ? 'league' : 'leagues'}`
                               : `${visibleMatches.length} of ${side.recentMatches.length}`}
@@ -2444,7 +2389,7 @@ const MatchDetailDrawerContent: React.FC<{
                             <button
                               type="button"
                               onClick={() => side.setLeagueFilter('ALL')}
-                              className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                              className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                                 !activeGroup
                                   ? 'bg-theme-primary text-theme-primary-text'
                                   : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
@@ -2459,7 +2404,7 @@ const MatchDetailDrawerContent: React.FC<{
                                   key={g.competition}
                                   type="button"
                                   onClick={() => side.setLeagueFilter(g.competition)}
-                                  className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                                  className={`px-2 py-1 rounded-lg text-2xs font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                                     isSelected
                                       ? 'bg-theme-primary text-theme-primary-text'
                                       : 'bg-theme-card text-theme-sub hover:bg-theme-subtle hover:text-theme-main border border-theme-subdued'
@@ -2500,7 +2445,7 @@ const MatchDetailDrawerContent: React.FC<{
                                       <div className="flex items-center gap-1.5 min-w-0 flex-1">
                                         <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
                                         <span
-                                          className={`w-[0.875rem] text-center text-xs font-semibold shrink-0 ${
+                                          className={`w-[0.875rem] text-center text-2xs font-semibold shrink-0 ${
                                             m.isHome ? 'text-theme-main' : 'text-theme-sub'
                                           }`}
                                         >
@@ -2520,7 +2465,7 @@ const MatchDetailDrawerContent: React.FC<{
                                           {m.goalsFor}-{m.goalsAgainst}
                                         </span>
                                         <span
-                                          className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-xs leading-none font-bold shrink-0 ${
+                                          className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-2xs leading-none font-bold shrink-0 ${
                                             m.result === 'W'
                                               ? side.winBgClass
                                               : m.result === 'D'
@@ -2547,7 +2492,7 @@ const MatchDetailDrawerContent: React.FC<{
                                     <div className="flex items-center gap-1.5 min-w-0">
                                       <span className="text-xs font-normal text-theme-dim shrink-0">{m.date}</span>
                                       <span
-                                        className={`w-[0.875rem] text-center text-xs font-semibold shrink-0 ${
+                                        className={`w-[0.875rem] text-center text-2xs font-semibold shrink-0 ${
                                           m.isHome ? 'text-theme-main' : 'text-theme-sub'
                                         }`}
                                       >
@@ -2573,7 +2518,7 @@ const MatchDetailDrawerContent: React.FC<{
                                       {m.goalsFor}-{m.goalsAgainst}
                                     </span>
                                     <span
-                                      className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-xs leading-none font-bold shrink-0 ${
+                                      className={`w-[1.125rem] h-[1.125rem] rounded-full flex items-center justify-center text-2xs leading-none font-bold shrink-0 ${
                                         m.result === 'W'
                                           ? side.winBgClass
                                           : m.result === 'D'
@@ -2737,7 +2682,7 @@ const MatchDetailDrawerContent: React.FC<{
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 flex-wrap tabular-nums">
                         <span
-                          className={`text-xs font-bold uppercase tracking-[0.06em] ${
+                          className={`text-2xs font-bold uppercase tracking-[0.06em] ${
                             isVbSelected ? 'text-theme-primary-text/90' : 'text-theme-success'
                           }`}
                         >
@@ -2745,8 +2690,8 @@ const MatchDetailDrawerContent: React.FC<{
                         </span>
                         {vb.kellyFraction > 0 && (
                           <>
-                            <span aria-hidden="true" className={isVbSelected ? 'text-theme-primary-text/50 text-xs' : 'text-theme-dim text-xs'}>·</span>
-                            <span className={`text-xs font-medium ${isVbSelected ? 'text-theme-primary-text/80' : 'text-theme-sub'}`}>
+                            <span aria-hidden="true" className={isVbSelected ? 'text-theme-primary-text/50 text-2xs' : 'text-theme-dim text-2xs'}>·</span>
+                            <span className={`text-2xs font-medium ${isVbSelected ? 'text-theme-primary-text/80' : 'text-theme-sub'}`}>
                               Kelly {kellyPct}%
                             </span>
                           </>
@@ -2766,7 +2711,7 @@ const MatchDetailDrawerContent: React.FC<{
                         @{vb.marketOdds.toFixed(2)}
                       </span>
                       <span
-                        className={`block text-xs font-semibold mt-0.5 ${
+                        className={`block text-2xs font-semibold mt-0.5 ${
                           isVbSelected ? 'text-theme-primary-text/90' : 'text-theme-sub'
                         }`}
                       >
@@ -2871,7 +2816,7 @@ const MatchDetailDrawerContent: React.FC<{
                                           key={sub.id}
                                           type="button"
                                           onClick={() => setComboSubFilter(sub.id)}
-                                          className={`h-[1.5rem] px-2.5 rounded-md text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                                          className={`h-[1.5rem] px-2.5 rounded-md text-2xs font-semibold whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                                             isSubActive
                                               ? 'bg-theme-primary text-theme-primary-text'
                                               : 'text-theme-sub hover:text-theme-main'
@@ -2921,7 +2866,7 @@ const MatchDetailDrawerContent: React.FC<{
                                           {item.odds.toFixed(2)}
                                         </span>
                                         <span
-                                          className={`block text-xs font-semibold mt-0.5 ${getProbTextClass(item.probability, item.isSelected)}`}
+                                          className={`block text-2xs font-semibold mt-0.5 ${getProbTextClass(item.probability, item.isSelected)}`}
                                         >
                                           <span className="opacity-80 font-medium">{item.isMelbetOdds ? 'Melbet' : 'Fair'}</span> · {probPct}%
                                         </span>

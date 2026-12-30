@@ -274,12 +274,8 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
         <section>
           <div className="min-w-0 flex flex-col gap-3.5">
             <h1 className="text-2xl sm:text-[1.75rem] font-bold tracking-[-0.025em] leading-[1.15] text-theme-main">
-              Football predictions, modelled for today.
+              Settled match prediction record
             </h1>
-            <p className="text-sm sm:text-base text-theme-sub leading-relaxed max-w-2xl">
-              ApexTips turns match data into one clear pick per fixture — with the
-              probability behind it, so you can judge the tip before you take it.
-            </p>
             <div className="flex flex-col sm:flex-row sm:items-center gap-3">
               <Button
                 variant="primary"
@@ -289,9 +285,7 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
                 <span>See today&apos;s tips</span>
                 <ArrowRight className="w-4 h-4" />
               </Button>
-              <p className="text-xs text-theme-dim">
-                Tips are model outputs, not guarantees. 18+. Bet responsibly.
-              </p>
+              <p className="text-xs text-theme-dim">18+. Bet responsibly.</p>
             </div>
 
             <Card surface="elevated" padding="lg" radius="2xl" className="flex-1 flex flex-col justify-between gap-4">
@@ -401,21 +395,18 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
           <StatTile
             label="Win rate"
             value={isLoadingSummary ? '—' : formatPct(winPct)}
-            subValue={`${totalEvaluated.toLocaleString()} settled picks`}
             tone="accent"
             surface="card"
           />
           <StatTile
             label="Markets covered"
             value={isLoadingSummary ? '—' : summary?.markets?.length ?? 0}
-            subValue="1X2, goals, BTTS & more"
             tone="default"
             surface="card"
           />
           <StatTile
             label="Free"
             value="Free"
-            subValue="Today's tips, no fees"
             tone="default"
             surface="card"
           />
@@ -750,11 +741,8 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
       </main>
 
       <footer className="border-t border-theme-subdued py-3 px-4">
-        <div className="w-full max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-theme-dim">
+        <div className="w-full max-w-6xl mx-auto flex items-center justify-between gap-4 text-xs text-theme-dim">
           <span>Apex predictions</span>
-          <span className="text-center">
-            Tips are model outputs, not guarantees. 18+. Bet responsibly.
-          </span>
           <span className="tabular-nums">Settled match ledger</span>
         </div>
       </footer>

@@ -1100,7 +1100,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                 <button
                   type="button"
                   onClick={handleToggleAllLeagues}
-                  className="min-h-11 inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                  className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                 >
                   <span>{areAllLeaguesExpanded ? 'Collapse all' : 'Expand all'}</span>
                 </button>
@@ -1197,7 +1197,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                   <div className="accordion-inner">
                     {isExpanded && (
                       <>
-                        <div className="px-3 pt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-theme-dim">
+                        <div className="px-3 pt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-theme-dim">
                           {group.leagueName && group.leagueName !== (group.subDivision || group.leagueName) && (
                             <span className="truncate">{group.leagueName}</span>
                           )}
@@ -1303,7 +1303,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         <button
           type="button"
           onClick={() => onLeaguePageChange(safeLeagueListPage + 1)}
-          className="w-full min-h-11 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+          className="w-full min-h-10 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
         >
           Load more leagues · {groupedByLeague.length - safeLeagueListPage * leaguePageSize} remaining
         </button>
@@ -1334,7 +1334,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         <button
           type="button"
           onClick={() => setCurrentPage(safeCurrentPage + 1)}
-          className="w-full min-h-11 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+          className="w-full min-h-10 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
         >
           Load more matches · {orderedFixtures.length - safeCurrentPage * pageSize} remaining
         </button>

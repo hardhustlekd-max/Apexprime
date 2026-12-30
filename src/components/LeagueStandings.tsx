@@ -452,10 +452,8 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
     return 'text-theme-dim font-medium';
   };
 
-  const renderGroupTable = (group: LeagueStandingGroup, showGroupHeader: boolean, groupIdx: number) => {
-    const tableInner = (
-      <>
-
+  const renderGroupTable = (group: LeagueStandingGroup, showGroupHeader: boolean, groupIdx: number) => (
+    <Card key={`${group.name}-${groupIdx}`} surface="default" padding="none" radius="2xl" className="overflow-hidden">
       {showGroupHeader && (
         <div className="min-h-[2.5rem] px-3.5 py-2 bg-theme-card border-b border-theme-subdued flex items-center justify-between gap-2">
           <span className="text-sm font-semibold text-theme-main truncate">{group.name}</span>
@@ -472,7 +470,13 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
               <th className="py-1.5 px-2">Team</th>
               <th className="py-1.5 px-1 text-center w-7 tabular-nums" title="Matches Played">MP</th>
               {!compact && (
-                <th className="py-1.5 px-1 text-center w-14 tabular-nums" title="Won - Drawn - Lost">W-D-L</th>
+                <>
+                  <th className="py-1.5 px-1 text-center w-7 tabular-nums" title="Won">W</th>
+                  <th className="py-1.5 px-1 text-center w-7 tabular-nums" title="Drawn">D</th>
+                  <th className="py-1.5 px-1 text-center w-7 tabular-nums" title="Lost">L</th>
+                  <th className="py-1.5 px-1 text-center w-8 tabular-nums" title="Goals For">GF</th>
+                  <th className="py-1.5 px-1 text-center w-8 tabular-nums" title="Goals Against">GA</th>
+                </>
               )}
               <th className="py-1.5 px-1 text-center w-8 tabular-nums" title="Goal Difference">GD</th>
               <th className={`py-1.5 ${compact ? 'pl-1 pr-2.5' : 'px-2'} text-center font-semibold text-theme-main w-9 tabular-nums`} title="Points">PTS</th>
@@ -481,7 +485,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
               )}
             </tr>
           </thead>
-          <tbody className="font-normal">
+          <tbody className="font-normal divide-y divide-[var(--border-subdued)]">
             {group.table.map((row) => {
               const highlightRole = isTeamHighlighted(row.teamName);
               const badgeCls = getRankBadgeClass(row.zoneCode, row.rank, group.table.length);
@@ -489,9 +493,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
               return (
                 <tr
                   key={`${group.name}-${row.rank}-${row.teamName}`}
-                  className={`h-[1.8125rem] transition-colors duration-150 odd:bg-theme-subtle/40 hover:bg-theme-subtle ${
-                    row.rank <= 3 ? 'shadow-[inset_2px_0_0_var(--accent-default)]' : ''
-                  } ${
+                  className={`h-[1.8125rem] transition-colors duration-150 hover:bg-theme-subtle ${
                     highlightRole === 'HOME'
                       ? 'bg-theme-primary-subtle text-theme-main font-semibold'
                       : highlightRole === 'AWAY'
@@ -520,7 +522,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
                       />
                       {highlightRole && (
                         <span
-                          className={`text-xs font-bold shrink-0 ${
+                          className={`text-2xs font-bold shrink-0 ${
                             highlightRole === 'HOME'
                               ? 'text-theme-primary'
                               : 'text-theme-info'
@@ -534,9 +536,13 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
 
                   <td className="py-1 px-1 text-center tabular-nums text-theme-sub">{row.played}</td>
                   {!compact && (
-                    <td className="py-1 px-1 text-center tabular-nums text-theme-sub whitespace-nowrap">
-                      {row.won}-{row.drawn}-{row.lost}
-                    </td>
+                    <>
+                      <td className="py-1 px-1 text-center tabular-nums text-theme-sub">{row.won}</td>
+                      <td className="py-1 px-1 text-center tabular-nums text-theme-sub">{row.drawn}</td>
+                      <td className="py-1 px-1 text-center tabular-nums text-theme-sub">{row.lost}</td>
+                      <td className="py-1 px-1 text-center tabular-nums text-theme-sub">{row.goalsFor}</td>
+                      <td className="py-1 px-1 text-center tabular-nums text-theme-sub">{row.goalsAgainst}</td>
+                    </>
                   )}
                   <td className="py-1 px-1 text-center tabular-nums text-theme-sub">
                     {formatGD(row.goalDifference)}
@@ -552,21 +558,21 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
                           {row.form.slice(0, 5).map((res, idx) => (
                             <span
                               key={idx}
-                              role="img"
                               aria-label={res === 'W' ? 'Win' : res === 'D' ? 'Draw' : 'Loss'}
-                              title={res === 'W' ? 'Win' : res === 'D' ? 'Draw' : 'Loss'}
-                              className={`w-2 h-2 rounded-full shrink-0 ${
+                              className={`w-[1.0625rem] h-[1.0625rem] rounded-full inline-flex items-center justify-center text-2xs leading-none font-bold ${
                                 res === 'W'
-                                  ? 'bg-theme-success'
+                                  ? 'bg-theme-primary text-theme-primary-text'
                                   : res === 'D'
-                                    ? 'bg-zinc-400'
-                                    : 'bg-theme-live'
+                                  ? 'bg-amber-400 text-slate-950'
+                                  : 'bg-theme-live text-white'
                               }`}
-                            />
+                            >
+                              {res}
+                            </span>
                           ))}
                         </div>
                       ) : (
-                        <span className="text-xs text-theme-dim tabular-nums">-</span>
+                        <span className="text-2xs text-theme-dim tabular-nums">-</span>
                       )}
                     </td>
                   )}
@@ -576,22 +582,8 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
           </tbody>
         </table>
       </div>
-      </>
-    );
-    if (compact) {
-      return (
-        <Card key={`${group.name}-${groupIdx}`} surface="default" padding="none" radius="2xl" className="overflow-hidden">
-          {tableInner}
-        </Card>
-      );
-    }
-    // Full-page table: plain zebra table, no card per group.
-    return (
-      <div key={`${group.name}-${groupIdx}`} className="overflow-hidden">
-        {tableInner}
-      </div>
-    );
-  };
+    </Card>
+  );
 
   const tableArea = (
     <div className="space-y-2.5 min-w-0">
@@ -843,7 +835,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
                       className="flex-1 min-w-0 text-left flex items-center justify-between gap-2 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                     >
                       <div className="min-w-0 flex-1">
-                        <span className="text-xs text-theme-dim block truncate">
+                        <span className="text-2xs text-theme-dim block truncate">
                           {item.country}
                         </span>
                         <span
@@ -855,7 +847,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
                         </span>
                       </div>
 
-                      <div className="shrink-0 text-right tabular-nums text-xs text-theme-sub whitespace-nowrap">
+                      <div className="shrink-0 text-right tabular-nums text-2xs text-theme-sub whitespace-nowrap">
                         {item.hasStandings ? (
                           <span>
                             {item.teamCount} teams

@@ -191,10 +191,10 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
       return (
         <span
           key={marketKey}
-          className="flex-1 min-h-11 px-2 flex items-center justify-center gap-1.5 text-sm font-semibold text-theme-main"
+          className="flex-1 min-h-[2.25rem] px-2 flex items-center justify-center gap-1.5 text-sm font-semibold text-theme-main"
         >
           <span className="text-theme-dim font-medium">{shortLabel}</span>
-          <span className="font-mono">{pct.toFixed(0)}%</span>
+          <span className="tabular-nums">{pct.toFixed(0)}%</span>
         </span>
       );
     }
@@ -205,7 +205,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
         aria-pressed={selected}
         onClick={(e) => handleAddBet(e, marketKey, fullLabel, pct / 100)}
         title={`Tap to add ${fullLabel} to Bet Builder`}
-        className={`flex-1 min-h-11 px-2 flex items-center justify-center gap-1.5 text-sm cursor-pointer touch-manipulation transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
+        className={`flex-1 min-h-[2.25rem] px-2 flex items-center justify-center gap-1.5 text-sm cursor-pointer touch-manipulation transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
           selected
             ? 'bg-theme-primary text-theme-primary-text font-bold'
             : favoured
@@ -216,7 +216,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
         }`}
       >
         <span className={selected ? 'opacity-85' : 'text-theme-dim'}>{shortLabel}</span>
-        <span className="font-mono font-semibold">{pct.toFixed(0)}%</span>
+        <span className="font-semibold tabular-nums">{pct.toFixed(0)}%</span>
       </button>
     );
   };
@@ -260,7 +260,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           onSelectDetail(fixture);
         }
       }}
-      className="list-item-contain p-4 flex flex-col gap-2.5"
+      className="list-item-contain p-3.5 flex flex-col gap-2"
     >
       {/* Signal 1 — league · time, one line */}
       <div className="flex items-center gap-1.5 text-xs text-theme-dim truncate">
@@ -293,7 +293,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
             leagueName={fixture.leagueName || fixture.stage}
             fixtureId={fixture.id}
             disabled
-            className="min-w-0 block text-base font-semibold text-theme-main truncate leading-snug"
+            className="min-w-0 block text-sm font-semibold text-theme-main truncate leading-snug"
             title={fixture.homeTeam}
           />
         </div>
@@ -318,7 +318,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
             leagueName={fixture.leagueName || fixture.stage}
             fixtureId={fixture.id}
             disabled
-            className="min-w-0 block text-base font-semibold text-theme-main truncate leading-snug text-right"
+            className="min-w-0 block text-sm font-semibold text-theme-main truncate leading-snug text-right"
             title={fixture.awayTeam}
           />
           <TeamAvatar src={fixture.awayBadge} name={fixture.awayTeam} size="sm" />
@@ -333,7 +333,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
             aria-pressed={isPickSelected}
             onClick={(e) => handleAddBet(e, pickKey, pick.label, pick.probabilityPercent / 100)}
             title={`Tap to add ${pick.label} to Bet Builder`}
-            className={`w-full min-h-11 px-3 rounded-xl flex items-center justify-between gap-2 cursor-pointer touch-manipulation transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            className={`w-full min-h-[2.25rem] px-3 rounded-lg flex items-center justify-between gap-2 cursor-pointer touch-manipulation transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
               isPickSelected
                 ? 'bg-theme-primary text-theme-primary-text'
                 : 'bg-theme-primary-subtle/60 text-theme-main hover:bg-theme-primary-subtle'
@@ -360,13 +360,13 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
                 />
               )}
             </span>
-            <span className={`font-mono text-sm font-semibold shrink-0 tabular-nums ${isPickSelected ? 'text-theme-primary-text' : 'text-theme-main'}`}>
+            <span className={`text-sm font-semibold shrink-0 tabular-nums ${isPickSelected ? 'text-theme-primary-text' : 'text-theme-main'}`}>
               {pick.probabilityFormatted}
               {fairOdds ? ` · @${fairOdds}` : ''}
             </span>
           </button>
         ) : (
-          <div className="w-full min-h-11 px-3 rounded-xl bg-theme-primary-subtle/60 flex items-center justify-between gap-2">
+          <div className="w-full min-h-[2.25rem] px-3 rounded-lg bg-theme-primary-subtle/60 flex items-center justify-between gap-2">
             <span className="flex items-center gap-2 min-w-0">
               <span className="font-semibold truncate text-sm text-theme-model-pick">
                 {pick.label}
@@ -388,7 +388,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
                 />
               )}
             </span>
-            <span className="font-mono text-sm font-semibold shrink-0 tabular-nums text-theme-main">
+            <span className="text-sm font-semibold shrink-0 tabular-nums text-theme-main">
               {pick.probabilityFormatted}
               {fairOdds ? ` · @${fairOdds}` : ''}
             </span>
@@ -396,7 +396,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
         )
       ) : hasPred && pick && isSkipPick ? (
         <div
-          className="w-full min-h-11 px-3 rounded-xl bg-theme-subtle/60 flex items-center gap-2 text-sm text-theme-dim"
+          className="w-full min-h-[2.25rem] px-3 rounded-lg bg-theme-subtle/60 flex items-center gap-2 text-sm text-theme-dim"
           title={convictionReason || 'Coin-flip / low-conviction match — no bet recommended'}
         >
           <span className="font-semibold text-theme-main truncate">{pick.label}</span>
@@ -404,7 +404,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
             <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-current" />
             Skip
           </span>
-          <span className="ml-auto font-mono font-semibold shrink-0 tabular-nums">
+          <span className="ml-auto font-semibold shrink-0 tabular-nums">
             {pick.probabilityFormatted}
           </span>
         </div>
@@ -425,7 +425,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
               e.stopPropagation();
               setShowMarkets((v) => !v);
             }}
-            className="w-full min-h-11 px-1 flex items-center justify-between gap-2 text-sm font-medium text-theme-sub hover:text-theme-main cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+            className="w-full min-h-9 px-1 flex items-center justify-between gap-2 text-xs font-medium text-theme-sub hover:text-theme-main cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
           >
             <span>All markets</span>
             <ChevronDown
@@ -434,17 +434,17 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
             />
           </button>
           {showMarkets && (
-            <div id={`fixture-markets-${fixture.id}`} className="space-y-2 pt-1">
-              <div className="flex items-stretch rounded-xl border border-theme-subdued overflow-hidden divide-x divide-theme-subdued">
+            <div id={`fixture-markets-${fixture.id}`} className="space-y-1.5">
+              <div className="flex items-stretch rounded-lg border border-theme-subdued overflow-hidden divide-x divide-theme-subdued">
                 {renderMarketButton('HOME_WIN', '1', `${fixture.homeTeam} Win`, homePct, homePct >= 50)}
                 {renderMarketButton('DRAW', 'X', 'Draw', drawPct, drawPct >= 35, true)}
                 {renderMarketButton('AWAY_WIN', '2', `${fixture.awayTeam} Win`, awayPct, awayPct >= 50)}
               </div>
-              <div className="flex items-stretch rounded-xl border border-theme-subdued overflow-hidden divide-x divide-theme-subdued">
+              <div className="flex items-stretch rounded-lg border border-theme-subdued overflow-hidden divide-x divide-theme-subdued">
                 {renderMarketButton('OVER_25', 'Over 2.5', 'Over 2.5 Goals', over25Pct, over25Pct >= 50)}
                 {renderMarketButton('UNDER_25', 'Under 2.5', 'Under 2.5 Goals', under25Pct, under25Pct > 50)}
               </div>
-              <div className="flex items-stretch rounded-xl border border-theme-subdued overflow-hidden divide-x divide-theme-subdued">
+              <div className="flex items-stretch rounded-lg border border-theme-subdued overflow-hidden divide-x divide-theme-subdued">
                 {renderMarketButton('BTTS_YES', 'BTTS Yes', 'Both Teams To Score (Yes)', bttsYesPct, bttsYesPct >= 50)}
                 {renderMarketButton('BTTS_NO', 'BTTS No', 'Both Teams To Score (No)', bttsNoPct, bttsNoPct > 50)}
               </div>
