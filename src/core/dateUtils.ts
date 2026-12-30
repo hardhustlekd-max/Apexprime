@@ -42,6 +42,22 @@ export function getSeasonForDateStr(dateStr?: string): string {
 }
 
 /**
+ * The retention cutoff for feed-derived data (YYYY-MM-DD). Mirrors the
+ * historical-universe window in ServerEngine.getUnifiedHistoricalUniverse:
+ * the start of the previous season (seasons start 1 July) or 2 years ago,
+ * whichever is earlier. Anything older than this is outside every engine
+ * read (universe, Elo, calibration, backtest, availability gate) and is
+ * safe for the minimal-SQLite prune to drop or slim.
+ */
+export function getUniverseCutoffDate(nowMs: number = Date.now()): string {
+  const seasonParts = getCurrentSeason().split('/');
+  const prevSeasonStartYear = Number.parseInt(seasonParts[0], 10) - 1;
+  const seasonCutoff = `${prevSeasonStartYear}-07-01`;
+  const twoYearsAgo = new Date(nowMs - 2 * 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return seasonCutoff < twoYearsAgo ? seasonCutoff : twoYearsAgo;
+}
+
+/**
  * Gets current UTC date string (YYYY-MM-DD).
  */
 export function getUtcDateStr(offsetDays = 0, baseDate: Date = new Date()): string {

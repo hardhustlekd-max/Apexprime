@@ -1,8 +1,8 @@
 import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
-import zlib from 'zlib';
 import { DEFAULT_ENGINE_SETTINGS } from './types.js';
+import { getUniverseCutoffDate } from './dateUtils.js';
 import { PERSISTENT_DATA_DIR, getPersistentVolumeUsage, ensurePersistentDataDir, seedPersistentVolumeIfNeeded } from './dataDir.js';
 import { runtimeConstraints } from './runtimeProfile.js';
 import {
@@ -678,7 +678,6 @@ export function ensurePerformanceIndexes(dbInstance?: Database.Database): void {
     // cache & archive timestamp indexes (fast window reads)
     'CREATE INDEX IF NOT EXISTS idx_match_odds_fetched_at ON match_odds_cache(fetched_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_pred_meas_calculated_at ON prediction_measurements_cache(calculated_at DESC)',
-    'CREATE INDEX IF NOT EXISTS idx_raw_feed_scraped_at ON raw_feed_data(scraped_at DESC)',
   ];
   for (const sql of statements) {
     try {
@@ -1169,14 +1168,10 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_featured_accas_tier_status ON featured_accumulators(tier, status);
     CREATE INDEX IF NOT EXISTS idx_featured_accas_created ON featured_accumulators(created_at DESC);
 
-    -- ARCHIVAL: Single-Instance Compressed Raw Feeds (strictly 1 row per daily feed)
-    CREATE TABLE IF NOT EXISTS raw_feed_data (
-      feed_path TEXT PRIMARY KEY,
-      compressed_data BLOB NOT NULL,
-      uncompressed_length INTEGER NOT NULL,
-      matches_count INTEGER NOT NULL DEFAULT 0,
-      scraped_at TEXT NOT NULL
-    );
+    -- ARCHIVAL: verbatim raw feeds were dropped (minimal-SQLite v5):
+    -- everything the engine needs lives in the parsed tables, and the
+    -- raw text is re-fetched live when a reader needs it. The table is
+    -- dropped by the v5 schema-hygiene migration for existing DBs.
 
     -- Auxiliary stores
     CREATE TABLE IF NOT EXISTS flashscore_scraped_matches (
@@ -1559,6 +1554,242 @@ export function recordFixtureDeletions(
   } catch {}
 }
 
+// ---------------------------------------------------------------------------
+// Minimal-SQLite footprint (v5, 2026-12-30): prune feed-derived data that
+// lives outside the engine's retention window, so the DB stops growing
+// without bound. Everything pruned here is outside the universe cutoff
+// (previous season start or 2 years ago, whichever is earlier), which is
+// the same window every engine read already uses — so no feature loses
+// data it can still consume. Opening/closing odds are never dropped; the
+// `predictions` table (the evaluation record) is never pruned.
+// ---------------------------------------------------------------------------
+
+export interface FeedPruneStats {
+  scrapedBlobsNulled: number;
+  upcomingDeleted: number;
+  oddsSlimmed: number;
+  measurementsDeleted: number;
+}
+
+/** Odds fields that survive slimming: every scalar market, opening and
+ * closing lines, steam deltas and timestamps. Dropped are the bulky
+ * derived blobs (marketOddsByKey, correctScores, topCorrectScores) and
+ * the implied probabilities, which are all recomputable from the odds.
+ * A later re-fetch re-populates the full object via mergeOddsLineMovement,
+ * so slimming is reversible. */
+const SLIM_ODDS_KEEP_KEYS = new Set([
+  'provider',
+  'homeOdds', 'drawOdds', 'awayOdds',
+  'dc1XOdds', 'dc12Odds', 'dcX2Odds',
+  'dnbHomeOdds', 'dnbAwayOdds',
+  'over15Odds', 'under15Odds', 'over25Odds', 'under25Odds',
+  'over35Odds', 'under35Odds', 'over45Odds', 'under45Odds',
+  'bttsYesOdds', 'bttsNoOdds',
+  'openingHomeOdds', 'openingDrawOdds', 'openingAwayOdds', 'openingOver25Odds',
+  'closingHomeOdds', 'closingDrawOdds', 'closingAwayOdds', 'closingOver25Odds',
+  'steamDeltaHome', 'steamDeltaOver25',
+  'oddsUpdatedAt', 'oddsCapturedAt', 'oddsAgeMinutes',
+]);
+
+/**
+ * Slims a stored Melbet odds JSON to the fields above. Returns the
+ * slimmed JSON, the original when nothing can be dropped, or null when
+ * the input is not a parseable object (caller keeps the original).
+ */
+export function slimMatchOddsJson(oddsJson: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(oddsJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const slimmed: Record<string, unknown> = {};
+  let dropped = false;
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (SLIM_ODDS_KEEP_KEYS.has(key)) slimmed[key] = value;
+    else dropped = true;
+  }
+  if (!dropped) return oddsJson;
+  return JSON.stringify(slimmed);
+}
+
+/** SQL guard: true when a fixture id belongs to a still-live fixture
+ * (scheduled/live in upcoming_fixtures, or an upcoming prediction), so
+ * the prune never touches data the serving path still needs. The id
+ * variants mirror the ones the codebase already uses everywhere
+ * (clean id, fs_ / mb_ prefixes, flashscore_id). */
+function liveFixtureGuardSql(tableAlias: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM upcoming_fixtures u
+    WHERE UPPER(COALESCE(u.status, 'SCHEDULED')) IN ('SCHEDULED', 'LIVE')
+      AND (u.id = ${tableAlias}.fixture_id
+        OR u.id = 'fs_' || ${tableAlias}.fixture_id
+        OR u.id = 'mb_' || ${tableAlias}.fixture_id
+        OR u.flashscore_id = ${tableAlias}.fixture_id)
+  ) AND NOT EXISTS (
+    SELECT 1 FROM predictions p
+    WHERE p.match_state = 'upcoming'
+      AND (p.fixture_id = ${tableAlias}.fixture_id
+        OR p.fixture_id = 'fs_' || ${tableAlias}.fixture_id
+        OR p.fixture_id = 'mb_' || ${tableAlias}.fixture_id)
+  )`;
+}
+
+/**
+ * Prunes feed-derived data outside the universe retention window.
+ * Safe to run repeatedly: after the first run it deletes ~0 rows.
+ * Never VACUUMs — callers decide that separately (the one-time v5
+ * migration does; the recurring run does not, so freed pages are
+ * simply reused by later inserts). Each step is independent: one
+ * failing step logs and the rest still run.
+ */
+export function pruneStaleFeedData(
+  dbInstance: Database.Database | null | undefined,
+  nowMs: number = Date.now()
+): FeedPruneStats {
+  const stats: FeedPruneStats = {
+    scrapedBlobsNulled: 0,
+    upcomingDeleted: 0,
+    oddsSlimmed: 0,
+    measurementsDeleted: 0,
+  };
+  const target = dbInstance || sqliteDb;
+  if (!target) return stats;
+  const cutoff = getUniverseCutoffDate(nowMs);
+  const slimBeforeIso = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+  // 1. Shot/stats blobs for finished scraped matches older than the
+  // window. Rows stay (scores/status are still used by settlement);
+  // only the JSON blobs go. The shot data they carry is already folded
+  // into historical_matches (hs/as/hst/ast) for in-window matches.
+  try {
+    const res = target
+      .prepare(
+        `UPDATE flashscore_scraped_matches
+         SET information_json = NULL, statistics_json = NULL
+         WHERE UPPER(COALESCE(status, '')) = 'FINISHED'
+           AND match_date < ?
+           AND (information_json IS NOT NULL OR statistics_json IS NOT NULL)`
+      )
+      .run(cutoff);
+    stats.scrapedBlobsNulled = Number(res.changes || 0);
+  } catch (err: any) {
+    console.warn('[SQLite] Feed prune: scraped-blob step failed:', err?.message);
+  }
+
+  // 2. Stale served fixtures: terminal rows older than the window.
+  // Tombstones are recorded so Phase 3 delta clients drop them.
+  try {
+    const stale = target
+      .prepare(
+        `SELECT id FROM upcoming_fixtures
+         WHERE UPPER(COALESCE(status, '')) IN ('FINISHED', 'CANCELLED', 'POSTPONED')
+           AND match_date < ?`
+      )
+      .all(cutoff) as Array<{ id: string }>;
+    const ids = stale.map((r) => String(r.id || '')).filter(Boolean);
+    if (ids.length > 0) {
+      const delStmt = target.prepare('DELETE FROM upcoming_fixtures WHERE id = ?');
+      const runDelete = target.transaction((list: string[]) => {
+        for (const id of list) delStmt.run(id);
+      });
+      for (let i = 0; i < ids.length; i += 400) {
+        runDelete(ids.slice(i, i + 400));
+      }
+      recordFixtureDeletions(target, ids, nowMs);
+      stats.upcomingDeleted = ids.length;
+    }
+  } catch (err: any) {
+    console.warn('[SQLite] Feed prune: stale-fixtures step failed:', err?.message);
+  }
+
+  // 3. Slim odds rows fetched >30 days ago (and not for a live fixture):
+  // drop the bulky derived blobs, keep opening/closing/scalar odds.
+  try {
+    const rows = target
+      .prepare(
+        `SELECT fixture_id, odds_json FROM match_odds_cache
+         WHERE fetched_at < ?
+           AND ${liveFixtureGuardSql('match_odds_cache')}`
+      )
+      .all(slimBeforeIso) as Array<{ fixture_id: string; odds_json: string }>;
+    const updateStmt = target.prepare(
+      'UPDATE match_odds_cache SET odds_json = ? WHERE fixture_id = ?'
+    );
+    let slimmed = 0;
+    const runSlim = target.transaction((list: Array<{ fixture_id: string; odds_json: string }>) => {
+      for (const row of list) {
+        const slim = slimMatchOddsJson(row.odds_json);
+        if (slim && slim !== row.odds_json) {
+          updateStmt.run(slim, row.fixture_id);
+          slimmed += 1;
+        }
+      }
+    });
+    if (rows.length > 0) runSlim(rows);
+    stats.oddsSlimmed = slimmed;
+  } catch (err: any) {
+    console.warn('[SQLite] Feed prune: odds-slim step failed:', err?.message);
+  }
+
+  // 4. H2H measurement cache rows calculated before the window (and not
+  // for a live fixture). The prediction batch re-derives H2H on demand
+  // (measurement cache → live fetch), so deleting them only costs a
+  // re-fetch, never a feature.
+  try {
+    const res = target
+      .prepare(
+        `DELETE FROM prediction_measurements_cache
+         WHERE calculated_at < ?
+           AND ${liveFixtureGuardSql('prediction_measurements_cache')}`
+      )
+      .run(cutoff);
+    stats.measurementsDeleted = Number(res.changes || 0);
+  } catch (err: any) {
+    console.warn('[SQLite] Feed prune: measurements step failed:', err?.message);
+  }
+
+  return stats;
+}
+
+/**
+ * Runs VACUUM once, guarded: skipped when the DB is tiny (nothing to
+ * gain) or when the volume does not have at least 2x the DB size free
+ * (VACUUM rebuilds the file into a temp copy). A failure only logs —
+ * the prune that ran before it already stands.
+ */
+export function vacuumSqliteIfSafe(
+  dbInstance: Database.Database | null | undefined
+): boolean {
+  const target = dbInstance || sqliteDb;
+  if (!target) return false;
+  try {
+    if (!fs.existsSync(DB_PATH)) return false;
+    const dbMB = fs.statSync(DB_PATH).size / (1024 * 1024);
+    if (dbMB < 1) return false;
+    let freeMB = Number.POSITIVE_INFINITY;
+    try {
+      const usage = getPersistentVolumeUsage({ forceFresh: true });
+      freeMB = usage.volumeLimitMB * (1 - (usage.usagePct || 0) / 100);
+    } catch {}
+    if (freeMB < dbMB * 2) {
+      console.warn(
+        `[SQLite] VACUUM skipped: only ${freeMB.toFixed(0)} MB free on the volume for a ${dbMB.toFixed(1)} MB database (needs ${(
+          dbMB * 2
+        ).toFixed(0)} MB).`
+      );
+      return false;
+    }
+    target.exec('VACUUM');
+    console.log(`[SQLite] VACUUM complete (was ${dbMB.toFixed(1)} MB).`);
+    return true;
+  } catch (err: any) {
+    console.warn('[SQLite] VACUUM failed (prune still stands):', err?.message);
+    return false;
+  }
+}
+
 /**
  * Ensures all telemetry and alignment columns and indexes exist in upcoming_fixtures table
  */
@@ -1767,6 +1998,58 @@ function runSqliteSchemaMigrations(db: Database.Database): void {
     if (isSqliteMalformedError(hygieneErr)) throw hygieneErr;
     console.warn('[SQLite] Schema hygiene note:', hygieneErr?.message);
   }
+
+  // Minimal-SQLite v5 (2026-12-30): drop the verbatim raw-feed table,
+  // prune feed-derived data outside the universe retention window, and
+  // VACUUM once so the file actually shrinks (deletes alone do not).
+  // Runs once per database, at boot, before any sync or prediction
+  // batch starts — so no VACUUM can run concurrently with one.
+  const MINIMAL_SQLITE_VERSION = 'v5_20261230_minimal_sqlite';
+  try {
+    const v5Row = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
+      .get() as { value?: string } | undefined;
+    if (v5Row?.value !== MINIMAL_SQLITE_VERSION) {
+      db.exec('DROP TABLE IF EXISTS raw_feed_data;');
+      db.exec('DROP INDEX IF EXISTS idx_raw_feed_scraped_at;');
+      const stats = pruneStaleFeedData(db);
+      console.log('[SQLite] Minimal-SQLite v5 migration: dropped raw_feed_data, pruned', JSON.stringify(stats));
+      vacuumSqliteIfSafe(db);
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schema_hygiene_version', ?)").run(
+        MINIMAL_SQLITE_VERSION
+      );
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_feed_prune_at', ?)").run(
+        String(Date.now())
+      );
+    }
+  } catch (migErr: any) {
+    if (isSqliteMalformedError(migErr)) throw migErr;
+    console.warn('[SQLite] Minimal-SQLite v5 migration note:', migErr?.message);
+  }
+
+  // Recurring feed prune (no VACUUM): at most once per 24h, at boot.
+  // Freed pages are reused by later inserts, so the file stays bounded
+  // without paying for a VACUUM on every boot.
+  try {
+    const lastRow = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'last_feed_prune_at' LIMIT 1")
+      .get() as { value?: string } | undefined;
+    const lastPruneMs = Number(lastRow?.value || 0);
+    if (!Number.isFinite(lastPruneMs) || Date.now() - lastPruneMs > 24 * 60 * 60 * 1000) {
+      const stats = pruneStaleFeedData(db);
+      const totalChanged =
+        stats.scrapedBlobsNulled + stats.upcomingDeleted + stats.oddsSlimmed + stats.measurementsDeleted;
+      if (totalChanged > 0) {
+        console.log('[SQLite] Recurring feed prune:', JSON.stringify(stats));
+      }
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_feed_prune_at', ?)").run(
+        String(Date.now())
+      );
+    }
+  } catch (pruneErr: any) {
+    if (isSqliteMalformedError(pruneErr)) throw pruneErr;
+    console.warn('[SQLite] Recurring feed prune note:', pruneErr?.message);
+  }
 }
 
 /**
@@ -1809,24 +2092,6 @@ export function initSqliteSchema(): void {
 }
 
 /**
- * Gzip compression helper for raw feeds
- */
-export function compressString(str: string): Buffer {
-  return zlib.gzipSync(Buffer.from(str, 'utf-8'), { level: 6 });
-}
-
-/**
- * Gzip decompression helper for raw feeds
- */
-export function decompressBuffer(buf: Buffer): string {
-  try {
-    return zlib.gunzipSync(buf).toString('utf-8');
-  } catch {
-    return buf.toString('utf-8');
-  }
-}
-
-/**
  * Returns disk stats for the SQLite database
  */
 export function getSqliteDbStats(): {
@@ -1861,7 +2126,6 @@ export function getSqliteDbStats(): {
     'predictions',
     'prediction_measurements_cache',
     'match_odds_cache',
-    'raw_feed_data',
     'flashscore_scraped_matches',
     'league_standings',
     'league_volatility',

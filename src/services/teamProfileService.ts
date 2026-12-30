@@ -1375,26 +1375,10 @@ export async function getTeamFullProfile(params: GetTeamProfileParams): Promise<
   const pmcRecent = db.getTeamRecentMatchesFromCache(canonicalName, 60, compCtxHint);
   ingestFormList(pmcRecent, 'pmc_team');
 
-  // 4E. Parse any raw df_hh_1_ feeds stored in SQLite for this team's fixtures
-  for (const bundle of cachedH2HBundles.slice(0, 4)) {
-    const raw = db.getRawFeed(
-      bundle.fixtureId,
-      true,
-      bundle.flashscoreId ? [bundle.flashscoreId] : undefined
-    );
-    if (raw?.rawText) {
-      const parsed = parseHeadToHeadFeedText(
-        raw.rawText,
-        bundle.flashscoreId || bundle.fixtureId,
-        bundle.homeTeam,
-        bundle.awayTeam,
-        { div: bundle.leagueCode, leagueName: bundle.leagueName }
-      );
-      if (parsed) {
-        ingestH2HMeasurement(parsed, `raw_${bundle.fixtureId}`, bundle.leagueName, bundle.leagueCode);
-      }
-    }
-  }
+  // 4E. (Minimal-SQLite v5: the raw df_hh_1_ feed re-parse step was
+  // removed — the verbatim feed text is no longer stored. Steps 4D
+  // (measurement cache) and 4F (cross-fixture scan) still run and
+  // recover the same H2H data from the parsed cache.)
 
   // 4F. Cross-fixture opponent scan on upcoming_fixtures.measurements_json & prediction_measurements_cache
   // Recovers matches where another club's recent match list includes our team (e.g. Man City appearing in Liverpool's feed)

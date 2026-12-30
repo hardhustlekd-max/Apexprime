@@ -184,11 +184,9 @@ export class FlashscoreScraperService {
         throw lastError || new Error(`All ${urls.length} Flashscore mirrors failed for path ${path}`);
       });
     } catch (cbErr: any) {
-      const localCached = isSqliteEnabled() ? db.getRawFeed(path) : null;
-      if (localCached && localCached.rawText && !isPredominantlyCyrillicFeed(localCached.rawText)) {
-        return localCached.rawText;
-      }
-
+      // Minimal-SQLite v5: no local raw-feed fallback anymore — the
+      // verbatim feed text is not persisted. A failed fetch returns null
+      // and the caller retries on the next sync.
       loggerService.addLog({
         level: loggerService.isSyncVerboseMode() ? 'WARN' : 'INFO',
         category: 'SCRAPER',
@@ -206,12 +204,13 @@ export class FlashscoreScraperService {
     }
   }
 
-  async fetchAndPersistRawFeed(path: string, fixtureId?: string): Promise<string | null> {
+  // Minimal-SQLite v5: fetches a feed and parses/persists only the
+  // structured matches. The verbatim feed text is NOT saved anymore
+  // (raw_feed_data dropped); readers use the parsed tables or re-fetch.
+  async fetchAndParseFeed(path: string): Promise<string | null> {
     if (!isScrapingEnabled()) return null;
     const rawText = await this.fetchFlashscoreFeed(path);
     if (rawText && isSqliteEnabled()) {
-      db.saveRawFeed(fixtureId || path, path, rawText);
-
       // Automatically parse and persist match records from raw feed text into database tables
       try {
         const rawMatches = parseFeedText(rawText);
@@ -356,7 +355,7 @@ export class FlashscoreScraperService {
       if (options?.shouldStop?.()) break;
       const feedPath = `f_1_${offset}_0_en_1`;
       try {
-        const feedText = await this.fetchAndPersistRawFeed(feedPath);
+        const feedText = await this.fetchAndParseFeed(feedPath);
         if (!feedText) continue;
 
         const metas = extractTournamentMetadataFromFeed(feedText);
@@ -458,7 +457,7 @@ export class FlashscoreScraperService {
       return [];
     }
     const feedPath = 'f_1_0_0_en_1';
-    const feedText = await this.fetchAndPersistRawFeed(feedPath);
+    const feedText = await this.fetchAndParseFeed(feedPath);
     if (!feedText) {
       // Fallback
       return [];
@@ -547,7 +546,7 @@ export class FlashscoreScraperService {
     }
     const clampedOffset = Math.max(-7, Math.min(1, Math.trunc(offsetDays)));
     const feedPath = `f_1_${clampedOffset}_0_en_1`;
-    const rawText = await this.fetchAndPersistRawFeed(feedPath);
+    const rawText = await this.fetchAndParseFeed(feedPath);
     return Boolean(rawText && rawText.length > 0);
   }
 
@@ -1680,7 +1679,7 @@ export class FlashscoreScraperService {
     for (const offset of historyDayOffsets) {
       if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) break;
       const feedPath = `f_1_${offset}_3_en_1`;
-      const feedText = await this.fetchAndPersistRawFeed(feedPath);
+      const feedText = await this.fetchAndParseFeed(feedPath);
       if (!feedText) continue;
 
       const metas = extractTournamentMetadataFromFeed(feedText);
@@ -2295,20 +2294,17 @@ export class FlashscoreScraperService {
     };
 
     // Check DB first (including paired cross-provider IDs and team-pair alignment)
+    // Minimal-SQLite v5: no stored raw H2H feeds anymore — the cached
+    // measurement below is the fast path, and a miss goes straight to
+    // the live df_hh_1_* fetch in the try block.
     const existing = isSqliteEnabled()
       ? db.getPredictionMeasurement(matchId, fixtureHomeTeam, fixtureAwayTeam)
       : null;
-    const rawStored = isSqliteEnabled()
-      ? db.getRawFeed(cleanId, true, fsMatchId ? [fsMatchId] : undefined)
-      : null;
-    const hasRawH2HFeed = Boolean(
-      rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))
-    );
 
     if (
       existing &&
       (existing.parserVersion || 0) >= H2H_PARSER_VERSION &&
-      (hasTenRecentEach(existing) || hasRawH2HFeed || !isScrapingEnabled())
+      (hasTenRecentEach(existing) || !isScrapingEnabled())
     ) {
       if (!hasTenRecentEach(existing) || (existing.recentH2H?.length ?? 0) === 0) {
         const supplement = buildHistoricalH2HSupplement();
@@ -2323,24 +2319,13 @@ export class FlashscoreScraperService {
     }
 
     try {
-      let feedText: string | null = hasRawH2HFeed ? rawStored!.rawText : null;
-      if (feedText) {
-        loggerService.addLog({
-          level: 'INFO',
-          category: 'DATABASE',
-          source: 'FlashscoreScraper',
-          message: `Loaded raw H2H feed from local SQLite database for match ${fsMatchId || cleanId}`,
-        });
-      }
+      let feedText: string | null = null;
 
       if (fsMatchId && !feedText && isScrapingEnabled()) {
         try {
           const fetched = await this.fetchFlashscoreFeed(`df_hh_1_${fsMatchId}`);
           if (fetched && (fetched.includes('KB÷') || fetched.includes('KC÷'))) {
             feedText = fetched;
-            if (isSqliteEnabled()) {
-              db.saveRawFeedData(fsMatchId, `df_hh_1_${fsMatchId}`, feedText);
-            }
             loggerService.addLog({
               level: 'INFO',
               category: 'SCRAPER',

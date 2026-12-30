@@ -27,7 +27,6 @@ import { getLeagueAliases, cleanStr, isSimulationLeague, isHardExcludedMatch, ma
 import { getRelativeDateStr, getCurrentSeason, getSeasonForDateStr, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
 import {
   CompetitionContext,
-  parseHeadToHeadFeedText,
   getTeamHistoricalMatches,
   teamMatchScore,
   isPopulatedH2HMeasurement,
@@ -1509,7 +1508,6 @@ export class ServerEngine {
       };
     }
 
-    const rawFeedPaths = db.getRawFeedPathsSet();
     let allStandingsTables: LeagueStandingTable[] | null = db.getAllLeagueStandingsTables();
     let standingsLookup: StandingsLookupIndex | null = this.buildStandingsLookup(allStandingsTables);
     let standingsStrengthIndex: StandingsStrengthIndex | null = ApexEngine.buildStandingsStrengthIndex(allStandingsTables);
@@ -1699,37 +1697,10 @@ export class ServerEngine {
               }
             }
 
-            if (!cachedH2H) {
-              const fsPairedId =
-                f.providerId === 'FLASHSCORE' || f.id.startsWith('fs_')
-                  ? cleanId
-                  : db.findFlashscoreMatchIdByTeams(f.homeTeam, f.awayTeam, f.matchDate, loopCompCtx);
-              const rawCandidates = [cleanId, ...(fsPairedId && fsPairedId !== cleanId ? [fsPairedId] : [])];
-              const hasRaw = rawCandidates.some(
-                (cid) => rawFeedPaths.has(cid) || rawFeedPaths.has(`df_hh_1_${cid}`)
-              );
-              if (hasRaw) {
-                const rawStored = db.getRawFeed(cleanId, true, fsPairedId ? [fsPairedId] : undefined);
-                if (rawStored && rawStored.rawText && (rawStored.rawText.includes('KB÷') || rawStored.rawText.includes('KC÷'))) {
-                  const parsedLocal = parseHeadToHeadFeedText(
-                    rawStored.rawText,
-                    fsPairedId || cleanId,
-                    f.homeTeam,
-                    f.awayTeam,
-                    { div: f.league, leagueName: f.leagueName, stage: f.stage }
-                  );
-                  if (isPopulatedH2HMeasurement(parsedLocal)) {
-                    cachedH2H = parsedLocal;
-                    newMeasurementsBatch.push({ fixtureId: cleanId, h2h: parsedLocal! });
-                    if (fsPairedId && fsPairedId !== cleanId) {
-                      newMeasurementsBatch.push({ fixtureId: fsPairedId, h2h: parsedLocal! });
-                    }
-                    chunkH2HMap.set(cleanId, parsedLocal!);
-                  }
-                }
-              }
-            }
-
+            // Minimal-SQLite v5: no stored raw H2H feeds anymore. The
+            // cached measurement above is the fast path; a miss goes to
+            // the live fetch below (getMatchHeadToHead re-checks the
+            // measurement cache, then fetches df_hh_1_* from Flashscore).
             if (!cachedH2H && !skipRemoteH2H) {
               try {
                 cachedH2H = await flashscoreScraperService.getMatchHeadToHead(

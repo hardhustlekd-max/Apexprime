@@ -1,7 +1,5 @@
 import { db } from './db.js';
 import {
-  parseFeedText,
-  parseHeadToHeadFeedText,
   buildFallbackH2HFromHistoricalDb,
   mergeH2HMeasurements,
   isPopulatedH2HMeasurement,
@@ -30,23 +28,10 @@ export class OnDemandParser {
       message: `Extracting match data on demand from local SQLite database for fixture ${cleanId}`,
     });
 
-    // 1. Primary lookup: Local SQLite raw feeds table
-    let rawData = await db.getRawFeedAsync(cleanId);
-    if (rawData && rawData.rawText) {
-      const matches = parseFeedText(rawData.rawText);
-      const found = matches.find((m) => m.matchId === cleanId) || null;
-      if (found && !isSimulationLeague(undefined, found.tournament, found.country, found.leagueUrl, found.tournament, found.homeTeam, found.awayTeam)) {
-        loggerService.addLog({
-          level: 'SUCCESS',
-          category: 'DATABASE',
-          source: 'OnDemandParser',
-          message: `Successfully parsed match from local raw feed: ${found.homeTeam} vs ${found.awayTeam}`,
-        });
-        return found;
-      }
-    }
-
-    // 2. Secondary lookup: Local SQLite scraped matches table (indexed single-row lookup)
+    // Minimal-SQLite v5: the raw-feed table is gone, so the primary
+    // lookup is the parsed scraped-matches table (indexed single-row
+    // lookup) — the same match the raw feed used to carry.
+    // 1. Lookup: Local SQLite scraped matches table (indexed single-row lookup)
     let existingScraped = db.getFlashscoreScrapedMatchById(fixtureId);
     if (!existingScraped) {
       const fixtureForPairing = db.getFixtureById(fixtureId) || db.getFixtureById(cleanId);
@@ -91,7 +76,7 @@ export class OnDemandParser {
       };
     }
 
-    // 3. Tertiary lookup: Local SQLite upcoming or historical fixtures table
+    // 2. Secondary lookup: Local SQLite upcoming or historical fixtures table
     const fixture = db.getFixtureById(fixtureId) || db.getFixtureById(cleanId);
     if (fixture && !isSimulationLeague(fixture.league, fixture.leagueName, undefined, fixture.leagueUrl, fixture.stage, fixture.homeTeam, fixture.awayTeam)) {
       return {
@@ -172,26 +157,19 @@ export class OnDemandParser {
       return storedMeasurement;
     }
 
-    // Resolve paired Flashscore match ID so raw feed lookups work for mb_* and paired fixtures too
+    // Resolve paired Flashscore match ID so measurement-cache lookups
+    // work for mb_* and paired fixtures too
     const fsId = homeTeam || awayTeam ? db.findFlashscoreMatchIdByTeams(homeTeam, awayTeam, undefined, resolvedComp) : null;
-    const extraFeedIds = fsId ? [fsId] : undefined;
 
-    // 2. Check local raw feed text in SQLite, or fetch from Flashscore when scraping is enabled
-    let rawData = await db.getRawFeedAsync(cleanId, extraFeedIds);
-    if (
-      isScrapingEnabled() &&
-      (!rawData || !rawData.rawText || (!rawData.rawText.includes('KB÷') && !rawData.rawText.includes('KC÷')))
-    ) {
+    // 2. Live H2H fetch when scraping is enabled (getMatchHeadToHead
+    // re-checks the measurement cache, then fetches df_hh_1_* live).
+    // Minimal-SQLite v5: no stored raw feed text to re-parse anymore.
+    let parsedMeasurement: HeadToHeadMeasurement | null = null;
+    if (isScrapingEnabled()) {
       const scraped = await flashscoreScraperService.getMatchHeadToHead(fixtureId, homeTeam, awayTeam, resolvedComp);
       if (isPopulatedH2HMeasurement(scraped) && hasTenEach(scraped) && (scraped?.recentH2H?.length ?? 0) > 0) {
         return scraped;
       }
-      rawData = await db.getRawFeedAsync(cleanId, extraFeedIds);
-    }
-
-    let parsedMeasurement: HeadToHeadMeasurement | null = null;
-    if (rawData && rawData.rawText && (rawData.rawText.includes('KB÷') || rawData.rawText.includes('KC÷'))) {
-      parsedMeasurement = parseHeadToHeadFeedText(rawData.rawText, fsId || cleanId, homeTeam, awayTeam, resolvedComp);
     }
 
     const baseMeasurement = mergeH2HMeasurements(parsedMeasurement, storedMeasurement, homeTeam, awayTeam);

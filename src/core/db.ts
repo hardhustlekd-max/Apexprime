@@ -4,7 +4,6 @@ import { loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import {
   CompetitionContext,
-  extractTournamentMetadataFromFeed,
   FlashscoreTournamentMeta,
   getTeamJoinKey,
   resolveFixtureAlignment,
@@ -20,8 +19,6 @@ import {
   initSqliteSchema,
   ensureUpcomingFixturesColumns,
   isSqliteEnabled,
-  compressString,
-  decompressBuffer,
   getSqliteDbStats,
   checkpointSqliteWal,
   notifyDbMutation,
@@ -175,7 +172,10 @@ export class FootballDB {
           'imported_league_evaluation_outcomes'
         );
         if (clearRaw) {
-          sqliteDb.exec('DELETE FROM raw_feed_data;');
+          // Minimal-SQLite v5: the raw_feed_data table was dropped, so there
+          // is no verbatim feed text left to clear. The flag still resets
+          // the league-registry sync cursors so a full reset re-syncs from
+          // scratch (live feeds are re-fetched, not restored from storage).
           sqliteDb.exec("UPDATE league_registry SET last_archive_synced_at = NULL, last_fixtures_synced_at = NULL, last_standings_synced_at = NULL, archive_matches_count = 0, standings_teams_count = 0;");
         }
       });
@@ -187,7 +187,7 @@ export class FootballDB {
         level: 'SUCCESS',
         category: 'DATABASE',
         source: 'FootballDB',
-        message: `Database tables ${clearRaw ? 'and compressed raw feeds ' : ''}cleared from SQLite (origin: ${origin})`,
+        message: `Database tables cleared from SQLite (origin: ${origin})`,
       });
     } catch (err: any) {
       console.error('[FootballDB] Error clearing SQLite tables:', err?.message);
@@ -899,18 +899,6 @@ export class FootballDB {
           )
           .run();
         removed = (res1.changes || 0) + (res2.changes || 0) + (res3.changes || 0);
-
-        const rawRows = sqliteDb.prepare('SELECT feed_path, compressed_data FROM raw_feed_data').all() as any[];
-        const delRaw = sqliteDb.prepare('DELETE FROM raw_feed_data WHERE feed_path = ?');
-        for (const r of rawRows) {
-          if (r.compressed_data) {
-            const text = decompressBuffer(r.compressed_data);
-            if (/[\u0400-\u04FF]/.test(text)) {
-              delRaw.run(r.feed_path);
-              removed++;
-            }
-          }
-        }
       });
       runClean();
       if (removed > 0) {
@@ -3509,122 +3497,14 @@ export class FootballDB {
     return { cacheDeleted, upcomingCleared };
   }
 
-  saveRawFeedData(fixtureId: string, feedPath: string, rawText: string): { hasChanged: boolean } {
-    if (!isSqliteEnabled() || !rawText) return { hasChanged: false };
-    
-    // We don't have memory hash cache anymore, but we can check if it exists in DB
-    const canonicalKey = feedPath || fixtureId;
-    
-    try {
-      const compressed = compressString(rawText);
-      const matchesCount = (rawText.match(/AA÷/g) || []).length;
-
-      sqliteDb.prepare(`
-        INSERT OR REPLACE INTO raw_feed_data (
-          feed_path, compressed_data, uncompressed_length, matches_count, scraped_at
-        ) VALUES (?, ?, ?, ?, ?)
-      `).run(canonicalKey, compressed, rawText.length, matchesCount, new Date().toISOString());
-      
-      return { hasChanged: true };
-    } catch (err: any) {
-      console.warn('[FootballDB] SQLite compressed raw feed insert error:', err?.message);
-      loggerService.addLog({
-        level: 'ERROR',
-        category: 'DATABASE',
-        source: 'FootballDB',
-        message: `SQLite compressed raw feed insert error: ${err?.message}`,
-        details: { canonicalKey },
-      });
-      return { hasChanged: false };
-    }
-  }
-
-  saveRawFeed(fixtureId: string, feedPath: string, rawText: string): { hasChanged: boolean } {
-    return this.saveRawFeedData(fixtureId, feedPath, rawText);
-  }
-
-  getRawFeed(fixtureId: string, directOnly = false, extraCandidateIds?: string[]): { rawText: string } | null {
-    if (!isSqliteEnabled() || !fixtureId) return null;
-    const cleanId = cleanFixtureId(fixtureId);
-
-    try {
-      // Check direct feed_path match across primary + paired Flashscore candidate IDs
-      const candidatePaths = new Set<string>();
-      const addPathVariants = (raw?: string | null) => {
-        const val = String(raw || '').trim();
-        if (!val) return;
-        const c = cleanFixtureId(val);
-        candidatePaths.add(val);
-        if (c) {
-          candidatePaths.add(c);
-          candidatePaths.add(`df_hh_1_${c}`);
-        }
-      };
-      addPathVariants(fixtureId);
-      addPathVariants(cleanId);
-      if (Array.isArray(extraCandidateIds)) {
-        for (const extra of extraCandidateIds) {
-          addPathVariants(extra);
-        }
-      }
-
-      const pathList = Array.from(candidatePaths);
-      if (pathList.length > 0) {
-        const placeholders = pathList.map(() => '?').join(', ');
-        const directRow = sqliteDb
-          .prepare(`SELECT compressed_data FROM raw_feed_data WHERE feed_path IN (${placeholders}) LIMIT 1`)
-          .get(...pathList) as any;
-        if (directRow && directRow.compressed_data) {
-          return { rawText: decompressBuffer(directRow.compressed_data) };
-        }
-      }
-
-      if (directOnly) {
-        return null;
-      }
-
-      // Check daily feeds stored in SQLite
-      const dailyRows = sqliteDb.prepare("SELECT feed_path, compressed_data FROM raw_feed_data WHERE feed_path LIKE 'f_1_%'").all() as any[];
-      for (const row of dailyRows) {
-        if (row.compressed_data) {
-          const decompressed = decompressBuffer(row.compressed_data);
-          if (decompressed.includes(`AA÷${cleanId}`) || decompressed.includes(`AA÷${fixtureId}`)) {
-            return { rawText: decompressed };
-          }
-        }
-      }
-    } catch (err: any) {
-      console.error('[FootballDB] Error getting raw feed:', err?.message);
-    }
-
-    return null;
-  }
-
-  getRawFeedPathsSet(): Set<string> {
-    const paths = new Set<string>();
-    if (!isSqliteEnabled()) return paths;
-    try {
-      const rows = sqliteDb.prepare("SELECT feed_path FROM raw_feed_data WHERE feed_path NOT LIKE 'f_1_%'").all() as Array<{ feed_path: string }>;
-      for (const r of rows) {
-        if (r.feed_path) paths.add(r.feed_path);
-      }
-    } catch {}
-    return paths;
-  }
-
-  async getRawFeedAsync(fixtureId: string, extraCandidateIds?: string[]): Promise<{ rawText: string } | null> {
-    return this.getRawFeed(fixtureId, false, extraCandidateIds);
-  }
-
+  // Minimal-SQLite v5: verbatim raw feeds are no longer persisted. The
+  // save/get accessors for raw_feed_data were removed; readers now use
+  // the parsed tables or a live fetch (see flashscoreScraperService,
+  // serverEngine, onDemandParser, teamProfileService). getRawFeedsCount
+  // is kept as a 0 stub so the scraper-status / engine-stats responses
+  // keep their shape.
   getRawFeedsCount(): number {
-    if (!isSqliteEnabled()) return 0;
-    try {
-      const row = sqliteDb.prepare("SELECT COUNT(*) as count FROM raw_feed_data").get() as any;
-      return row ? Number(row.count) : 0;
-    } catch (err: any) {
-      console.error('[FootballDB] Error getting raw feeds count:', err?.message);
-      return 0;
-    }
+    return 0;
   }
 
   saveH2HRecord(fixtureId: string, h2hOrHomeTeam: any, _awayTeam?: string, h2hObj?: HeadToHeadMeasurement): void {
@@ -4142,29 +4022,15 @@ export class FootballDB {
     if (!isSqliteEnabled()) return collected;
     const seenKeys = new Set<string>();
 
+    // Minimal-SQLite v5: the stored daily f_1_* feeds are gone, so
+    // tournament discovery no longer scans raw_feed_data. New leagues are
+    // discovered from the live daily feed text during the sync itself
+    // (extractTournamentMetadataFromFeed on the fetched text in
+    // flashscoreScraperService) and persisted to league_registry, which
+    // is source 2 below; active leagues also surface via
+    // upcoming_fixtures (source 1).
     try {
-      // 1. From stored compressed f_1_* daily feeds (carries ZE tournamentId, ZC stageId, ZL leagueUrl)
-      const dailyRows = sqliteDb
-        .prepare("SELECT compressed_data FROM raw_feed_data WHERE feed_path LIKE 'f_1_%'")
-        .all() as Array<{ compressed_data: Buffer }>;
-
-      for (const r of dailyRows) {
-        if (!r.compressed_data) continue;
-        const text = decompressBuffer(r.compressed_data);
-        const metas = extractTournamentMetadataFromFeed(text);
-        for (const m of metas) {
-          const key = `${m.leagueUrl || ''}::${m.country}::${m.tournament}`.toLowerCase();
-          if (seenKeys.has(key)) continue;
-          seenKeys.add(key);
-          collected.push(m);
-        }
-      }
-    } catch (err: any) {
-      console.warn('[FootballDB] Notice scanning raw feeds for tournaments:', err?.message);
-    }
-
-    try {
-      // 2. Also inspect distinct leagues persisted in upcoming_fixtures
+      // 1. Inspect distinct leagues persisted in upcoming_fixtures
       const fixRows = sqliteDb
         .prepare("SELECT DISTINCT league, league_name, league_url FROM upcoming_fixtures WHERE league IS NOT NULL")
         .all() as Array<{ league: string; league_name: string; league_url?: string }>;
@@ -4191,7 +4057,7 @@ export class FootballDB {
     }
 
     try {
-      // 3. Merge any persisted league_registry entries carrying Flashscore URLs or IDs
+      // 2. Merge any persisted league_registry entries carrying Flashscore URLs or IDs
       const regRows = sqliteDb
         .prepare("SELECT league_code, league_name, country, flashscore_url, flashscore_tournament_id, flashscore_stage_id, flashscore_template_id FROM league_registry")
         .all() as Array<{
