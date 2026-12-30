@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { FavoriteLeagueEntry, PublicPerformanceSummary } from './types.js';
-import { PERSISTENT_DATA_DIR, ensurePersistentDataDir } from './dataDir.js';
+import { PERSISTENT_DATA_DIR, ensurePersistentDataDir, isRailwayEnvironment } from './dataDir.js';
 import { runtimeConstraints } from './runtimeProfile.js';
 
 ensurePersistentDataDir();
@@ -136,6 +136,19 @@ function createAuthDb(): Database.Database {
   }
 
   console.warn(`[AuthDB] Falling back after primary ${AUTH_DB_PATH} could not be recovered.`);
+  // STRICT /data targeting: on Railway the auth database lives ONLY on
+  // the volume at /data. A tmp-dir or :memory: auth database would
+  // silently lose every user/session on the next deploy (and look exactly
+  // like the "database removed on every deployment" bug), so on Railway
+  // this is a fatal error instead of a fallback. Locally the tmp /
+  // :memory: fallbacks are kept as a dev convenience.
+  if (isRailwayEnvironment()) {
+    throw new Error(
+      `[AuthDB] FATAL: could not open or recover the auth database at ${AUTH_DB_PATH} on the Railway volume (/data). ` +
+        'Refusing to fall back to a temporary or in-memory database — that would lose all users and sessions on the next deploy. ' +
+        'Check the volume attachment (Service → Data → Add Volume, mount path /data) and whether /data/auth.db is readable, then redeploy.'
+    );
+  }
   const fallbackPath = path.join(os.tmpdir(), 'football-engine-auth.db');
   try {
     const fallbackDb = new Database(fallbackPath, { timeout: 10000 });

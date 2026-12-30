@@ -6,7 +6,7 @@ import { app } from './src/app.js';
 import { ACCOUNT_MANAGEMENT_ENABLED } from './src/core/accessConfig.js';
 import { ensureAuthSchemaReady } from './src/core/auth.js';
 import { authDb, closeAuthDb, pruneAndCheckpointAuthDb } from './src/core/authDb.js';
-import { getPersistentStorageInfo, probePersistentVolumeHealth } from './src/core/dataDir.js';
+import { getPersistentStorageInfo, probePersistentVolumeHealth, logPersistentStorageSummary } from './src/core/dataDir.js';
 import { getRuntimeMemoryStats, getIdleMs, runtimeConstraints } from './src/core/runtimeProfile.js';
 import { updateBootReadiness } from './src/core/bootReadiness.js';
 import {
@@ -95,8 +95,14 @@ async function startServer() {
 
   const storageInfo = getPersistentStorageInfo();
   const initialVolumeProbe = probePersistentVolumeHealth();
+  // Startup guard log: dir, source, volume mount verification, DB path,
+  // whether the DB exists and its size — everything needed to diagnose a
+  // "data lost on deploy" report from logs alone. On Railway with no volume
+  // mounted, dataDir resolution already threw above and the process never
+  // reaches this line.
+  logPersistentStorageSummary();
   console.log(
-    `[Storage] Persistent directory resolved: ${storageInfo.dataDir} (source=${storageInfo.source}, railwayVolume=${storageInfo.isRailwayVolume}, mounted=${initialVolumeProbe.mounted}, dbExists=${initialVolumeProbe.dbExists})`
+    `[Storage] Persistent directory resolved: ${storageInfo.dataDir} (source=${storageInfo.source}, railwayVolume=${storageInfo.isRailwayVolume}, mountPoint=${String(storageInfo.isMountPoint)}, mounted=${initialVolumeProbe.mounted}, dbExists=${initialVolumeProbe.dbExists})`
   );
 
   // Restore persisted Load Data flags synchronously (deferring schema checks) so app.listen binds immediately for healthchecks

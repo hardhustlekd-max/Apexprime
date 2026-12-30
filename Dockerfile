@@ -77,8 +77,16 @@ ENV LOW_MEMORY_MODE=1
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-RUN mkdir -p /app/data \
-  && test -f /app/dist/index.html \
+# NOTE: data/ is intentionally NOT copied into the runner image, and there
+# is intentionally NO /app/data directory in the runner image at all. The
+# SQLite databases live ONLY on the Railway volume mounted at /data (see
+# src/core/dataDir.ts): the app refuses to start on Railway unless the
+# volume is mounted at exactly /data, and no bundled database is seeded
+# from the image (.dockerignore excludes data/*.db). Do NOT re-add a
+# mkdir -p /app/data here — a plain /app/data directory is ephemeral
+# container storage, and the app must never be able to mistake it for a
+# volume.
+RUN test -f /app/dist/index.html \
   && test -f /app/dist/server.cjs \
   && node -e "for (const m of ['express', 'compression', 'better-auth', 'react']) require(m); const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close(); console.log('[Docker] Production runner verified on', process.platform, process.arch);"
 
