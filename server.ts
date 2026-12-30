@@ -207,6 +207,13 @@ async function startServer() {
   // receive immediate TCP connections and instant 200 OK /api/health responses.
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Football Prediction Engine server running on http://0.0.0.0:${PORT}`);
+    // perf/free-tier: log the real memory position at boot (configured heap limit
+    // from HEAP_LIMIT_MB, RSS/heap actually in use, and the runtime budget) so
+    // Railway Free-tier pressure is visible in logs instead of guessed at.
+    const bootMem = getRuntimeMemoryStats();
+    console.log(
+      `[Perf] boot memory: rss=${bootMem.rssMB}MB heapUsed=${bootMem.heapUsedMB}MB heapTotal=${bootMem.heapTotalMB}MB heapLimit=${runtimeConstraints.heapLimitMB}MB ramBudget=${bootMem.ramBudgetMB}MB lowMemory=${bootMem.isLowMemoryMode}`
+    );
   });
 
   // Prevent 502 Bad Gateway races behind Railway / Envoy load balancers (60s proxy keep-alive)
@@ -219,10 +226,21 @@ async function startServer() {
   let lastIdleTrimmedAt = 0;
   let lastPressureTrimAt = 0;
   let lastAuthPruneAt = 0;
-  const runMemoryTrim = (aggressive: boolean, includeFixturesIndex = aggressive) => {
+  // perf/free-tier: on soft pressure, trim only cheap scraper/response caches
+  // first (Melbet listing/search, SQLite page cache, auth prune, GC). The
+  // expensive prediction indexes (historical universe + fixture index) are only
+  // dropped on hard/critical pressure or idle, so a busy-but-not-critical server
+  // stops rebuilding its model on every governor tick.
+  const runMemoryTrim = (
+    aggressive: boolean,
+    includeFixturesIndex = aggressive,
+    includePredictionIndexes = true
+  ) => {
     const now = Date.now();
     melbetOddsService.trimIdleCaches(aggressive);
-    ServerEngine.invalidateHistoricalUniverseCache();
+    if (includePredictionIndexes) {
+      ServerEngine.invalidateHistoricalUniverseCache();
+    }
     predictionsDb.trimMemoryCache();
     completenessService.invalidateCache();
     shrinkSqliteMemory(aggressive);
@@ -267,7 +285,9 @@ async function startServer() {
 
     if (isSoftPressure && now - lastPressureTrimAt >= 30_000) {
       lastPressureTrimAt = now;
-      runMemoryTrim(false, runtimeConstraints.isLowMemoryMode);
+      // perf/free-tier: soft pressure trims scraper/response caches only —
+      // prediction indexes survive (see runMemoryTrim).
+      runMemoryTrim(false, false, false);
       return;
     }
 
@@ -282,7 +302,10 @@ async function startServer() {
 
   // Defer SQLite schema checks, DB init, and auth migrations until after server is listening,
   // yielding between synchronous better-sqlite3 steps so HTTP health/root probes stay sub-10ms.
-  const bootstrapDelayMs = runtimeConstraints.isLowMemoryMode ? 20_000 : 4000;
+  // perf/free-tier: was 20s in low-memory mode, which left the app unusable for
+  // 20s after every Railway sleep/wake. 4s everywhere — DB init already yields
+  // between synchronous steps, so the delay buys nothing.
+  const bootstrapDelayMs = 4000;
   setTimeout(() => {
     void (async () => {
       let bootError: string | null = null;
@@ -365,7 +388,18 @@ async function startServer() {
             ]);
             await yieldEventLoop();
           } else {
-            console.log('[FixturesWorker] Low-memory mode: deferring fixture index pre-warm until first request.');
+            // perf/free-tier: small background pre-warm for today's fixtures only,
+            // fire-and-forget and time-boxed to 8s, so the first request after a
+            // cold start does not pay the full index build. The full pre-warm
+            // (leagues catalog + featured tips) is still skipped in low-memory
+            // mode; those load lazily on demand.
+            console.log("[FixturesWorker] Low-memory mode: background pre-warm for today's fixtures only.");
+            void Promise.race([
+              fixturesWorkerService.prewarmTodayCachesOnBoot().catch((err) => {
+                console.warn('[FixturesWorker] Boot pre-warm error:', err?.message || err);
+              }),
+              yieldEventLoop(8000),
+            ]);
           }
           const finalVolumeProbe = probePersistentVolumeHealth();
           const finalSqliteProbe = probeSqliteReadiness();

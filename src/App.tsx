@@ -1,20 +1,43 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef, useTransition } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useTransition, lazy, Suspense } from 'react';
 import { Header } from './components/Header.js';
 import { DesktopSidebar } from './components/DesktopSidebar.js';
 import { FixturesList } from './components/FixturesList.js';
 import { DailyFeaturedTip } from './components/DailyFeaturedTip.js';
 import { LeagueStandings } from './components/LeagueStandings.js';
-import { PredictionHistoryView } from './components/PredictionHistoryView.js';
-import { MatchDetailDrawer, MatchDetailView, clearMatchDetailMemoryCache } from './components/MatchDetailDrawer.js';
-import { SettingPage } from './components/SettingPage.js';
+import { clearMatchDetailMemoryCache } from './components/matchDetail/matchDetailHelpers.js';
 import { ErrorLogModal } from './components/ErrorLogModal.js';
 import { BottomNavDock } from './components/BottomNavDock.js';
 import { SyncLockOverlay } from './components/SyncLockOverlay.js';
-import { BetsView } from './components/BetsView.js';
 import { BetSlipDrawer } from './components/BetSlipDrawer.js';
 import { PublicLandingPage } from './components/PublicLandingPage.js';
 import { AccountManagementModal } from './components/AccountManagementModal.js';
-import { TeamProfileDrawer } from './components/TeamProfileDrawer.js';
+
+// perf/free-tier: heavy views are code-split so the first load is mainly the
+// Fixtures view. Each chunk loads on demand when its tab/drawer first opens
+// (TeamProfileDrawer mounts always, so its chunk loads just after first paint
+// rather than blocking it). Named exports are mapped to default for lazy().
+const PredictionHistoryView = lazy(() =>
+  import('./components/PredictionHistoryView.js').then((m) => ({ default: m.PredictionHistoryView }))
+);
+const MatchDetailView = lazy(() =>
+  import('./components/MatchDetailDrawer.js').then((m) => ({ default: m.MatchDetailView }))
+);
+const MatchDetailDrawer = lazy(() =>
+  import('./components/MatchDetailDrawer.js').then((m) => ({ default: m.MatchDetailDrawer }))
+);
+const SettingPage = lazy(() =>
+  import('./components/SettingPage.js').then((m) => ({ default: m.SettingPage }))
+);
+const BetsView = lazy(() =>
+  import('./components/BetsView.js').then((m) => ({ default: m.BetsView }))
+);
+const TeamProfileDrawer = lazy(() =>
+  import('./components/TeamProfileDrawer.js').then((m) => ({ default: m.TeamProfileDrawer }))
+);
+
+function LazyViewFallback() {
+  return <div className="flex items-center justify-center py-16 text-sm opacity-70">Loading…</div>;
+}
 import { TeamProfileProvider } from './core/teamProfileContext.js';
 import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
 import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
@@ -2408,13 +2431,15 @@ export default function App() {
                   {/* Detail Inspector Column (Mounted Only on Desktop lg+ Viewports to Save Mobile RAM) */}
                   {isDesktopViewport && (
                     <div className="hidden lg:block lg:col-span-5 xl:col-span-5 sticky top-[3.25rem] h-[calc(100vh-3.875rem)] rounded-3xl bg-theme-glass border border-theme-subdued shadow-theme-md overflow-hidden">
-                      <MatchDetailView
-                        fixture={selectedDetailFixture}
-                        isPanel={true}
-                        onAddSelection={handleToggleSelection}
-                        selectedSelections={betSelections}
-                        isLoadDataEnabled={isDataInteractive}
-                      />
+                      <Suspense fallback={<LazyViewFallback />}>
+                        <MatchDetailView
+                          fixture={selectedDetailFixture}
+                          isPanel={true}
+                          onAddSelection={handleToggleSelection}
+                          selectedSelections={betSelections}
+                          isLoadDataEnabled={isDataInteractive}
+                        />
+                      </Suspense>
                     </div>
                   )}
                 </div>
@@ -2449,28 +2474,32 @@ export default function App() {
 
               {activeTab === 'HISTORY' && (
                 <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-5xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
-                  <PredictionHistoryView
-                    isProcessingActive={isProcessingActive}
-                    onTriggerFullSync={handleResetAndSyncData}
-                    onSelectDetail={handleSelectFixture}
-                    refreshKey={dataRefreshVersion}
-                    reopenEpoch={historyOpenEpoch}
-                    onShowToast={showNotification}
-                    isLoadDataEnabled={isDataInteractive}
-                    isLoadDataBlocked={isLoadDataBlocked}
-                    onLeaguePerformanceUpdated={handleLeaguePerformanceUpdated}
-                  />
+                  <Suspense fallback={<LazyViewFallback />}>
+                    <PredictionHistoryView
+                      isProcessingActive={isProcessingActive}
+                      onTriggerFullSync={handleResetAndSyncData}
+                      onSelectDetail={handleSelectFixture}
+                      refreshKey={dataRefreshVersion}
+                      reopenEpoch={historyOpenEpoch}
+                      onShowToast={showNotification}
+                      isLoadDataEnabled={isDataInteractive}
+                      isLoadDataBlocked={isLoadDataBlocked}
+                      onLeaguePerformanceUpdated={handleLeaguePerformanceUpdated}
+                    />
+                  </Suspense>
                 </div>
               )}
 
               {activeTab === 'BETS' && (
                 <div key={`bets-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
-                  <BetsView
-                    onSelectDetail={handleSelectFixture}
-                    refreshKey={dataRefreshVersion}
-                    isLoadDataEnabled={isDataInteractive}
-                    isLoadDataBlocked={isLoadDataBlocked}
-                  />
+                  <Suspense fallback={<LazyViewFallback />}>
+                    <BetsView
+                      onSelectDetail={handleSelectFixture}
+                      refreshKey={dataRefreshVersion}
+                      isLoadDataEnabled={isDataInteractive}
+                      isLoadDataBlocked={isLoadDataBlocked}
+                    />
+                  </Suspense>
                 </div>
               )}
             </main>
@@ -2480,24 +2509,28 @@ export default function App() {
 
       {/* Match Detail Drawer / Modal (mobile fullscreen & desktop modal when opened outside Fixtures or from Bet Slip) */}
       {isMobileDetailOpen && selectedDetailFixture && (
-        <MatchDetailDrawer
-          fixture={selectedDetailFixture}
-          onClose={handleCloseMobileDetail}
-          onAddSelection={handleToggleSelection}
-          selectedSelections={betSelections}
-          isLoadDataEnabled={isDataInteractive}
-          zIndex={overlayTopLayer === 'MATCH' ? 120 : 100}
-          isTopLayer={overlayTopLayer === 'MATCH'}
-        />
+        <Suspense fallback={<LazyViewFallback />}>
+          <MatchDetailDrawer
+            fixture={selectedDetailFixture}
+            onClose={handleCloseMobileDetail}
+            onAddSelection={handleToggleSelection}
+            selectedSelections={betSelections}
+            isLoadDataEnabled={isDataInteractive}
+            zIndex={overlayTopLayer === 'MATCH' ? 120 : 100}
+            isTopLayer={overlayTopLayer === 'MATCH'}
+          />
+        </Suspense>
       )}
 
       {/* Full-Screen Team Information Drawer */}
-      <TeamProfileDrawer
-        onSelectDetail={handleOpenDetailModal}
-        isLoadDataEnabled={isDataInteractive}
-        zIndex={overlayTopLayer === 'TEAM' ? 125 : 115}
-        isTopLayer={overlayTopLayer === 'TEAM'}
-      />
+      <Suspense fallback={null}>
+        <TeamProfileDrawer
+          onSelectDetail={handleOpenDetailModal}
+          isLoadDataEnabled={isDataInteractive}
+          zIndex={overlayTopLayer === 'TEAM' ? 125 : 115}
+          isTopLayer={overlayTopLayer === 'TEAM'}
+        />
+      </Suspense>
 
       {/* Floating Bet Slip Builder Tray */}
       {betSelections.length > 0 && (
@@ -2537,9 +2570,10 @@ export default function App() {
 
       {/* Settings Full Page (Mounted Only When Open; Tab & Form State Persisted) */}
       {isSettingsOpen && (
-        <SettingPage
-          isOpen={isSettingsOpen}
-          onClose={handleCloseSettings}
+        <Suspense fallback={<LazyViewFallback />}>
+          <SettingPage
+            isOpen={isSettingsOpen}
+            onClose={handleCloseSettings}
           settings={settings}
           providers={providers}
           stats={stats}
@@ -2568,7 +2602,8 @@ export default function App() {
                 }
               : undefined
           }
-        />
+          />
+        </Suspense>
       )}
 
       {/* Account Management & Admin User Panel Modal */}

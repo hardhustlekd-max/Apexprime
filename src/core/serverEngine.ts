@@ -103,7 +103,10 @@ export class ServerEngine {
     if (
       this.singleFixtureIndexCache &&
       this.singleFixtureIndexCache.universeSig === sig &&
-      now - this.singleFixtureIndexCache.builtAt < 60_000
+      // perf/free-tier: was 60s — rebuilding the Elo/standings/rule indexes every
+      // minute is most of the per-request cost in low-memory mode. 5 minutes, still
+      // guarded by the universe signature (any DB change invalidates it).
+      now - this.singleFixtureIndexCache.builtAt < 5 * 60_000
     ) {
       return this.singleFixtureIndexCache;
     }
@@ -139,9 +142,29 @@ export class ServerEngine {
       return this.universeCache.matches;
     }
 
-    const universe: HistoricalMatch[] = db.getAllHistoricalMatches();
+    const universeBuildStartedAt = Date.now();
+    // perf/free-tier: narrow the SQL load to rows the in-memory filter below can
+    // ever keep (current/previous season, or within the last 2 years). Seasons
+    // start in July (see getSeasonForDateStr: month >= 6), so the earliest date
+    // in the previous season is 1 July of its start year; the cutoff is the
+    // earlier of that and 2 years ago. The in-memory filter below is unchanged
+    // and remains the authority on what is kept.
+    const universeSeasonParts = getCurrentSeason().split('/');
+    const universePrevSeasonStartYear = Number.parseInt(universeSeasonParts[0], 10) - 1;
+    const universePrevSeason = `${universePrevSeasonStartYear}/${universePrevSeasonStartYear + 1}`;
+    const universeSeasonCutoffDate = `${universePrevSeasonStartYear}-07-01`;
+    const universeTwoYearsAgoDate = new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    const universeCutoffDate =
+      universeSeasonCutoffDate < universeTwoYearsAgoDate ? universeSeasonCutoffDate : universeTwoYearsAgoDate;
+    const universe: HistoricalMatch[] = db.getHistoricalMatchesForUniverse(universeCutoffDate, [
+      getCurrentSeason(),
+      universePrevSeason,
+    ]);
     let scrapedMatches: any[] | null =
-      scrapedMatchesOverride ?? db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false });
+      scrapedMatchesOverride ??
+      db.getFlashscoreScrapedMatches(undefined, { includeJsonBlobs: false, sinceDate: universeCutoffDate });
     let scrapedShotsMap: Map<string, any> | null = scrapedMatchesOverride ? null : db.getScrapedMatchShotsMap();
     const seenIds = new Set<string>();
     const seenKeys = new Set<string>();
@@ -342,6 +365,11 @@ export class ServerEngine {
     } else if (isMemoryPressured('soft')) {
       this.universeCache = null;
     }
+    // perf/free-tier: lightweight timing log (loggerService is error-only, so
+    // timing goes to stdout with a consistent [Perf] prefix).
+    console.log(
+      `[Perf] historical universe build: ${universe.length} matches (loaded ${totalBeforeFilter}) in ${Date.now() - universeBuildStartedAt}ms`
+    );
     return universe;
   }
 

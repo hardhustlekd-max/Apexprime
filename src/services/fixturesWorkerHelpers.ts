@@ -51,6 +51,12 @@ export interface WorkerQueryParams {
   page?: number;
   pageSize?: number;
   forceRefresh?: boolean;
+  /**
+   * Internal perf/free-tier flag: when false, stale-while-revalidate is bypassed
+   * and the query always builds fresh (used by background refreshes and boot
+   * pre-warm). Defaults to true. Not set by routers.
+   */
+  serveStale?: boolean;
 }
 
 export interface WorkerIndexedRecord {

@@ -1,7 +1,7 @@
 import { db } from '../core/db.js';
 import { isSqliteEnabled, shrinkSqliteMemory } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
-import { isMatchStarted, getFixtureKickoffMs } from '../core/dateUtils.js';
+import { isMatchStarted, getFixtureKickoffMs, getUtcDateStr } from '../core/dateUtils.js';
 import { isHardExcludedMatch } from '../core/leagueMapper.js';
 import { getFixtureSortableDateTime, getLeaguePopularityScore } from '../core/leaguePriority.js';
 import { H2H_PARSER_VERSION, isPopulatedH2HMeasurement } from '../core/feedParser.js';
@@ -88,6 +88,13 @@ export class HydrationWorkerService {
    */
   public enqueueMissingDataForUpcoming(options?: {
     forceRequeue?: boolean;
+    /**
+     * perf/free-tier: when true, only today's fixtures are scanned/enqueued
+     * (SQL date filter, not a post-load filter), so a first load after a cold
+     * boot hydrates the leagues the user actually sees today; the rest of the
+     * fleet hydrates on demand / via an explicit full sync.
+     */
+    todayOnly?: boolean;
   }): { enqueuedCount: number; summary: DetailedCompletenessSummary } {
     if (!isSqliteEnabled()) {
       return {
@@ -100,7 +107,12 @@ export class HydrationWorkerService {
     const summary = completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
 
     const upcoming = db
-      .getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 10000 })
+      .getUpcomingFixtures({
+        skipSort: true,
+        skipPredictionBlobs: true,
+        limit: 10000,
+        ...(options?.todayOnly ? { date: getUtcDateStr(0) } : {}),
+      })
       .filter(
         (f) =>
           isUnstartedActiveFixture(f) &&
@@ -359,9 +371,17 @@ export class HydrationWorkerService {
         this.start();
         return;
       }
-      // On constrained Railway/low-memory containers, do not scan & enqueue the entire upcoming fleet
-      // automatically on every cold boot; wait for an explicit sync job or user-triggered action.
+      // On constrained Railway/low-memory containers, do not scan & enqueue the
+      // entire upcoming fleet automatically on every cold boot. Enqueue today's
+      // fixtures only (SQL date filter) so the first load hydrates what the
+      // user sees today; the rest waits for an explicit sync job or
+      // user-triggered action.
       if (runtimeConstraints.isLowMemoryMode) {
+        this.enqueueMissingDataForUpcoming({ todayOnly: true });
+        const refreshedStats = db.getHydrationQueueStats();
+        if (refreshedStats.pending > 0) {
+          this.start();
+        }
         return;
       }
       const upcomingCount = db.getUpcomingFixturesCount();

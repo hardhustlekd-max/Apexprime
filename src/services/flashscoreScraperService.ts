@@ -66,8 +66,11 @@ import {
 
 
 export class FlashscoreScraperService {
-  private lastFetchTime = 0;
-  private CACHE_TTL_MS = 60000; // 1 minute in-memory cache
+  // perf/free-tier: the old CACHE_TTL_MS / lastFetchTime fields were dead code
+  // (never read anywhere). The effective Flashscore caches are the country-hub
+  // links cache (5–30 min, see getCountryHubLinks) and the 8s live-scores cache
+  // in fixturesWorkerService (deliberately short: live polls run every 10s),
+  // so there is no safe Flashscore TTL left to lengthen.
   private upcomingMultiDaySyncPromise: Promise<Fixture[]> | null = null;
   private lastMultiDaySyncAt = 0;
   private inFlightH2HRequests = new Map<string, Promise<HeadToHeadMeasurement>>();
@@ -630,7 +633,6 @@ export class FlashscoreScraperService {
    * Clears in-memory caches for fresh scraping
    */
   public clearCaches(): void {
-    this.lastFetchTime = 0;
     this.lastMultiDaySyncAt = 0;
     this.countryHubLinksCache.clear();
   }

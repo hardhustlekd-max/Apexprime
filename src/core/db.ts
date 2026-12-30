@@ -1642,6 +1642,44 @@ export class FootballDB {
     }
   }
 
+  /**
+   * perf/free-tier: narrowed universe load. ServerEngine only ever keeps matches
+   * from the current/previous season or within the last 2 years, so load just
+   * those rows from SQLite (idx_hist_date / idx_hist_div_date) instead of the
+   * whole table. The predicate is deliberately wider than the in-memory filter:
+   * NULL/empty/non-ISO dates and both seasons are included, so the result is
+   * identical to filtering the full load in memory — only the rows that could
+   * never be kept are skipped. Callers must still apply the in-memory filter.
+   */
+  getHistoricalMatchesForUniverse(cutoffDate: string, seasons: string[]): HistoricalMatch[] {
+    if (!isSqliteEnabled()) return [];
+    try {
+      const seasonPlaceholders = seasons.map(() => '?').join(', ');
+      const iter = sqliteDb
+        .prepare(
+          `SELECT * FROM historical_matches
+           WHERE match_date >= ?
+              OR match_date IS NULL OR match_date = ''
+              OR match_date NOT GLOB '2[0-9][0-9][0-9]-*'
+              OR season IN (${seasonPlaceholders})
+           ORDER BY match_date DESC`
+        )
+        .iterate(cutoffDate, ...seasons) as IterableIterator<any>;
+
+      const results: HistoricalMatch[] = [];
+      for (const row of iter) {
+        const mapped = mapHistoricalMatchRow(row);
+        if (!isSimulationLeague(mapped.div, mapped.leagueName, undefined, undefined, undefined, mapped.homeTeam, mapped.awayTeam)) {
+          results.push(mapped);
+        }
+      }
+      return results;
+    } catch (err: any) {
+      console.error('[FootballDB] Error getting historical matches for universe:', err?.message);
+      return this.getAllHistoricalMatches();
+    }
+  }
+
   getStatsSummary() {
     const sqliteStats = getSqliteDbStats();
     if (!isSqliteEnabled()) {
@@ -1917,7 +1955,7 @@ export class FootballDB {
     }
   }
 
-  getFlashscoreScrapedMatches(limit?: number, options?: { includeJsonBlobs?: boolean }): any[] {
+  getFlashscoreScrapedMatches(limit?: number, options?: { includeJsonBlobs?: boolean; sinceDate?: string }): any[] {
     if (!isSqliteEnabled()) return [];
     try {
       const includeJsonBlobs = options?.includeJsonBlobs ?? true;
@@ -1925,10 +1963,17 @@ export class FootballDB {
         ? '*'
         : 'match_id, stage, status, match_date, country, league_name, home_name, home_image, away_name, away_image, home_score, away_score, regulation_time, penalties, scraped_at';
       const hasLimit = typeof limit === 'number' && limit > 0;
+      // perf/free-tier: sinceDate narrows the load to rows the universe merge can
+      // keep (same guard as getHistoricalMatchesForUniverse: NULL/empty/non-ISO
+      // dates are always included so no row is lost to a format quirk).
+      const whereClause = options?.sinceDate
+        ? `WHERE match_date >= ? OR match_date IS NULL OR match_date = '' OR match_date NOT GLOB '2[0-9][0-9][0-9]-*'`
+        : '';
+      const whereParams: any[] = options?.sinceDate ? [options.sinceDate] : [];
       const iter = (
         hasLimit
-          ? sqliteDb.prepare(`SELECT ${cols} FROM flashscore_scraped_matches ORDER BY scraped_at DESC LIMIT ?`).iterate(limit)
-          : sqliteDb.prepare(`SELECT ${cols} FROM flashscore_scraped_matches ORDER BY scraped_at DESC`).iterate()
+          ? sqliteDb.prepare(`SELECT ${cols} FROM flashscore_scraped_matches ${whereClause} ORDER BY scraped_at DESC LIMIT ?`).iterate(...whereParams, limit)
+          : sqliteDb.prepare(`SELECT ${cols} FROM flashscore_scraped_matches ${whereClause} ORDER BY scraped_at DESC`).iterate(...whereParams)
       ) as IterableIterator<any>;
 
       const results: any[] = [];

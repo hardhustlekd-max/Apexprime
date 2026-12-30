@@ -52,10 +52,24 @@ const ramBudgetMB = isLowMemoryMode
   ? Math.max(256, Math.min(380, effectiveRamMB))
   : Math.max(512, Math.min(2048, effectiveRamMB));
 
+// Single heap-limit source of truth (perf/free-tier): HEAP_LIMIT_MB overrides,
+// otherwise 320 MB in low-memory mode (Railway Free is a 512 MB container, so the
+// heap must stay well under the container cap) and 512 MB otherwise. package.json
+// `start` and the Dockerfile CMD both read this same env var — do not hard-code a
+// second --max-old-space-size anywhere else.
+const envHeapLimitMB = Number.parseInt(process.env.HEAP_LIMIT_MB || '', 10);
+export const heapLimitMB =
+  Number.isFinite(envHeapLimitMB) && envHeapLimitMB >= 128 && envHeapLimitMB <= 65536
+    ? envHeapLimitMB
+    : isLowMemoryMode
+      ? 320
+      : 512;
+
 export const runtimeConstraints = {
   isRailwayRuntime,
   isLowMemoryMode,
   ramBudgetMB,
+  heapLimitMB,
   loggerMaxEntries: isLowMemoryMode ? 50 : 150,
   idleCacheTrimMs: isLowMemoryMode ? 90 * 1000 : 3 * 60 * 1000,
   idlePauseBackgroundMs: isLowMemoryMode ? 4 * 60 * 1000 : 15 * 60 * 1000,
@@ -68,7 +82,11 @@ export const runtimeConstraints = {
   workerLiveQueryCacheMax: isLowMemoryMode ? 2 : 16,
   workerResponseCacheMaxBytes: isLowMemoryMode ? 2 * 1024 * 1024 : 24 * 1024 * 1024,
   workerMaxSingleEntryBytes: isLowMemoryMode ? 768 * 1024 : 8 * 1024 * 1024,
-  historicalUniverseTtlMs: isLowMemoryMode ? 25 * 1000 : 10 * 60 * 1000,
+  // perf/free-tier: the universe is rebuilt from SQLite on every expiry, so a
+  // 25s TTL in low-memory mode caused constant full rebuilds. 10 minutes matches
+  // non-low-memory mode; freshness is still guarded by the signature check in
+  // ServerEngine.getUnifiedHistoricalUniverse (any DB change invalidates it).
+  historicalUniverseTtlMs: 10 * 60 * 1000,
   scraperMaxConcurrency: isLowMemoryMode ? 1 : 6,
   hydrationBatchLimit: isLowMemoryMode ? 1 : 6,
   sqlitePageCacheKB: isLowMemoryMode ? 3072 : 49152,

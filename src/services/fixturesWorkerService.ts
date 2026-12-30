@@ -139,6 +139,19 @@ class FixturesWorkerService {
   private liveScoresPromise: Promise<LiveScore[]> | null = null;
   private prewarmPromise: Promise<void> | null = null;
 
+  // perf/free-tier (stale-while-revalidate): last good /api/fixtures payload per
+  // fully-determined query, served immediately while a fresh build runs in the
+  // background. Entries are capped and age-limited (10 min); any DB mutation
+  // that clears queryCache also clears these (see clearStaleFixtures()).
+  private staleQueryCache = new Map<string, CachedSerializedResponse>();
+  private staleRefreshInFlight = new Map<string, Promise<unknown>>();
+  private readonly STALE_MAX_AGE_MS = 10 * 60 * 1000;
+  private readonly STALE_MAX_ENTRIES = 8;
+
+  private clearStaleFixtures(): void {
+    this.staleQueryCache.clear();
+  }
+
   private readonly INDEX_TTL_MS = runtimeConstraints.isLowMemoryMode ? 2 * 60 * 1000 : 5 * 60 * 1000;
   private readonly QUERY_CACHE_MAX = runtimeConstraints.workerQueryCacheMax;
   private readonly HISTORY_QUERY_CACHE_MAX = runtimeConstraints.workerHistoryQueryCacheMax;
@@ -157,6 +170,7 @@ class FixturesWorkerService {
     this.byCleanId.clear();
     this.byTeamPair.clear();
     this.queryCache.clear();
+    this.clearStaleFixtures();
     this.historyQueryCache.clear();
     this.featuredTipsCache = null;
     this.featuredTipsByRangeCache.clear();
@@ -278,6 +292,7 @@ class FixturesWorkerService {
       this.liveScoresCache = null;
       this.liveQueryCache.clear();
       this.queryCache.clear();
+      this.clearStaleFixtures();
       return;
     }
 
@@ -285,6 +300,7 @@ class FixturesWorkerService {
       this.indexBuiltAt = 0;
       this.indexVersion++;
       this.queryCache.clear();
+      this.clearStaleFixtures();
       this.featuredTipsCache = null;
       this.featuredTipsByRangeCache.clear();
       this.valueEdgeEvaluationCache = null;
@@ -308,6 +324,7 @@ class FixturesWorkerService {
       this.byTeamPair.clear();
     }
     this.queryCache.clear();
+    this.clearStaleFixtures();
     this.featuredTipsCache = null;
     this.featuredTipsByRangeCache.clear();
     this.featuredEvaluationCache = null;
@@ -326,6 +343,7 @@ class FixturesWorkerService {
     this.liveScoresPromise = null;
     this.liveQueryCache.clear();
     this.queryCache.clear();
+    this.clearStaleFixtures();
     this.historyQueryCache.clear();
   }
 
@@ -336,6 +354,7 @@ class FixturesWorkerService {
   public invalidateLeaguePerformanceCaches(): void {
     this.leaguesCatalogCache = null;
     this.queryCache.clear();
+    this.clearStaleFixtures();
     this.historyQueryCache.clear();
     this.liveQueryCache.clear();
     this.featuredTipsCache = null;
@@ -418,6 +437,9 @@ class FixturesWorkerService {
 
         const upcomingList = db.getUpcomingFixtures({ skipSort: true, listProjection: true });
         const predictionsList = predictionsDb.getUpcomingPredictionsForIndex();
+        // perf/free-tier: yield between synchronous better-sqlite3 phases so a
+        // long index rebuild does not block /api/health and other requests.
+        await new Promise((resolve) => setImmediate(resolve));
         const targetOddsIds = new Set<string>();
         for (const f of upcomingList) {
           if (f.id) {
@@ -435,6 +457,8 @@ class FixturesWorkerService {
         }
         const oddsMap = db.getActiveMatchOddsCache(targetOddsIds);
         targetOddsIds.clear();
+        // perf/free-tier: yield again before the merge loop below.
+        await new Promise((resolve) => setImmediate(resolve));
         const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
 
         const getDateWindow = (dateStr?: string): string[] => {
@@ -550,7 +574,13 @@ class FixturesWorkerService {
         };
 
         if (upcomingList.length > 0) {
+          let mergedCount = 0;
           for (const f of upcomingList) {
+            // perf/free-tier: cooperative yield every 500 fixtures so the merge
+            // loop cannot monopolise the event loop on a 1-vCPU container.
+            if (++mergedCount % 500 === 0) {
+              await new Promise((resolve) => setImmediate(resolve));
+            }
             if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
               continue;
             }
@@ -958,6 +988,34 @@ class FixturesWorkerService {
   }
 
   /**
+   * perf/free-tier: small boot pre-warm for today's fixtures only (the default
+   * first-load view). Builds the fixture index and runs one TODAY query, so the
+   * first request after a Railway sleep/wake does not pay the full rebuild.
+   * Deliberately skips the leagues catalog and featured-tips build that the
+   * full prewarm does — those load lazily on demand. Time-boxed by the caller
+   * (server.ts races it against 8s); the work is bounded to one query.
+   */
+  public async prewarmTodayCachesOnBoot(): Promise<void> {
+    if (!isSqliteEnabled()) return;
+    if (this.prewarmPromise) return this.prewarmPromise;
+
+    this.prewarmPromise = (async () => {
+      try {
+        const startedAt = Date.now();
+        await this.ensureIndexReady(false);
+        await this.queryUpcomingFixtures({ dateFilter: 'TODAY', serveStale: false });
+        console.log(`[Perf] boot pre-warm (today only): ${Date.now() - startedAt}ms`);
+      } catch (err: any) {
+        console.warn('[FixturesWorker] Boot pre-warm notice:', err?.message);
+      } finally {
+        this.prewarmPromise = null;
+      }
+    })();
+
+    return this.prewarmPromise;
+  }
+
+  /**
    * Cached, deduplicated Live Scores fetcher shared across routers.
    */
   public async getCachedLiveScores(forceRefresh = false): Promise<{
@@ -996,8 +1054,14 @@ class FixturesWorkerService {
     }
 
     if (!this.liveScoresPromise || forceRefresh) {
+      // perf/free-tier: timing log for the Flashscore live feed fetch.
+      const liveFetchStartedAt = Date.now();
       this.liveScoresPromise = flashscoreScraperService
         .getLiveScores()
+        .then((scores) => {
+          console.log(`[Perf] flashscore live feed: ${scores.length} live scores in ${Date.now() - liveFetchStartedAt}ms`);
+          return scores;
+        })
         .catch(() => [] as LiveScore[])
         .finally(() => {
           this.liveScoresPromise = null;
@@ -1054,6 +1118,61 @@ class FixturesWorkerService {
    * Executes filtered, sorted, pre-grouped server-side query over the warm index.
    * Resolves dateFilter='AUTO' on server so the client never downloads all dates just to pick Today/Tomorrow.
    */
+  /**
+   * perf/free-tier (stale-while-revalidate): a stable key for the last-good
+   * fixtures payload, derived only from the request params. Returns null when
+   * the result depends on server-side state that is not in the params (e.g.
+   * FAVORITES with no explicit list, TOP_WINNING / EXCLUDE_LOSING rankings),
+   * in which case stale serving is skipped and the query builds fresh.
+   */
+  private buildStaleFixturesKey(params: WorkerQueryParams): string | null {
+    const league = (params.league || 'ALL').toUpperCase();
+    if (
+      (league === 'FAVORITES' && !(params.favoriteLeagues && params.favoriteLeagues.length > 0)) ||
+      league === 'TOP_WINNING' ||
+      league === 'EXCLUDE_LOSING'
+    ) {
+      return null;
+    }
+    return JSON.stringify({
+      league,
+      favs: params.favoriteLeagues || undefined,
+      dateFilter: params.dateFilter || 'TODAY',
+      date: params.date || undefined,
+      startDate: params.startDate || undefined,
+      endDate: params.endDate || undefined,
+      search: (params.search || '').trim().toLowerCase() || undefined,
+      sortBy: (params.sortBy || 'DEFAULT').toUpperCase(),
+      marketFilter: (params.marketFilter || 'MOST_LIKELY').toUpperCase(),
+      popularMarkets: params.popularMarkets || undefined,
+      page: params.page || undefined,
+      pageSize: params.pageSize || undefined,
+    });
+  }
+
+  private storeStaleFixtures(key: string, value: CachedSerializedResponse): void {
+    if (this.staleQueryCache.has(key)) this.staleQueryCache.delete(key);
+    this.staleQueryCache.set(key, value);
+    while (this.staleQueryCache.size > this.STALE_MAX_ENTRIES) {
+      const oldestKey = this.staleQueryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.staleQueryCache.delete(oldestKey);
+    }
+  }
+
+  private refreshStaleFixturesInBackground(params: WorkerQueryParams, staleKey: string): void {
+    if (this.staleRefreshInFlight.has(staleKey)) return;
+    const refresh = this.queryUpcomingFixtures({ ...params, serveStale: false }).catch((err: any) => {
+      console.warn('[Perf] fixtures background refresh notice:', err?.message || err);
+    });
+    this.staleRefreshInFlight.set(staleKey, refresh);
+    void refresh.finally(() => {
+      if (this.staleRefreshInFlight.get(staleKey) === refresh) {
+        this.staleRefreshInFlight.delete(staleKey);
+      }
+    });
+  }
+
   public async queryUpcomingFixtures(
     params: WorkerQueryParams = {}
   ): Promise<{ jsonPayload: string; etag: string; resolvedDateFilter: string; count: number }> {
@@ -1076,6 +1195,28 @@ class FixturesWorkerService {
         resolvedDateFilter: params.dateFilter && params.dateFilter.toUpperCase() !== 'AUTO' ? params.dateFilter : 'TODAY',
         count: 0,
       };
+    }
+
+    // perf/free-tier (stale-while-revalidate): if a recent good payload exists
+    // for this exact query, answer immediately and rebuild in the background.
+    // The caller keeps its ETag/304 behaviour; the payload is at most 10
+    // minutes old (STALE_MAX_AGE_MS), matching the existing
+    // stale-while-revalidate=60 header's intent at a coarser grain. forceRefresh
+    // and background refreshes (serveStale: false) always build fresh.
+    const queryStartedAt = Date.now();
+    const staleKey =
+      !params.forceRefresh && params.serveStale !== false ? this.buildStaleFixturesKey(params) : null;
+    if (staleKey) {
+      const stale = this.staleQueryCache.get(staleKey);
+      if (stale && Date.now() - stale.timestamp < this.STALE_MAX_AGE_MS) {
+        this.refreshStaleFixturesInBackground(params, staleKey);
+        return {
+          jsonPayload: stale.jsonPayload,
+          etag: stale.etag,
+          resolvedDateFilter: stale.resolvedDateFilter || params.dateFilter || 'TODAY',
+          count: stale.count ?? 0,
+        };
+      }
     }
 
     if (params.forceRefresh) {
@@ -1309,17 +1450,19 @@ class FixturesWorkerService {
     const jsonPayload = JSON.stringify(payloadObj);
     const etag = makeEtag(jsonPayload);
 
-    this.lruSet(
-      this.queryCache,
-      cacheKey,
-      {
-        jsonPayload,
-        etag,
-        timestamp: Date.now(),
-        resolvedDateFilter,
-        count: totalCount,
-      },
-      this.QUERY_CACHE_MAX
+    const freshResult: CachedSerializedResponse = {
+      jsonPayload,
+      etag,
+      timestamp: Date.now(),
+      resolvedDateFilter,
+      count: totalCount,
+    };
+    this.lruSet(this.queryCache, cacheKey, freshResult, this.QUERY_CACHE_MAX);
+    // perf/free-tier: keep the last good payload for stale-while-revalidate.
+    const storeStaleKey = this.buildStaleFixturesKey(params);
+    if (storeStaleKey) this.storeStaleFixtures(storeStaleKey, freshResult);
+    console.log(
+      `[Perf] fixtures query: ${totalCount} fixtures in ${Date.now() - queryStartedAt}ms (league=${league}, dateFilter=${resolvedDateFilter})`
     );
 
     return {

@@ -65,7 +65,13 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
-ENV NODE_OPTIONS="--max-old-space-size=320 --expose-gc"
+# perf/free-tier: single heap-limit source of truth. HEAP_LIMIT_MB is read by
+# both `npm start` (package.json) and the CMD below; the old 192 MB npm flag
+# and 320 MB NODE_OPTIONS disagreed and the Dockerfile bypassed npm start, so
+# the 192 MB value was dead. Default 320 MB: Railway Free is a 512 MB
+# container, so the heap must stay well under the container cap. The 1024 MB
+# NODE_OPTIONS in the builder stage is build-time only and untouched.
+ENV HEAP_LIMIT_MB=320
 ENV LOW_MEMORY_MODE=1
 
 COPY --from=builder /app/package.json ./package.json
@@ -78,4 +84,4 @@ RUN mkdir -p /app/data \
 
 EXPOSE 3000
 
-CMD ["node", "dist/server.cjs"]
+CMD ["sh", "-c", "exec node --max-old-space-size=${HEAP_LIMIT_MB:-320} --expose-gc dist/server.cjs"]

@@ -42,9 +42,13 @@ const MELBET_HEADERS: Record<string, string> = {
   'Referer': 'https://melbet.com/en/line/football',
 };
 
-const LISTING_CACHE_TTL_MS = 3 * 60 * 1000;
-const SEARCH_CACHE_TTL_MS = 2 * 60 * 1000;
-const GAME_ID_CACHE_TTL_MS = 5 * 60 * 1000;
+// perf/free-tier: in low-memory mode Melbet caches live longer (fewer upstream
+// fetches on a 1-vCPU container). Odds freshness is still guarded by
+// getOddsTtlMsForFixture (live/soon fixtures re-fetch at 30 min); these TTLs
+// only cover league listings, search results and game-id resolution.
+const LISTING_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 5 * 60 * 1000 : 3 * 60 * 1000;
+const SEARCH_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 5 * 60 * 1000 : 2 * 60 * 1000;
+const GAME_ID_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = runtimeConstraints.isRailwayRuntime ? 8500 : 10000;
 const ORIGIN_BLOCK_COOLDOWN_MS = 2 * 60 * 1000;
 const ORIGIN_SOFT_RATE_LIMIT_COOLDOWN_MS = 8 * 1000;
@@ -2115,6 +2119,9 @@ export class MelbetOddsService {
         return null;
       }
 
+      // perf/free-tier: timing log for the Melbet upstream fetch (cache hits
+      // return earlier in this method and are not logged).
+      const melbetFetchStartedAt = Date.now();
       const result = await this.fetchAllMarketsForFixture(
         {
           matchId: rawId,
@@ -2128,6 +2135,9 @@ export class MelbetOddsService {
         },
         Boolean(options?.forceRefresh),
         options?.signal
+      );
+      console.log(
+        `[Perf] melbet odds fetch: ${cleanId} ${result ? 'ok' : 'empty'} in ${Date.now() - melbetFetchStartedAt}ms`
       );
 
       if (!result) return null;
