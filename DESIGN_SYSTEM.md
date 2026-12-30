@@ -2,7 +2,7 @@
 
 **System ID:** `APEX-UI-CORE-v2.0`  
 **Architecture:** Responsive Mobile-First Touch + Desktop Master-Detail Web App  
-**Visual Paradigm:** Borderless Editorial Sports Telemetry (Tonal Elevation + Tabular Precision)  
+**Visual Paradigm:** Hairline Editorial Sports Telemetry (Tonal Elevation + Hairlines + Tabular Precision)  
 **Target Breakpoints:** Mobile (`375px–639px`), Tablet (`640px–1023px`), Desktop (`1024px–1440px+`)
 
 ---
@@ -19,7 +19,7 @@ Every refactor or feature addition MUST preserve the application's exact multi-v
      - **Right Zone:** Single primary utility trigger (`Settings` gear icon button, `#open-settings-modal-btn`).
 2. **Desktop Left Navigation Rail (`w-60` / `240px`, `hidden lg:flex flex-col sticky top-12 h-[calc(100vh-3rem)]`)**
    - **Top Lockup:** Secondary engine identity (`L` mark + `Live Score Engine` / `Poisson Projections`).
-   - **Primary Navigation:** 4 core destinations (`Predictions & Live`, `Accumulators`, `Standings Table`, `Prediction History`) with optional live/count indicator.
+   - **Primary Navigation:** 5 core destinations (`Predictions & Live`, `Accumulators`, `Standings Table`, `Prediction History`, `Bets`) with optional live/count indicator.
    - **Quick Competitions Rail:** Curated top-6 leagues + `All Matches`, plus `All >` modal trigger (`LeagueSelectorModal`).
    - **Footer Utility Strip:** Live engine status indicator + 3 quick action buttons (`Light/Dark` toggle, `Terminal`, `Settings`).
 3. **Mobile Bottom Navigation Dock (`fixed bottom-0 z-40 lg:hidden`)**
@@ -62,28 +62,36 @@ Every refactor or feature addition MUST preserve the application's exact multi-v
 
 ### 2.1 Color System & 60-30-10 Allocation
 - **60% Dominant Canvas (`--bg-primary`):** Light mode subtly tinted neutral (`#f1f5f9` / `#f5f3ed`); Dark mode deep void (`#070b12`–`#0a0b0e`).
-- **30% Structural Surfaces (`--bg-card`, `--bg-card-elevated`, `--bg-subtle`):** Borderless tonal steps separating cards, nested metrics, alternating table rows, and soft-filled inputs without 1px strokes.
-- **10% Accent Budget (`--accent-default`, `--accent-hover`, `--accent-subtle`):** Concentrated on active navigation, selected day/tab controls, primary CTAs, focus rings, and model pick signals.
+- **30% Structural Surfaces (`--bg-card`, `--bg-card-elevated`, `--bg-subtle`):** Hairline-separated tonal steps (`1px border-theme-subdued`) separating cards, nested metrics, alternating table rows, and soft-filled inputs.
+- **10% Accent Budget (`--accent-default`, `--accent-hover`, `--accent-subtle`):** Concentrated on active navigation, selected day/tab controls, primary CTAs, focus rings. Model picks use a **separate** `--model-pick` colour (see §2.2) — accent = action, model-pick = model signal, `--status-success` = confirmation. Never use the accent to mean "the model likes this".
 - **Supported Dual-Mode Palettes (`data-color-theme` × `data-theme="light" | "dark"`):**
-  1. `opta-emerald` (Default — Kinetic Emerald `#009e5c` light / `#00e687` dark)
-  2. `champions-crimson` (European Matchday — Signal Crimson `#d90429` light / `#ff234b` dark + Cyber Mint `#00f5a0` model picks)
-  3. `ballon-gold` (Editorial Luxury — Championship Gold `#c26a03` light / `#f59e0b` dark + Trophy Jade `#10b981`)
-  4. `volt-lime` (High-Contrast Pro — Olive/Volt `#658700` light / Electric Lime `#ccff00` dark)
+  1. `opta-emerald` (Default — Kinetic Emerald `#009e5c` light / `#00e687` dark; model-pick deep mint `#00875f` light / `#00c389` dark)
+  2. `champions-crimson` (European Matchday — Signal Crimson `#d90429` light / `#ff234b` dark + Mint model picks `#00875f` light / `#00e599` dark)
+  3. `ballon-gold` (Editorial Luxury — Championship Gold `#c26a03` light / `#f59e0b` dark + Trophy Jade model picks `#00875f` light / `#10b981` dark)
+  4. `volt-lime` (High-Contrast Pro — Olive/Volt `#658700` light / Electric Lime `#ccff00` dark; model-pick `#2f7d32` light / `#00c389` dark)
 
 ### 2.2 Typography & Numeric Alignment
 - **Primary UI Sans (`--font-family-sans`):** `"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`.
-- **Telemetry & Data Mono (`--font-family-mono`):** `"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace` with `font-variant-numeric: tabular-nums`.
-- **Type Scale:**
+- **Telemetry & Data Mono (`--font-family-mono`):** Real **JetBrains Mono** (`"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`, loaded in `index.html` at 500;700, `display=swap`) with `font-variant-numeric: tabular-nums`. `.font-mono` / `.tabular-nums` use `var(--font-family-mono)`. Use mono only for odds, probabilities, scores, and money.
+- **Model-pick rule:** accent = action/selection, `--model-pick` = model signal, `--status-success` = confirmation. The three are distinct hex values in every palette (see the per-palette triples in §2.1); the pick signal is palette-stable in meaning even though its hue varies by palette.
+- **Muted text (light mode):** `--text-muted` is darkened to pass WCAG AA (≥4.5:1) on both `--bg-subtle` and `--bg-card` (emerald `#5b6770` 5.12:1 / 5.80:1; crimson `#5b6873` 5.06:1 / 5.72:1; gold `#655f52` 5.43:1 / 6.34:1; volt `#5d6857` 5.13:1 / 5.86:1). **Never put muted text on a subtle surface in light mode** — use `--text-secondary` there instead.
+- **Type Scale (`@theme`, 16px root):**
+  - `text-2xs`: `11px` / `14px` — uppercase micro-labels ONLY, never meaningful text.
+  - `text-xs`: `12px` / `16px` — minimum for metadata.
+  - `text-sm`: `13.5px` / `20px`.
+  - `text-base`: `14.5px` / `22px` — body copy, line-height 1.5.
+  - `text-lg`: `16.5px` / `24px`.
+  - `text-xl`: `19px` / `26px`.
   - App Title / Modal Title: `14px–18px`, `font-extrabold`, `tracking-tight`, `text-wrap: balance`.
   - Section Headings: `13px–16px`, `font-extrabold` / `font-bold`, natural title case.
   - Card / Row Primary Labels: `12px–14px`, `font-bold`.
-  - Muted Metadata & Captions: `10px–12px`, `--text-secondary` / `--text-muted` (WCAG AA compliant contrast).
+  - Muted Metadata & Captions: `12px` minimum, `--text-secondary` / `--text-muted` (WCAG AA compliant contrast).
   - Tabular Metrics / Hero KPIs: `18px–24px`, `font-black font-mono tabular-nums`.
 
 ### 2.3 Elevation, Radii & Motion
-- **Borderless Surface Rule:** Do NOT use hard `border`, `border-b`, or `divide-*` dividers on cards, modals, or lists (spinner arcs `border-t-transparent` and CSS `border-collapse` excepted). Separate nested containers via `--bg-card` ↔ `--bg-card-elevated` ↔ `--bg-subtle` shifts and zebra striping (`odd:bg-theme-card even:bg-theme-card-elevated/45`).
-- **Radii Scale:** Inputs/Small Badges (`rounded-lg` `8px`), Sub-containers & Rows (`rounded-xl` `12px`), Cards & Modals (`rounded-2xl` `16px` / `rounded-3xl` `24px`), Action Buttons & Controls (`rounded-full` / `rounded-xl`).
-- **Shadows:** `--shadow-card` (ambient diffuse), `--shadow-elevated` (floating headers/modals/dock), `--shadow-glow` (primary CTAs & active selection emphasis).
+- **Hairline Surface Rule (official):** Cards, sheets, modals, and lists use a **1px `border-theme-subdued` hairline** (`border border-theme-subdued`) plus one tonal step. The old "borderless" claim was wrong — hairlines are the actual system, and this doc now says so. Tonal steps alone are used only *inside* cards.
+- **Radii Scale:** `sm 8px` / `md 12px` / `lg 16px` / `xl 20px` / `2xl 24px` / `3xl 28px` / `full 9999px`. Cards are 20px, sheets 24px, buttons 12px (or full pill for primary CTAs only), chips 999px. `Card` prop remap (kept for call-site compatibility): `radius="lg"` → `rounded-lg` (16px), `"xl"` → `rounded-xl` (20px), `"2xl"` → `rounded-xl` (20px, the default card radius), `"3xl"` → `rounded-2xl` (24px).
+- **Shadows:** `--shadow-card` (ambient diffuse), `--shadow-soft` (cards on canvas: `0 1px 2px rgba(0,0,0,.06), 0 4px 16px -8px rgba(0,0,0,.12)` light; dark variant reuses the card/elevated alphas; `.shadow-theme-soft` utility), `--shadow-elevated` (floating headers/modals/dock and sheets only), `--shadow-glow` (primary CTAs & active selection emphasis). Remove shadows from list rows — rows separate by hairline + spacing.
 - **Motion Budget:** Interactive transitions settle in `150ms–180ms` using `cubic-bezier(0.16, 1, 0.3, 1)` on `transform`, `opacity`, and `background-color`. Respect `@media (prefers-reduced-motion: reduce)`.
 
 ### 2.4 Accessibility & Responsive Ergonomics
@@ -100,8 +108,8 @@ All application views and modals compose from this standardized primitive librar
 
 | Component | Variants / Props | Purpose & Responsive Behavior |
 | :--- | :--- | :--- |
-| **`Button`** | `variant`: `primary \| secondary \| subtle \| ghost \| danger`<br>`size`: `xs \| sm \| md \| lg \| icon`<br>`fullWidth`, `loading` | Standardized tactile button with `whitespace-nowrap shrink-0`, `active:scale-95`, and `focus-visible:ring-2`. |
-| **`Card`** | `surface`: `default \| elevated \| subtle \| interactive \| selected`<br>`padding`: `none \| sm \| md \| lg`<br>`radius`: `xl \| 2xl \| 3xl` | Borderless tonal container enforcing single-level depth. |
+| **`Button`** | `variant`: `primary \| secondary \| subtle \| ghost \| danger`<br>`size`: `xs \| sm \| md \| lg \| icon`<br>`fullWidth`, `loading` | Standardized tactile button with `whitespace-nowrap shrink-0`, `focus-visible:ring-2`. Touch targets: `md 44px`, `lg 48px`, `sm 40px`, `icon 44×44px`; `xs` is 28px for dense chips only (desktop-only / secondary). Press scale (`active:scale-[0.98]`) is on the **primary** variant only. |
+| **`Card`** | `surface`: `default \| elevated \| subtle \| interactive \| selected`<br>`padding`: `none \| sm \| md \| lg`<br>`radius`: `xl \| 2xl \| 3xl` | Hairline container (`1px border-theme-subdued`) enforcing single-level depth. Default radius `2xl` resolves to 20px (`rounded-xl`); see §2.3 for the prop→radius remap. |
 | **`Modal`** | `isOpen`, `onClose`, `title`, `subtitle`, `icon`, `maxWidth`, `headerActions`, `footer`, `mobileSheet` | Escape-dismissible overlay dialog (`sm:+`) that adapts to a slide-up bottom sheet with drag handle on mobile when `mobileSheet` is enabled. |
 | **`SegmentedTabs`** | `items: { id, label, count?, icon? }[]`, `value`, `onChange`, `variant`: `pill \| bar \| compact`, `fullWidth` | Accessible `role="tablist"` segmented control with single-line labels and horizontal scroll safety. |
 | **`Input`** | `leftIcon`, `rightElement`, `onClear`, `inputSize`: `sm \| md` | Soft-filled search/text input (`bg-theme-subtle`) with focus ring and clear affordance. |
@@ -110,7 +118,7 @@ All application views and modals compose from this standardized primitive librar
 | **`StatTile`** | `label`, `value`, `subValue?`, `icon?`, `tone`: `default \| accent \| muted`, `surface`: `card \| elevated \| subtle` | Tabular-numeral metric summary card used in History, Settings, and Match Detail views. |
 | **`TeamAvatar`** | `src?`, `name`, `size`: `xs \| sm \| md \| lg` | Resilient team crest image (`referrerPolicy="no-referrer"`) with clean monogram fallback. |
 | **`ProgressBar`** | `value`, `max?`, `size`: `sm \| md`, `tone`: `primary \| muted` | Smooth animated progress indicator for background jobs and probability bars. |
-| **`LoadingState`** | `label?`, `variant`: `spinner \| skeleton`, `rows?`, `minHeight?` | Standardized spinner card or skeleton placeholder list. |
+| **`LoadingState`** | `label?`, `variant`: `spinner \| skeleton \| fixture \| standings`, `rows?`, `minHeight?` | Standardized spinner card or skeleton placeholder list. `fixture` mirrors a fixture card (league line, team rows, pick row, `rounded-[20px]`, `p-4`); `standings` mirrors a standings table (header row + 8 rows). Show a skeleton only when there is genuinely nothing cached to show. |
 | **`EmptyState`** | `icon?`, `title`, `description?`, `actions?`, `minHeight?` | Unified empty/zero-data state with clear next-step actions. |
 | **`SectionHeader`** | `title`, `icon?`, `action?`, `size`: `sm \| md` | Clean typographic header with optional right-aligned control. |
 | **`PaginationBar`** | `currentPage`, `totalPages`, `totalItems`, `startIndex`, `endIndex`, `pageSize`, `onPageChange`, `onPageSizeChange` | Responsive table/feed footer pagination with page-size selector and ellipsis navigation. |

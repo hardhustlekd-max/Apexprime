@@ -260,7 +260,7 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                     key={cat.id}
                     type="button"
                     onClick={() => setDrawerCategory(cat.id)}
-                    className={`h-[1.625rem] px-2.5 rounded-lg text-2xs font-medium whitespace-nowrap cursor-pointer transition-colors flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                    className={`h-[1.625rem] px-2.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isCatActive
                         ? 'bg-theme-primary text-theme-primary-text font-semibold'
                         : 'bg-theme-card text-theme-sub hover:text-theme-main'
@@ -273,7 +273,7 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
               })}
             </div>
 
-            <span className="text-2xs text-theme-sub tabular-nums">
+            <span className="text-xs text-theme-sub tabular-nums">
               {visibleMarkets.length} markets
               {hasScore && ` · FT ${row.homeScore}-${row.awayScore}`}
             </span>
@@ -319,7 +319,7 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                     </span>
                     {m.marketOdds !== undefined ? (
                       <span
-                        className="text-2xs font-semibold text-theme-sub"
+                        className="text-xs font-semibold text-theme-sub"
                         title={`Melbet odd: ${m.marketOdds.toFixed(2)}`}
                       >
                         (Melbet @{m.marketOdds.toFixed(2)})
@@ -330,7 +330,7 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                         const fairOdd = Math.max(1.02, Math.min(50, 1 / normProb));
                         return (
                           <span
-                            className="text-2xs font-medium text-theme-dim"
+                            className="text-xs font-medium text-theme-dim"
                             title={`Model fair odd: ${fairOdd.toFixed(2)} (Melbet odd unavailable)`}
                           >
                             (Fair @{fairOdd.toFixed(2)})
@@ -339,7 +339,7 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                       })()
                     ) : null}
                     <span
-                      className={`text-2xs font-semibold ${
+                      className={`text-xs font-semibold ${
                         marketOutcome === 'WON'
                           ? 'text-theme-success'
                           : marketOutcome === 'LOST'

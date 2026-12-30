@@ -268,7 +268,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
             <button
               type="button"
               onClick={onClose}
-              className="w-9 h-9 -ml-1.5 rounded-xl hover:bg-theme-subtle text-theme-main transition-colors cursor-pointer flex items-center justify-center shrink-0 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+              className="w-9 h-9 -ml-1.5 rounded-xl hover:bg-theme-subtle text-theme-main transition-colors cursor-pointer flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               aria-label="Back to My Bet Slips"
               title="Back to My Bet Slips"
             >
@@ -282,7 +282,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
                 </h1>
                 {legStats.live > 0 && (
                   <span className="inline-flex items-center gap-1 text-2xs font-bold px-1.5 py-0.5 rounded-md bg-rose-500/12 text-theme-danger shrink-0">
-                    <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
+                    <span className="live-dot w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
                     <span>{legStats.live} Live</span>
                   </span>
                 )}
@@ -316,21 +316,21 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-start">
               <span className="text-xs font-medium text-theme-dim">Stake</span>
-              <span className="text-lg font-bold text-theme-main tabular-nums mt-1.5 leading-tight">
+              <span className="font-mono text-lg font-bold text-theme-main tabular-nums mt-1.5 leading-tight">
                 {formatBirr(bet.stake, { suffix: bet.currency })}
               </span>
             </div>
 
             <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-start">
               <span className="text-xs font-medium text-theme-dim">Total Odds</span>
-              <span className="text-lg font-bold text-theme-primary tabular-nums mt-1.5 leading-tight">
+              <span className="font-mono text-lg font-bold text-theme-primary tabular-nums mt-1.5 leading-tight">
                 {bet.totalOdds.toFixed(2)}x
               </span>
             </div>
 
             <div className="bg-theme-card border border-theme-subdued rounded-2xl p-3.5 flex flex-col justify-start">
               <span className="text-xs font-medium text-theme-dim">{payoutInfo.label}</span>
-              <span className={`text-lg font-bold tabular-nums mt-1.5 leading-tight ${payoutInfo.valueClass}`}>
+              <span className={`font-mono text-lg font-bold tabular-nums mt-1.5 leading-tight ${payoutInfo.valueClass}`}>
                 {payoutInfo.amount}
               </span>
             </div>
@@ -474,7 +474,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
                             <span className="sm:hidden shrink-0 inline-flex items-center gap-1">
                               {isMatchLive && (
                                 <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-danger whitespace-nowrap">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
+                                  <span className="live-dot w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
                                   <span>{sel.minute ? `${sel.minute}'` : 'LIVE'}</span>
                                 </span>
                               )}
@@ -494,7 +494,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
                             <span className="hidden sm:inline-flex items-center gap-1">
                               {isMatchLive && (
                                 <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-danger whitespace-nowrap">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
+                                  <span className="live-dot w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
                                   <span>{sel.minute ? `${sel.minute}'` : 'LIVE'}</span>
                                 </span>
                               )}
@@ -539,7 +539,7 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
 
                     <div className="pl-9 sm:pl-0 shrink-0 flex items-center justify-between sm:justify-end gap-2.5 sm:gap-3 pt-1 sm:pt-0 border-t border-[var(--border-subdued)]/60 sm:border-t-0">
                       <div className="flex items-center gap-2 sm:block sm:text-right">
-                        <span className="font-bold text-sm sm:text-base text-theme-main leading-tight sm:block">
+                        <span className="font-mono font-bold text-sm sm:text-base text-theme-main leading-tight sm:block">
                           {sel.odds.toFixed(2)}
                         </span>
                         {hasScore ? (
@@ -621,19 +621,19 @@ export const PlacedBetSlipDrawer: React.FC<PlacedBetSlipDrawerProps> = React.mem
           <div className="flex items-center gap-4 sm:gap-6 tabular-nums text-xs sm:text-sm">
             <div>
               <span className="text-2xs text-theme-dim uppercase block font-medium">Stake</span>
-              <span className="font-bold text-theme-main">
+              <span className="font-mono font-bold text-theme-main">
                 {formatBirr(bet.stake, { suffix: bet.currency })}
               </span>
             </div>
             <div>
               <span className="text-2xs text-theme-dim uppercase block font-medium">Total Odds</span>
-              <span className="font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
+              <span className="font-mono font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
             </div>
             <div>
               <span className="text-2xs text-theme-dim uppercase block font-medium">
                 {payoutInfo.footerLabel}
               </span>
-              <span className={`font-bold ${payoutInfo.valueClass}`}>{payoutInfo.amount}</span>
+              <span className={`font-mono font-bold ${payoutInfo.valueClass}`}>{payoutInfo.amount}</span>
             </div>
           </div>
 

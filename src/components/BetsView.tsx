@@ -22,6 +22,8 @@ interface BetsViewProps {
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
+  /** Navigate to the Fixtures tab. Wired by App.tsx — see wiring note in the empty state below. */
+  onGoToFixtures?: () => void;
 }
 
 export const BetsView: React.FC<BetsViewProps> = React.memo(({
@@ -29,6 +31,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
   refreshKey = 0,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
+  onGoToFixtures,
 }) => {
   const initialBetsRef = useRef<SlipBet[] | null | undefined>(undefined);
   if (initialBetsRef.current === undefined) {
@@ -174,6 +177,31 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     [bets, selectedBetId]
   );
 
+  // Summary row (§3.6): bankroll = total staked, win rate over settled slips,
+  // profit/loss = payouts minus stakes (pending slips contribute 0).
+  const summary = useMemo(() => {
+    let totalStaked = 0;
+    let settledCount = 0;
+    let wonCount = 0;
+    let profitLoss = 0;
+    for (const b of bets) {
+      totalStaked += b.stake || 0;
+      if (b.status === 'WON') {
+        settledCount += 1;
+        wonCount += 1;
+        profitLoss += (b.potentialWin || 0) - (b.stake || 0);
+      } else if (b.status === 'LOST') {
+        settledCount += 1;
+        profitLoss -= b.stake || 0;
+      }
+    }
+    return {
+      totalStaked,
+      winRate: settledCount > 0 ? (wonCount / settledCount) * 100 : null,
+      profitLoss,
+    };
+  }, [bets]);
+
   // Smooth silent background polling every 10s only while Load Data is ON and tab is visible
   useEffect(() => {
     if (isLoadDataBlocked) {
@@ -213,7 +241,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
           />
           {isLoadDataEnabled ? (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs font-semibold bg-emerald-500/12 text-theme-success">
-              <span className={`w-1.5 h-1.5 rounded-full bg-theme-success ${isLiveSyncing ? 'animate-ping' : 'animate-pulse'}`} />
+              <span className={`live-dot w-1.5 h-1.5 rounded-full bg-theme-success ${isLiveSyncing ? 'animate-ping' : 'animate-pulse'}`} />
               <span>Live Polling</span>
             </span>
           ) : (
@@ -253,12 +281,63 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
         ))}
       </div>
 
+      {/* Summary first: bankroll / win rate / profit-loss (§3.6) */}
+      <div className="grid grid-cols-3 gap-2.5" aria-label="Betting summary">
+        <div className="bg-theme-card border border-theme-subdued rounded-xl px-3.5 py-3">
+          <span className="text-xs font-medium text-theme-dim block">Bankroll staked</span>
+          <span className="font-mono font-bold text-base text-theme-main tabular-nums block mt-1">
+            {formatBirr(summary.totalStaked, { short: true, trimZeroDecimals: true })}
+          </span>
+        </div>
+        <div className="bg-theme-card border border-theme-subdued rounded-xl px-3.5 py-3">
+          <span className="text-xs font-medium text-theme-dim block">Win rate</span>
+          <span className="font-mono font-bold text-base text-theme-main tabular-nums block mt-1">
+            {summary.winRate === null ? '—' : `${summary.winRate.toFixed(1)}%`}
+          </span>
+        </div>
+        <div className="bg-theme-card border border-theme-subdued rounded-xl px-3.5 py-3">
+          <span className="text-xs font-medium text-theme-dim block">Profit / Loss</span>
+          <span
+            className={`font-mono font-bold text-base tabular-nums block mt-1 ${
+              summary.profitLoss > 0
+                ? 'text-theme-success'
+                : summary.profitLoss < 0
+                ? 'text-theme-danger'
+                : 'text-theme-main'
+            }`}
+          >
+            {summary.profitLoss > 0 ? '+' : ''}
+            {formatBirr(summary.profitLoss, { short: true, trimZeroDecimals: true })}
+          </span>
+        </div>
+      </div>
+
       {isLoading && bets.length === 0 ? (
-        <LoadingState variant="skeleton" rows={4} />
+        <LoadingState variant="fixture" rows={4} />
       ) : filteredBets.length === 0 ? (
         <EmptyState
           icon={<Ticket className="w-5 h-5" />}
-          title="No bet slips found"
+          title="No bets yet — add a pick from any fixture"
+          description={
+            bets.length === 0
+              ? 'Tap a pick on a fixture card and it lands in your bet slip.'
+              : 'No slips match this filter.'
+          }
+          actions={
+            bets.length === 0 ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  // TODO (App.tsx wiring): pass onGoToFixtures={() => setActiveTab('FIXTURES')}
+                  // to <BetsView /> in App.tsx. Until then this button is a no-op.
+                  onGoToFixtures?.();
+                }}
+              >
+                <span>Browse Fixtures</span>
+              </Button>
+            ) : undefined
+          }
         />
       ) : (
         <div className="space-y-2.5">
@@ -327,7 +406,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                       </span>
                       {liveLegCount > 0 && (
                         <span className="inline-flex items-center gap-1 text-2xs font-bold px-2 py-0.5 rounded-md bg-rose-500/12 text-theme-danger">
-                          <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
+                          <span className="live-dot w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
                           <span>{liveLegCount} Live</span>
                         </span>
                       )}
@@ -346,7 +425,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                         Stake <strong className="text-theme-main">{formatBirr(bet.stake, { short: true, trimZeroDecimals: true })}</strong>
                       </span>
                       <span aria-hidden="true" className="text-theme-dim">·</span>
-                      <span className="font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
+                      <span className="font-mono font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
                       <span aria-hidden="true" className="text-theme-dim">·</span>
                       <span>
                         {payoutLabel}{' '}
@@ -361,11 +440,11 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
                   <div className="hidden sm:flex items-center gap-5 text-xs tabular-nums text-theme-sub shrink-0">
                     <div>
                       <span className="text-2xs text-theme-dim uppercase block">Stake</span>
-                      <span className="font-semibold text-theme-main">{formatBirr(bet.stake, { suffix: bet.currency })}</span>
+                      <span className="font-mono font-semibold text-theme-main">{formatBirr(bet.stake, { suffix: bet.currency })}</span>
                     </div>
                     <div>
                       <span className="text-2xs text-theme-dim uppercase block">Odds</span>
-                      <span className="font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
+                      <span className="font-mono font-bold text-theme-primary">{bet.totalOdds.toFixed(2)}x</span>
                     </div>
                     <div className="text-right min-w-[6.5rem]">
                       <span className="text-2xs text-theme-dim uppercase block">{payoutLabel}</span>

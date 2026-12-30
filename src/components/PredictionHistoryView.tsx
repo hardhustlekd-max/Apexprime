@@ -89,6 +89,7 @@ import {
   LoadingState,
   PaginationBar,
   SectionHeader,
+  SegmentedTabs,
   Select,
   StatTile,
   TeamName,
@@ -211,11 +212,24 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     () => ClientCache.getCachedImportedEvaluationSync<ImportedEvaluationData>()?.data || null
   );
   const [evalSection, setEvalSection] = usePersistedState<
-    'ALL_MATCHES' | 'MARKET_CALIBRATION' | 'FEATURED_TIPS' | 'VALUE_BETS' | 'BACKTEST_COMPARE'
+    | 'ALL_MATCHES'
+    | 'MARKET_CALIBRATION'
+    | 'FEATURED_TIPS'
+    | 'VALUE_BETS'
+    | 'BACKTEST_COMPARE'
+    | 'BACKTEST'
   >(
     'history.evalSection',
     'ALL_MATCHES'
   );
+  // History vs Backtest split: the old section ids all resolve to Backtest,
+  // where the charts, calibration curves and comparison now live.
+  const resolvedEvalSection: 'ALL_MATCHES' | 'BACKTEST' =
+    evalSection === 'ALL_MATCHES' ? 'ALL_MATCHES' : 'BACKTEST';
+  // Past-acca / value-edge evaluations stay mounted only when their collapsed
+  // section is opened, so opening Backtest adds no new mount fetches.
+  const [featuredEvalOpen, setFeaturedEvalOpen] = useState<boolean>(false);
+  const [valueEvalOpen, setValueEvalOpen] = useState<boolean>(false);
 
   // Export Menu States
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1285,7 +1299,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   ]);
 
   // Build evaluated rows across all markets (including combos) for DB or Imported dataset
-  const { allEvaluatedRows, categoryCounts, skipGatedCount } = useMemo(() => {
+  const { allEvaluatedRows, categoryCounts } = useMemo(() => {
     const counts: Record<HistoryMarketCategory, number> = {
       ALL: 0,
       COMBOS: 0,
@@ -1298,7 +1312,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     };
 
     const rows: EvaluatedRowModel[] = [];
-    let skipGatedCount = 0;
 
     if (importedEvaluation) {
       importedEvaluation.evaluated.forEach((item, idx) => {
@@ -1390,7 +1403,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           marketCategory === 'ALL' &&
           specificMarket === 'AUTO'
         ) {
-          skipGatedCount += 1;
           if (excludeSkipPicks) continue;
         }
 
@@ -1423,7 +1435,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       }
     }
 
-    return { allEvaluatedRows: rows, categoryCounts: counts, skipGatedCount };
+    return { allEvaluatedRows: rows, categoryCounts: counts };
   }, [
     history,
     importedEvaluation,
@@ -1747,7 +1759,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <div className="text-xs font-semibold text-theme-main">
                           Export Full Match &amp; Team Data
                         </div>
-                        <div className="text-2xs text-theme-dim tabular-nums">
+                        <div className="text-xs text-theme-dim tabular-nums">
                           {filteredRows.length !== totalRawCount
                             ? `${exportScope === 'filtered' ? filteredRows.length : totalRawCount} matches selected`
                             : `${totalRawCount} matches ready`}
@@ -1755,7 +1767,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                       </div>
 
                       {filteredRows.length !== totalRawCount && (
-                        <div className="inline-flex items-center rounded-lg border border-theme-subdued bg-theme-surface p-0.5 text-2xs shrink-0">
+                        <div className="inline-flex items-center rounded-lg border border-theme-subdued bg-theme-surface p-0.5 text-xs shrink-0">
                           <button
                             type="button"
                             onClick={() => setExportScope('filtered')}
@@ -1798,7 +1810,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                             Recommended
                           </Badge>
                         </div>
-                        <div className="text-2xs text-theme-sub leading-snug mt-0.5">
+                        <div className="text-xs text-theme-sub leading-snug mt-0.5">
                           Lossless match, full team profiles, H2H, stats &amp; re-importable
                         </div>
                       </div>
@@ -1815,7 +1827,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <div className="text-xs font-semibold text-theme-main">
                           SQLite Database (.db)
                         </div>
-                        <div className="text-2xs text-theme-sub leading-snug mt-0.5">
+                        <div className="text-xs text-theme-sub leading-snug mt-0.5">
                           Normalized 11-table relational DB with indexed queries &amp; summary view
                         </div>
                       </div>
@@ -1832,7 +1844,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <div className="text-xs font-semibold text-theme-main">
                           CSV Spreadsheet (.csv)
                         </div>
-                        <div className="text-2xs text-theme-sub leading-snug mt-0.5">
+                        <div className="text-xs text-theme-sub leading-snug mt-0.5">
                           Flattened columns for Excel/Sheets with team metrics &amp; rules
                         </div>
                       </div>
@@ -1844,185 +1856,97 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         </div>
       </div>
 
-      {/* Top-Level Evaluation Section Selector (Non-Tab Responsive Grid) */}
-      {importedEvaluation ? (
-        <div
-          role="group"
-          aria-label="Switch Imported Prediction Evaluation section"
-          className="grid grid-cols-2 sm:grid-cols-3 gap-2"
-        >
-          {(
-            [
-              {
-                id: 'ALL_MATCHES' as const,
-                label: 'Imported',
-                detail: `${importedEvaluation.evaluated.length.toLocaleString()} matches`,
-                icon: FileSpreadsheet,
-              },
-              {
-                id: 'MARKET_CALIBRATION' as const,
-                label: 'Accuracy Bands',
-                detail: 'Hit rate by %',
-                icon: Target,
-              },
-              {
-                id: 'BACKTEST_COMPARE' as const,
-                label: 'Backtest Compare',
-                detail: 'Old vs latest',
-                icon: GitCompare,
-              },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const activeImportedSection =
-              evalSection === 'MARKET_CALIBRATION' || evalSection === 'BACKTEST_COMPARE'
-                ? evalSection
-                : 'ALL_MATCHES';
-            const isActive = activeImportedSection === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-pressed={isActive}
-                onClick={() => setEvalSection(item.id)}
-                className={`px-3 py-2.5 rounded-xl border text-left transition-colors duration-150 cursor-pointer flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  isActive
-                    ? 'border-theme-primary bg-theme-primary-subtle/50 text-theme-main'
-                    : 'border-theme-subdued bg-theme-card hover:bg-theme-card-elevated text-theme-sub'
-                }`}
-              >
-                <span
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                    isActive
-                      ? 'bg-theme-primary text-theme-primary-text'
-                      : 'bg-theme-subtle text-theme-sub'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-xs sm:text-sm font-semibold text-theme-main truncate">
-                    {item.label}
-                  </span>
-                  <span className="block text-2xs text-theme-dim tabular-nums truncate">
-                    {item.detail}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-        <div
-          role="group"
-          aria-label="Switch Prediction Evaluation section"
-          className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2"
-        >
-          {(
-            [
-              {
-                id: 'ALL_MATCHES' as const,
-                label: 'All Matches',
-                detail: `${history.length.toLocaleString()} settled`,
-                icon: BarChart3,
-              },
-              {
-                id: 'MARKET_CALIBRATION' as const,
-                label: 'Accuracy Bands',
-                detail: 'Hit rate by %',
-                icon: Target,
-              },
-              {
-                id: 'FEATURED_TIPS' as const,
-                label: 'Featured Slips',
-                detail: 'Accumulators',
-                icon: Layers,
-              },
-              {
-                id: 'VALUE_BETS' as const,
-                label: 'Value Edge',
-                detail: 'Odds vs model',
-                icon: TrendingUp,
-              },
-              {
-                id: 'BACKTEST_COMPARE' as const,
-                label: 'Backtest Compare',
-                detail: 'Old vs latest',
-                icon: GitCompare,
-              },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const isActive = evalSection === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-pressed={isActive}
-                onClick={() => setEvalSection(item.id)}
-                className={`px-3 py-2.5 rounded-xl border text-left transition-colors duration-150 cursor-pointer flex items-center gap-2.5 min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  isActive
-                    ? 'border-theme-primary bg-theme-primary-subtle/50 text-theme-main'
-                    : 'border-theme-subdued bg-theme-card hover:bg-theme-card-elevated text-theme-sub'
-                }`}
-              >
-                <span
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                    isActive
-                      ? 'bg-theme-primary text-theme-primary-text'
-                      : 'bg-theme-subtle text-theme-sub'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-xs sm:text-sm font-semibold text-theme-main truncate">
-                    {item.label}
-                  </span>
-                  <span className="block text-2xs text-theme-dim tabular-nums truncate">
-                    {item.detail}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
+      {/* History vs Backtest — settled picks here; charts, calibration and comparison behind Backtest */}
+      <SegmentedTabs<'ALL_MATCHES' | 'BACKTEST'>
+        items={[
+          { id: 'ALL_MATCHES', label: 'History', count: history.length },
+          { id: 'BACKTEST', label: 'Backtest' },
+        ]}
+        value={resolvedEvalSection}
+        onChange={(val) => setEvalSection(val)}
+        variant="subtle"
+        size="xs"
+        fullWidth
+        ariaLabel="History or backtest"
+      />
+
+      {resolvedEvalSection === 'ALL_MATCHES' && (
+        <div className="flex justify-end px-0.5">
+          <button
+            type="button"
+            onClick={() => setEvalSection('BACKTEST')}
+            className="text-xs font-medium text-theme-primary hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent rounded-md"
+          >
+            View backtest &amp; calibration &rarr;
+          </button>
         </div>
       )}
 
-      {evalSection === 'BACKTEST_COMPARE' ? (
-        <BacktestComparisonSection
-          isLoadDataEnabled={isLoadDataEnabled}
-          isLoadDataBlocked={isLoadDataBlocked}
-          onShowToast={onShowToast}
-        />
-      ) : evalSection === 'MARKET_CALIBRATION' ? (
-        isLoading && history.length === 0 && !importedEvaluation ? (
-          <LoadingState label="Loading historical predictions..." minHeight="min-h-[11.25rem]" />
-        ) : (
-          <MarketProbabilityCalibrationSection
-            fixtures={history}
-            importedEvaluation={importedEvaluation}
-            onSelectDetail={onSelectDetail}
+      {resolvedEvalSection === 'BACKTEST' ? (
+        <div className="space-y-2.5">
+          <BacktestComparisonSection
             isLoadDataEnabled={isLoadDataEnabled}
             isLoadDataBlocked={isLoadDataBlocked}
+            onShowToast={onShowToast}
           />
-        )
-      ) : !importedEvaluation && evalSection === 'FEATURED_TIPS' ? (
-        <FeaturedTipsEvaluationSection
-          onSelectDetail={onSelectDetail}
-          refreshKey={refreshKey}
-          reopenEpoch={reopenEpoch}
-          isLoadDataEnabled={isLoadDataEnabled}
-          isLoadDataBlocked={isLoadDataBlocked}
-        />
-      ) : !importedEvaluation && evalSection === 'VALUE_BETS' ? (
-        <ValueBetsEvaluationSection
-          onSelectDetail={onSelectDetail}
-          refreshKey={refreshKey}
-          reopenEpoch={reopenEpoch}
-          isLoadDataEnabled={isLoadDataEnabled}
-          isLoadDataBlocked={isLoadDataBlocked}
-        />
+          {isLoading && history.length === 0 && !importedEvaluation ? (
+            <LoadingState label="Loading historical predictions..." minHeight="min-h-[11.25rem]" />
+          ) : (
+            <MarketProbabilityCalibrationSection
+              fixtures={history}
+              importedEvaluation={importedEvaluation}
+              onSelectDetail={onSelectDetail}
+              isLoadDataEnabled={isLoadDataEnabled}
+              isLoadDataBlocked={isLoadDataBlocked}
+            />
+          )}
+          {!importedEvaluation && (
+            <>
+              <details
+                open={featuredEvalOpen}
+                onToggle={(e) => setFeaturedEvalOpen(e.currentTarget.open)}
+                className="rounded-xl border border-theme-subdued bg-theme-card"
+              >
+                <summary className="cursor-pointer px-3 py-2.5 text-sm font-semibold text-theme-main flex items-center justify-between gap-2 list-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent rounded-xl">
+                  <span>Featured slips — past accumulators</span>
+                  <ChevronDown className={`w-4 h-4 shrink-0 transition-transform ${featuredEvalOpen ? 'rotate-180' : ''}`} />
+                </summary>
+                {featuredEvalOpen && (
+                  <div className="px-3 pb-3 pt-2 border-t border-theme-subdued">
+                    <FeaturedTipsEvaluationSection
+                      onSelectDetail={onSelectDetail}
+                      refreshKey={refreshKey}
+                      reopenEpoch={reopenEpoch}
+                      isLoadDataEnabled={isLoadDataEnabled}
+                      isLoadDataBlocked={isLoadDataBlocked}
+                    />
+                  </div>
+                )}
+              </details>
+              <details
+                open={valueEvalOpen}
+                onToggle={(e) => setValueEvalOpen(e.currentTarget.open)}
+                className="rounded-xl border border-theme-subdued bg-theme-card"
+              >
+                <summary className="cursor-pointer px-3 py-2.5 text-sm font-semibold text-theme-main flex items-center justify-between gap-2 list-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent rounded-xl">
+                  <span>Value edge — past value bets</span>
+                  <ChevronDown className={`w-4 h-4 shrink-0 transition-transform ${valueEvalOpen ? 'rotate-180' : ''}`} />
+                </summary>
+                {valueEvalOpen && (
+                  <div className="px-3 pb-3 pt-2 border-t border-theme-subdued">
+                    <ValueBetsEvaluationSection
+                      onSelectDetail={onSelectDetail}
+                      refreshKey={refreshKey}
+                      reopenEpoch={reopenEpoch}
+                      isLoadDataEnabled={isLoadDataEnabled}
+                      isLoadDataBlocked={isLoadDataBlocked}
+                    />
+                  </div>
+                )}
+              </details>
+            </>
+          )}
+        </div>
       ) : (
         <>
       {/* Evaluation Filter Toolbar + Modal Trigger (Icon-Only Anchored Right) */}
@@ -2039,97 +1963,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-          {(topWinningLeagues.length > 0 ||
-            allTopWinningRefs.length > 0 ||
-            selectedLeague === 'TOP_WINNING') && (
-            <button
-              type="button"
-              onClick={() =>
-                setSelectedLeague((prev) => (prev === 'TOP_WINNING' ? 'ALL' : 'TOP_WINNING'))
-              }
-              aria-pressed={selectedLeague === 'TOP_WINNING'}
-              title={
-                selectedLeague === 'TOP_WINNING'
-                  ? 'Show all leagues'
-                  : `Filter by Top Winning Leagues (${topWinningAggregate.winRate}% avg win)`
-              }
-              className={`h-[2.2rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                selectedLeague === 'TOP_WINNING'
-                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
-              }`}
-            >
-              <Trophy
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  selectedLeague === 'TOP_WINNING' ? 'text-theme-primary' : 'text-theme-success'
-                }`}
-              />
-              <span className="hidden sm:inline">Top Winning</span>
-              <span className="sm:hidden">Top</span>
-              <span className="tabular-nums opacity-75">
-                {canonicalTopWinningCount}
-              </span>
-            </button>
-          )}
-
-          {(mostLosingLeagues.length > 0 ||
-            allMostLosingRefs.length > 0 ||
-            selectedLeague === 'EXCLUDE_LOSING') && (
-            <button
-              type="button"
-              onClick={() =>
-                setSelectedLeague((prev) =>
-                  prev === 'EXCLUDE_LOSING' ? 'ALL' : 'EXCLUDE_LOSING'
-                )
-              }
-              aria-pressed={selectedLeague === 'EXCLUDE_LOSING'}
-              title={
-                selectedLeague === 'EXCLUDE_LOSING'
-                  ? 'Include all leagues'
-                  : `Exclude ${canonicalMostLosingCount} most losing leagues (${mostLosingAggregate.lossRate}% avg loss)`
-              }
-              className={`h-[2.2rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                selectedLeague === 'EXCLUDE_LOSING'
-                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
-              }`}
-            >
-              <Ban
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  selectedLeague === 'EXCLUDE_LOSING' ? 'text-theme-primary' : 'text-theme-danger'
-                }`}
-              />
-              <span className="hidden sm:inline">Excl. Losing</span>
-              <span className="sm:hidden">Excl.</span>
-              <span className="tabular-nums opacity-75">
-                {canonicalMostLosingCount}
-              </span>
-            </button>
-          )}
-
-          {skipGatedCount > 0 && marketCategory === 'ALL' && specificMarket === 'AUTO' && (
-            <button
-              type="button"
-              onClick={() => setExcludeSkipPicks((prev) => !prev)}
-              aria-pressed={excludeSkipPicks}
-              title={
-                excludeSkipPicks
-                  ? `Excluded ${skipGatedCount} low-conviction SKIP picks from accuracy; click to include`
-                  : `Showing all ${skipGatedCount} low-conviction SKIP picks; click to exclude`
-              }
-              className={`h-[2.2rem] px-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors inline-flex items-center gap-1 border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                excludeSkipPicks
-                  ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
-                  : 'bg-theme-card border-theme-subdued text-theme-sub hover:text-theme-main hover:bg-theme-subtle font-medium'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">{excludeSkipPicks ? 'Excl. SKIP' : 'Incl. SKIP'}</span>
-              <span className="sm:hidden">SKIP</span>
-              <span className="tabular-nums opacity-75">{skipGatedCount}</span>
-            </button>
-          )}
-
           {hasActiveFilters && (
             <button
               type="button"
@@ -2161,7 +1994,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
           >
             <SlidersHorizontal className="w-4 h-4 shrink-0" />
             {activeFilterCount > 0 && (
-              <span className="h-[1.125rem] min-w-[1.125rem] px-1 rounded-md bg-theme-primary text-theme-primary-text text-2xs font-bold tabular-nums inline-flex items-center justify-center leading-none">
+              <span className="h-[1.125rem] min-w-[1.125rem] px-1 rounded-md bg-theme-primary text-theme-primary-text text-xs font-bold tabular-nums inline-flex items-center justify-center leading-none">
                 {activeFilterCount}
               </span>
             )}
@@ -2454,12 +2287,12 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         <span className="text-xs font-semibold text-theme-main">
                           Learned League Rules Inspector
                         </span>
-                        <span className="text-2xs text-theme-sub tabular-nums">
+                        <span className="text-xs text-theme-sub tabular-nums">
                           {leagueRules.filter((r) => r.source === 'EMPIRICAL_BLENDED').length} Empirical ·{' '}
                           {leagueRules.filter((r) => r.source === 'TIER_PRIOR').length} Tier Prior
                         </span>
                         {leagueRulesImpact && (
-                          <span className="text-2xs text-theme-dim tabular-nums">
+                          <span className="text-xs text-theme-dim tabular-nums">
                             · Walk-Forward Tip {(leagueRulesImpact.baselineTipHitRate * 100).toFixed(1)}% →{' '}
                             <strong className="text-theme-success font-semibold">
                               {(leagueRulesImpact.ruleTipHitRate * 100).toFixed(1)}%
@@ -2540,7 +2373,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                   ) : (
                     <div className="overflow-x-auto max-h-[22rem]">
                       <table className="w-full text-left border-collapse text-xs tabular-nums">
-                        <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-2xs font-semibold text-theme-sub uppercase tracking-wide">
+                        <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-xs font-semibold text-theme-sub uppercase tracking-wide">
                           <tr>
                             <th className="py-2 px-3">League</th>
                             <th className="py-2 px-2">Tier</th>
@@ -2565,7 +2398,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                                   <div className="font-medium text-theme-main truncate max-w-[14rem]">
                                     {rule.league_name}
                                   </div>
-                                  <div className="text-2xs text-theme-dim">{rule.league_id}</div>
+                                  <div className="text-xs text-theme-dim">{rule.league_id}</div>
                                 </td>
                                 <td className="py-2 px-2 whitespace-nowrap">
                                   <Badge variant={badgeVariant} size="xs">
@@ -2622,7 +2455,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                         </tbody>
                       </table>
                       {filteredLeagueRules.length > 20 && (
-                        <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
+                        <div className="px-3 py-1.5 text-xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
                           <span>
                             Showing {showAllLeagueRules ? filteredLeagueRules.length : 20} of {filteredLeagueRules.length} leagues.
                           </span>
@@ -2678,7 +2511,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                       <span className="text-xs font-semibold text-theme-main">
                         Win / Loss League Rankings Inspector
                       </span>
-                      <span className="text-2xs text-theme-sub tabular-nums">
+                      <span className="text-xs text-theme-sub tabular-nums">
                         {persistedRankings?.topWinningCount ?? 0} Top Winning ·{' '}
                         {persistedRankings?.mostLosingCount ?? 0} Most Losing ·{' '}
                         {persistedRankings?.totalLeagues ?? 0} Tracked
@@ -2751,7 +2584,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                             }`}
                           >
                             <span className="whitespace-nowrap">{item.label}</span>
-                            <span className="text-2xs tabular-nums opacity-80">{item.count}</span>
+                            <span className="text-xs tabular-nums opacity-80">{item.count}</span>
                           </button>
                         );
                       })}
@@ -2778,7 +2611,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 ) : (
                   <div className="overflow-x-auto max-h-[22rem]">
                     <table className="w-full text-left border-collapse text-xs tabular-nums">
-                      <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-2xs font-semibold text-theme-sub uppercase tracking-wide">
+                      <thead className="sticky top-0 z-10 bg-theme-card-elevated border-b border-theme-subdued text-xs font-semibold text-theme-sub uppercase tracking-wide">
                         <tr>
                           <th className="py-2 px-3">Rank</th>
                           <th className="py-2 px-2">League</th>
@@ -2840,7 +2673,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                                 <div className="font-medium text-theme-main truncate max-w-[15rem]">
                                   {row.leagueName}
                                 </div>
-                                <div className="text-2xs text-theme-dim">
+                                <div className="text-xs text-theme-dim">
                                   {row.leagueCode}
                                   {row.country ? ` · ${row.country}` : ''}
                                 </div>
@@ -2879,7 +2712,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                       </tbody>
                     </table>
                     {filteredPersistedRankings.length > 20 && (
-                      <div className="px-3 py-1.5 text-2xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
+                      <div className="px-3 py-1.5 text-xs text-theme-dim border-t border-theme-subdued bg-theme-card-elevated flex items-center justify-between gap-2">
                         <span>
                           Showing {showAllPersistedRankings ? filteredPersistedRankings.length : 20} of {filteredPersistedRankings.length} leagues.
                         </span>

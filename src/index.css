@@ -8,30 +8,35 @@
    ========================================================================== */
 @theme {
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --font-mono: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  /* Phase 1 (quiet pitch): real JetBrains Mono for telemetry/numbers.
+     Loaded in index.html (500;700, display=swap). */
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --text-2xs: 0.65625rem;
-  --text-2xs--line-height: 0.875rem;
-  --text-xs: 0.71875rem;
+  /* Phase 1 type scale (spec values; rem at the 16px root set below):
+     2xs is kept ONLY for uppercase micro-labels — never for meaningful text. */
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1rem; /* 12px floor (Quiet pitch): 2xs == xs, kept only for uppercase micro-labels */
+  --text-xs: 0.75rem;
   --text-xs--line-height: 1rem;
-  --text-sm: 0.78125rem;
-  --text-sm--line-height: 1.125rem;
-  --text-base: 0.84375rem;
-  --text-base--line-height: 1.25rem;
-  --text-lg: 0.96875rem;
-  --text-lg--line-height: 1.375rem;
-  --text-xl: 1.15625rem;
-  --text-xl--line-height: 1.4375rem;
+  --text-sm: 0.84375rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.90625rem;
+  --text-base--line-height: 1.375rem;
+  --text-lg: 1.03125rem;
+  --text-lg--line-height: 1.5rem;
+  --text-xl: 1.1875rem;
+  --text-xl--line-height: 1.625rem;
   --text-2xl: 1.375rem;
   --text-2xl--line-height: 1.65rem;
 
+  /* Phase 1 radii: sm 8 / md 12 / lg 16 / xl 20 / 2xl 24 / 3xl 28px. */
   --radius-xs: 0.1875rem;
-  --radius-sm: 0.25rem;
-  --radius-md: 0.375rem;
-  --radius-lg: 0.4375rem;
-  --radius-xl: 0.5625rem;
-  --radius-2xl: 0.75rem;
-  --radius-3xl: 0.875rem;
+  --radius-sm: 0.5rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 1rem;
+  --radius-xl: 1.25rem;
+  --radius-2xl: 1.5rem;
+  --radius-3xl: 1.75rem;
   --radius-full: 9999px;
 }
 
@@ -69,19 +74,20 @@
     --primitive-black: #000000;
 
     --font-family-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-    --font-family-mono: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-    --font-size-base: 16.5px;
-    --font-line-height-base: 1.45rem;
+    --font-family-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    /* Phase 1: 16px root so the @theme rem scale above computes to its spec px values. */
+    --font-size-base: 16px;
+    --font-line-height-base: 1.5rem;
 
     --hairline: 1px;
 
     --radius-xs: 0.1875rem;
-    --radius-sm: 0.25rem;
-    --radius-md: 0.375rem;
-    --radius-lg: 0.4375rem;
-    --radius-xl: 0.5625rem;
-    --radius-2xl: 0.75rem;
-    --radius-3xl: 0.875rem;
+    --radius-sm: 0.5rem;
+    --radius-md: 0.75rem;
+    --radius-lg: 1rem;
+    --radius-xl: 1.25rem;
+    --radius-2xl: 1.5rem;
+    --radius-3xl: 1.75rem;
     --radius-full: 9999px;
 
     --duration-fast: 140ms;
@@ -148,6 +154,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 16px -8px rgba(0, 0, 0, 0.45);
 
     --accent-default: #10d484;
     --logo-ball-base: #061710;
@@ -157,10 +164,12 @@
     --accent-text: #04130c;
     --accent-subtle: rgba(16, 212, 132, 0.12);
 
-    --model-pick: #10d484;
+    /* Phase 1: model-pick is a distinct signal, not the accent.
+       Rule: accent = action, model-pick = model signal, success = confirmation. */
+    --model-pick: #00c389;
     --model-pick-text: #04130c;
     --status-live: #e5484d;
-    --status-success: #10d484;
+    --status-success: #22c55e;
     --status-warning: #f0b429;
     --status-danger: #ff6369;
     --status-info: #4ea8de;
@@ -182,7 +191,11 @@
 
     --text-primary: #111619;
     --text-secondary: #49545c;
-    --text-muted: #6c7780;
+    /* Phase 1: darkened one step for AA on subtle/card (was #6c7780, 4.04:1 on
+       #eff1f3). Now 5.12:1 on #eff1f3, 5.80:1 on #ffffff.
+       RULE: never put muted text on a subtle surface in light mode — use
+       --text-secondary there instead. (Documentary ban; usages not refactored here.) */
+    --text-muted: #5b6770;
     --text-inverse: #ffffff;
 
     --border-default: rgba(17, 22, 25, 0.11);
@@ -192,6 +205,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(17, 22, 25, 0.04);
     --shadow-elevated: 0 8px 28px -8px rgba(17, 22, 25, 0.12);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 16px -8px rgba(0, 0, 0, 0.12);
 
     --accent-default: #057a55;
     --logo-ball-base: #0c4732;
@@ -201,7 +215,7 @@
     --accent-text: #ffffff;
     --accent-subtle: rgba(5, 122, 85, 0.09);
 
-    --model-pick: #057a55;
+    --model-pick: #00875f;
     --model-pick-text: #ffffff;
     --status-live: #dc2626;
     --status-success: #057a55;
@@ -227,7 +241,9 @@
 
     --text-primary: #11151d;
     --text-secondary: #4a5363;
-    --text-muted: #6c7585;
+    /* Phase 1: darkened one step (was #6c7585, 4.11:1 on #eff1f5).
+       Now 5.06:1 on #eff1f5, 5.72:1 on #ffffff. See muted-on-subtle ban above. */
+    --text-muted: #5b6873;
     --text-inverse: #ffffff;
 
     --border-default: rgba(17, 21, 29, 0.11);
@@ -237,6 +253,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(17, 21, 29, 0.04);
     --shadow-elevated: 0 8px 28px -8px rgba(17, 21, 29, 0.12);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 16px -8px rgba(0, 0, 0, 0.12);
 
     --accent-default: #be123c;
     --logo-ball-base: #6b1028;
@@ -246,7 +263,10 @@
     --accent-text: #ffffff;
     --accent-subtle: rgba(190, 18, 60, 0.09);
 
-    --model-pick: #057a55;
+    /* Phase 1: mint model-pick, palette-stable. Light uses #00875f, NOT the
+       suggested #00b386 — #00b386 is 2.69:1 as text on a white card (fails AA);
+       #00875f is 4.53:1 on #ffffff. */
+    --model-pick: #00875f;
     --model-pick-text: #ffffff;
     --status-live: #dc2626;
     --status-success: #057a55;
@@ -280,6 +300,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 16px -8px rgba(0, 0, 0, 0.45);
 
     --accent-default: #f43f5e;
     --logo-ball-base: #1c070e;
@@ -289,7 +310,9 @@
     --accent-text: #ffffff;
     --accent-subtle: rgba(244, 63, 94, 0.12);
 
-    --model-pick: #10d484;
+    /* Phase 1: model-pick stays mint, now #00e599 (was #10d484 = accent-adjacent).
+       11.11:1 as text on #12141a; #04130c on it is 11.48:1. */
+    --model-pick: #00e599;
     --model-pick-text: #04130c;
     --status-live: #e5484d;
     --status-success: #10d484;
@@ -315,7 +338,9 @@
 
     --text-primary: #171511;
     --text-secondary: #534e44;
-    --text-muted: #767063;
+    /* Phase 1: darkened one step (was #767063, 4.21:1 on #f0ede7).
+       Now 5.43:1 on #f0ede7, 6.34:1 on #ffffff. See muted-on-subtle ban above. */
+    --text-muted: #655f52;
     --text-inverse: #ffffff;
 
     --border-default: rgba(23, 21, 17, 0.11);
@@ -325,6 +350,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(23, 21, 17, 0.04);
     --shadow-elevated: 0 8px 28px -8px rgba(23, 21, 17, 0.12);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 16px -8px rgba(0, 0, 0, 0.12);
 
     --accent-default: #9a4d09;
     --logo-ball-base: #5c3008;
@@ -334,7 +360,7 @@
     --accent-text: #ffffff;
     --accent-subtle: rgba(154, 77, 9, 0.09);
 
-    --model-pick: #057a55;
+    --model-pick: #00875f;
     --model-pick-text: #ffffff;
     --status-live: #dc2626;
     --status-success: #057a55;
@@ -368,6 +394,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 16px -8px rgba(0, 0, 0, 0.45);
 
     --accent-default: #eab308;
     --logo-ball-base: #1a1305;
@@ -377,10 +404,12 @@
     --accent-text: #0d0c08;
     --accent-subtle: rgba(234, 179, 8, 0.12);
 
-    --model-pick: #10d484;
+    /* Phase 1: jade model-pick #10b981 (was #10d484 = accent/success green).
+       7.27:1 as text on #141412; #04130c on it is 7.50:1. */
+    --model-pick: #10b981;
     --model-pick-text: #04130c;
     --status-live: #e5484d;
-    --status-success: #10d484;
+    --status-success: #22c55e;
     --status-warning: #f0b429;
     --status-danger: #ff6369;
     --status-info: #4ea8de;
@@ -403,7 +432,9 @@
 
     --text-primary: #141712;
     --text-secondary: #4a5245;
-    --text-muted: #6e7868;
+    /* Phase 1: darkened one step (was #6e7868, 4.04:1 on #edf1eb).
+       Now 5.13:1 on #edf1eb, 5.86:1 on #ffffff. See muted-on-subtle ban above. */
+    --text-muted: #5d6857;
     --text-inverse: #ffffff;
 
     --border-default: rgba(20, 23, 18, 0.11);
@@ -413,6 +444,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(20, 23, 18, 0.04);
     --shadow-elevated: 0 8px 28px -8px rgba(20, 23, 18, 0.12);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 16px -8px rgba(0, 0, 0, 0.12);
 
     --accent-default: #3f6212;
     --logo-ball-base: #2d470d;
@@ -422,7 +454,10 @@
     --accent-text: #ffffff;
     --accent-subtle: rgba(63, 98, 18, 0.09);
 
-    --model-pick: #3f6212;
+    /* Phase 1: model-pick #2f7d32 — greener/darker than the olive accent
+       #3f6212, and distinct from success #3f6212 (success stays = accent here;
+       it never equalled model-pick). 5.12:1 as text on #ffffff. */
+    --model-pick: #2f7d32;
     --model-pick-text: #ffffff;
     --status-live: #dc2626;
     --status-success: #3f6212;
@@ -456,6 +491,7 @@
     --glass-specular: none;
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
     --shadow-elevated: 0 8px 28px -8px rgba(0, 0, 0, 0.55);
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 16px -8px rgba(0, 0, 0, 0.45);
 
     --accent-default: #b8ee2d;
     --logo-ball-base: #121b05;
@@ -465,8 +501,10 @@
     --accent-text: #0b0f06;
     --accent-subtle: rgba(184, 238, 45, 0.12);
 
-    --model-pick: #b8ee2d;
-    --model-pick-text: #0b0f06;
+    /* Phase 1: model-pick #00c389 (was #b8ee2d = accent/success volt).
+       8.03:1 as text on #121511; #04130c on it is 8.31:1. */
+    --model-pick: #00c389;
+    --model-pick-text: #04130c;
     --status-live: #e5484d;
     --status-success: #b8ee2d;
     --status-warning: #f0b429;
@@ -498,8 +536,9 @@
     margin: 0;
     padding: 0;
     font-family: var(--font-family-sans);
+    /* Phase 1: body 14.5px (var(--text-base)), line-height 1.5. */
     font-size: var(--text-base);
-    line-height: var(--text-base--line-height);
+    line-height: 1.5;
     font-variant-numeric: tabular-nums;
     color: var(--text-primary);
     background-color: var(--bg-primary);
@@ -539,9 +578,12 @@
     letter-spacing: -0.02em;
   }
 
+  /* Phase 1: real JetBrains Mono (loaded in index.html). .font-mono is for
+     odds, probabilities, scores, money; .tabular-nums keeps mono tabular
+     figures wherever numeric alignment is used. */
   .font-mono,
   .tabular-nums {
-    font-family: var(--font-family-sans);
+    font-family: var(--font-family-mono);
     font-variant-numeric: tabular-nums;
   }
 
@@ -793,4 +835,8 @@
   .ring-theme-accent { --tw-ring-color: var(--accent-default); }
   .shadow-theme-sm { box-shadow: var(--shadow-card); }
   .shadow-theme-md { box-shadow: var(--shadow-elevated); }
+  /* Phase 1: soft card-on-canvas shadow (light: 0 1px 2px rgba(0,0,0,.06),
+     0 4px 16px -8px rgba(0,0,0,.12); dark variant uses the theme's card/
+     elevated alphas). Keep --shadow-elevated for sheets/modals only. */
+  .shadow-theme-soft { box-shadow: var(--shadow-soft); }
 }

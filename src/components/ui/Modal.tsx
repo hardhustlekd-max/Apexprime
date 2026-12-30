@@ -135,7 +135,7 @@ export const Modal: React.FC<ModalProps> = React.memo(({
             <button
               type="button"
               onClick={onClose}
-              className="w-[2rem] h-[2rem] rounded-lg hover:bg-theme-subtle text-theme-sub hover:text-theme-main transition-colors duration-150 cursor-pointer flex items-center justify-center active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+              className="w-[2rem] h-[2rem] rounded-lg hover:bg-theme-subtle text-theme-sub hover:text-theme-main transition-colors duration-150 cursor-pointer flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
               aria-label={closeLabel}
             >
               <X className="w-4 h-4 stroke-[2]" />

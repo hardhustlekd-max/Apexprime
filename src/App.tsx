@@ -9,6 +9,8 @@ import { ErrorLogModal } from './components/ErrorLogModal.js';
 import { BottomNavDock } from './components/BottomNavDock.js';
 import { SyncLockOverlay } from './components/SyncLockOverlay.js';
 import { BetSlipDrawer } from './components/BetSlipDrawer.js';
+import { Onboarding, hasSeenOnboarding } from './components/Onboarding.js';
+import { FloatingBetSlipButton } from './components/FloatingBetSlipButton.js';
 import { PublicLandingPage } from './components/PublicLandingPage.js';
 import { AccountManagementModal } from './components/AccountManagementModal.js';
 
@@ -145,9 +147,17 @@ export default function App() {
     return saved === 'light' ? 'light' : 'dark';
   });
   const [, startTransition] = useTransition();
-  const [activeTab, setActiveTab] = useState<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>(() =>
-    getRootWorkspaceState('activeTab', 'FIXTURES')
-  );
+  const [activeTab, setActiveTab] = useState<'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'>(() => {
+    // Deep-linkable tabs (§4.1): #history etc. wins over the persisted tab.
+    const hash = typeof window !== 'undefined' ? window.location.hash.replace('#', '').toUpperCase() : '';
+    const byHash: Record<string, 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS'> = {
+      TODAY: 'FIXTURES', FIXTURES: 'FIXTURES', TIPS: 'ACCAS', ACCAS: 'ACCAS',
+      TABLE: 'STANDINGS', STANDINGS: 'STANDINGS', HISTORY: 'HISTORY', BETS: 'BETS',
+    };
+    return byHash[hash] ?? getRootWorkspaceState('activeTab', 'FIXTURES');
+  });
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(() => !hasSeenOnboarding());
+  const [isSlipOpen, setIsSlipOpen] = useState<boolean>(true);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const [historyOpenEpoch] = useState<number>(1);
@@ -173,6 +183,10 @@ export default function App() {
         activeScope: activeScopeRef.current,
       });
       activeTabRef.current = tab;
+      try {
+        const label = tab === 'FIXTURES' ? 'today' : tab.toLowerCase();
+        window.history.replaceState(null, '', `#${label}`);
+      } catch {}
       startTransition(() => {
         setActiveTab(tab);
       });
@@ -276,7 +290,7 @@ export default function App() {
     getRootWorkspaceState('searchQuery', '')
   );
   const [viewMode, setViewMode] = useState<'WIREFRAME' | 'CARDS'>(() =>
-    getRootWorkspaceState('viewMode', 'WIREFRAME')
+    getRootWorkspaceState('viewMode', 'CARDS')
   );
   const [isLeagueModalOpen, setIsLeagueModalOpen] = useState<boolean>(() =>
     getRootWorkspaceState('isLeagueModalOpen', false)
@@ -2444,7 +2458,7 @@ export default function App() {
                 </div>
               )}
               {(activeTab === 'FIXTURES' || visitedTabs.has('FIXTURES')) && (
-                <div className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${activeTab !== 'FIXTURES' ? 'hidden' : ''} ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${activeTab !== 'FIXTURES' ? 'hidden' : ''}`}>
                   {/* Master Feed Column */}
                   <div className="col-span-12 lg:col-span-7 xl:col-span-7 min-w-0">
                     <FixturesList
@@ -2505,7 +2519,7 @@ export default function App() {
               )}
 
               {activeTab === 'ACCAS' && (
-                <div className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`max-w-4xl mx-auto w-full`}>
                   <DailyFeaturedTip
                     onSelectDetail={handleSelectFixture}
                     onAddSelection={handleToggleSelection}
@@ -2519,7 +2533,7 @@ export default function App() {
               )}
 
               {activeTab === 'STANDINGS' && (
-                <div className={`max-w-6xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`max-w-6xl mx-auto w-full`}>
                   <LeagueStandings
                     selectedLeague={selectedLeague}
                     onSelectLeague={handleSelectLeague}
@@ -2532,7 +2546,7 @@ export default function App() {
               )}
 
               {activeTab === 'HISTORY' && (
-                <div className={`max-w-5xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`max-w-5xl mx-auto w-full`}>
                   <Suspense fallback={<LazyViewFallback />}>
                     <PredictionHistoryView
                       isProcessingActive={isProcessingActive}
@@ -2550,9 +2564,10 @@ export default function App() {
               )}
 
               {(activeTab === 'BETS' || visitedTabs.has('BETS')) && (
-                <div className={`max-w-4xl mx-auto w-full ${activeTab !== 'BETS' ? 'hidden' : ''} ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`max-w-4xl mx-auto w-full ${activeTab !== 'BETS' ? 'hidden' : ''}`}>
                   <Suspense fallback={<LazyViewFallback />}>
                     <BetsView
+                      onGoToFixtures={() => handleSelectTab('FIXTURES')}
                       onSelectDetail={handleSelectFixture}
                       refreshKey={betsRefreshVersion}
                       isLoadDataEnabled={isDataInteractive}
@@ -2591,14 +2606,26 @@ export default function App() {
         />
       </Suspense>
 
+      {/* Persistent slip affordance (§4.1): floating button while the drawer is closed */}
+      {betSelections.length > 0 && !isSlipOpen && (
+        <FloatingBetSlipButton
+          count={betSelections.length}
+          totalOdds={betSelections.reduce((acc, sel) => acc * Math.max(1.01, sel.odds), 1.0)}
+          onOpen={() => setIsSlipOpen(true)}
+        />
+      )}
+
       {/* Floating Bet Slip Builder Tray */}
       {betSelections.length > 0 && (
         <BetSlipDrawer
+          isOpen={isSlipOpen}
+          onClose={() => setIsSlipOpen(false)}
           selections={betSelections}
           onRemoveSelection={handleRemoveSelection}
           onClearSelections={handleClearSelections}
           onSelectDetail={handleOpenDetailModal}
           onBetPlaced={() => {
+            setIsSlipOpen(false);
             triggerSavedOverlay('Bet Placed');
             if (isLoadDataEnabled) {
               forceNextFixturesRefreshRef.current = true;
@@ -2680,6 +2707,9 @@ export default function App() {
           onShowToast={showNotification}
         />
       )}
+
+      {/* First-run onboarding (§4.2): once, skippable, ~30 seconds */}
+      {showOnboarding && <Onboarding onDone={() => setShowOnboarding(false)} />}
 
       {/* Floating Bottom Navigation Dock (Mobile Only) */}
       <BottomNavDock

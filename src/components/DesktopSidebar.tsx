@@ -71,7 +71,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
                 : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
-            <span className="truncate whitespace-nowrap">Predictions &amp; Live</span>
+            <span className="truncate whitespace-nowrap">Today</span>
             {liveMatchesCount > 0 ? (
               <span className="text-xs leading-none tabular-nums font-semibold shrink-0 text-theme-live">
                 {liveMatchesCount}
@@ -94,7 +94,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
                 : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
-            <span className="truncate whitespace-nowrap">Accumulators</span>
+            <span className="truncate whitespace-nowrap">Tips</span>
           </button>
 
           <button
@@ -106,7 +106,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
                 : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
-            <span className="truncate whitespace-nowrap">Standings Table</span>
+            <span className="truncate whitespace-nowrap">Table</span>
           </button>
 
           <button
@@ -118,7 +118,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
                 : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
-            <span className="truncate whitespace-nowrap">Prediction History</span>
+            <span className="truncate whitespace-nowrap">History</span>
           </button>
 
           <button
@@ -130,7 +130,7 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = React.memo(({
                 : 'text-theme-sub hover:bg-theme-subtle/70 hover:text-theme-main font-medium'
             }`}
           >
-            <span className="truncate whitespace-nowrap">My Bets</span>
+            <span className="truncate whitespace-nowrap">Bets</span>
           </button>
         </nav>
 

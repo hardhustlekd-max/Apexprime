@@ -120,7 +120,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
                 key={`page-${item}`}
                 type="button"
                 onClick={() => onPageChange(item)}
-                className={`w-[1.625rem] h-[1.625rem] flex items-center justify-center rounded-lg text-xs transition-all cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                className={`w-[1.625rem] h-[1.625rem] flex items-center justify-center rounded-lg text-xs transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   item === currentPage
                     ? 'bg-theme-subtle text-theme-main border border-theme-subdued font-semibold'
                     : 'text-theme-dim hover:bg-theme-subtle hover:text-theme-main font-medium'

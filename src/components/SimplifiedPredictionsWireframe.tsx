@@ -34,6 +34,17 @@ interface SimplifiedPredictionsWireframeProps {
   onAddSelection?: (selection: BetSelection) => void;
   selectedMarketByFixture?: ReadonlyMap<string, string>;
   selectedSelections?: BetSelection[];
+  /** League-level pagination, shared with Cards mode (owned by FixturesList). */
+  leaguePage: number;
+  onLeaguePageChange: (page: number) => void;
+  leaguePageSize: number;
+  onLeaguePageSizeChange: (size: number) => void;
+  /** Per-league fixture pages, shared with Cards mode. */
+  groupPages: Record<string, number>;
+  onGroupPageChange: (headerKey: string, page: number) => void;
+  onGroupPagesReset: () => void;
+  groupPageSize: number;
+  onGroupPageSizeChange: (size: number) => void;
 }
 
 interface FixtureRowProps {
@@ -700,21 +711,21 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
   onAddSelection,
   selectedMarketByFixture,
   selectedSelections = [],
+  leaguePage,
+  onLeaguePageChange,
+  leaguePageSize,
+  onLeaguePageSizeChange,
+  groupPages,
+  onGroupPageChange,
+  onGroupPagesReset,
+  groupPageSize,
+  onGroupPageSizeChange,
 }) => {
   const listTopRef = useRef<HTMLDivElement>(null);
   const [currentPage, setCurrentPage] = usePersistedState<number>('wireframe.currentPage', 1);
   const [pageSize, setPageSize] = usePersistedState<number>('wireframe.pageSize', 10);
-  const [leagueListPage, setLeagueListPage] = usePersistedState<number>('wireframe.leagueListPage', 1);
-  const [leagueListPageSize, setLeagueListPageSize] = usePersistedState<number>(
-    'wireframe.leagueListPageSize',
-    10
-  );
   const [expandedLeagues, setExpandedLeagues] = usePersistedState<Record<string, boolean>>(
     'wireframe.expandedLeagues',
-    {}
-  );
-  const [leaguePages, setLeaguePages] = usePersistedState<Record<string, number>>(
-    'wireframe.leaguePages',
     {}
   );
   const favorites = useFavoriteLeagues();
@@ -867,10 +878,10 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
 
     if (filterChanged || populatedSigChanged) {
       setCurrentPage(1);
-      setLeagueListPage(1);
-      setLeaguePages({});
+      onLeaguePageChange(1);
+      onGroupPagesReset();
     }
-  }, [marketFilter, sortBy, leagueGroupsSignature, setCurrentPage, setLeagueListPage, setLeaguePages]);
+  }, [marketFilter, sortBy, leagueGroupsSignature, setCurrentPage, onLeaguePageChange, onGroupPagesReset]);
 
   const toggleLeagueExpand = useCallback((headerKey: string) => {
     setExpandedLeagues((prev) => ({
@@ -889,26 +900,26 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
   }, [totalPages, currentPage]);
 
   const paginatedFixtures = useMemo(() => {
-    const startIndex = (safeCurrentPage - 1) * pageSize;
-    return orderedFixtures.slice(startIndex, startIndex + pageSize);
+    return orderedFixtures.slice(0, safeCurrentPage * pageSize);
   }, [orderedFixtures, safeCurrentPage, pageSize]);
 
-  const startItemIndex = orderedFixtures.length === 0 ? 0 : (safeCurrentPage - 1) * pageSize + 1;
+  const startItemIndex = orderedFixtures.length === 0 ? 0 : 1;
   const endItemIndex = Math.min(safeCurrentPage * pageSize, orderedFixtures.length);
 
-  const totalLeaguePages = Math.max(1, Math.ceil(groupedByLeague.length / leagueListPageSize));
-  const safeLeagueListPage = Math.min(leagueListPage, totalLeaguePages);
+  const totalLeaguePages = Math.max(1, Math.ceil(groupedByLeague.length / leaguePageSize));
+  const safeLeagueListPage = Math.min(leaguePage, totalLeaguePages);
 
   useEffect(() => {
-    if (leagueListPage > totalLeaguePages && totalLeaguePages > 0) {
-      setLeagueListPage(totalLeaguePages);
+    if (leaguePage > totalLeaguePages && totalLeaguePages > 0) {
+      onLeaguePageChange(totalLeaguePages);
     }
-  }, [totalLeaguePages, leagueListPage]);
+  }, [totalLeaguePages, leaguePage, onLeaguePageChange]);
 
-  const leagueStartIdx = (safeLeagueListPage - 1) * leagueListPageSize;
+  // "Load more" semantics: page N shows leagues 1..N*pageSize (cumulative append),
+  // shared with Cards mode — one pagination state for both modes.
   const paginatedLeagues = useMemo(() => {
-    return groupedByLeague.slice(leagueStartIdx, leagueStartIdx + leagueListPageSize);
-  }, [groupedByLeague, leagueStartIdx, leagueListPageSize]);
+    return groupedByLeague.slice(0, safeLeagueListPage * leaguePageSize);
+  }, [groupedByLeague, safeLeagueListPage, leaguePageSize]);
 
   const groupMetaByHeaderKey = useMemo(() => {
     const meta = new Map<
@@ -917,6 +928,12 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         isFavLeague: boolean;
         groupRanking: LeagueOptionDTO | null;
         ruleBadge: ReturnType<typeof formatLeagueRuleBadge>;
+        bestPick: {
+          label: string;
+          shortLabel?: string;
+          probabilityFormatted: string;
+          probabilityPercent: number;
+        } | null;
       }
     >();
     for (const group of paginatedLeagues) {
@@ -926,18 +943,31 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
         group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
         resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
       const ruleBadge = formatLeagueRuleBadge(groupRule);
+      let bestPick: {
+        label: string;
+        shortLabel?: string;
+        probabilityFormatted: string;
+        probabilityPercent: number;
+      } | null = null;
+      for (const f of group.fixtures) {
+        const cand = f.highestPick ?? f.authoritativePick;
+        if (cand && (!bestPick || cand.probabilityPercent > bestPick.probabilityPercent)) {
+          bestPick = cand;
+        }
+      }
       meta.set(group.headerKey, {
         isFavLeague,
         groupRanking,
         ruleBadge,
+        bestPick,
       });
     }
     return meta;
   }, [paginatedLeagues, favorites, resolveGroupRanking]);
 
-  const leagueStartDisplay = groupedByLeague.length === 0 ? 0 : leagueStartIdx + 1;
+  const leagueStartDisplay = groupedByLeague.length === 0 ? 0 : 1;
   const leagueEndDisplay = Math.min(
-    safeLeagueListPage * leagueListPageSize,
+    safeLeagueListPage * leaguePageSize,
     groupedByLeague.length
   );
 
@@ -1070,7 +1100,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                 <button
                   type="button"
                   onClick={handleToggleAllLeagues}
-                  className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                  className="min-h-11 inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                 >
                   <span>{areAllLeaguesExpanded ? 'Collapse all' : 'Expand all'}</span>
                 </button>
@@ -1083,11 +1113,11 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
             const isCollapsed = !isExpanded;
             const panelId = `league-accordion-${group.headerKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
             const totalGroupMatches = group.fixtures.length;
-            const showLeaguePagination = totalGroupMatches > pageSize;
-            const totalGroupPages = Math.max(1, Math.ceil(totalGroupMatches / pageSize));
-            const rawGroupPage = leaguePages[group.headerKey] || 1;
+            const showLeaguePagination = totalGroupMatches > groupPageSize;
+            const totalGroupPages = Math.max(1, Math.ceil(totalGroupMatches / groupPageSize));
+            const rawGroupPage = groupPages[group.headerKey] || 1;
             const safeGroupPage = Math.min(rawGroupPage, totalGroupPages);
-            const groupStartIdx = (safeGroupPage - 1) * pageSize;
+            const groupStartIdx = (safeGroupPage - 1) * groupPageSize;
             const visibleGroupFixtures = showLeaguePagination
               ? group.fixtures.slice(groupStartIdx, groupStartIdx + pageSize)
               : group.fixtures;
@@ -1096,6 +1126,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
             const isFavLeague = cachedMeta.isFavLeague;
             const groupRanking = cachedMeta.groupRanking;
             const ruleBadge = cachedMeta.ruleBadge;
+            const bestPick = cachedMeta.bestPick;
 
             return (
               <div
@@ -1127,53 +1158,21 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                     aria-controls={panelId}
                     className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                   >
-                    <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center sm:gap-2">
+                    <div className="min-w-0 flex-1 flex items-center gap-2">
                       <span
                         className="font-semibold text-theme-main text-sm leading-snug tracking-[-0.015em] truncate"
                         title={group.subDivision || group.leagueName}
                       >
                         {group.subDivision || group.leagueName}
                       </span>
-                      <div className="flex items-center gap-1.5 min-w-0 text-xs text-theme-dim tabular-nums">
-                        {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined ? (
-                          <>
-                            <span
-                              className="text-theme-success font-medium whitespace-nowrap"
-                              title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                            >
-                              Top #{groupRanking.topWinningRank} ({groupRanking.historyWinRate ?? 0}%)
-                            </span>
-                            <span aria-hidden="true">·</span>
-                          </>
-                        ) : groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined ? (
-                          <>
-                            <span
-                              className="text-theme-danger font-medium whitespace-nowrap"
-                              title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                            >
-                              Risk #{groupRanking.mostLosingRank} ({groupRanking.historyLossRate ?? 0}%)
-                            </span>
-                            <span aria-hidden="true">·</span>
-                          </>
-                        ) : null}
+                      {bestPick && (
                         <span
-                          className={`whitespace-nowrap truncate ${
-                            ruleBadge.variant === 'warning'
-                              ? 'text-theme-warning font-medium'
-                              : ruleBadge.variant === 'accent'
-                              ? 'text-theme-primary font-medium'
-                              : ruleBadge.variant === 'info'
-                              ? 'text-theme-info font-medium'
-                              : ruleBadge.variant === 'success'
-                              ? 'text-theme-success font-medium'
-                              : 'text-theme-dim'
-                          }`}
-                          title={ruleBadge.title}
+                          className="text-xs font-medium text-theme-model-pick truncate shrink-0 tabular-nums"
+                          title={`Best pick: ${bestPick.label} (${bestPick.probabilityFormatted})`}
                         >
-                          <span className="sm:hidden">{ruleBadge.shortTag}</span>
-                          <span className="hidden sm:inline">{ruleBadge.label}</span>
+                          {bestPick.shortLabel ?? bestPick.label} · {bestPick.probabilityFormatted}
                         </span>
-                      </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="text-xs font-medium text-theme-dim tabular-nums shrink-0">
@@ -1198,6 +1197,43 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                   <div className="accordion-inner">
                     {isExpanded && (
                       <>
+                        <div className="px-3 pt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-theme-dim">
+                          {group.leagueName && group.leagueName !== (group.subDivision || group.leagueName) && (
+                            <span className="truncate">{group.leagueName}</span>
+                          )}
+                          {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined && (
+                            <span
+                              className="text-theme-success font-medium whitespace-nowrap"
+                              title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Top #{groupRanking.topWinningRank} ({groupRanking.historyWinRate ?? 0}% · {groupRanking.historyWon ?? 0}W-{groupRanking.historyLost ?? 0}L)
+                            </span>
+                          )}
+                          {groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined && (
+                            <span
+                              className="text-theme-danger font-medium whitespace-nowrap"
+                              title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Risk #{groupRanking.mostLosingRank} ({groupRanking.historyLossRate ?? 0}% · {groupRanking.historyWon ?? 0}W-{groupRanking.historyLost ?? 0}L)
+                            </span>
+                          )}
+                          <span
+                            className={`whitespace-nowrap truncate ${
+                              ruleBadge.variant === 'warning'
+                                ? 'text-theme-warning font-medium'
+                                : ruleBadge.variant === 'accent'
+                                ? 'text-theme-primary font-medium'
+                                : ruleBadge.variant === 'info'
+                                ? 'text-theme-info font-medium'
+                                : ruleBadge.variant === 'success'
+                                ? 'text-theme-success font-medium'
+                                : 'text-theme-dim'
+                            }`}
+                            title={ruleBadge.title}
+                          >
+                            {ruleBadge.label}
+                          </span>
+                        </div>
                         {/* Quiet aligned column labels */}
                         <div className="hidden sm:flex items-center justify-between px-3 sm:px-4 py-1.5 border-b border-theme-subdued/70 text-2xs font-medium text-theme-dim select-none gap-2 sm:gap-3">
                           <span className="w-[2.875rem] sm:w-[3.375rem] text-center shrink-0">Time</span>
@@ -1246,19 +1282,10 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
                             totalPages={totalGroupPages}
                             totalItems={totalGroupMatches}
                             startIndex={groupStartIdx + 1}
-                            endIndex={Math.min(safeGroupPage * pageSize, totalGroupMatches)}
-                            pageSize={pageSize}
-                            onPageChange={(nextPage) =>
-                              setLeaguePages((prev) => ({
-                                ...prev,
-                                [group.headerKey]: nextPage,
-                              }))
-                            }
-                            onPageSizeChange={(size) => {
-                              setPageSize(size);
-                              setLeaguePages({});
-                              setCurrentPage(1);
-                            }}
+                            endIndex={Math.min(safeGroupPage * groupPageSize, totalGroupMatches)}
+                            pageSize={groupPageSize}
+                            onPageChange={(nextPage) => onGroupPageChange(group.headerKey, nextPage)}
+                            onPageSizeChange={onGroupPageSizeChange}
                           />
                         )}
                       </>
@@ -1272,6 +1299,15 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
       )}
 
       {/* Bottom league-list pagination for grouped competitions */}
+      {!isPercentageSortActive && safeLeagueListPage < totalLeaguePages && (
+        <button
+          type="button"
+          onClick={() => onLeaguePageChange(safeLeagueListPage + 1)}
+          className="w-full min-h-11 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+        >
+          Load more leagues · {groupedByLeague.length - safeLeagueListPage * leaguePageSize} remaining
+        </button>
+      )}
       {!isPercentageSortActive && groupedByLeague.length > 0 && (
         <PaginationBar
           currentPage={safeLeagueListPage}
@@ -1279,22 +1315,30 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
           totalItems={groupedByLeague.length}
           startIndex={leagueStartDisplay}
           endIndex={leagueEndDisplay}
-          pageSize={leagueListPageSize}
+          pageSize={leaguePageSize}
           pageSizeOptions={[5, 10, 20, 50]}
           itemLabel={groupedByLeague.length === 1 ? 'league' : 'leagues'}
           onPageChange={(nextPage) => {
-            setLeagueListPage(nextPage);
+            onLeaguePageChange(nextPage);
             listTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }}
           onPageSizeChange={(size) => {
-            setLeagueListPageSize(size);
-            setLeagueListPage(1);
+            onLeaguePageSizeChange(size);
             listTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }}
         />
       )}
 
       {/* Flat list pagination when percentage sort is active */}
+      {isPercentageSortActive && safeCurrentPage < totalPages && (
+        <button
+          type="button"
+          onClick={() => setCurrentPage(safeCurrentPage + 1)}
+          className="w-full min-h-11 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+        >
+          Load more matches · {orderedFixtures.length - safeCurrentPage * pageSize} remaining
+        </button>
+      )}
       {isPercentageSortActive && orderedFixtures.length > pageSize && (
         <PaginationBar
           currentPage={safeCurrentPage}
@@ -1309,7 +1353,7 @@ export const SimplifiedPredictionsWireframe: React.FC<SimplifiedPredictionsWiref
           }}
           onPageSizeChange={(size) => {
             setPageSize(size);
-            setLeaguePages({});
+            onGroupPagesReset();
             setCurrentPage(1);
             listTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }}

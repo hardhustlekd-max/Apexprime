@@ -5,7 +5,7 @@ import { EngineService } from '../services/engineService.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import { formatBirr } from '../core/formatters.js';
 import { Button, ConfirmModal, TeamName } from './ui/index.js';
-import { Ticket, Trash2, ChevronUp, ChevronDown } from 'lucide-react';
+import { Ticket, Trash2, ChevronUp, ChevronDown, MoreHorizontal, CheckCircle2, X } from 'lucide-react';
 import { toCanvas } from 'html-to-image';
 import { getPosterMetrics, SocialPosterTemplate } from './SocialPosterTemplate.js';
 
@@ -16,6 +16,17 @@ interface BetSlipDrawerProps {
   onBetPlaced: () => void;
   onSelectDetail?: (fixture: Fixture) => void;
   showToast: (msg: string, type?: 'success' | 'info') => void;
+  /**
+   * When provided, the drawer only renders while true. App.tsx wiring for the
+   * floating slip button: hold `isSlipOpen` state, render
+   * <FloatingBetSlipButton onOpen={() => setIsSlipOpen(true)} /> while
+   * selections exist and the drawer is closed, and pass isOpen={isSlipOpen}.
+   * Defaults to true so existing behaviour (always visible when selections
+   * exist) is preserved until App wires the button.
+   */
+  isOpen?: boolean;
+  /** Hides the drawer (floating slip button reappears). Optional. */
+  onClose?: () => void;
 }
 
 export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
@@ -25,11 +36,16 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
   onBetPlaced,
   onSelectDetail,
   showToast,
+  isOpen = true,
+  onClose,
 }) => {
   const [isExpanded, setIsExpanded] = usePersistedState<boolean>('betslip.isExpanded', true);
   const [stake, setStake] = usePersistedState<string>('betslip.stake', '100');
   const [isPlacing, setIsPlacing] = useState<boolean>(false);
   const [isConfirmingClearAll, setIsConfirmingClearAll] = useState<boolean>(false);
+  const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
+  // Inline success state (§3.6): shown instead of a toast alone after placing.
+  const [placedBet, setPlacedBet] = useState<SlipBet | null>(null);
   const [isGeneratingPoster, setIsGeneratingPoster] = useState<boolean>(false);
   const [isPosterMounted, setIsPosterMounted] = useState<boolean>(false);
   const posterRef = useRef<HTMLDivElement>(null);
@@ -42,7 +58,12 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
     };
   }, []);
 
-  if (selections.length === 0) return null;
+  // Clear the success panel if the slip changes underneath it.
+  useEffect(() => {
+    setPlacedBet(null);
+  }, [selections.length]);
+
+  if (selections.length === 0 || !isOpen) return null;
 
   const totalOdds = selections.reduce((acc, s) => acc * Math.max(1.01, s.odds), 1.0);
   const numericStake = parseFloat(stake) || 0;
@@ -69,7 +90,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
       setIsPlacing(true);
       const res = await EngineService.saveBet(bet);
       if (res.success) {
-        onBetPlaced();
+        setPlacedBet(bet);
       } else {
         showToast(res.error || 'Failed to place bet', 'info');
       }
@@ -78,6 +99,13 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
     } finally {
       setIsPlacing(false);
     }
+  };
+
+  const handlePlacedDone = () => {
+    setPlacedBet(null);
+    // App refresh + "Bet Placed" overlay, then clear the slip (drawer unmounts).
+    onBetPlaced();
+    onClearSelections();
   };
 
   const formatShortPick = (marketKey: string, marketName: string): string => {
@@ -311,28 +339,90 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
               {totalOdds.toFixed(2)}x
             </span>
             {isExpanded ? <ChevronDown className="w-4 h-4 text-theme-sub" /> : <ChevronUp className="w-4 h-4 text-theme-sub" />}
+            {onClose && (
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); onClose(); }}
+                className="w-11 h-11 -mr-2 rounded-xl hover:bg-theme-subtle text-theme-sub hover:text-theme-main flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                aria-label="Close bet slip"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            )}
           </div>
         </div>
 
-        {isExpanded && (
+        {isExpanded && placedBet ? (
+          <div className="p-5 space-y-4 text-center" role="status">
+            <CheckCircle2 className="w-10 h-10 text-theme-success mx-auto" aria-hidden="true" />
+            <div className="space-y-1">
+              <h3 className="text-base font-bold text-theme-main">Bet placed</h3>
+              <p className="text-sm text-theme-sub">
+                {placedBet.selections.length}{' '}
+                {placedBet.selections.length === 1 ? 'leg' : 'legs'} ·{' '}
+                <span className="font-mono font-semibold text-theme-main">
+                  {placedBet.totalOdds.toFixed(2)}x
+                </span>
+              </p>
+              <p className="text-sm text-theme-sub">
+                Potential win{' '}
+                <span className="font-mono font-bold text-theme-success">
+                  {formatBirr(placedBet.potentialWin)}
+                </span>
+              </p>
+            </div>
+            <Button variant="primary" size="lg" fullWidth onClick={handlePlacedDone}>
+              <span>Done</span>
+            </Button>
+            <p className="text-xs text-theme-dim">Find this slip under Bets.</p>
+          </div>
+        ) : isExpanded ? (
           <div className="p-3.5 space-y-3 bg-transparent">
             <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border-subdued)]">
               <span className="text-xs font-medium text-theme-dim">
                 Selected matches ({selections.length})
               </span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setIsConfirmingClearAll(true);
-                }}
-                disabled={isPlacing || selections.length === 0}
-                className="inline-flex items-center gap-1 text-xs font-medium text-theme-danger hover:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer"
-                aria-label="Clear all matches from Bet Builder"
-              >
-                <Trash2 className="w-3 h-3" />
-                <span>Clear All</span>
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsMenuOpen((v) => !v)}
+                  disabled={isPlacing || selections.length === 0}
+                  className="w-11 h-11 rounded-xl hover:bg-theme-subtle text-theme-sub hover:text-theme-main flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                  aria-label="Bet slip options"
+                  aria-haspopup="menu"
+                  aria-expanded={isMenuOpen}
+                >
+                  <MoreHorizontal className="w-5 h-5" />
+                </button>
+                {isMenuOpen && (
+                  <>
+                    <button
+                      type="button"
+                      aria-hidden="true"
+                      tabIndex={-1}
+                      onClick={() => setIsMenuOpen(false)}
+                      className="fixed inset-0 z-10 cursor-default"
+                    />
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-full mt-1 z-20 min-w-[10rem] rounded-xl bg-theme-popover border border-theme-subdued shadow-theme-md overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setIsMenuOpen(false);
+                          setIsConfirmingClearAll(true);
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2.5 text-sm font-medium text-theme-danger hover:bg-theme-subtle transition-colors cursor-pointer text-left"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span>Clear all</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
 
             <div className="max-h-[13.75rem] overflow-y-auto space-y-2 pr-1 no-scrollbar divide-y divide-[var(--border-subdued)]">
@@ -400,7 +490,7 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
                       <div className="text-theme-primary font-medium">{sel.marketName}</div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-bold text-theme-main tabular-nums">{sel.odds.toFixed(2)}</span>
+                      <span className="font-mono font-bold text-theme-main tabular-nums">{sel.odds.toFixed(2)}</span>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -418,95 +508,95 @@ export const BetSlipDrawer: React.FC<BetSlipDrawerProps> = React.memo(({
               })}
             </div>
 
-            <div className="pt-1 space-y-2.5">
+            {/* Sticky footer (section 3.6): total odds -> stake -> chips -> potential win -> Place bet */}
+            <div className="sticky bottom-0 -mx-3.5 -mb-3.5 px-3.5 pt-3 pb-3.5 bg-theme-card border-t border-theme-subdued space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="text-xs font-medium text-theme-sub shrink-0">Stake (Birr):</span>
-                  {numericStake > 0 && (
-                    <span className="text-2xs font-semibold text-theme-primary tabular-nums truncate">
-                      ({formatBirr(numericStake, { short: true, trimZeroDecimals: true })})
-                    </span>
-                  )}
-                </div>
-                <div className="relative w-[8.125rem]">
+                <span className="text-sm font-medium text-theme-sub">Total odds</span>
+                <span className="font-mono font-bold text-lg text-theme-primary tabular-nums">
+                  {totalOdds.toFixed(2)}x
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="betslip-stake-input"
+                  className="block text-xs font-medium text-theme-sub"
+                >
+                  Stake
+                </label>
+                <div className="relative">
                   <input
+                    id="betslip-stake-input"
                     type="number"
                     min="1"
                     step="10"
+                    inputMode="decimal"
                     value={stake}
                     onChange={(e) => setStake(e.target.value)}
-                    className="w-full h-[2rem] px-2.5 bg-theme-subtle rounded-xl text-xs font-semibold text-theme-main text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-theme-accent"
+                    className="w-full h-11 pr-14 pl-3 bg-theme-subtle rounded-xl text-sm font-semibold text-theme-main tabular-nums focus:outline-none focus:ring-2 focus:ring-theme-accent"
                     placeholder="100"
+                    aria-label="Stake in Birr"
                   />
+                  <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-theme-dim pointer-events-none">
+                    Birr
+                  </span>
                 </div>
               </div>
 
-              <div className="grid grid-cols-4 gap-1.5 tabular-nums">
+              <div
+                className="grid grid-cols-4 gap-1.5 tabular-nums"
+                role="group"
+                aria-label="Quick stake amounts"
+              >
                 {[50, 100, 250, 500].map((preset) => (
                   <button
                     key={preset}
                     type="button"
                     onClick={() => setStake(String(preset))}
-                    className={`h-[1.625rem] rounded-lg text-2xs font-semibold transition-colors cursor-pointer ${
+                    aria-pressed={numericStake === preset}
+                    className={`h-11 rounded-xl text-sm font-semibold transition-colors cursor-pointer ${
                       numericStake === preset
                         ? 'bg-theme-primary text-theme-primary-text'
                         : 'bg-theme-subtle text-theme-sub hover:text-theme-main'
                     }`}
                   >
-                    {formatBirr(preset, { decimals: 0, short: true })}
+                    {preset}
                   </button>
                 ))}
               </div>
 
-              <div className="flex items-center justify-between text-xs tabular-nums pt-1 border-t border-[var(--border-subdued)]">
-                <span className="text-theme-sub font-medium">Total Odds:</span>
-                <span className="font-bold text-sm text-theme-primary">
-                  {totalOdds.toFixed(2)}x
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-xs tabular-nums">
-                <span className="text-theme-sub font-medium">Potential Payout:</span>
-                <span className="font-bold text-base text-theme-success">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium text-theme-sub">Potential win</span>
+                <span className="font-mono font-bold text-base text-theme-success tabular-nums">
                   {formatBirr(potentialWin)}
                 </span>
               </div>
 
-              <div className="space-y-1.5 pt-1">
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="subtle"
-                    size="sm"
-                    onClick={() => setIsConfirmingClearAll(true)}
-                    disabled={isPlacing || isGeneratingPoster || selections.length === 0}
-                    className="flex-1"
-                  >
-                    Clear All
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() => void handlePlaceBet()}
-                    disabled={isPlacing || isGeneratingPoster || selections.length === 0}
-                    className="flex-1"
-                  >
-                    <span>{isPlacing ? 'Placing...' : 'Place Bet'}</span>
-                  </Button>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  fullWidth
-                  onClick={() => void handleDownloadPoster()}
-                  disabled={isGeneratingPoster || isPlacing || selections.length === 0}
-                  className="font-semibold cursor-pointer"
-                >
-                  <span>{isGeneratingPoster ? 'Generating Poster...' : 'Download Social Poster'}</span>
-                </Button>
-              </div>
+              <Button
+                variant="primary"
+                size="lg"
+                fullWidth
+                onClick={() => void handlePlaceBet()}
+                disabled={isPlacing || isGeneratingPoster || selections.length === 0}
+              >
+                <span>{isPlacing ? 'Placing...' : 'Place bet'}</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                fullWidth
+                onClick={() => void handleDownloadPoster()}
+                disabled={isGeneratingPoster || isPlacing || selections.length === 0}
+                className="font-semibold cursor-pointer"
+              >
+                <span>{isGeneratingPoster ? 'Generating Poster...' : 'Download Social Poster'}</span>
+              </Button>
+              <p className="text-center text-xs text-theme-dim">
+                Tips are model outputs, not guarantees. 18+. Bet responsibly.
+              </p>
             </div>
           </div>
-        )}
+        ) : null}
       </aside>
 
       {/* Hidden Theme-Synchronized Mobile-Share Social Poster Template (Mounted On-Demand Only) */}

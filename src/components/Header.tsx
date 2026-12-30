@@ -47,6 +47,27 @@ function renderHighlightedTeamName(name: string, query: string): React.ReactNode
   );
 }
 
+const RECENT_SEARCHES_KEY = 'apexprime.recentSearches';
+const MAX_RECENT_SEARCHES = 5;
+
+function loadRecentSearches(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_SEARCHES_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string').slice(0, MAX_RECENT_SEARCHES) : [];
+  } catch {
+    return [];
+  }
+}
+
+function storeRecentSearches(next: string[]): void {
+  try {
+    window.localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next.slice(0, MAX_RECENT_SEARCHES)));
+  } catch {
+    // Storage unavailable: recent searches are best-effort only.
+  }
+}
+
 function computeLocalTeamRank(teamNameLower: string, queryLower: string): number {
   if (!queryLower) return 0;
   if (teamNameLower === queryLower) return 1000;
@@ -57,8 +78,16 @@ function computeLocalTeamRank(teamNameLower: string, queryLower: string): number
   return 0;
 }
 
+const TAB_TITLES: Record<HeaderProps['activeTab'], string> = {
+  FIXTURES: 'Today',
+  ACCAS: 'Tips',
+  STANDINGS: 'Table',
+  HISTORY: 'History',
+  BETS: 'Bets',
+};
+
 export const Header: React.FC<HeaderProps> = React.memo(({
-  activeTab: _activeTab,
+  activeTab,
   onOpenSettings,
   authUser,
   onOpenAccount,
@@ -72,6 +101,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 }) => {
   const { openTeamProfile } = useTeamProfile();
   const [isOpen, setIsOpen] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const [serverSuggestions, setServerSuggestions] = useState<{
     query: string;
@@ -367,10 +397,21 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     };
   }, [isOpen]);
 
+  const recordRecentSearch = useCallback((name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    setRecentSearches((prev) => {
+      const next = [clean, ...prev.filter((v) => v.toLowerCase() !== clean.toLowerCase())];
+      storeRecentSearches(next);
+      return next.slice(0, MAX_RECENT_SEARCHES);
+    });
+  }, []);
+
   const handleSelectTeam = useCallback(
     (team: TeamSuggestionDTO) => {
       setIsOpen(false);
       setHighlightedIndex(-1);
+      recordRecentSearch(team.name);
       if (emitTimerRef.current) {
         clearTimeout(emitTimerRef.current);
         emitTimerRef.current = null;
@@ -385,7 +426,20 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       }
       inputRef.current?.blur();
     },
-    [onSelectTeamSuggestion, setSearchQuery]
+    [onSelectTeamSuggestion, setSearchQuery, recordRecentSearch]
+  );
+
+  const handleSelectRecent = useCallback(
+    (name: string) => {
+      setIsOpen(false);
+      setHighlightedIndex(-1);
+      recordRecentSearch(name);
+      setDraftQuery(name);
+      lastEmittedQueryRef.current = name;
+      setSearchQuery?.(name);
+      inputRef.current?.blur();
+    },
+    [recordRecentSearch, setSearchQuery]
   );
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -424,6 +478,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         handleSelectTeam(suggestions[highlightedIndex]);
       } else {
         emitQueryImmediate(draftQuery);
+        recordRecentSearch(draftQuery);
         setIsOpen(false);
       }
     } else if (e.key === 'Escape') {
@@ -443,7 +498,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     inputRef.current?.focus();
   };
 
-  const showDropdown = isOpen && trimmedQuery.length >= 1;
+  const showDropdown = isOpen && (trimmedQuery.length >= 1 || recentSearches.length > 0);
   const activeOptionId =
     showDropdown && highlightedIndex >= 0 && suggestions[highlightedIndex]
       ? `team-search-option-${highlightedIndex}`
@@ -455,8 +510,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         {/* Zone 1: Brand Title */}
         <div className="flex items-center gap-2.5 min-w-0 shrink-0">
           <AppLogo size={28} title="Apex predictions" />
-          <span className="font-semibold text-[0.95rem] tracking-[-0.02em] text-theme-main whitespace-nowrap truncate hidden sm:inline">
-            Apex predictions
+          <span className="font-semibold text-base tracking-[-0.02em] text-theme-main whitespace-nowrap truncate">
+            {TAB_TITLES[activeTab]}
           </span>
         </div>
 
@@ -478,17 +533,17 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               onChange={handleInputChange}
               onKeyDown={handleInputKeyDown}
               onFocus={() => {
-                if (trimmedQuery.length >= 1) {
+                if (trimmedQuery.length >= 1 || recentSearches.length > 0) {
                   setIsOpen(true);
                 }
               }}
-              className="w-full h-[2.125rem] pl-8.5 pr-7 bg-theme-card border border-theme-subdued rounded-xl text-xs text-theme-main placeholder:text-theme-dim focus:outline-none focus:ring-1 focus:ring-theme-accent focus:border-theme-accent transition-colors"
+              className="w-full h-11 pl-9 pr-11 bg-theme-card border border-theme-subdued rounded-xl text-base text-theme-main placeholder:text-theme-dim focus:outline-none focus:ring-1 focus:ring-theme-accent focus:border-theme-accent transition-colors"
             />
             {draftQuery && draftQuery.length > 0 && (
               <button
                 type="button"
                 onClick={handleClear}
-                className="absolute right-2 w-4 h-4 rounded-md text-theme-dim hover:text-theme-main flex items-center justify-center cursor-pointer"
+                className="absolute right-0 top-1/2 -translate-y-1/2 w-11 h-11 rounded-xl text-theme-dim hover:text-theme-main flex items-center justify-center cursor-pointer"
                 title="Clear search"
                 aria-label="Clear search"
               >
@@ -504,6 +559,39 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               aria-label="Suggested teams"
               className="fixed left-2.5 right-2.5 top-[3.5rem] sm:absolute sm:left-0 sm:right-0 sm:top-full sm:mt-1.5 sm:min-w-[22.5rem] z-50 rounded-2xl bg-theme-popover border border-theme shadow-theme-md overflow-hidden"
             >
+              {trimmedQuery.length === 0 ? (
+                <div>
+                  <div className="flex items-center justify-between px-3.5 py-2 bg-theme-card border-b border-theme-subdued text-xs font-medium text-theme-dim">
+                    <span>Recent searches</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecentSearches([]);
+                        storeRecentSearches([]);
+                      }}
+                      className="font-medium text-theme-sub hover:text-theme-primary cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                  <div className="max-h-[19rem] overflow-y-auto overscroll-contain divide-y divide-[var(--border-subdued)]">
+                    {recentSearches.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        onClick={() => handleSelectRecent(name)}
+                        className="w-full min-h-11 px-3.5 py-2 flex items-center gap-2.5 text-left hover:bg-theme-subtle transition-colors cursor-pointer focus-visible:outline-none focus-visible:bg-theme-primary-subtle"
+                      >
+                        <Search className="w-3.5 h-3.5 text-theme-dim shrink-0" aria-hidden="true" />
+                        <span className="text-sm font-medium text-theme-main truncate">{name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <>
               {/* Compact Header Strip */}
               <div className="flex items-center justify-between px-3.5 py-2 bg-theme-card border-b border-theme-subdued text-xs font-medium text-theme-dim">
                 <span>Team suggestions</span>
@@ -625,7 +713,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                         <div className="flex items-center gap-2 shrink-0">
                           {isLiveMatch ? (
                             <span className="inline-flex items-center gap-1 text-2xs font-bold text-theme-live tabular-nums uppercase tracking-[0.04em]">
-                              <span className="w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
+                              <span className="live-dot w-1.5 h-1.5 rounded-full bg-theme-live animate-pulse" />
                               LIVE
                             </span>
                           ) : matchCountText ? (
@@ -677,6 +765,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                   </button>
                 </div>
               )}
+                </>
+              )}
             </div>
           )}
         </div>
@@ -689,7 +779,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               id="open-account-modal-btn"
               type="button"
               onClick={onOpenAccount}
-              className="h-[2rem] px-2.5 rounded-xl bg-theme-card hover:bg-theme-subtle border border-theme-subdued flex items-center gap-1.5 text-theme-main hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95 max-w-[8.5rem]"
+              className="h-11 px-2.5 rounded-xl bg-theme-card hover:bg-theme-subtle border border-theme-subdued flex items-center gap-1.5 text-theme-main hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer max-w-[8.5rem]"
               title={`Account (${authUser.email})`}
               aria-label="Manage account"
             >
@@ -703,7 +793,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             id="open-settings-modal-btn"
             type="button"
             onClick={onOpenSettings}
-            className="w-[2rem] h-[2rem] rounded-xl hover:bg-theme-subtle flex items-center justify-center text-theme-sub hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer active:scale-95"
+            className="w-11 h-11 rounded-xl hover:bg-theme-subtle flex items-center justify-center text-theme-sub hover:text-theme-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent transition-colors cursor-pointer"
             title="Settings"
             aria-label="Settings"
           >

@@ -116,6 +116,8 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
 }) => {
   const isPredictionJob = job?.jobType === 'PREDICTIONS';
   const displayTitle = title || (isPredictionJob ? 'Calculate Predictions' : 'Full Data Sync');
+  // Only a blocking full reset keeps the detailed panel; everything else is a slim strip.
+  const isBlockingReset = job?.mode === 'reset';
 
   const progress = Math.min(100, Math.max(0, Math.round(job?.progress ?? (isPredictionJob ? 10 : 4))));
   const totalSteps = job?.totalSteps || (isPredictionJob ? 3 : 4);
@@ -165,7 +167,9 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
     job?.mode === 'reset' ? 'Clean reset' : job?.mode === 'merge' ? 'Merge mode' : null;
   const displaySubtitle =
     subtitle ||
-    (isPredictionJob
+    (isBlockingReset
+      ? 'Full reset in progress — rebuilding all data from scratch. This usually takes a few minutes; the app is paused until it finishes.'
+      : isPredictionJob
       ? '3-stage database prediction engine'
       : `4-stage parallel sync${modeLabel ? ` · ${modeLabel}` : ''}`);
 
@@ -191,6 +195,69 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
       { label: 'Live', value: job?.livePredictionsCount ?? 0, accent: false },
     ];
   }, [isPredictionJob, job]);
+
+  // Section 4.3: background jobs get a slim progress strip under the header —
+  // the app must NOT be dimmed or blocked while they run. Only a blocking
+  // full reset (job.mode === 'reset') keeps the detailed panel, and it must
+  // say what is happening. NOTE: App.tsx still applies
+  // `pointer-events-none opacity-40` to the main views while isProcessingActive
+  // (App.tsx:2447,2508,2522,2535,2553) — that dimming has to be removed there
+  // (parent-owned) for the strip to actually leave the app usable.
+  if (!isBlockingReset) {
+    return (
+      <div
+        role="status"
+        aria-label={`${displayTitle} in progress`}
+        className="sticky top-[3.25rem] z-30 w-full bg-theme-card border-b border-theme-subdued"
+      >
+        <div className="max-w-3xl mx-auto w-full px-4 py-2 flex items-center gap-3">
+          <span className="inline-flex items-center gap-2 min-w-0 flex-1 text-xs font-medium text-theme-main truncate">
+            {job?.connectionLost ? (
+              <WifiOff className="w-3.5 h-3.5 text-theme-warning shrink-0" aria-hidden="true" />
+            ) : (
+              <Loader2 className="w-3.5 h-3.5 text-theme-primary animate-spin shrink-0" aria-hidden="true" />
+            )}
+            <span className="truncate" title={activeHeadline}>
+              {displayTitle}: {activeHeadline}
+            </span>
+          </span>
+          <span className="text-xs font-mono font-bold text-theme-main tabular-nums shrink-0">
+            {progress}%
+          </span>
+          {etaLabel && (
+            <span className="text-xs text-theme-dim tabular-nums shrink-0 hidden sm:inline">
+              {etaLabel}
+            </span>
+          )}
+          {onCancel && !isJobCompleted && (
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => onCancel(job?.id || '')}
+              className="shrink-0"
+            >
+              Cancel
+            </Button>
+          )}
+        </div>
+        <div
+          className="h-0.5 w-full bg-theme-subtle"
+          role="progressbar"
+          aria-valuenow={progress}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label={`${displayTitle} progress`}
+        >
+          <div
+            className={`h-full transition-[width] duration-300 ease-out ${
+              job?.connectionLost ? 'bg-amber-500' : isJobFailed ? 'bg-rose-500' : 'bg-theme-primary'
+            }`}
+            style={{ width: `${progress}%` }}
+          />
+        </div>
+      </div>
+    );
+  }
 
   const toggleStage = (stepIdx: number) => {
     setShowAllDetails(false);

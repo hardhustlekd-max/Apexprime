@@ -164,7 +164,15 @@ export function buildStandingsCacheKey(f: Fixture): string {
   ].join('|');
 }
 
-export type DetailTab = 'PREDICTIONS' | 'OVERVIEW' | 'H2H' | 'STATS' | 'TEAMS' | 'STANDINGS';
+export type DetailTab =
+  | 'PREDICTIONS' // legacy persisted value — resolves to MARKETS
+  | 'OVERVIEW'
+  | 'H2H' // legacy persisted value — resolves to FORM_H2H
+  | 'STATS'
+  | 'TEAMS' // legacy persisted value — resolves to FORM_H2H
+  | 'STANDINGS' // legacy persisted value — resolves to FORM_H2H
+  | 'MARKETS'
+  | 'FORM_H2H';
 export type MarketCategoryFilter =
   | 'ALL'
   | 'MAIN'
@@ -453,18 +461,18 @@ export const MatchStartCountdown: React.FC<{
 
   return (
     <div className="flex flex-col items-center mt-1 gap-0.5">
-      <span className="text-2xs font-medium text-theme-sub uppercase tracking-[0.06em] tabular-nums">
+      <span className="text-xs font-medium text-theme-sub uppercase tracking-[0.06em] tabular-nums">
         {formatted.timeStr}
       </span>
       {countdownLabel ? (
         <span
-          className="text-2xs font-semibold text-theme-primary tabular-nums whitespace-nowrap"
+          className="text-xs font-semibold text-theme-primary tabular-nums whitespace-nowrap"
           title="Time until kickoff"
         >
           Starts in {countdownLabel}
         </span>
       ) : isScheduledAtKickoff ? (
-        <span className="text-2xs font-semibold text-theme-warning tabular-nums whitespace-nowrap">
+        <span className="text-xs font-semibold text-theme-warning tabular-nums whitespace-nowrap">
           Kickoff
         </span>
       ) : null}

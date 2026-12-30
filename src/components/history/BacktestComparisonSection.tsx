@@ -105,7 +105,7 @@ function renderWinnerLabel(winner: BacktestComparisonWinner) {
 function renderOutcomeLabel(outcome: 'WON' | 'LOST' | 'VOID' | 'PENDING') {
   if (outcome === 'WON') {
     return (
-      <span className="inline-flex items-center gap-1 text-theme-success font-semibold text-2xs whitespace-nowrap">
+      <span className="inline-flex items-center gap-1 text-theme-success font-semibold text-xs whitespace-nowrap">
         <CheckCircle2 className="w-3 h-3 shrink-0" />
         <span>Hit</span>
       </span>
@@ -113,7 +113,7 @@ function renderOutcomeLabel(outcome: 'WON' | 'LOST' | 'VOID' | 'PENDING') {
   }
   if (outcome === 'LOST') {
     return (
-      <span className="inline-flex items-center gap-1 text-theme-danger font-semibold text-2xs whitespace-nowrap">
+      <span className="inline-flex items-center gap-1 text-theme-danger font-semibold text-xs whitespace-nowrap">
         <XCircle className="w-3 h-3 shrink-0" />
         <span>Miss</span>
       </span>
@@ -121,13 +121,13 @@ function renderOutcomeLabel(outcome: 'WON' | 'LOST' | 'VOID' | 'PENDING') {
   }
   if (outcome === 'VOID') {
     return (
-      <span className="inline-flex items-center gap-1 text-theme-dim font-medium text-2xs whitespace-nowrap">
+      <span className="inline-flex items-center gap-1 text-theme-dim font-medium text-xs whitespace-nowrap">
         <MinusCircle className="w-3 h-3 shrink-0" />
         <span>Void</span>
       </span>
     );
   }
-  return <span className="text-theme-dim text-2xs whitespace-nowrap">Pending</span>;
+  return <span className="text-theme-dim text-xs whitespace-nowrap">Pending</span>;
 }
 
 function renderVerdictLabel(verdict: BacktestMatchVerdict) {
@@ -394,7 +394,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
               Upload an exported prediction history JSON from an older engine version. The latest engine re-runs each match causally against prior results and compares both versions to the actual scores.
             </p>
             {uploadedFileName && (
-              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-2xs text-theme-dim">
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-theme-dim">
                 <span className="truncate font-medium text-theme-main">{uploadedFileName}</span>
                 {uploadedFileMeta && (
                   <>
@@ -588,7 +588,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                   {report.summary.verdictReason}
                 </p>
               </div>
-              <div className="text-2xs text-theme-dim tabular-nums whitespace-nowrap shrink-0 flex items-center gap-1.5 flex-wrap sm:justify-end">
+              <div className="text-xs text-theme-dim tabular-nums whitespace-nowrap shrink-0 flex items-center gap-1.5 flex-wrap sm:justify-end">
                 <span>{report.summary.settledCount} settled</span>
                 <span aria-hidden="true">·</span>
                 <span>{report.summary.pickChangedCount} picks changed</span>
@@ -706,7 +706,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
           <div className="rounded-2xl border border-theme-subdued bg-theme-card overflow-hidden">
             <div className="px-4 py-3 border-b border-theme-subdued flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-theme-main">Market-by-Market Comparison</h3>
-              <span className="text-2xs text-theme-dim">Lower Brier &amp; Log-Loss is better</span>
+              <span className="text-xs text-theme-dim">Lower Brier &amp; Log-Loss is better</span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border-collapse min-w-[680px]">
@@ -858,10 +858,10 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                             <td className="py-2.5 pl-4 pr-2 align-top">
                               <div className="flex items-center gap-1.5 font-medium text-theme-main">
                                 <TeamName name={row.homeTeam} className="truncate max-w-[130px]" />
-                                <span className="text-theme-dim text-2xs">vs</span>
+                                <span className="text-theme-dim text-xs">vs</span>
                                 <TeamName name={row.awayTeam} className="truncate max-w-[130px]" />
                               </div>
-                              <div className="mt-0.5 text-2xs text-theme-dim tabular-nums flex items-center gap-1.5 flex-wrap">
+                              <div className="mt-0.5 text-xs text-theme-dim tabular-nums flex items-center gap-1.5 flex-wrap">
                                 <span>{row.matchDate}</span>
                                 <span aria-hidden="true">·</span>
                                 <span className="truncate max-w-[140px]">{row.leagueName}</span>
@@ -877,7 +877,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                                 {row.oldTipName}
                               </div>
                               <div className="mt-0.5 flex items-center gap-2 tabular-nums">
-                                <span className="text-2xs text-theme-sub">{fmtPct(row.oldTipProb)}</span>
+                                <span className="text-xs text-theme-sub">{fmtPct(row.oldTipProb)}</span>
                                 {renderOutcomeLabel(row.oldOutcome)}
                               </div>
                             </td>
@@ -886,11 +886,11 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                               <div className="text-theme-main font-medium truncate max-w-[150px]">
                                 {row.latestTipName}
                                 {row.pickChanged && (
-                                  <span className="ml-1.5 text-2xs text-theme-info font-normal">changed</span>
+                                  <span className="ml-1.5 text-xs text-theme-info font-normal">changed</span>
                                 )}
                               </div>
                               <div className="mt-0.5 flex items-center gap-2 tabular-nums">
-                                <span className="text-2xs text-theme-sub">{fmtPct(row.latestTipProb)}</span>
+                                <span className="text-xs text-theme-sub">{fmtPct(row.latestTipProb)}</span>
                                 {renderOutcomeLabel(row.latestOutcome)}
                               </div>
                             </td>
@@ -901,7 +901,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                                 <ArrowRight className="w-3 h-3 text-theme-dim shrink-0" />
                                 <span className="font-semibold">{fmtPct(row.latestBttsProb)}</span>
                               </div>
-                              <div className="mt-0.5 text-2xs text-theme-dim">
+                              <div className="mt-0.5 text-xs text-theme-dim">
                                 {row.bttsDelta !== null ? (
                                   <span
                                     className={
@@ -945,7 +945,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                               <td colSpan={7} className="px-4 py-3 text-xs">
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                   <div>
-                                    <div className="text-2xs font-semibold text-theme-dim mb-1.5">
+                                    <div className="text-xs font-semibold text-theme-dim mb-1.5">
                                       1X2 &amp; Expected Goals
                                     </div>
                                     <div className="space-y-1 tabular-nums text-theme-sub">
@@ -980,7 +980,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                                   </div>
 
                                   <div>
-                                    <div className="text-2xs font-semibold text-theme-dim mb-1.5">
+                                    <div className="text-xs font-semibold text-theme-dim mb-1.5">
                                       Goals &amp; BTTS Markets
                                     </div>
                                     <div className="space-y-1 tabular-nums text-theme-sub">
@@ -1012,7 +1012,7 @@ export const BacktestComparisonSection: React.FC<BacktestComparisonSectionProps>
                                   </div>
 
                                   <div>
-                                    <div className="text-2xs font-semibold text-theme-dim mb-1.5">
+                                    <div className="text-xs font-semibold text-theme-dim mb-1.5">
                                       Same-Pick &amp; H2H BTTS Signal
                                     </div>
                                     <div className="space-y-1 tabular-nums text-theme-sub">

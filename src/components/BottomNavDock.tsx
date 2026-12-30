@@ -7,11 +7,11 @@ interface BottomNavDockProps {
 }
 
 const NAV_ITEMS = [
-  { id: 'FIXTURES' as const, label: 'Today', icon: Calendar, ariaLabel: 'Home and Fixtures' },
-  { id: 'ACCAS' as const, label: 'Tips', icon: Award, ariaLabel: 'Featured Tips' },
-  { id: 'STANDINGS' as const, label: 'Table', icon: Trophy, ariaLabel: 'League Standings' },
-  { id: 'HISTORY' as const, label: 'History', icon: History, ariaLabel: 'Prediction History' },
-  { id: 'BETS' as const, label: 'Bets', icon: Ticket, ariaLabel: 'My Bets & Slips' },
+  { id: 'FIXTURES' as const, label: 'Today', icon: Calendar, ariaLabel: 'Today' },
+  { id: 'ACCAS' as const, label: 'Tips', icon: Award, ariaLabel: 'Tips' },
+  { id: 'STANDINGS' as const, label: 'Table', icon: Trophy, ariaLabel: 'Table' },
+  { id: 'HISTORY' as const, label: 'History', icon: History, ariaLabel: 'History' },
+  { id: 'BETS' as const, label: 'Bets', icon: Ticket, ariaLabel: 'Bets' },
 ];
 
 export const BottomNavDock: React.FC<BottomNavDockProps> = React.memo(({

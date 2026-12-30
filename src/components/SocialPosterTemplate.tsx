@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { BetSelection } from '../core/types.js';
 import { getActiveColorThemeId, getSavedThemeMode } from '../core/themeEngine.js';
 import { AppLogo } from './ui/AppLogo.js';
@@ -233,6 +233,22 @@ export const SocialPosterTemplate: React.FC<SocialPosterTemplateProps> = ({
   totalOdds,
   formatShortPick,
 }) => {
+  /* Phase 1 (quiet pitch): Barlow Condensed was removed from the app shell
+     (index.html) — it is used only by this poster. Lazy-load it when the
+     poster mounts so first paint for everyone else stays lean. If the font
+     fails to load (offline), the 'Oswald' / 'Arial Narrow' / sans-serif
+     fallbacks in the inline styles below still render a condensed look. */
+  useEffect(() => {
+    const id = 'social-poster-barlow-condensed';
+    if (document.getElementById(id)) return;
+    const link = document.createElement('link');
+    link.id = id;
+    link.rel = 'stylesheet';
+    link.href =
+      'https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,600;1,700;1,800&display=swap';
+    document.head.appendChild(link);
+  }, []);
+
   const colorThemeId = getActiveColorThemeId();
   const themeMode = getSavedThemeMode();
   const palette = resolvePosterPalette(colorThemeId, themeMode);

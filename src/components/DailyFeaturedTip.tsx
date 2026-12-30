@@ -133,6 +133,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [marketCategoryFilter, setMarketCategoryFilter] = useState<string>('ALL');
   const [expandedTipIds, setExpandedTipIds] = useState<Record<string, boolean>>({});
+  const [showLegs, setShowLegs] = useState<boolean>(true);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
 
@@ -389,7 +390,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                   {isAvail ? formatTotalOddsDisplay(slip!.totalOdds) : '—'}
                 </span>
               </div>
-              <div className="mt-1 text-2xs text-theme-sub tabular-nums truncate">
+              <div className="mt-1 text-xs text-theme-sub tabular-nums truncate">
                 {isAvail
                   ? `${slip!.legCount} ${slip!.legCount === 1 ? 'leg' : 'legs'} · ${((slip!.avgLegProb ?? 0) * 100).toFixed(1)}% avg`
                   : 'Insufficient odds today'}
@@ -436,36 +437,49 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
 
             <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
               <div className="text-left sm:text-right tabular-nums">
-                <div className="text-2xs text-theme-sub">Total Odds</div>
-                <div className="text-base font-bold text-theme-primary leading-tight">
+                <div className="text-xs text-theme-sub">Total Odds</div>
+                <div className="font-mono text-lg font-bold text-theme-primary leading-tight">
                   {formatTotalOddsDisplay(activeSlip.totalOdds)}
                 </div>
               </div>
 
-              {onAddCombo && (
+              <div className="flex items-center gap-2 shrink-0">
                 <Button
-                  variant={activeSlipAllSelected ? 'primary' : 'secondary'}
+                  variant="secondary"
                   size="sm"
-                  onClick={handleAddActiveSlip}
-                  className="whitespace-nowrap shrink-0"
+                  onClick={() => setShowLegs((prev) => !prev)}
+                  aria-expanded={showLegs}
+                  className="whitespace-nowrap"
                 >
-                  {activeSlipAllSelected ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Slip Added</span>
-                    </>
-                  ) : (
-                    <>
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add Slip</span>
-                    </>
-                  )}
+                  <span>{showLegs ? 'Hide legs' : 'View legs'}</span>
                 </Button>
-              )}
+                {onAddCombo && (
+                  <Button
+                    variant="primary"
+                    size="md"
+                    onClick={handleAddActiveSlip}
+                    className="whitespace-nowrap"
+                  >
+                    {activeSlipAllSelected ? (
+                      <>
+                        <Check className="w-4 h-4" />
+                        <span>Added to slip</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-4 h-4" />
+                        <span>Add all to slip</span>
+                      </>
+                    )}
+                  </Button>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Mobile Leg List (zero horizontal overflow) */}
+          {/* Legs: team + pick only (no per-leg probability) */}
+          {showLegs && (
+          <>
           <div className="md:hidden divide-y divide-[var(--border-subdued)]">
             {activeSlip.legs.map((leg, idx) => {
               const { timeStr } = formatMatchDateTime(
@@ -509,7 +523,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                           disabled
                         />
                       </button>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-2xs text-theme-sub tabular-nums">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-theme-sub tabular-nums">
                         <span className="break-words">{leg.leagueName}</span>
                         <span aria-hidden="true" className="text-theme-dim">·</span>
                         <span>{timeStr}</span>
@@ -554,12 +568,8 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                     <span className="font-semibold text-theme-model-pick truncate min-w-0">
                       {leg.marketName}
                     </span>
-                    <span className="shrink-0 flex items-center gap-2 whitespace-nowrap">
-                      <span className="font-bold text-theme-success">
-                        {(leg.modelProb * 100).toFixed(1)}%
-                      </span>
-                      <span aria-hidden="true" className="text-theme-dim">·</span>
-                      <span className="font-bold text-theme-main">
+                    <span className="shrink-0 whitespace-nowrap">
+                      <span className="font-mono font-bold text-theme-main">
                         @{leg.melbetOdds.toFixed(2)}
                       </span>
                     </span>
@@ -569,15 +579,13 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
             })}
           </div>
 
-          {/* Desktop Legs Table */}
           <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs tabular-nums">
               <thead>
-                <tr className="border-b border-theme-subdued text-2xs font-semibold text-theme-sub bg-theme-subtle/40">
+                <tr className="border-b border-theme-subdued text-xs font-semibold text-theme-sub bg-theme-subtle/40">
                   <th className="py-2 pl-4 pr-2 w-8">#</th>
                   <th className="py-2 px-2">Match</th>
                   <th className="py-2 px-2">Market Pick</th>
-                  <th className="py-2 px-2 text-right">Engine %</th>
                   <th className="py-2 px-2 text-right">Melbet</th>
                   <th className="py-2 pl-2 pr-4 text-right w-14">Slip</th>
                 </tr>
@@ -627,7 +635,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                             disabled
                           />
                         </button>
-                        <div className="mt-0.5 text-2xs text-theme-sub">
+                        <div className="mt-0.5 text-xs text-theme-sub">
                           <span>{leg.leagueName}</span>
                           <span aria-hidden="true" className="mx-1 text-theme-dim">·</span>
                           <span>{timeStr}</span>
@@ -649,9 +657,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                       </td>
                       <td className="py-2.5 px-2 whitespace-nowrap font-semibold text-theme-model-pick">
                         {leg.marketName}
-                      </td>
-                      <td className="py-2.5 px-2 text-right whitespace-nowrap font-bold text-theme-success">
-                        {(leg.modelProb * 100).toFixed(1)}%
                       </td>
                       <td className="py-2.5 px-2 text-right whitespace-nowrap font-bold text-theme-main">
                         @{leg.melbetOdds.toFixed(2)}
@@ -682,6 +687,8 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
               </tbody>
             </table>
           </div>
+          </>
+          )}
         </Card>
       ) : (
         <Card surface="default" padding="md" radius="2xl">
@@ -795,7 +802,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                           />
                         </button>
 
-                        <div className="mt-0.5 flex items-center gap-x-1.5 gap-y-0.5 text-2xs text-theme-sub tabular-nums flex-wrap min-w-0">
+                        <div className="mt-0.5 flex items-center gap-x-1.5 gap-y-0.5 text-xs text-theme-sub tabular-nums flex-wrap min-w-0">
                           <span className="break-words">{f.leagueName || f.league}</span>
                           <span aria-hidden="true">·</span>
                           <span>{timeStr}</span>
@@ -822,7 +829,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                           <div className="text-xs font-semibold text-theme-model-pick truncate">
                             {tip.market.name}
                           </div>
-                          <div className="text-2xs text-theme-sub whitespace-nowrap">
+                          <div className="text-xs text-theme-sub whitespace-nowrap">
                             <span className="font-bold text-theme-success">
                               {((tip.market.probability ?? 0) * 100).toFixed(1)}%
                             </span>
@@ -844,7 +851,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
                                 }))
                               }
                               aria-expanded={isExpanded}
-                              className="h-7 px-2 rounded-lg border border-theme-subdued bg-theme-subtle text-2xs font-medium text-theme-sub hover:text-theme-main inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                              className="h-7 px-2 rounded-lg border border-theme-subdued bg-theme-subtle text-xs font-medium text-theme-sub hover:text-theme-main inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
                             >
                               <span>+{extras.length}</span>
                               <ChevronDown

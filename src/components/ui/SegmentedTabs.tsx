@@ -41,7 +41,7 @@ export function SegmentedTabs<T extends string = string>({
     size === 'xs'
       ? 'h-[1.875rem] min-h-[1.875rem]'
       : size === 'md'
-      ? 'h-[2.45rem] min-h-[2.45rem]'
+      ? 'h-[2.75rem] min-h-[2.75rem]'
       : 'h-[2.2rem] min-h-[2.2rem]';
 
   const btnHeight =
@@ -74,7 +74,7 @@ export function SegmentedTabs<T extends string = string>({
             onClick={() => onChange(item.id)}
             className={`${
               fullWidth ? 'flex-1 min-w-0' : 'shrink-0'
-            } ${btnHeight} ${tabRadiusCls} transition-[background-color,color,box-shadow,transform] duration-150 whitespace-nowrap cursor-pointer flex items-center justify-center gap-1.5 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+            } ${btnHeight} ${tabRadiusCls} transition-[background-color,color,box-shadow,transform] duration-150 whitespace-nowrap cursor-pointer flex items-center justify-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
               isActive
                 ? 'bg-theme-card text-theme-main border border-theme-subdued shadow-theme-sm font-semibold'
                 : 'border border-transparent text-theme-dim hover:text-theme-main font-medium'

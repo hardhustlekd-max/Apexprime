@@ -131,6 +131,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   searchQuery,
   setSearchQuery,
   viewMode,
+  setViewMode,
   isLeagueModalOpen,
   setIsLeagueModalOpen,
   sortBy = 'DEFAULT',
@@ -783,10 +784,11 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
     }
   }, [totalCardsLeaguePages, cardsLeaguesPage]);
 
-  const cardsLeagueStartIdx = (safeCardsLeaguesPage - 1) * cardsLeaguesPageSize;
+  // "Load more" semantics: page N shows leagues 1..N*pageSize (cumulative append),
+  // so the numbered PaginationBar below stays as a fallback on the same state.
   const paginatedCardsLeagues = useMemo(() => {
-    return groupedByLeague.slice(cardsLeagueStartIdx, cardsLeagueStartIdx + cardsLeaguesPageSize);
-  }, [groupedByLeague, cardsLeagueStartIdx, cardsLeaguesPageSize]);
+    return groupedByLeague.slice(0, safeCardsLeaguesPage * cardsLeaguesPageSize);
+  }, [groupedByLeague, safeCardsLeaguesPage, cardsLeaguesPageSize]);
 
   const cardsGroupMetaByHeaderKey = useMemo(() => {
     const meta = new Map<
@@ -795,6 +797,12 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         isFavLeague: boolean;
         groupRanking: LeagueOptionDTO | null;
         ruleBadge: ReturnType<typeof formatLeagueRuleBadge>;
+        bestPick: {
+          label: string;
+          shortLabel?: string;
+          probabilityFormatted: string;
+          probabilityPercent: number;
+        } | null;
       }
     >();
     for (const group of paginatedCardsLeagues) {
@@ -804,16 +812,29 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         group.fixtures.find((f) => f.prediction?.leagueRuleContext)?.prediction?.leagueRuleContext ||
         resolveTierRuleFallback(group.leagueKey, group.leagueName, group.subDivision);
       const ruleBadge = formatLeagueRuleBadge(groupRule);
+      let bestPick: {
+        label: string;
+        shortLabel?: string;
+        probabilityFormatted: string;
+        probabilityPercent: number;
+      } | null = null;
+      for (const f of group.fixtures) {
+        const cand = f.highestPick ?? f.authoritativePick;
+        if (cand && (!bestPick || cand.probabilityPercent > bestPick.probabilityPercent)) {
+          bestPick = cand;
+        }
+      }
       meta.set(group.headerKey, {
         isFavLeague,
         groupRanking,
         ruleBadge,
+        bestPick,
       });
     }
     return meta;
   }, [paginatedCardsLeagues, favorites, resolveGroupRanking]);
 
-  const cardsLeagueStartDisplay = groupedByLeague.length === 0 ? 0 : cardsLeagueStartIdx + 1;
+  const cardsLeagueStartDisplay = groupedByLeague.length === 0 ? 0 : 1;
   const cardsLeagueEndDisplay = Math.min(
     safeCardsLeaguesPage * cardsLeaguesPageSize,
     groupedByLeague.length
@@ -987,7 +1008,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           id="subtab-filters-btn"
           type="button"
           onClick={() => setIsFilterOpen(true)}
-          className={`h-[2.45rem] px-3.5 rounded-xl border text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+          className={`h-11 px-3.5 rounded-xl border text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
             activeFilterCount > 0
               ? 'bg-theme-primary-subtle border-theme-accent text-theme-primary font-semibold'
               : 'bg-theme-card border-theme-subdued text-theme-main hover:bg-theme-subtle font-medium'
@@ -1031,6 +1052,40 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           topWinningCount={canonicalRankings.topWinningCount}
           mostLosingCount={canonicalRankings.mostLosingCount}
         />
+      </div>
+
+      {/* View Switcher — Cards (default) / Compact list */}
+      <div className="flex items-center justify-end">
+        <div
+          role="tablist"
+          aria-label="Fixture view"
+          className="flex items-center gap-0.5 p-[0.1875rem] rounded-xl bg-theme-card border border-theme-subdued"
+        >
+          {(
+            [
+              { id: 'CARDS', label: 'Cards' },
+              { id: 'WIREFRAME', label: 'Compact list' },
+            ] as const
+          ).map((opt) => {
+            const isActive = viewMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => setViewMode(opt.id)}
+                className={`min-h-11 px-3.5 rounded-lg text-sm whitespace-nowrap cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                  isActive
+                    ? 'bg-theme-subtle text-theme-main font-semibold shadow-theme-sm'
+                    : 'text-theme-dim hover:text-theme-main font-medium'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Match List Display */}
@@ -1099,7 +1154,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                       return next;
                     });
                   }}
-                  className="h-[1.5rem] inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                  className="min-h-11 inline-flex items-center text-xs font-medium text-theme-sub hover:text-theme-primary hover:bg-theme-card transition-colors cursor-pointer px-2.5 rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                 >
                   <span>
                     {paginatedCardsLeagues.length > 0 &&
@@ -1129,6 +1184,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             const isFavLeague = cachedMeta.isFavLeague;
             const groupRanking = cachedMeta.groupRanking;
             const ruleBadge = cachedMeta.ruleBadge;
+            const bestPick = cachedMeta.bestPick;
 
             return (
               <div key={group.headerKey} className="bg-theme-card border border-theme-subdued rounded-2xl overflow-hidden">
@@ -1155,74 +1211,21 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                     aria-controls={panelId}
                     className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                   >
-                    <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center sm:gap-2">
+                    <div className="min-w-0 flex-1 flex items-center gap-2">
                       <span
                         className="font-semibold text-sm leading-snug tracking-[-0.015em] text-theme-main truncate"
                         title={group.leagueName}
                       >
                         {group.leagueName}
                       </span>
-                      <div className="flex items-center gap-1.5 min-w-0 text-xs text-theme-dim tabular-nums">
-                        {group.subDivision && group.subDivision !== group.leagueName && (
-                          <span className="truncate hidden sm:inline">
-                            {group.subDivision}
-                          </span>
-                        )}
-                        {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined ? (
-                          <>
-                            {group.subDivision && group.subDivision !== group.leagueName && (
-                              <span aria-hidden="true" className="hidden sm:inline">·</span>
-                            )}
-                            <span
-                              className="text-theme-success font-medium whitespace-nowrap"
-                              title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                            >
-                              Top #{groupRanking.topWinningRank} ({groupRanking.historyWinRate ?? 0}%)
-                            </span>
-                          </>
-                        ) : groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined ? (
-                          <>
-                            {group.subDivision && group.subDivision !== group.leagueName && (
-                              <span aria-hidden="true" className="hidden sm:inline">·</span>
-                            )}
-                            <span
-                              className="text-theme-danger font-medium whitespace-nowrap"
-                              title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
-                            >
-                              Risk #{groupRanking.mostLosingRank} ({groupRanking.historyLossRate ?? 0}%)
-                            </span>
-                          </>
-                        ) : null}
+                      {bestPick && (
                         <span
-                          aria-hidden="true"
-                          className={
-                            groupRanking?.isTopWinning || groupRanking?.isMostLosing
-                              ? 'inline'
-                              : group.subDivision && group.subDivision !== group.leagueName
-                              ? 'hidden sm:inline'
-                              : 'hidden'
-                          }
+                          className="text-xs font-medium text-theme-model-pick truncate shrink-0 tabular-nums"
+                          title={`Best pick: ${bestPick.label} (${bestPick.probabilityFormatted})`}
                         >
-                          ·
+                          {bestPick.shortLabel ?? bestPick.label} · {bestPick.probabilityFormatted}
                         </span>
-                        <span
-                          className={`whitespace-nowrap truncate ${
-                            ruleBadge.variant === 'warning'
-                              ? 'text-theme-warning font-medium'
-                              : ruleBadge.variant === 'accent'
-                              ? 'text-theme-primary font-medium'
-                              : ruleBadge.variant === 'info'
-                              ? 'text-theme-info font-medium'
-                              : ruleBadge.variant === 'success'
-                              ? 'text-theme-success font-medium'
-                              : 'text-theme-dim'
-                          }`}
-                          title={ruleBadge.title}
-                        >
-                          <span className="sm:hidden">{ruleBadge.shortTag}</span>
-                          <span className="hidden sm:inline">{ruleBadge.label}</span>
-                        </span>
-                      </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="text-xs font-medium text-theme-dim tabular-nums">
@@ -1247,6 +1250,43 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
                   <div className="accordion-inner">
                     {isExpanded && (
                       <>
+                        <div className="px-3 pt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-theme-dim">
+                          {group.subDivision && group.subDivision !== group.leagueName && (
+                            <span className="truncate">{group.subDivision}</span>
+                          )}
+                          {groupRanking?.isTopWinning && groupRanking.topWinningRank !== undefined && (
+                            <span
+                              className="text-theme-success font-medium whitespace-nowrap"
+                              title={`Top Winning League #${groupRanking.topWinningRank} (${groupRanking.historyWinRate ?? 0}% win · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Top #{groupRanking.topWinningRank} ({groupRanking.historyWinRate ?? 0}% · {groupRanking.historyWon ?? 0}W-{groupRanking.historyLost ?? 0}L)
+                            </span>
+                          )}
+                          {groupRanking?.isMostLosing && groupRanking.mostLosingRank !== undefined && (
+                            <span
+                              className="text-theme-danger font-medium whitespace-nowrap"
+                              title={`Most Losing League #${groupRanking.mostLosingRank} (${groupRanking.historyLossRate ?? 0}% loss · ${groupRanking.historyWon ?? 0}W-${groupRanking.historyLost ?? 0}L)`}
+                            >
+                              Risk #{groupRanking.mostLosingRank} ({groupRanking.historyLossRate ?? 0}% · {groupRanking.historyWon ?? 0}W-{groupRanking.historyLost ?? 0}L)
+                            </span>
+                          )}
+                          <span
+                            className={`whitespace-nowrap truncate ${
+                              ruleBadge.variant === 'warning'
+                                ? 'text-theme-warning font-medium'
+                                : ruleBadge.variant === 'accent'
+                                ? 'text-theme-primary font-medium'
+                                : ruleBadge.variant === 'info'
+                                ? 'text-theme-info font-medium'
+                                : ruleBadge.variant === 'success'
+                                ? 'text-theme-success font-medium'
+                                : 'text-theme-dim'
+                            }`}
+                            title={ruleBadge.title}
+                          >
+                            {ruleBadge.label}
+                          </span>
+                        </div>
                         <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2.5">
                           {visibleGroupFixtures.map((fixture, idx) => (
                             <FixtureCard
@@ -1290,6 +1330,16 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
             );
           })}
 
+          {safeCardsLeaguesPage < totalCardsLeaguePages && (
+            <button
+              type="button"
+              onClick={() => setCardsLeaguesPage(safeCardsLeaguesPage + 1)}
+              className="w-full min-h-11 px-4 rounded-xl border border-theme-subdued bg-theme-card text-sm font-semibold text-theme-main hover:bg-theme-subtle cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+            >
+              Load more leagues · {groupedByLeague.length - safeCardsLeaguesPage * cardsLeaguesPageSize} remaining
+            </button>
+          )}
+
           {groupedByLeague.length > 0 && (
             <PaginationBar
               currentPage={safeCardsLeaguesPage}
@@ -1325,6 +1375,23 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           onAddSelection={onAddSelection}
           selectedMarketByFixture={selectedMarketByFixture}
           selectedSelections={selectedMarketByFixture ? undefined : selectedSelections}
+          leaguePage={safeCardsLeaguesPage}
+          onLeaguePageChange={setCardsLeaguesPage}
+          leaguePageSize={cardsLeaguesPageSize}
+          onLeaguePageSizeChange={(size) => {
+            setCardsLeaguesPageSize(size);
+            setCardsLeaguesPage(1);
+          }}
+          groupPages={cardsLeaguePages}
+          onGroupPageChange={(headerKey, page) =>
+            setCardsLeaguePages((prev) => ({ ...prev, [headerKey]: page }))
+          }
+          onGroupPagesReset={() => setCardsLeaguePages({})}
+          groupPageSize={cardsPageSize}
+          onGroupPageSizeChange={(size) => {
+            setCardsPageSize(size);
+            setCardsLeaguePages({});
+          }}
         />
       )}
 

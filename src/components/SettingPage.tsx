@@ -2,9 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Database,
-  Palette,
   TrendingUp,
   Trophy,
+  User as UserIcon,
 } from 'lucide-react';
 import {
   EngineSettings,
@@ -22,7 +22,7 @@ import {
   usePersistedState,
   useRestoredContainerScroll,
 } from '../core/workspacePersistence.js';
-import { PUBLIC_ACCESS_MODE } from '../core/accessConfig.js';
+import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from '../core/accessConfig.js';
 import { PWAInstallButton } from './PWAInstallButton.js';
 import { Button, SegmentedTabs, hasActiveModalDialog } from './ui/index.js';
 import { BACK_LAYER_PRIORITY, useBackNavigationLayer } from '../core/mobileBackNavigation.js';
@@ -35,6 +35,7 @@ import {
   LeagueRankingsSection,
 } from './settings/LeagueRankingsSection.js';
 import { AppearanceSection } from './settings/AppearanceSection.js';
+import { SettingsRow, SettingsSection } from './settings/SettingsPrimitives.js';
 
 type StoredSettingsTab =
   | 'DATA'
@@ -53,6 +54,9 @@ interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
 }
 
+// Engine navigation only. Appearance moved to the top-level Settings page
+// (section 3.8): Settings = Appearance, Notifications, Account, About;
+// Engine = the operator tooling below, behind one "Engine & data" row.
 const NAV_ITEMS: NavItem[] = [
   {
     id: 'DATA',
@@ -74,13 +78,6 @@ const NAV_ITEMS: NavItem[] = [
     shortLabel: 'Rankings',
     description: 'Top winning and most losing leagues ranked by the learning algorithm.',
     icon: Trophy,
-  },
-  {
-    id: 'APPEARANCE',
-    label: 'Appearance',
-    shortLabel: 'Appearance',
-    description: 'Display mode and color palette.',
-    icon: Palette,
   },
 ];
 
@@ -153,6 +150,12 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     'settings.activeTab',
     'DATA'
   );
+  // Top-level split (section 3.8): Settings (user preferences) vs Engine
+  // (operator tooling). Appearance is the first section of Settings.
+  const [settingsView, setSettingsView] = usePersistedState<'SETTINGS' | 'ENGINE'>(
+    'settings.view',
+    'SETTINGS'
+  );
   const activeTab: ActiveSettingsTab =
     rawActiveTab === 'UI' || rawActiveTab === 'APPEARANCE'
       ? 'APPEARANCE'
@@ -161,7 +164,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       : rawActiveTab === 'PREDICTIONS'
       ? 'PREDICTIONS'
       : 'DATA';
-  const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) || NAV_ITEMS[0];
+  // Inside the Engine view there is no Appearance tab; fall back to Data.
+  const engineTab: Exclude<ActiveSettingsTab, 'APPEARANCE'> =
+    activeTab === 'APPEARANCE' ? 'DATA' : activeTab;
+  const activeNav = NAV_ITEMS.find((item) => item.id === engineTab) || NAV_ITEMS[0];
 
   const [activeThemeId, setActiveThemeId] = useState<string>(
     settings?.colorTheme || getActiveColorThemeId()
@@ -590,30 +596,32 @@ export const SettingPage: React.FC<SettingPageProps> = ({
     if (isLoadDataTogglingNow) return;
     if (
       isOpen &&
-      (activeTab === 'DATA' ||
-        activeTab === 'PREDICTIONS' ||
-        activeTab === 'LEAGUE_RANKINGS')
+      settingsView === 'ENGINE' &&
+      (engineTab === 'DATA' ||
+        engineTab === 'PREDICTIONS' ||
+        engineTab === 'LEAGUE_RANKINGS')
     ) {
       void fetchStorageStatus();
       void fetchScraperStatus();
       if (isLoadDataActive) {
         void fetchFreshStats();
-        if (activeTab === 'PREDICTIONS') {
+        if (engineTab === 'PREDICTIONS') {
           void fetchLeagueVolatilities();
         }
-        if (activeTab === 'LEAGUE_RANKINGS') {
+        if (engineTab === 'LEAGUE_RANKINGS') {
           void fetchLeagueRankings(false);
         }
       } else {
         setLeagueVolatilities([]);
-        if (activeTab === 'LEAGUE_RANKINGS') {
+        if (engineTab === 'LEAGUE_RANKINGS') {
           setLeagueRankings(null);
         }
       }
     }
   }, [
     isOpen,
-    activeTab,
+    settingsView,
+    engineTab,
     isLoadDataTogglingNow,
     isResettingAndSyncing,
     isSyncingData,
@@ -673,7 +681,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="w-9 h-9 -ml-2 rounded-xl hover:bg-theme-subtle text-theme-main transition-colors cursor-pointer flex items-center justify-center shrink-0 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+                className="w-9 h-9 -ml-2 rounded-xl hover:bg-theme-subtle text-theme-main transition-colors cursor-pointer flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
                 aria-label="Back to workspace"
                 title="Back"
               >
@@ -689,20 +697,36 @@ export const SettingPage: React.FC<SettingPageProps> = ({
             </div>
           </div>
 
-          <div className="pb-3 md:hidden">
-            <SegmentedTabs<ActiveSettingsTab>
-              items={NAV_ITEMS.map((item) => ({
-                id: item.id,
-                label: item.shortLabel,
-              }))}
-              value={activeTab}
-              onChange={handleSelectTab}
+          <div className="pb-3">
+            <SegmentedTabs<'SETTINGS' | 'ENGINE'>
+              items={[
+                { id: 'SETTINGS', label: 'Settings' },
+                { id: 'ENGINE', label: 'Engine & data' },
+              ]}
+              value={settingsView}
+              onChange={setSettingsView}
               variant="subtle"
               size="xs"
               fullWidth
-              ariaLabel="Settings sections"
+              ariaLabel="Settings or Engine"
             />
           </div>
+          {settingsView === 'ENGINE' && (
+            <div className="pb-3 md:hidden">
+              <SegmentedTabs<ActiveSettingsTab>
+                items={NAV_ITEMS.map((item) => ({
+                  id: item.id,
+                  label: item.shortLabel,
+                }))}
+                value={engineTab}
+                onChange={handleSelectTab}
+                variant="subtle"
+                size="xs"
+                fullWidth
+                ariaLabel="Engine sections"
+              />
+            </div>
+          )}
         </div>
       </header>
 
@@ -712,11 +736,12 @@ export const SettingPage: React.FC<SettingPageProps> = ({
       >
         <div className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-5 sm:py-8">
           <div className="flex flex-col md:flex-row gap-6 lg:gap-10 items-start">
-            <aside className="hidden md:block w-52 shrink-0 sticky top-6">
-              <nav aria-label="Settings navigation" className="space-y-1">
-                {NAV_ITEMS.map((item) => {
-                  const Icon = item.icon;
-                  const isActive = activeTab === item.id;
+            {settingsView === 'ENGINE' && (
+              <aside className="hidden md:block w-52 shrink-0 sticky top-6">
+                <nav aria-label="Engine navigation" className="space-y-1">
+                  {NAV_ITEMS.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = engineTab === item.id;
                   return (
                     <button
                       key={item.id}
@@ -739,19 +764,86 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                       </span>
                     </button>
                   );
-                })}
-              </nav>
-            </aside>
+                  })}
+                </nav>
+              </aside>
+            )}
 
             <main className="flex-1 min-w-0 w-full">
-              <div className="mb-6">
-                <h2 className="text-xl font-semibold text-theme-main tracking-[-0.02em]">
-                  {activeNav.label}
-                </h2>
-                <p className="text-sm text-theme-sub mt-1">{activeNav.description}</p>
-              </div>
+              {settingsView === 'SETTINGS' ? (
+                <>
+                  <div className="mb-6">
+                    <h2 className="text-xl font-semibold text-theme-main tracking-[-0.02em]">
+                      Appearance
+                    </h2>
+                    <p className="text-sm text-theme-sub mt-1">
+                      Display mode and color palette — applied instantly.
+                    </p>
+                  </div>
 
-              {activeTab === 'DATA' && (
+                  <div className="space-y-6">
+                    <AppearanceSection
+                      theme={theme}
+                      onToggleTheme={onToggleTheme}
+                      activeThemeId={activeThemeId}
+                      onSelectColorTheme={handleSelectColorTheme}
+                    />
+
+                    <SettingsSection
+                      title="Notifications"
+                      description="How the app tells you about settled bets and sync results."
+                    >
+                      <SettingsRow
+                        label="In-app alerts"
+                        description="Settled bets and sync results appear as in-app alerts. No push notification channel is set up yet."
+                      />
+                    </SettingsSection>
+
+                    {ACCOUNT_MANAGEMENT_ENABLED && authUser && (
+                      <SettingsSection title="Account">
+                        <SettingsRow
+                          icon={<UserIcon className="w-4 h-4" />}
+                          label={authUser.name}
+                          meta={
+                            <span className="text-xs font-medium text-theme-dim">
+                              {isAdmin ? 'Admin' : 'Member'}
+                            </span>
+                          }
+                          description={authUser.email}
+                          control={
+                            onOpenAccount ? (
+                              <Button
+                                id="settings-manage-account-btn"
+                                variant="secondary"
+                                size="sm"
+                                onClick={onOpenAccount}
+                              >
+                                Manage Account
+                              </Button>
+                            ) : undefined
+                          }
+                        />
+                      </SettingsSection>
+                    )}
+
+                    <SettingsSection title="About">
+                      <SettingsRow
+                        label="ApexTips"
+                        description="Football predictions from a model. Picks are probabilities, not guarantees. 18+. Bet responsibly."
+                      />
+                    </SettingsSection>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mb-6">
+                    <h2 className="text-xl font-semibold text-theme-main tracking-[-0.02em]">
+                      {activeNav.label}
+                    </h2>
+                    <p className="text-sm text-theme-sub mt-1">{activeNav.description}</p>
+                  </div>
+
+              {engineTab === 'DATA' && (
                 <DataSyncSection
                   isAdmin={isAdmin}
                   authUser={authUser}
@@ -788,7 +880,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 />
               )}
 
-              {activeTab === 'PREDICTIONS' && (
+              {engineTab === 'PREDICTIONS' && (
                 <PredictionsSection
                   isAdmin={isAdmin}
                   isLoadDataActive={isLoadDataActive}
@@ -817,7 +909,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 />
               )}
 
-              {activeTab === 'LEAGUE_RANKINGS' && (
+              {engineTab === 'LEAGUE_RANKINGS' && (
                 <LeagueRankingsSection
                   isAdmin={isAdmin}
                   isLoadDataActive={isLoadDataActive}
@@ -870,13 +962,7 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                 />
               )}
 
-              {activeTab === 'APPEARANCE' && (
-                <AppearanceSection
-                  theme={theme}
-                  onToggleTheme={onToggleTheme}
-                  activeThemeId={activeThemeId}
-                  onSelectColorTheme={handleSelectColorTheme}
-                />
+                </>
               )}
             </main>
           </div>
@@ -888,7 +974,8 @@ export const SettingPage: React.FC<SettingPageProps> = ({
           <Button variant="ghost" size="sm" onClick={onClose}>
             Close
           </Button>
-          {activeTab !== 'LEAGUE_RANKINGS' && (isAdmin || activeTab === 'APPEARANCE') && (
+          {(settingsView === 'SETTINGS' ||
+            (engineTab !== 'LEAGUE_RANKINGS' && isAdmin)) && (
             <Button id="save-settings-btn" variant="primary" size="sm" onClick={handleSave}>
               Save Settings
             </Button>
