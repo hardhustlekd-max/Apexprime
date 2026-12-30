@@ -223,7 +223,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 
   useEffect(() => {
     if (isLoadDataBlocked) {
-      setFetchedLeaguesCatalog([]);
+      // Keep the loaded catalog on screen under a transient blocked gate.
       return;
     }
     if (!isLoadDataEnabled) {
@@ -414,9 +414,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
 
   useEffect(() => {
     if (isLoadDataBlocked) {
-      setHistoryFixtures([]);
-      setHistoryGroups([]);
-      setHistorySummary(null);
+      // Keep the loaded history on screen under a transient blocked gate.
       setIsLoadingHistory(false);
       return;
     }
@@ -462,9 +460,8 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
         );
         if (!isCancelled) {
           if (sqliteBlocked) {
-            setHistoryFixtures([]);
-            setHistoryGroups([]);
-            setHistorySummary(null);
+            // Keep the cached history visible; a transient blocked
+            // response must not blank the HISTORY scope.
             return;
           }
           if (error && historyCountRef.current > 0 && (!matches || matches.length === 0)) {

@@ -183,9 +183,8 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
   // Smooth silent background polling every 10s only while Load Data is ON and tab is visible
   useEffect(() => {
     if (isLoadDataBlocked) {
-      hasLoadedOnceRef.current = false;
-      setBets([]);
-      setSelectedBetId(null);
+      // Keep the loaded bets (and the selected bet) on screen under a
+      // transient blocked gate; the next refresh revalidates them.
       setIsLoading(false);
       setIsLiveSyncing(false);
       return;

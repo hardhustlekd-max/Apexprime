@@ -449,9 +449,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
 
   useEffect(() => {
     if (isLoadDataBlocked) {
-      setCalibrationTelemetry(null);
-      setLeagueRules([]);
-      setLeagueRulesImpact(null);
+      // Keep the loaded calibration view on screen under a transient
+      // blocked gate; it revalidates when the gate clears.
       return;
     }
     if (!isLoadDataEnabled) {
@@ -479,7 +478,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
 
   useEffect(() => {
     if (isLoadDataBlocked) {
-      setPersistedRankings(null);
+      // Keep the loaded rankings on screen under a transient blocked gate.
       return;
     }
     if (!isLoadDataEnabled) {

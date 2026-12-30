@@ -165,6 +165,15 @@ export default function App() {
   // between visits in some flows. (It used to be a constant 1, so the
   // view's open-effect could never fire twice.)
   const [historyOpenEpoch, setHistoryOpenEpoch] = useState<number>(1);
+  // Same for Accas + Standings: they are keep-alive now (see the render
+  // below), so an open-epoch bump is what triggers their background
+  // revalidation when the user returns to them.
+  const [accasOpenEpoch, setAccasOpenEpoch] = useState<number>(1);
+  const [standingsOpenEpoch, setStandingsOpenEpoch] = useState<number>(1);
+  // Window scroll position per tab, so switching tabs and coming back
+  // returns to where the user was instead of the top (or wherever the
+  // other tab left the window).
+  const tabScrollYRef = useRef<Partial<Record<string, number>>>({});
 
   const [activeScope, setActiveScope] = useState<'UPCOMING' | 'LIVE' | 'HISTORY'>(() =>
     getRootWorkspaceState('activeScope', 'UPCOMING')
@@ -176,6 +185,10 @@ export default function App() {
     (tab: 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS') => {
       if (tab === activeTabRef.current) return;
       logTabSwitch(activeTabRef.current, tab);
+      // Remember where the user was on the tab they are leaving.
+      try {
+        tabScrollYRef.current[activeTabRef.current] = window.scrollY || 0;
+      } catch {}
       setVisitedTabs((prev) => {
         if (prev.has(tab)) return prev;
         const next = new Set(prev);
@@ -188,6 +201,12 @@ export default function App() {
       });
       if (tab === 'HISTORY') {
         setHistoryOpenEpoch((v) => v + 1);
+      }
+      if (tab === 'ACCAS') {
+        setAccasOpenEpoch((v) => v + 1);
+      }
+      if (tab === 'STANDINGS') {
+        setStandingsOpenEpoch((v) => v + 1);
       }
       activeTabRef.current = tab;
       try {
@@ -1040,9 +1059,9 @@ export default function App() {
       }
 
       if (res?.sqliteBlocked) {
-        setFixtures([]);
-        setFixtureGroups([]);
-        setTotalDatabaseCount(0);
+        // Blocked does not mean the cached fixtures are wrong — keep them
+        // on screen. Wiping here emptied the UI on every transient
+        // blocked response and forced a manual refresh to get data back.
         return;
       }
 
@@ -1219,8 +1238,8 @@ export default function App() {
       }
       const res = await EngineService.queryLiveFixtures(queryInput);
       if (res?.sqliteBlocked) {
-        setLiveFixtures([]);
-        setLiveGroups([]);
+        // Keep the cached live fixtures visible; a transient blocked
+        // response must not blank the LIVE scope.
         return;
       }
       if (res?.success && Array.isArray(res.fixtures)) {
@@ -1312,7 +1331,7 @@ export default function App() {
       setLeagueRankings(perfRes);
     }
 
-    if (fixturesRes?.success && Array.isArray(fixturesRes.fixtures)) {
+    if (fixturesRes?.success && !fixturesRes.sqliteBlocked && Array.isArray(fixturesRes.fixtures)) {
       setFixtures(fixturesRes.fixtures);
       setFixtureGroups(fixturesRes.groups || []);
       setTotalDatabaseCount(fixturesRes.totalDatabaseCount ?? fixturesRes.fixtures.length);
@@ -1326,7 +1345,7 @@ export default function App() {
       setLiveScores(scores);
     }
 
-    if (liveRes && Array.isArray(liveRes.fixtures)) {
+    if (liveRes && !liveRes.sqliteBlocked && Array.isArray(liveRes.fixtures)) {
       setLiveFixtures(liveRes.fixtures);
       setLiveGroups(liveRes.groups || []);
     }
@@ -1562,6 +1581,40 @@ export default function App() {
     };
   }, [activeTab, activeScope, fixtures.length, liveFixtures.length, isLoadingFixtures]);
 
+  // Restore the saved scroll position when returning to a tab visited
+  // before. The first visit has no saved position and is left alone;
+  // the retry covers lazy tabs whose content is not tall enough yet on
+  // the first paint. User scrolling in between cancels the retry.
+  useEffect(() => {
+    const savedY = tabScrollYRef.current[activeTab];
+    if (!savedY || savedY <= 0 || document.hidden) return;
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelOnUserScroll = () => {
+      cancelled = true;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+    };
+    window.addEventListener('wheel', cancelOnUserScroll, { passive: true, once: true });
+    window.addEventListener('touchstart', cancelOnUserScroll, { passive: true, once: true });
+    const attempt = () => {
+      if (cancelled || document.hidden) return;
+      const docHeight = document.documentElement?.scrollHeight ?? 0;
+      if (docHeight > savedY) {
+        window.scrollTo({ top: savedY, behavior: 'auto' });
+        return;
+      }
+      retryTimer = setTimeout(attempt, 400);
+    };
+    const raf = requestAnimationFrame(attempt);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      window.removeEventListener('wheel', cancelOnUserScroll);
+      window.removeEventListener('touchstart', cancelOnUserScroll);
+    };
+  }, [activeTab]);
+
   // Query live matches only when authenticated, LIVE scope AND Load Data are active
   useEffect(() => {
     if (!isAuthenticated && !isAuthPending) {
@@ -1571,8 +1624,8 @@ export default function App() {
       return;
     }
     if (isLoadDataBlocked) {
-      setLiveFixtures([]);
-      setLiveGroups([]);
+      // Gate blocked: keep the cached live fixtures on screen instead of
+      // blanking the LIVE scope until the gate resolves.
       setIsLoadingLivePredictions(false);
       return;
     }
@@ -1625,7 +1678,8 @@ export default function App() {
   useEffect(() => {
     if ((!isAuthenticated && !isAuthPending) || isLoadDataBlocked) {
       lastLiveScoresSigRef.current = '';
-      setLiveScores((prev) => (prev.length === 0 ? prev : []));
+      // Keep the cached live scores visible on a transient blocked
+      // response; the live loop revalidates them shortly.
       return;
     }
     if (!isAuthenticated || !isDataInteractive) {
@@ -1636,9 +1690,13 @@ export default function App() {
 
   // Refresh leagues catalog only while authenticated, Load Data is ON and idle
   useEffect(() => {
-    if ((!isAuthenticated && !isAuthPending) || isLoadDataBlocked) {
+    if (!isAuthenticated && !isAuthPending) {
       setLeaguesCatalog([]);
       setLeagueRankings(null);
+      return;
+    }
+    if (isLoadDataBlocked) {
+      // Gate blocked: keep the cached catalog/rankings on screen.
       return;
     }
     if (!isAuthenticated || !isDataInteractive) {
@@ -2547,35 +2605,37 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'ACCAS' && (
-                <div className={`max-w-4xl mx-auto w-full`}>
+              {(activeTab === 'ACCAS' || visitedTabs.has('ACCAS')) && (
+                <div className={`max-w-4xl mx-auto w-full ${activeTab !== 'ACCAS' ? 'hidden' : ''}`}>
                   <DailyFeaturedTip
                     onSelectDetail={handleSelectFixture}
                     onAddSelection={handleToggleSelection}
                     onAddCombo={handleAddComboSelections}
                     selectedMarketByFixture={selectedMarketByFixture}
                     refreshKey={accasRefreshVersion}
+                    reopenEpoch={accasOpenEpoch}
                     isLoadDataEnabled={isDataInteractive}
                     isLoadDataBlocked={isLoadDataBlocked}
                   />
                 </div>
               )}
 
-              {activeTab === 'STANDINGS' && (
-                <div className={`max-w-6xl mx-auto w-full`}>
+              {(activeTab === 'STANDINGS' || visitedTabs.has('STANDINGS')) && (
+                <div className={`max-w-6xl mx-auto w-full ${activeTab !== 'STANDINGS' ? 'hidden' : ''}`}>
                   <LeagueStandings
                     selectedLeague={selectedLeague}
                     onSelectLeague={handleSelectLeague}
                     onTriggerFullSync={handleResetAndSyncData}
                     refreshKey={standingsRefreshVersion}
+                    reopenEpoch={standingsOpenEpoch}
                     isLoadDataEnabled={isDataInteractive}
                     isLoadDataBlocked={isLoadDataBlocked}
                   />
                 </div>
               )}
 
-              {activeTab === 'HISTORY' && (
-                <div className={`max-w-5xl mx-auto w-full`}>
+              {(activeTab === 'HISTORY' || visitedTabs.has('HISTORY')) && (
+                <div className={`max-w-5xl mx-auto w-full ${activeTab !== 'HISTORY' ? 'hidden' : ''}`}>
                   <Suspense fallback={<LazyViewFallback />}>
                     <PredictionHistoryView
                       isProcessingActive={isProcessingActive}

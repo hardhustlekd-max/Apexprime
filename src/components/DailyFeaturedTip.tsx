@@ -43,6 +43,7 @@ interface DailyFeaturedTipProps {
   onAddCombo?: (selections: BetSelection[]) => void;
   selectedMarketByFixture: ReadonlyMap<string, string>;
   refreshKey?: number;
+  reopenEpoch?: number;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
 }
@@ -109,6 +110,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   onAddCombo,
   selectedMarketByFixture,
   refreshKey = 0,
+  reopenEpoch = 0,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
 }) => {
@@ -151,8 +153,9 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const loadFeaturedTips = useCallback(
     async (force = false) => {
       if (isLoadDataBlocked) {
+        // Blocked does not mean the cached accas are wrong — keep them
+        // on screen; the background refresh simply does not run.
         if (isMountedRef.current) {
-          setData(null);
           setIsLoading(false);
           setIsRefreshing(false);
         }
@@ -190,7 +193,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   useEffect(() => {
     if (isLoadDataBlocked) {
       lastLoadKeyRef.current = '';
-      setData(null);
+      // Keep the loaded accas visible under a transient blocked gate.
       setIsLoading(false);
       setIsRefreshing(false);
       return;
@@ -200,13 +203,13 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
       setIsRefreshing(false);
       return;
     }
-    const syncKey = `v2:${refreshKey}`;
+    const syncKey = `v2:${refreshKey}:${reopenEpoch}`;
     if (lastLoadKeyRef.current === syncKey) return;
     const isBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
     prevRefreshKeyRef.current = refreshKey;
     lastLoadKeyRef.current = syncKey;
     void loadFeaturedTips(isBump);
-  }, [isLoadDataEnabled, isLoadDataBlocked, loadFeaturedTips, refreshKey]);
+  }, [isLoadDataEnabled, isLoadDataBlocked, loadFeaturedTips, refreshKey, reopenEpoch]);
 
   const accumulatorsByTier = useMemo(() => {
     const map = new Map<AccumulatorTier, FeaturedAccumulatorGroupDTO>();

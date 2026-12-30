@@ -507,6 +507,12 @@ export class EngineService {
     forceRefresh = false
   ): Promise<FeaturedTipsResponse> {
     if (this.isClientLoadDataBlocked()) {
+      // Never hand the caller an empty payload for a transient blocked
+      // gate — the view would paint it and wipe the loaded accas.
+      const cached = ClientCache.getCachedFeaturedTipsSync()?.data;
+      if (cached?.regime === 'TOTAL_ODDS') {
+        return { ...cached, sqliteBlocked: true };
+      }
       return { success: true, count: 0, totalOdds: 1.0, tips: [], accumulators: [], sqliteBlocked: true };
     }
 
@@ -549,7 +555,7 @@ export class EngineService {
             // on every transient blocked response (e.g. gate not yet
             // resolved after a reopen).
             ClientCache.markStale('featured');
-            return data;
+            return cached?.data ? { ...cached.data, sqliteBlocked: true } : data;
           }
           if (data && data.success && Array.isArray(data.tips)) {
             const etag = res.headers.get('ETag') || undefined;
@@ -1023,7 +1029,9 @@ export class EngineService {
         return null;
       }
       if (serverData?.sqliteBlocked) {
-        return null;
+        // Keep the cached table for paint-first instead of returning null
+        // and letting the caller blank the standings.
+        return cached?.data || null;
       }
       if (serverData && serverData.success && serverData.standings) {
         const table = serverData.standings as LeagueStandingTable;
@@ -2256,7 +2264,9 @@ export class EngineService {
 
   public static async getBets(force = false, options?: { signal?: AbortSignal }): Promise<SlipBet[]> {
     if (this.isClientLoadDataBlocked() || options?.signal?.aborted) {
-      return [];
+      // Never hand the caller an empty list for a transient blocked gate
+      // — the view would paint it and wipe the loaded bets.
+      return this.cachedBetsList || ClientCache.getCachedBetsSync()?.data || [];
     }
     const now = Date.now();
     if (!force && this.cachedBetsList && (now - this.cachedBetsTime < 2500)) {

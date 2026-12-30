@@ -36,6 +36,7 @@ interface LeagueStandingsProps {
   compact?: boolean;
   onTriggerFullSync?: () => void;
   refreshKey?: number;
+  reopenEpoch?: number;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
 }
@@ -55,6 +56,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   compact = false,
   onTriggerFullSync,
   refreshKey = 0,
+  reopenEpoch = 0,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
 }) => {
@@ -196,8 +198,9 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
 
   const fetchStandings = useCallback(async (leagueCode: string, forceRefresh = false) => {
     if (isLoadDataBlocked) {
+      // Keep the loaded table on screen; a transient blocked gate must
+      // not blank standings that are already showing.
       if (isMountedRef.current) {
-        setFetchedStandingsData(null);
         setIsFetchingStandings(false);
         setError(null);
       }
@@ -302,7 +305,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
 
   useEffect(() => {
     if (isLoadDataBlocked) {
-      setFetchedStandingsData(null);
+      // Keep the loaded table visible under a transient blocked gate.
       setIsFetchingStandings(false);
       setError(null);
       return;
@@ -339,7 +342,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
         ? currentLeague
         : 'england_premier_league';
     void fetchStandings(code, isRefreshBump);
-  }, [isLoadDataEnabled, isLoadDataBlocked, usingPreloaded, isLoadingPreloaded, preloadedStandings, currentLeague, fetchStandings, refreshKey]);
+  }, [isLoadDataEnabled, isLoadDataBlocked, usingPreloaded, isLoadingPreloaded, preloadedStandings, currentLeague, fetchStandings, refreshKey, reopenEpoch]);
 
   const countryOptions = useMemo(() => {
     const countries = new Set<string>();
