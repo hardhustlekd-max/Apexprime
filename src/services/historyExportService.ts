@@ -1220,8 +1220,9 @@ function enrichFixtureIntoExportMatch(
       bestValueBet:
         pred?.bestValueBet &&
         !isDisallowedMarketKey(pred.bestValueBet.key) &&
-        isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds) &&
-        mlo?.convictionTier !== 'SKIP'
+        isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds)
+          // Best-pick fix 2: exported regardless of the MLO SKIP tier — the
+          // value bet is judged by its own EV bar (see poissonMarkets).
           ? pred.bestValueBet
           : null,
     },

@@ -1228,12 +1228,34 @@ test('OVER_15 primary-pick selection trims safe boost below 2.45 total xG', () =
       : undefined,
   };
 
+  // Best-pick fix 1: the ranking assertion needs real Melbet odds — the
+  // 1.20 floor now fails closed without them, so a no-odds call yields no
+  // MLO at all. Odds below are ~fair for the synthetic probs, so the
+  // ranking logic under test is unchanged.
+  const agreeingOdds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 1.85,
+    drawOdds: 4.17,
+    awayOdds: 4.55,
+    dc1XOdds: 1.28,
+    dcX2Odds: 2.17,
+    over15Odds: 1.39,
+    under15Odds: 3.57,
+    over25Odds: 2.17,
+    under25Odds: 1.85,
+    over35Odds: 4.17,
+    under35Odds: 1.32,
+    bttsYesOdds: 2.08,
+    bttsNoOdds: 1.92,
+  };
+
   const { mostLikelyOutcome } = calculatePredictionMarkets(
     syntheticPred,
     DEFAULT_ENGINE_SETTINGS,
     'Alpha FC',
     'Beta United',
-    undefined,
+    agreeingOdds,
     { effectiveMinDepth: 6 }
   );
 
@@ -2187,7 +2209,9 @@ test('Option 3 Phase 1: STATS_ONLY capped <= MEDIUM, fragile bands excluded from
   const history = createSampleHistory('E0', 'Premier League', 48);
   const { prediction } = ApexEngine.predictMatch('Alpha FC', 'Beta United', history);
 
-  // 1. STATS_ONLY (no Melbet odds) can never reach HIGH or ELITE conviction
+  // 1. STATS_ONLY (no Melbet odds) gets no primary pick at all — best-pick
+  // fix 1: the 1.20 floor fails closed without real odds, so a market with
+  // no price can never be the MLO (and no value bet either).
   const statsOnlyRes = calculatePredictionMarkets(
     { ...prediction, over15Prob: 0.86, homeWinProb: 0.78, drawProb: 0.14, awayWinProb: 0.08 },
     DEFAULT_ENGINE_SETTINGS,
@@ -2195,15 +2219,35 @@ test('Option 3 Phase 1: STATS_ONLY capped <= MEDIUM, fragile bands excluded from
     'Beta United',
     null
   );
-  assert.ok(statsOnlyRes.mostLikelyOutcome);
-  assert.ok(
-    statsOnlyRes.mostLikelyOutcome!.convictionTier === 'MEDIUM' ||
-      statsOnlyRes.mostLikelyOutcome!.convictionTier === 'SKIP',
-    `STATS_ONLY primary pick must be capped at MEDIUM/SKIP, got ${statsOnlyRes.mostLikelyOutcome!.convictionTier}`
+  assert.equal(statsOnlyRes.mostLikelyOutcome, undefined);
+  assert.equal(statsOnlyRes.bestValueBet, undefined);
+
+  // With agreeing Melbet odds the pick exists and still never selects a
+  // fragile band.
+  const statsOnlyOdds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: '2026-07-01T00:00:00Z',
+    homeOdds: 1.28,
+    drawOdds: 7.14,
+    awayOdds: 12.5,
+    over15Odds: 1.16,
+    under15Odds: 7.14,
+    over25Odds: 2.0,
+    under25Odds: 2.0,
+    bttsYesOdds: 2.0,
+    bttsNoOdds: 2.0,
+  };
+  const statsOnlyWithOdds = calculatePredictionMarkets(
+    { ...prediction, over15Prob: 0.86, homeWinProb: 0.78, drawProb: 0.14, awayWinProb: 0.08 },
+    DEFAULT_ENGINE_SETTINGS,
+    'Alpha FC',
+    'Beta United',
+    statsOnlyOdds
   );
+  assert.ok(statsOnlyWithOdds.mostLikelyOutcome);
   assert.ok(
-    !FRAGILE_BAND_KEYS.has(statsOnlyRes.mostLikelyOutcome!.marketKey),
-    `Primary mostLikelyOutcome must not select fragile band ${statsOnlyRes.mostLikelyOutcome!.marketKey}`
+    !FRAGILE_BAND_KEYS.has(statsOnlyWithOdds.mostLikelyOutcome!.marketKey),
+    `Primary mostLikelyOutcome must not select fragile band ${statsOnlyWithOdds.mostLikelyOutcome!.marketKey}`
   );
 
   // 2. Wide Melbet divergence (> 0.05 on Totals / > 0.075 on 1X2) rejects convictionTier to SKIP

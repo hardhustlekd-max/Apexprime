@@ -7,6 +7,13 @@ import {
 } from './types.js';
 import { ApexEngine } from './poisson.js';
 import { isAboveMinRecommendationOdds, powerDevig2Way } from './oddsMath.js';
+// Best-pick fix 3: single source of truth for tip exclusions — these were
+// duplicated with poissonMarkets' EXCLUDED_TIP_KEYS / FRAGILE_BAND_KEYS.
+// The old names survive as aliases so existing importers keep working.
+import { EXCLUDED_TIP_KEYS, FRAGILE_BAND_KEYS } from './tipExclusions.js';
+
+export const MODEL_EXCLUDED_TIP_KEYS: Set<string> = EXCLUDED_TIP_KEYS as Set<string>;
+export const FRAGILE_ALL_FALLBACK_KEYS: Set<string> = FRAGILE_BAND_KEYS as Set<string>;
 
 export type HistoryMarketCategory =
   | 'ALL'
@@ -38,35 +45,6 @@ export const TRIVIAL_EXTREME_LINES = new Set<string>([
   'UNDER_45',
   'HOME_UNDER_25',
   'AWAY_UNDER_25',
-]);
-
-export const MODEL_EXCLUDED_TIP_KEYS = new Set<string>([
-  'DOUBLE_CHANCE_12',
-  'DNB_HOME',
-  'DNB_AWAY',
-  'UNDER_45',
-  'OVER_45',
-  'HOME_UNDER_25',
-  'AWAY_UNDER_25',
-  'HOME_OVER_25',
-  'AWAY_OVER_25',
-  'HANDICAP_HOME_MINUS_1',
-  'HANDICAP_AWAY_MINUS_1',
-]);
-
-export const FRAGILE_ALL_FALLBACK_KEYS = new Set<string>([
-  'MULTIGOALS_1_3',
-  'MULTIGOALS_2_4',
-  'MULTIGOALS_2_5',
-  'HOME_WIN_TO_NIL',
-  'AWAY_WIN_TO_NIL',
-  'HOME_UNDER_15',
-  'AWAY_UNDER_15',
-  'HOME_CLEAN_SHEET',
-  'AWAY_CLEAN_SHEET',
-  'COMBO_X_UNDER_25',
-  'COMBO_X_OVER_15',
-  'COMBO_X_BTTS',
 ]);
 
 export function isZeroFiveGoalsKey(rawKey?: string | null): boolean {
@@ -824,36 +802,14 @@ export function evaluateFixtureForMarketFilter(
       }
     }
 
-    if (!selected) {
-      let pool = allEvaluatedMarkets.filter(
-        (m) =>
-          !MODEL_EXCLUDED_TIP_KEYS.has(String(m.key)) &&
-          !FRAGILE_ALL_FALLBACK_KEYS.has(String(m.key)) &&
-          !isDisallowedMarketKey(String(m.key)) &&
-          isAboveMinRecommendationOdds(m.probability, m.marketOdds)
-      );
-      if (pool.length === 0) {
-        pool = allEvaluatedMarkets.filter(
-          (m) =>
-            !TRIVIAL_EXTREME_LINES.has(String(m.key)) &&
-            !FRAGILE_ALL_FALLBACK_KEYS.has(String(m.key)) &&
-            !isDisallowedMarketKey(String(m.key)) &&
-            isAboveMinRecommendationOdds(m.probability, m.marketOdds)
-        );
-      }
-      if (pool.length === 0) {
-        pool = allEvaluatedMarkets.filter(
-          (m) =>
-            !isDisallowedMarketKey(String(m.key)) &&
-            isAboveMinRecommendationOdds(m.probability, m.marketOdds)
-        );
-      }
-      if (pool.length > 0) {
-        selected = pool.reduce((best, cur) =>
-          cur.probability > best.probability ? cur : best
-        );
-      }
-    }
+    // Best-pick fix 3: the headline evaluation honours the stored MLO only.
+    // If it cannot be honoured (excluded key, disallowed key, or no real
+    // odds on an unsettled fixture), there is NO fallback to the
+    // highest-probability market — that fallback evaluated a different pick
+    // than the one the user was shown, so the measured accuracy was not the
+    // accuracy of what was shown. The fixture simply has no evaluated pick
+    // (hasMatch: false below). Category branches (1X2, O/U, BTTS…) still
+    // pick their own best market within the category — that is their job.
   } else if (category === 'DOUBLE_CHANCE') {
     const dcCore = allEvaluatedMarkets.filter(
       (m) =>

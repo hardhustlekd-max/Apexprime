@@ -12,35 +12,11 @@ import {
 import { resolveTierRuleFallback, toLeagueRuleContext } from './leagueRules.js';
 import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds, shinDevig3Way } from './oddsMath.js';
 import { evThresholdForMarket, kellyFractionForContext } from './engineTuning.js';
+// Best-pick fix 3: single source of truth for tip exclusions (was duplicated
+// with marketEvaluator's MODEL_EXCLUDED_TIP_KEYS / FRAGILE_ALL_FALLBACK_KEYS).
+import { EXCLUDED_TIP_KEYS, FRAGILE_BAND_KEYS } from './tipExclusions.js';
 
-const EXCLUDED_TIP_KEYS = new Set<MarketOption['key']>([
-  'DOUBLE_CHANCE_12',
-  'DNB_HOME',
-  'DNB_AWAY',
-  'UNDER_45',
-  'OVER_45',
-  'HOME_UNDER_25',
-  'AWAY_UNDER_25',
-  'HOME_OVER_25',
-  'AWAY_OVER_25',
-  'HANDICAP_HOME_MINUS_1',
-  'HANDICAP_AWAY_MINUS_1',
-]);
-
-export const FRAGILE_BAND_KEYS = new Set<MarketOption['key']>([
-  'MULTIGOALS_1_3',
-  'MULTIGOALS_2_4',
-  'MULTIGOALS_2_5',
-  'HOME_WIN_TO_NIL',
-  'AWAY_WIN_TO_NIL',
-  'HOME_UNDER_15',
-  'AWAY_UNDER_15',
-  'HOME_CLEAN_SHEET',
-  'AWAY_CLEAN_SHEET',
-  'COMBO_X_UNDER_25',
-  'COMBO_X_OVER_15',
-  'COMBO_X_BTTS',
-]);
+export { EXCLUDED_TIP_KEYS, FRAGILE_BAND_KEYS };
 
 /**
  * Fix 6 (skipped matches) — thin-data predictions (both teams depth 2–5,
@@ -1079,9 +1055,11 @@ export function calculatePredictionMarkets(
       selectionReason = `Thin-data prediction (depth=${inferredMinDepth}, strengths shrunk to league avg); low confidence`;
     }
 
-    if (convictionTier === 'SKIP') {
-      bestValueBet = undefined;
-    }
+    // Best-pick fix 2: a SKIP verdict on the probability pick no longer
+    // deletes the value pick. The two are judged by different rules
+    // (conviction gates vs stats-EV); hiding the best-EV market exactly
+    // when the favourite is least certain was the opposite of useful.
+    // Surfaces show the value pick with the SKIP tier as the caveat.
 
     const commentary = `${mostLikelyMarket.name} is the most likely outcome with a ${(p * 100).toFixed(1)}% probability [${convictionTier} conviction].`;
 

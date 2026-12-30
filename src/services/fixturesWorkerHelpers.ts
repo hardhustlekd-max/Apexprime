@@ -456,12 +456,14 @@ export function computePrecomputedFields(
     tipProbDoubleChance: dcPick?.probabilityPercent,
   };
 
+  // Best-pick fix 2: the value bet is no longer dropped when the MLO tier
+  // is SKIP — it is judged by its own EV bar; the callout shows the SKIP
+  // tier as the caveat instead.
   const sanitizedBestValueBet =
     effectivePredBestValueBet &&
     !isDisallowedMarketKey(effectivePredBestValueBet.key) &&
     !WORKER_TRIVIAL_EXTREME_KEYS.has(effectivePredBestValueBet.key) &&
-    isAboveMinRecommendationOdds(effectivePredBestValueBet.probability, effectivePredBestValueBet.marketOdds) &&
-    calcMostLikely?.convictionTier !== 'SKIP'
+    isAboveMinRecommendationOdds(effectivePredBestValueBet.probability, effectivePredBestValueBet.marketOdds)
       ? effectivePredBestValueBet
       : undefined;
 

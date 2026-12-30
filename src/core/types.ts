@@ -1284,6 +1284,16 @@ export interface BetSelection {
   marketKey: string;
   marketName: string;
   odds: number;
+  /**
+   * Best-pick fix 1 — true only when `odds` are real Melbet odds for this
+   * market. Fair odds (1 / probability) shown when Melbet has no price
+   * must never enter the slip: a bet at fair odds has EV = 0 by
+   * construction at a price no bookmaker offers, and settlement would pay
+   * out at that fictional price. Call sites set this; App.handleToggleSelection
+   * refuses any new add where it is not true. Absent (legacy stored
+   * selections) is treated as not-Melbet for new adds; removal is unaffected.
+   */
+  isMelbet?: boolean;
   matchDate?: string;
   kickOffTime?: string;
   timestamp?: number;

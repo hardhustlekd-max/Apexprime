@@ -210,8 +210,12 @@ const MatchDetailDrawerContent: React.FC<{
   selectedSelections = [],
   isLoadDataEnabled = true,
 }) => {
-  const handleAddBet = (marketKey: string, marketName: string, odds?: number) => {
+  const handleAddBet = (marketKey: string, marketName: string, odds?: number, isMelbetOdds = false) => {
     if (!odds || odds <= 1.0) return;
+    // Best-pick fix 1: only real Melbet odds may enter the slip. Fair odds
+    // (1 / prob) are display-only; App.handleToggleSelection refuses any
+    // add where isMelbet is not true, and the buttons below are disabled
+    // for them — this flag is the record of which price the user tapped.
     onAddSelection?.({
       fixtureId: fixture.id,
       homeTeam: fixture.homeTeam,
@@ -220,6 +224,7 @@ const MatchDetailDrawerContent: React.FC<{
       marketKey,
       marketName,
       odds,
+      isMelbet: isMelbetOdds,
       matchDate: fixture.matchDate,
       kickOffTime: fixture.kickOffTime,
       timestamp: fixture.timestamp,
@@ -759,35 +764,19 @@ const MatchDetailDrawerContent: React.FC<{
     }
   }, [availableMarketTabs, marketCategoryFilter]);
 
-  const bestMarketsPerGroup = useMemo(() => {
-    if (allMarketsList.length === 0) return [];
-    const groups: Record<string, (typeof allMarketsList)[number]> = {};
-    allMarketsList.forEach((market) => {
-      if (['UNDER_45', 'HOME_UNDER_25', 'AWAY_UNDER_25'].includes(market.key)) {
-        return;
-      }
-      let group = '';
-      if (['HOME_WIN', 'DRAW', 'AWAY_WIN'].includes(market.key)) group = '1X2';
-      else if (market.key.startsWith('DOUBLE_CHANCE')) group = 'Double Chance';
-      else if (market.key.startsWith('DNB')) group = 'Draw No Bet';
-      else if (['OVER_25', 'UNDER_25'].includes(market.key)) group = 'Goals O/U 2.5';
-      else if (market.key.startsWith('BTTS')) group = 'BTTS';
-      else if (market.category === 'COMBOS') group = 'Combos';
-      else if (market.key === 'HOME_OVER_15' || market.key === 'AWAY_OVER_15' || market.key === 'HOME_CLEAN_SHEET' || market.key === 'AWAY_CLEAN_SHEET') group = 'Team Markets';
-      else if (market.key === 'MULTIGOALS_1_3' || market.key === 'MULTIGOALS_2_4') group = 'Multi-Goals';
-      if (group && (!groups[group] || market.probability > groups[group].probability)) {
-        groups[group] = market;
-      }
-    });
-    return Object.entries(groups).map(([groupName, market]) => ({ ...market, groupName }));
-  }, [allMarketsList]);
-
   const recommendedPick = useMemo(() => {
     const passesDetailMinOdds = (key: string, probability: number, marketOdds?: number) => {
       const { odds, isMelbet } = getOddsForMarket(key, probability);
       return isAboveMinRecommendationOdds(probability, isMelbet ? odds : marketOdds);
     };
 
+    // Best-pick fix 3: the hero shows the canonical stored pick only —
+    // (1) highestPick, (2) the stored MLO — and nothing else. The old
+    // step 3 fell back to the best market *per group* (e.g. the best combo),
+    // inventing a "Model pick" that was neither the MLO nor the value bet
+    // and carried no conviction tier. If neither stored pick qualifies,
+    // the hero shows no pick (step 4, authoritativePick, is the last
+    // resort — the max-probability 1X2 market, still a stored pick).
     if (
       currentFixture.highestPick?.key &&
       passesDetailMinOdds(currentFixture.highestPick.key, currentFixture.highestPick.probability)
@@ -822,26 +811,6 @@ const MatchDetailDrawerContent: React.FC<{
         };
       }
     }
-    if (bestMarketsPerGroup.length > 0) {
-      const sorted = bestMarketsPerGroup
-        .filter((m) => passesDetailMinOdds(m.key, m.probability, m.marketOdds))
-        .slice()
-        .sort((a, b) => b.probability - a.probability);
-      const top = sorted[0];
-      if (top) {
-        const pct = getProbValue(top.probability, 1);
-        return {
-          key: top.key,
-          label: top.name,
-          probability: top.probability,
-          probabilityPercent: pct,
-          probabilityFormatted: `${pct.toFixed(1)}%`,
-          convictionTier: undefined,
-          convictionScore: undefined,
-          selectionReason: undefined,
-        };
-      }
-    }
     if (
       currentFixture.authoritativePick &&
       passesDetailMinOdds(currentFixture.authoritativePick.key, currentFixture.authoritativePick.probability)
@@ -854,7 +823,7 @@ const MatchDetailDrawerContent: React.FC<{
       };
     }
     return null;
-  }, [bestMarketsPerGroup, currentFixture.mostLikelyOutcome, pred?.mostLikelyOutcome, currentFixture.highestPick, currentFixture.authoritativePick, allMarketsList, getOddsForMarket]);
+  }, [currentFixture.mostLikelyOutcome, pred?.mostLikelyOutcome, currentFixture.highestPick, currentFixture.authoritativePick, allMarketsList, getOddsForMarket]);
 
   const rawH2H: HeadToHeadMeasurement = useMemo(() => (
     scrapedH2H ||
@@ -1194,7 +1163,7 @@ const MatchDetailDrawerContent: React.FC<{
         {/* Pick-first hero: the pick, its probability and fair odds — above the tabs */}
         {recommendedPick && (() => {
           const pickKey = recommendedPick.key;
-          const { odds: pickOdds } = getOddsForMarket(pickKey, recommendedPick.probability);
+          const { odds: pickOdds, isMelbet: pickIsMelbet } = getOddsForMarket(pickKey, recommendedPick.probability);
           const isPickSelected = isSel(pickKey);
           const isSkipSpot = recommendedPick.convictionTier === 'SKIP' || recommendedPick.probability < 0.55;
           const modelPct = recommendedPick.probabilityPercent ?? getProbValue(recommendedPick.probability, 1);
@@ -1225,11 +1194,11 @@ const MatchDetailDrawerContent: React.FC<{
                     </>
                   )}
                 </div>
-                {!isSkipSpot && (
+                {!isSkipSpot && (pickIsMelbet ? (
                   <Button
                     variant="primary"
                     size="md"
-                    onClick={() => handleAddBet(pickKey, recommendedPick.label, pickOdds)}
+                    onClick={() => handleAddBet(pickKey, recommendedPick.label, pickOdds, true)}
                     aria-pressed={isPickSelected}
                     aria-label={`${isPickSelected ? 'Remove' : 'Add'} ${recommendedPick.label} to slip — ${modelPct.toFixed(1)}%, odds ${pickOdds.toFixed(2)}`}
                     className="shrink-0"
@@ -1237,7 +1206,18 @@ const MatchDetailDrawerContent: React.FC<{
                     {isPickSelected && <Check className="w-4 h-4" />}
                     <span>{isPickSelected ? 'Added to slip' : 'Add to slip'}</span>
                   </Button>
-                )}
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="md"
+                    disabled
+                    title="No Melbet odds for this pick"
+                    aria-label="Add to slip disabled — no Melbet odds for this pick"
+                    className="shrink-0"
+                  >
+                    <span>No Melbet odds</span>
+                  </Button>
+                ))}
               </div>
             </div>
           );
@@ -1423,13 +1403,14 @@ const MatchDetailDrawerContent: React.FC<{
                                 <button
                                   key={csKey}
                                   type="button"
-                                  onClick={() => handleAddBet(csKey, `Correct Score ${cs.score}`, csOdds)}
+                                  disabled={!isCsMelbet}
+                                  onClick={() => handleAddBet(csKey, `Correct Score ${cs.score}`, csOdds, isCsMelbet)}
                                   title={
                                     isCsMelbet
                                       ? `Melbet odd for ${cs.score}: ${csOdds.toFixed(2)}`
                                       : `Model fair odd for ${cs.score}: ${csOdds.toFixed(2)} (Melbet odd unavailable)`
                                   }
-                                  className={`px-2 py-2 flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
+                                  className={`px-2 py-2 flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer tabular-nums disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
                                     selected
                                       ? 'bg-theme-primary-subtle text-theme-primary'
                                       : 'hover:bg-theme-subtle text-theme-main'
@@ -1718,7 +1699,7 @@ const MatchDetailDrawerContent: React.FC<{
                         <div
                           role="button"
                           tabIndex={0}
-                          onClick={() => handleAddBet('HOME_WIN', `Home Win (${fixture.homeTeam})`, enrichedFixture.marketOdds?.homeOdds)}
+                          onClick={() => handleAddBet('HOME_WIN', `Home Win (${fixture.homeTeam})`, enrichedFixture.marketOdds?.homeOdds, true)}
                           className={`min-h-[3.625rem] py-2 px-2 rounded-xl flex flex-col justify-center transition-colors ${
                             isSel('HOME_WIN')
                               ? 'bg-theme-primary-subtle ring-1 ring-[var(--accent-default)] cursor-pointer'
@@ -1738,7 +1719,7 @@ const MatchDetailDrawerContent: React.FC<{
                         <div
                           role="button"
                           tabIndex={0}
-                          onClick={() => handleAddBet('DRAW', 'Draw (X)', enrichedFixture.marketOdds?.drawOdds)}
+                          onClick={() => handleAddBet('DRAW', 'Draw (X)', enrichedFixture.marketOdds?.drawOdds, true)}
                           className={`min-h-[3.625rem] py-2 px-2 rounded-xl flex flex-col justify-center transition-colors ${
                             isSel('DRAW')
                               ? 'bg-theme-primary-subtle ring-1 ring-[var(--accent-default)] cursor-pointer'
@@ -1758,7 +1739,7 @@ const MatchDetailDrawerContent: React.FC<{
                         <div
                           role="button"
                           tabIndex={0}
-                          onClick={() => handleAddBet('AWAY_WIN', `Away Win (${fixture.awayTeam})`, enrichedFixture.marketOdds?.awayOdds)}
+                          onClick={() => handleAddBet('AWAY_WIN', `Away Win (${fixture.awayTeam})`, enrichedFixture.marketOdds?.awayOdds, true)}
                           className={`min-h-[3.625rem] py-2 px-2 rounded-xl flex flex-col justify-center transition-colors ${
                             isSel('AWAY_WIN')
                               ? 'bg-theme-primary-subtle ring-1 ring-[var(--accent-default)] cursor-pointer'
@@ -1786,7 +1767,7 @@ const MatchDetailDrawerContent: React.FC<{
                               key={dc.key}
                               type="button"
                               disabled={!dc.val || dc.val <= 1}
-                              onClick={() => dc.val && handleAddBet(dc.key, dc.name, dc.val)}
+                              onClick={() => dc.val && handleAddBet(dc.key, dc.name, dc.val, true)}
                               className={`min-h-[2.125rem] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-1.5 transition-colors ${
                                 !dc.val || dc.val <= 1
                                   ? 'bg-theme-subtle border border-theme-subdued opacity-50 cursor-not-allowed'
@@ -1817,7 +1798,7 @@ const MatchDetailDrawerContent: React.FC<{
                               <button
                                 key={item.key}
                                 type="button"
-                                onClick={() => item.val && handleAddBet(item.key, item.name, item.val)}
+                                onClick={() => item.val && handleAddBet(item.key, item.name, item.val, true)}
                                 className={`min-h-[2.125rem] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
                                   isSel(item.key)
                                     ? 'bg-theme-primary-subtle text-theme-primary'
@@ -2657,17 +2638,20 @@ const MatchDetailDrawerContent: React.FC<{
               {pred?.bestValueBet &&
                 pred.bestValueBet.evEdge > 0 &&
                 !isDisallowedMarketKey(pred.bestValueBet.key) &&
-                isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds) &&
-                recommendedPick?.convictionTier !== 'SKIP' && (() => {
+                isAboveMinRecommendationOdds(pred.bestValueBet.probability, pred.bestValueBet.marketOdds) && (() => {
                 const vb = pred.bestValueBet;
                 const isVbSelected = isSel(vb.key);
                 const evPct = (vb.evEdge * 100).toFixed(1);
                 const kellyPct = (vb.kellyFraction * 100).toFixed(1);
                 const probPct = (vb.probability * 100).toFixed(1);
+                // Best-pick fix 2: the value pick is shown even when the
+                // model pick is SKIP — with the low-conviction caveat, not
+                // hidden. The value bet is judged by its own EV bar.
+                const isLowConvictionValue = recommendedPick?.convictionTier === 'SKIP';
                 return (
                   <button
                     type="button"
-                    onClick={() => handleAddBet(vb.key, vb.name, vb.marketOdds)}
+                    onClick={() => handleAddBet(vb.key, vb.name, vb.marketOdds, true)}
                     aria-pressed={isVbSelected}
                     className={`w-full rounded-2xl px-3.5 py-2 text-left transition-[background-color,border-color,color,transform] duration-150 cursor-pointer flex items-center justify-between gap-3 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isVbSelected
@@ -2684,6 +2668,11 @@ const MatchDetailDrawerContent: React.FC<{
                         >
                           Melbet Value Edge (+{evPct}% EV)
                         </span>
+                        {isLowConvictionValue && (
+                          <span className="text-2xs font-semibold text-theme-warning">
+                            Low conviction
+                          </span>
+                        )}
                         {vb.kellyFraction > 0 && (
                           <>
                             <span aria-hidden="true" className={isVbSelected ? 'text-theme-primary-text/50 text-2xs' : 'text-theme-dim text-2xs'}>·</span>
@@ -2833,7 +2822,8 @@ const MatchDetailDrawerContent: React.FC<{
                                     <button
                                       key={item.key}
                                       type="button"
-                                      onClick={() => handleAddBet(item.key, item.fullName, item.odds)}
+                                      disabled={!item.isMelbetOdds}
+                                      onClick={() => handleAddBet(item.key, item.fullName, item.odds, item.isMelbetOdds)}
                                       aria-pressed={item.isSelected}
                                       title={
                                         item.isMelbetOdds
@@ -2841,7 +2831,7 @@ const MatchDetailDrawerContent: React.FC<{
                                           : `${item.fullName} — Model fair odd: ${item.odds.toFixed(2)} (Melbet unavailable)`
                                       }
                                       aria-label={`${item.fullName} — ${probPct}% probability, ${item.isMelbetOdds ? 'Melbet' : 'Fair'} odds ${item.odds.toFixed(2)}${item.isSelected ? ' (Selected)' : ''}`}
-                                      className={`min-h-[2.375rem] px-2.5 py-1.5 rounded-xl transition-[background-color,border-color,color,transform] duration-150 cursor-pointer flex items-center justify-between gap-2 text-left active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
+                                      className={`min-h-[2.375rem] px-2.5 py-1.5 rounded-xl transition-[background-color,border-color,color,transform] duration-150 cursor-pointer flex items-center justify-between gap-2 text-left active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                                         item.isSelected
                                           ? 'bg-theme-primary text-theme-primary-text'
                                           : 'bg-theme-subtle hover:bg-theme-primary/15 border border-theme-subdued text-theme-main'

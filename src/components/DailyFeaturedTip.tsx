@@ -74,6 +74,8 @@ function legToBetSelection(leg: FeaturedAccumulatorLegItem): BetSelection {
     marketKey: String(leg.marketKey),
     marketName: leg.marketName,
     odds: leg.melbetOdds,
+    // Best-pick fix 1: acca legs always carry real Melbet odds by construction.
+    isMelbet: true,
     matchDate: leg.matchDate,
     kickOffTime: leg.kickOffTime,
     timestamp: leg.timestamp,
@@ -89,6 +91,9 @@ function fixtureMarketToBetSelection(fixture: Fixture, market: MarketOption, odd
     marketKey: String(market.key),
     marketName: market.name,
     odds,
+    // Best-pick fix 1: featured tips hard-require Melbet odds, so `odds`
+    // here is always a real Melbet price.
+    isMelbet: true,
     matchDate: fixture.matchDate,
     kickOffTime: fixture.kickOffTime,
     timestamp: fixture.timestamp,

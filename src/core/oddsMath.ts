@@ -113,12 +113,23 @@ export function resolveEffectiveRecommendationOdds(
   return undefined;
 }
 
+/**
+ * Best-pick fix 1 — the 1.20 odds floor FAILS CLOSED when no real Melbet
+ * odds exist. It used to fall back to fair odds (1 / prob) via
+ * resolveEffectiveRecommendationOdds, so the floor passed for any prob
+ * < 0.833 on matches with no odds at all — and a market with no price
+ * could become the MLO / highestPick and even enter the betslip at fair
+ * odds. Fair odds are display-only ("Fair @X.XX"); they must never
+ * qualify a market as a recommendation. Callers that need a display
+ * odd still use resolveDisplayMarketOdds / resolveEffectiveRecommendationOdds.
+ */
 export function isAboveMinRecommendationOdds(
   prob: number,
   marketOdds?: number | null
 ): boolean {
-  const effective = resolveEffectiveRecommendationOdds(prob, marketOdds);
-  if (effective === undefined || !Number.isFinite(effective)) return false;
-  return Number(effective.toFixed(2)) > MIN_RECOMMENDATION_ODDS;
+  if (typeof marketOdds !== 'number' || !Number.isFinite(marketOdds) || marketOdds <= 1.01) {
+    return false;
+  }
+  return Number(marketOdds.toFixed(2)) > MIN_RECOMMENDATION_ODDS;
 }
 

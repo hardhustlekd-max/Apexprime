@@ -356,7 +356,7 @@ export class FootballDB {
           home_team, away_team, home_badge, away_badge, stage,
           rest_days_home, rest_days_away,
           status, score_json,
-          prediction_json, markets_json, best_value_market_json,
+          prediction_json, markets_json, most_likely_outcome_json,
           home_stats_json, away_stats_json, measurements_json, h2h_matches_json,
           information_json, statistics_json, market_odds_json,
           feed_path, league_url, flashscore_id, completeness_score, missing_pillars_json, updated_at
@@ -388,7 +388,7 @@ export class FootballDB {
           score_json = COALESCE(excluded.score_json, upcoming_fixtures.score_json),
           prediction_json = COALESCE(excluded.prediction_json, upcoming_fixtures.prediction_json),
           markets_json = COALESCE(excluded.markets_json, upcoming_fixtures.markets_json),
-          best_value_market_json = COALESCE(excluded.best_value_market_json, upcoming_fixtures.best_value_market_json),
+          most_likely_outcome_json = COALESCE(excluded.most_likely_outcome_json, upcoming_fixtures.most_likely_outcome_json),
           home_stats_json = COALESCE(excluded.home_stats_json, upcoming_fixtures.home_stats_json),
           away_stats_json = COALESCE(excluded.away_stats_json, upcoming_fixtures.away_stats_json),
           measurements_json = COALESCE(excluded.measurements_json, upcoming_fixtures.measurements_json),
@@ -718,7 +718,7 @@ export class FootballDB {
         UPDATE upcoming_fixtures
         SET prediction_json = NULL,
             markets_json = NULL,
-            best_value_market_json = NULL,
+            most_likely_outcome_json = NULL,
             home_stats_json = NULL,
             away_stats_json = NULL,
             measurements_json = NULL,
@@ -751,7 +751,7 @@ export class FootballDB {
           UPDATE upcoming_fixtures
           SET prediction_json = NULL,
               markets_json = NULL,
-              best_value_market_json = NULL,
+              most_likely_outcome_json = NULL,
               home_stats_json = NULL,
               away_stats_json = NULL,
               measurements_json = NULL,
@@ -1111,7 +1111,7 @@ export class FootballDB {
             const pred = safeJsonParse<any>(row.prediction_json, undefined);
             if (!pred) return undefined;
             const meas = safeJsonParse(row.measurements_json, undefined);
-            const mlo = safeJsonParse(row.best_value_market_json, undefined);
+            const mlo = safeJsonParse(row.most_likely_outcome_json, undefined);
             const odds = parseMelbetOdds(row.market_odds_json);
             if (!pred.measurements && meas) pred.measurements = meas;
             if (!pred.mostLikelyOutcome && mlo) pred.mostLikelyOutcome = mlo;
@@ -1119,7 +1119,7 @@ export class FootballDB {
             return pred;
           })(),
           markets: safeJsonParse(row.markets_json, undefined),
-          mostLikelyOutcome: safeJsonParse(row.best_value_market_json, undefined),
+          mostLikelyOutcome: safeJsonParse(row.most_likely_outcome_json, undefined),
           homeStats: safeJsonParse(row.home_stats_json, undefined),
           awayStats: safeJsonParse(row.away_stats_json, undefined),
           measurements: safeJsonParse(row.measurements_json, undefined),
@@ -1251,7 +1251,7 @@ export class FootballDB {
         ? `id, provider_id, league, league_name, league_url, flashscore_id, completeness_score, missing_pillars_json,
            match_date, kick_off_time, timestamp,
            home_team, away_team, home_badge, away_badge, stage, status,
-           score_json, prediction_json, markets_json, best_value_market_json, market_odds_json`
+           score_json, prediction_json, markets_json, most_likely_outcome_json, market_odds_json`
         : '*';
 
       // Phase 3 delta sync: when a caller asks for terminal rows as well,
@@ -1307,7 +1307,7 @@ export class FootballDB {
         }
         const skipDetailBlobs = skipPredictionBlobs || listProjection;
         const hydratedMeas = skipDetailBlobs ? undefined : (row.measurements_json ? safeJsonParse(row.measurements_json, undefined) : undefined);
-        const hydratedMlo = skipPredictionBlobs ? undefined : (row.best_value_market_json ? safeJsonParse(row.best_value_market_json, undefined) : undefined);
+        const hydratedMlo = skipPredictionBlobs ? undefined : (row.most_likely_outcome_json ? safeJsonParse(row.most_likely_outcome_json, undefined) : undefined);
         const hydratedOdds = row.market_odds_json ? parseMelbetOdds(row.market_odds_json) : undefined;
         const hydratedPred = skipPredictionBlobs ? undefined : safeJsonParse<any>(row.prediction_json, undefined);
         if (hydratedPred) {

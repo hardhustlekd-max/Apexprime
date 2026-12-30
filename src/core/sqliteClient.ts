@@ -1013,7 +1013,7 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       score_json TEXT,
       prediction_json TEXT,
       markets_json TEXT,
-      best_value_market_json TEXT,
+      most_likely_outcome_json TEXT,
       home_stats_json TEXT,
       away_stats_json TEXT,
       measurements_json TEXT,
@@ -1811,7 +1811,7 @@ export function ensureUpcomingFixturesColumns(dbInstance?: Database.Database): v
       { name: 'score_json', type: 'TEXT' },
       { name: 'prediction_json', type: 'TEXT' },
       { name: 'markets_json', type: 'TEXT' },
-      { name: 'best_value_market_json', type: 'TEXT' },
+      { name: 'most_likely_outcome_json', type: 'TEXT' },
       { name: 'home_stats_json', type: 'TEXT' },
       { name: 'away_stats_json', type: 'TEXT' },
       { name: 'measurements_json', type: 'TEXT' },
@@ -2025,6 +2025,46 @@ function runSqliteSchemaMigrations(db: Database.Database): void {
   } catch (migErr: any) {
     if (isSqliteMalformedError(migErr)) throw migErr;
     console.warn('[SQLite] Minimal-SQLite v5 migration note:', migErr?.message);
+  }
+
+  // Best-pick fix 3 (v6, 2026-12-30): rename the misnamed
+  // upcoming_fixtures.best_value_market_json column — it always stored the
+  // most-likely outcome (MLO), not the best-value bet. All code now reads
+  // most_likely_outcome_json. Guarded and idempotent: the ensure-columns
+  // step above may already have added the new column on an old database,
+  // in which case values are copied over and the legacy column is dropped
+  // (best effort — a leftover legacy column is harmless, nothing reads it).
+  const BEST_PICK_COLUMN_VERSION = 'v6_20261230_most_likely_outcome_json';
+  try {
+    const v6Row = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
+      .get() as { value?: string } | undefined;
+    if (v6Row?.value !== BEST_PICK_COLUMN_VERSION) {
+      const cols = db.prepare('PRAGMA table_info(upcoming_fixtures)').all() as Array<{ name: string }>;
+      const colNames = new Set(cols.map((c) => c.name));
+      const hasOld = colNames.has('best_value_market_json');
+      const hasNew = colNames.has('most_likely_outcome_json');
+      if (hasOld && !hasNew) {
+        db.exec('ALTER TABLE upcoming_fixtures RENAME COLUMN best_value_market_json TO most_likely_outcome_json;');
+        console.log('[SQLite] Best-pick v6 migration: renamed best_value_market_json -> most_likely_outcome_json');
+      } else if (hasOld && hasNew) {
+        db.exec(
+          "UPDATE upcoming_fixtures SET most_likely_outcome_json = best_value_market_json WHERE most_likely_outcome_json IS NULL AND best_value_market_json IS NOT NULL;"
+        );
+        try {
+          db.exec('ALTER TABLE upcoming_fixtures DROP COLUMN best_value_market_json;');
+        } catch (dropErr: any) {
+          console.warn('[SQLite] Best-pick v6 migration note: legacy column left in place:', dropErr?.message);
+        }
+        console.log('[SQLite] Best-pick v6 migration: copied MLO values to most_likely_outcome_json');
+      }
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schema_hygiene_version', ?)").run(
+        BEST_PICK_COLUMN_VERSION
+      );
+    }
+  } catch (migErr: any) {
+    if (isSqliteMalformedError(migErr)) throw migErr;
+    console.warn('[SQLite] Best-pick v6 migration note:', migErr?.message);
   }
 
   // Recurring feed prune (no VACUUM): at most once per 24h, at boot.

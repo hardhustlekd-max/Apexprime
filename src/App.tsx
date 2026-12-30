@@ -232,6 +232,14 @@ export default function App() {
     const alreadyExists = betSelectionsRef.current.some(
       (s) => s.fixtureId === selection.fixtureId && s.marketKey === selection.marketKey
     );
+    // Best-pick fix 1 — central backstop: never add a selection whose odds
+    // are not real Melbet odds. Fair odds (1 / prob) have EV = 0 by
+    // construction and no bookmaker offers them; settlement would pay out
+    // at a fictional price. Removal (toggle-off) is always allowed, so
+    // legacy selections stored before this flag existed can still be removed.
+    if (!alreadyExists && selection.isMelbet !== true) {
+      return;
+    }
     if (!alreadyExists && selection.marketKey) {
       recordMarketActivity(selection.marketKey, 'BET_SLIP');
     }

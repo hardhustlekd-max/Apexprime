@@ -231,7 +231,10 @@ class ValueEdgeDatabase {
     );
     const kellyScale = Number(activeSettings.kellyBaseFraction ?? 0.25);
     const convictionTier = (f.mostLikelyOutcome || f.prediction.mostLikelyOutcome)?.convictionTier;
-    if (convictionTier === 'SKIP') return [];
+    // Best-pick fix 2: a SKIP verdict on the model pick no longer hides the
+    // value candidates (previously `return []` here) — they are judged by
+    // their own EV bar below, and the conviction tier rides along per
+    // candidate as the caveat.
 
     const cleanId = cleanFixtureId(f.id) || f.id;
     const matchDate = normalizeDateStr(f.matchDate);

@@ -569,9 +569,8 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
       }
     } else if (Array.isArray(stored.markets)) {
       stored.markets = stored.markets.filter((m) => !isDisallowedMarketKey(m.key));
-      if (stored.prediction.mostLikelyOutcome?.convictionTier === 'SKIP') {
-        stored.prediction.bestValueBet = undefined;
-      }
+      // Best-pick fix 2: no longer clear bestValueBet when the MLO tier is
+      // SKIP — the value pick is judged by its own EV bar (see poissonMarkets).
     }
   }
 

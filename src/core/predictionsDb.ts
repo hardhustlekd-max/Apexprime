@@ -152,7 +152,7 @@ export class PredictionsDB {
 
           const score = r.score_json ? JSON.parse(r.score_json) : undefined;
           const markets = r.markets_json ? JSON.parse(r.markets_json) : undefined;
-          const bestMarket = r.best_value_market_json ? JSON.parse(r.best_value_market_json) : undefined;
+          const storedMlo = r.most_likely_outcome_json ? JSON.parse(r.most_likely_outcome_json) : undefined;
           const f: Fixture = {
             id: rowId,
             providerId: r.provider_id || (rowId.startsWith('mb_') ? 'MELBET' : 'FLASHSCORE'),
@@ -171,7 +171,7 @@ export class PredictionsDB {
             score,
             prediction: parsedPred,
             markets,
-            mostLikelyOutcome: bestMarket || parsedPred.mostLikelyOutcome,
+            mostLikelyOutcome: storedMlo || parsedPred.mostLikelyOutcome,
           };
           fixturesToSave.push(f);
         } catch {}
@@ -381,23 +381,23 @@ export class PredictionsDB {
 
       const upcomingIter = sqliteDb
         .prepare(`
-          SELECT id, league, league_name, stage, home_team, away_team, status, prediction_json, markets_json, best_value_market_json, market_odds_json
+          SELECT id, league, league_name, stage, home_team, away_team, status, prediction_json, markets_json, most_likely_outcome_json, market_odds_json
           FROM upcoming_fixtures
           WHERE prediction_json IS NOT NULL
             AND UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'POSTPONED', 'CANCELLED', 'CANCELED')
         `)
         .iterate() as IterableIterator<any>;
 
-      const upcomingUpdates: Array<{ predJson: string; marketsJson: string; bestJson: string | null; id: string }> = [];
+      const upcomingUpdates: Array<{ predJson: string; marketsJson: string; mloJson: string | null; id: string }> = [];
       for (const ur of upcomingIter) {
         let pred: any;
         let markets: MarketOption[] | undefined;
-        let bestMarket: any;
+        let storedMlo: any;
         let marketOdds: ScrapedMarketOdds | undefined;
         try {
           pred = ur.prediction_json ? JSON.parse(ur.prediction_json) : null;
           markets = ur.markets_json ? JSON.parse(ur.markets_json) : undefined;
-          bestMarket = ur.best_value_market_json ? JSON.parse(ur.best_value_market_json) : undefined;
+          storedMlo = ur.most_likely_outcome_json ? JSON.parse(ur.most_likely_outcome_json) : undefined;
           marketOdds = ur.market_odds_json ? JSON.parse(ur.market_odds_json) : undefined;
         } catch {
           continue;
@@ -405,7 +405,7 @@ export class PredictionsDB {
         if (!pred) continue;
 
         const oddsRef = marketOdds || pred.marketOdds;
-        const mlo = bestMarket || pred.mostLikelyOutcome;
+        const mlo = storedMlo || pred.mostLikelyOutcome;
         if (
           !hasMinOddsFloorViolation({
             mostLikelyOutcome: mlo,
@@ -438,7 +438,7 @@ export class PredictionsDB {
         upcomingUpdates.push({
           predJson: JSON.stringify(restPred),
           marketsJson: JSON.stringify(calc.markets),
-          bestJson: calc.mostLikelyOutcome ? JSON.stringify(calc.mostLikelyOutcome) : null,
+          mloJson: calc.mostLikelyOutcome ? JSON.stringify(calc.mostLikelyOutcome) : null,
           id: ur.id,
         });
       }
@@ -450,14 +450,14 @@ export class PredictionsDB {
       if (upcomingUpdates.length > 0) {
         const updateUpcomingStmt = sqliteDb.prepare(`
           UPDATE upcoming_fixtures
-          SET prediction_json = ?, markets_json = ?, best_value_market_json = ?,
+          SET prediction_json = ?, markets_json = ?, most_likely_outcome_json = ?,
               updated_at = ?
           WHERE id = ?
         `);
         const nowIso = new Date().toISOString();
         const applyUpcomingUpdates = sqliteDb.transaction(() => {
           for (const u of upcomingUpdates) {
-            updateUpcomingStmt.run(u.predJson, u.marketsJson, u.bestJson, nowIso, u.id);
+            updateUpcomingStmt.run(u.predJson, u.marketsJson, u.mloJson, nowIso, u.id);
             updatedCount++;
           }
         });
