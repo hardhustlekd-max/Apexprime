@@ -428,7 +428,7 @@ function runVariant(
 }
 
 /** #6: Shin vs power de-vigging, scored against actual outcomes. */
-function runDevigComparison(universe: GenMatch[], evalMatches: GenMatch[]) {
+function runDevigComparison(evalMatches: GenMatch[]) {
   const rng = mulberry32(4242);
   let n = 0;
   let shinBrier = 0, powBrier = 0, shinLl = 0, powLl = 0;
@@ -703,7 +703,7 @@ function main() {
     ['F_halfLife_90d', { ...base, eloHalfLifeDays: 90 }],
     ['F_halfLife_365d', { ...base, eloHalfLifeDays: 365 }],
   ];
-  const devig = runDevigComparison(universe, evalMatches);
+  const devig = runDevigComparison(evalMatches);
   const results: VariantResult[] = [];
   for (const [name, settings] of variants) {
     const t0 = Date.now();

@@ -1,4 +1,4 @@
-import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, EngineSettings, Fixture, LeagueCode, MarketOption, PersistedLeaguePerformanceRecord, ScrapedMarketOdds } from './types.js';
+import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, Fixture, LeagueCode, MarketOption, PersistedLeaguePerformanceRecord, ScrapedMarketOdds } from './types.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import { cleanStr, isSimulationLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getUtcDateStr, isMatchStarted, normalizeDateStr, normalizeTimeStr, resolveDateFilter } from './dateUtils.js';
@@ -6,7 +6,7 @@ import { sqliteDb, notifyDbMutation, isSqliteEnabled, registerSqliteCloseHook } 
 import { isScrapingEnabled } from './scrapingGate.js';
 import { getRuntimeMemoryStats, runtimeConstraints } from './runtimeProfile.js';
 import { loggerService } from '../services/loggerService.js';
-import { evaluateFixtureForMarketFilter, evaluateMarketOutcome, extractMelbetOddFromScraped, hasMinOddsFloorViolation, normalizeMarketKey } from './marketEvaluator.js';
+import { evaluateFixtureForMarketFilter, extractMelbetOddFromScraped, hasMinOddsFloorViolation, normalizeMarketKey } from './marketEvaluator.js';
 import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from './feedParser.js';
 import { featuredTipsDb } from './featuredTipsDb.js';
 import { valueEdgeDb } from './valueEdgeDb.js';
@@ -357,6 +357,11 @@ export class PredictionsDB {
       }
 
       const updatedFixturesForVe: Fixture[] = [];
+      // Phase 3 delta sync: predictions rows feed the worker index merge,
+      // so a predictions-only rewrite changes the served fixture. Remember
+      // the touched ids so the paired upcoming rows get updated_at bumped
+      // below (the delta is driven off upcoming_fixtures.updated_at).
+      const predBumpIds = predUpdates.map((u) => String(u.fixtureId));
       if (predUpdates.length > 0) {
         const updatePredStmt = sqliteDb.prepare(`
           UPDATE predictions
@@ -438,20 +443,37 @@ export class PredictionsDB {
         });
       }
 
+      // Phase 3 delta sync: predictions rows feed the worker index merge, so
+      // a predictions-only rewrite changes the served fixture. Bump the
+      // paired upcoming rows' updated_at (the delta is driven off it).
+      const upcomingBumpIds = upcomingUpdates.map((u) => u.id);
       if (upcomingUpdates.length > 0) {
         const updateUpcomingStmt = sqliteDb.prepare(`
           UPDATE upcoming_fixtures
-          SET prediction_json = ?, markets_json = ?, best_value_market_json = ?
+          SET prediction_json = ?, markets_json = ?, best_value_market_json = ?,
+              updated_at = ?
           WHERE id = ?
         `);
+        const nowIso = new Date().toISOString();
         const applyUpcomingUpdates = sqliteDb.transaction(() => {
           for (const u of upcomingUpdates) {
-            updateUpcomingStmt.run(u.predJson, u.marketsJson, u.bestJson, u.id);
+            updateUpcomingStmt.run(u.predJson, u.marketsJson, u.bestJson, nowIso, u.id);
             updatedCount++;
           }
         });
         applyUpcomingUpdates();
       }
+      try {
+        const bumpIds = [...new Set([...predBumpIds, ...upcomingBumpIds])];
+        if (bumpIds.length > 0) {
+          const nowIso = new Date().toISOString();
+          const bumpStmt = sqliteDb.prepare('UPDATE upcoming_fixtures SET updated_at = ? WHERE id = ?');
+          const bumpTx = sqliteDb.transaction((ids: string[]) => {
+            for (const id of ids) bumpStmt.run(nowIso, id);
+          });
+          bumpTx(bumpIds);
+        }
+      } catch {}
       upcomingUpdates.length = 0;
 
       if (updatedFixturesForVe.length > 0) {
@@ -873,6 +895,10 @@ export class PredictionsDB {
       const activeSettings = getPersistedEngineSettings();
       const now = new Date().toISOString();
       let hasCompletedSaved = false;
+      // Phase 3 delta sync: ids whose predictions row actually changed, so
+      // the paired upcoming_fixtures row can get updated_at bumped below
+      // (predictions rows feed the worker index merge).
+      const savedPredictionIds: string[] = [];
       const insertMany = sqliteDb.transaction((rows: Fixture[]) => {
         let savedCount = 0;
         for (const f of rows) {
@@ -975,7 +1001,7 @@ export class PredictionsDB {
               },
             };
 
-            stmt.run(
+            const res = stmt.run(
               f.id,
               f.league || 'ALL',
               f.leagueName || f.league || 'Unknown League',
@@ -1005,6 +1031,7 @@ export class PredictionsDB {
               this.sanitizeFixtureForStorage(fixtureToStore),
               now
             );
+            if (Number(res?.changes || 0) > 0) savedPredictionIds.push(String(f.id));
             savedCount++;
           } catch (rowErr: any) {
             console.warn(`[PredictionsDB] Failed to save fixture ${f.id} (${f.homeTeam} vs ${f.awayTeam}):`, rowErr?.message);
@@ -1016,6 +1043,18 @@ export class PredictionsDB {
       });
 
       insertMany(fixtures);
+      // Phase 3 delta sync: bump updated_at on the paired upcoming rows
+      // whose predictions row just changed, so the delta endpoint sees them.
+      try {
+        const bumpIds = [...new Set(savedPredictionIds)].slice(0, 1000);
+        if (bumpIds.length > 0) {
+          const bumpStmt = sqliteDb.prepare('UPDATE upcoming_fixtures SET updated_at = ? WHERE id = ?');
+          const bumpTx = sqliteDb.transaction((ids: string[]) => {
+            for (const id of ids) bumpStmt.run(now, id);
+          });
+          bumpTx(bumpIds);
+        }
+      } catch {}
       try {
         valueEdgeDb.saveValueEdgeRecommendations(fixtures);
       } catch (veErr: any) {
@@ -2170,6 +2209,9 @@ export class PredictionsDB {
   ): void {
     if (!isSqliteEnabled()) return;
     const cleanId = cleanFixtureId(row.fixture_id);
+    // Phase 3 delta sync: every status/score write to upcoming_fixtures
+    // below also bumps updated_at, so delta clients see the change.
+    const nowIso = new Date().toISOString();
     let rawJson = row.full_fixture_json;
     if (rawJson === undefined) {
       try {
@@ -2256,9 +2298,10 @@ export class PredictionsDB {
         UPDATE upcoming_fixtures
         SET status = 'FINISHED',
             kick_off_time = 'FT',
-            score_json = ?
+            score_json = ?,
+            updated_at = ?
         WHERE id IN (?, ?, ?, ?)
-      `).run(JSON.stringify({ home: homeScore, away: awayScore }), row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
+      `).run(JSON.stringify({ home: homeScore, away: awayScore }), nowIso, row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
       if (!skipCascadeReconcile) {
         try {
           valueEdgeDb.reconcileValueEdgeOutcomes();
@@ -2284,9 +2327,10 @@ export class PredictionsDB {
       sqliteDb.prepare(`
         UPDATE upcoming_fixtures
         SET status = ?,
-            kick_off_time = ?
+            kick_off_time = ?,
+            updated_at = ?
         WHERE id IN (?, ?, ?, ?)
-      `).run(status, status, row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
+      `).run(status, status, nowIso, row.fixture_id, cleanId, `fs_${cleanId}`, `mb_${cleanId}`);
       if (!skipCascadeReconcile) {
         try {
           valueEdgeDb.reconcileValueEdgeOutcomes();
@@ -2313,10 +2357,12 @@ export class PredictionsDB {
       sqliteDb.prepare(`
         UPDATE upcoming_fixtures
         SET status = 'LIVE',
-            score_json = COALESCE(?, score_json)
+            score_json = COALESCE(?, score_json),
+            updated_at = ?
         WHERE id IN (?, ?, ?, ?)
       `).run(
         homeScore !== undefined && awayScore !== undefined ? JSON.stringify({ home: homeScore, away: awayScore }) : null,
+        nowIso,
         row.fixture_id,
         cleanId,
         `fs_${cleanId}`,

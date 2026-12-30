@@ -659,6 +659,8 @@ export function ensurePerformanceIndexes(dbInstance?: Database.Database): void {
     'CREATE INDEX IF NOT EXISTS idx_upcoming_away_lower ON upcoming_fixtures(LOWER(away_team))',
     "CREATE INDEX IF NOT EXISTS idx_upcoming_active_date ON upcoming_fixtures(match_date, kick_off_time) WHERE UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')",
     'CREATE INDEX IF NOT EXISTS idx_upcoming_has_odds ON upcoming_fixtures(id, match_date) WHERE market_odds_json IS NOT NULL',
+    // Phase 3 delta sync: changed-since lookups on upcoming_fixtures
+    'CREATE INDEX IF NOT EXISTS idx_upcoming_updated_at ON upcoming_fixtures(updated_at)',
 
     // predictions: covering summary indexes for History tab, league filters, and team lookups
     'CREATE INDEX IF NOT EXISTS idx_predictions_state_lower_date_desc ON predictions(LOWER(match_state), match_date DESC, kick_off_time DESC)',
@@ -1512,6 +1514,49 @@ export function ensureDeltaSyncSchema(dbInstance?: Database.Database): void {
       console.warn(`[SQLite] Delta-sync migration note for ${cfg.table}:`, err?.message || err);
     }
   }
+
+  // Phase 3 delta sync: tombstones for fixtures deleted row-by-row, so
+  // GET /api/fixtures/delta can report them as removedIds. Bulk wipes
+  // (clearAllData) record the '__ALL__' sentinel instead — a delta whose
+  // `since` predates a wipe must do a full refresh. Rows are pruned by the
+  // delta reader (older than the 24 h delta window).
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS fixture_deletions (
+      id TEXT PRIMARY KEY,
+      deleted_at INTEGER NOT NULL
+    );`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_fixture_deletions_ts ON fixture_deletions(deleted_at);');
+  } catch (err: any) {
+    console.warn('[SQLite] Delta-sync migration note for fixture_deletions:', err?.message || err);
+  }
+}
+
+/** Sentinel id in `fixture_deletions` meaning "every fixture was wiped". */
+export const FIXTURE_DELETIONS_WIPE_SENTINEL = '__ALL__';
+
+/**
+ * Records fixture deletions as delta tombstones (Phase 3). Callers pass the
+ * ids they just deleted from `upcoming_fixtures`; the wipe sentinel is
+ * recorded by passing `FIXTURE_DELETIONS_WIPE_SENTINEL`.
+ */
+export function recordFixtureDeletions(
+  dbInstance: Database.Database | null | undefined,
+  ids: string[],
+  deletedAtMs: number = Date.now()
+): void {
+  const target = dbInstance || sqliteDb;
+  if (!target || !ids || ids.length === 0) return;
+  try {
+    const stmt = target.prepare(
+      'INSERT OR REPLACE INTO fixture_deletions (id, deleted_at) VALUES (?, ?)'
+    );
+    const run = target.transaction((list: string[]) => {
+      for (const id of list) {
+        if (typeof id === 'string' && id.length > 0) stmt.run(id, deletedAtMs);
+      }
+    });
+    run(ids);
+  } catch {}
 }
 
 /**

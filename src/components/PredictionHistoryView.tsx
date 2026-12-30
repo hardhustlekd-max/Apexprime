@@ -4,15 +4,12 @@ import {
   LeaguePerformanceRankingsResponse,
   LeagueRuleProfile,
   LeagueRuleTier,
-  MarketOption,
-  ScrapedMarketOdds,
 } from '../core/types.js';
 import { ClientCache } from '../core/clientCache.js';
 import { EngineService } from '../services/engineService.js';
+import { useCachedQuery } from '../core/useCachedQuery.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
-  CheckCircle2,
-  XCircle,
   BarChart3,
   ShieldCheck,
   Target,
@@ -26,17 +23,13 @@ import {
   SlidersHorizontal,
   RotateCcw,
   Search,
-  MinusCircle,
   Trophy,
   ChevronDown,
   RefreshCw,
   Download,
   FileJson,
   Database,
-  Ban,
   Trash2,
-  TrendingUp,
-  GitCompare,
 } from 'lucide-react';
 import {
   normalizeDateStr,
@@ -44,18 +37,10 @@ import {
   matchesDateFilter,
 } from '../core/dateUtils.js';
 import {
-  EvaluatedMarketDetail,
   HistoryMarketCategory,
   HISTORY_MARKET_CATEGORIES,
-  MarketOutcomeState,
-  TRIVIAL_EXTREME_LINES,
   evaluateFixtureForMarketFilter,
-  evaluateMarketOutcome,
   getGenericMarketLabel,
-  getHistoryMarketCategory,
-  isDisallowedMarketKey,
-  normalizeMarketKey,
-  resolveMelbetMarketOdds,
 } from '../core/marketEvaluator.js';
 import {
   formatFavoriteLeagueDisplayName,
@@ -84,7 +69,6 @@ import {
   Card,
   ConfirmModal,
   EmptyState,
-  FavoriteStarButton,
   Input,
   LoadingState,
   PaginationBar,
@@ -92,7 +76,6 @@ import {
   SegmentedTabs,
   Select,
   StatTile,
-  TeamName,
 } from './ui/index.js';
 import { FeaturedTipsEvaluationSection } from './FeaturedTipsEvaluationSection.js';
 import { ValueBetsEvaluationSection } from './ValueBetsEvaluationSection.js';
@@ -116,7 +99,6 @@ export { PROB_RANGE_OPTIONS, matchesProbabilityRange };
 
 interface PredictionHistoryViewProps {
   isProcessingActive?: boolean;
-  onTriggerFullSync?: () => void;
   onSelectDetail?: (fixture: Fixture) => void;
   refreshKey?: number;
   reopenEpoch?: number;
@@ -138,7 +120,6 @@ export type HistorySortMode = 'DATE_DESC' | 'PROB_DESC' | 'PROB_ASC';
 
 export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React.memo(({
   isProcessingActive = false,
-  onTriggerFullSync,
   onSelectDetail,
   refreshKey = 0,
   reopenEpoch = 0,
@@ -174,7 +155,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   const [history, setHistory] = useState<Fixture[]>(() => initialEvaluated);
   const historyCountRef = useRef<number>(history.length);
   historyCountRef.current = history.length;
-  const [summary, setSummary] = useState<{
+  const [, setSummary] = useState<{
     upcomingFixturesInDb: number;
     totalPredictions: number;
     upcomingPredictions: number;
@@ -205,7 +186,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     'ALL'
   );
   const [sortMode, setSortMode] = usePersistedState<HistorySortMode>('history.sortMode', 'DATE_DESC');
-  const [excludeSkipPicks, setExcludeSkipPicks] = usePersistedState<boolean>('history.excludeSkipPicks', true);
+  const [excludeSkipPicks] = usePersistedState<boolean>('history.excludeSkipPicks', true);
   const [isFilterModalOpen, setIsFilterModalOpen] = useState<boolean>(false);
 
   // Bottom Pagination & Expanded Match Audit States
@@ -322,7 +303,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   const deferredLeagueRuleSearch = useDeferredValue(leagueRuleSearch);
   const deferredWinLossSearch = useDeferredValue(winLossPanelSearch);
 
-  const lastHistorySyncKeyRef = useRef<string>('');
   const prevHistoryRefreshKeyRef = useRef<number>(refreshKey);
   const historyFetchSeqRef = useRef<number>(0);
 
@@ -340,6 +320,48 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       cancelled = true;
     };
   }, []);
+
+  // Shared post-processing for a history payload, used by both the manual
+  // fetchHistory path and the useCachedQuery hook below.
+  const applyHistoryResult = (
+    result: {
+      matches?: Fixture[];
+      summary?: {
+        upcomingFixturesInDb: number;
+        totalPredictions: number;
+        upcomingPredictions: number;
+        livePredictions: number;
+        completedWithScore: number;
+        completedAwaitingScore: number;
+      } | null;
+      sqliteBlocked?: boolean;
+      error?: string;
+    } | null
+  ): boolean => {
+    if (!result) return false;
+    if (result.sqliteBlocked) {
+      // Server says the DB is off: keep the cached history on screen.
+      setLoadError(null);
+      return false;
+    }
+    if (result.error) {
+      setLoadError(result.error);
+      if (historyCountRef.current > 0 && (!result.matches || result.matches.length === 0)) {
+        onShowToast?.(result.error, 'danger');
+        return false;
+      }
+    }
+    setSummary(result.summary ?? null);
+    const evaluatedOnly = (result.matches || []).filter(
+      (f) =>
+        f.prediction !== undefined &&
+        f.status === 'FINISHED' &&
+        f.score?.home !== undefined &&
+        f.score?.away !== undefined
+    );
+    setHistory(evaluatedOnly);
+    return true;
+  };
 
   const fetchHistory = async (showRefreshing = false, notifyPerfUpdated = false) => {
     const reqSeq = ++historyFetchSeqRef.current;
@@ -365,35 +387,13 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     }
     try {
       // Query Server SQLite first (EngineService falls back to IndexedDB automatically if server fails)
-      const { matches, summary: evalSummary, sqliteBlocked, error } = await EngineService.getHistoricalEvaluation(
+      const result = await EngineService.getHistoricalEvaluation(
         'ALL',
         0,
         showRefreshing
       );
       if (reqSeq !== historyFetchSeqRef.current) return;
-      if (sqliteBlocked) {
-        // Server says the DB is off: keep the cached history on screen.
-        setLoadError(null);
-        return;
-      }
-      if (error) {
-        setLoadError(error);
-        if (historyCountRef.current > 0 && (!matches || matches.length === 0)) {
-          onShowToast?.(error, 'danger');
-          return;
-        }
-      }
-      setSummary(evalSummary);
-
-      const evaluatedOnly = (matches || []).filter(
-        (f) =>
-          f.prediction !== undefined &&
-          f.status === 'FINISHED' &&
-          f.score?.home !== undefined &&
-          f.score?.away !== undefined
-      );
-
-      setHistory(evaluatedOnly);
+      if (!applyHistoryResult(result)) return;
       if (showRefreshing) {
         void EngineService.getLeaguePerformanceRankings(true)
           .then((perfRes) => {
@@ -420,32 +420,64 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     }
   };
 
+  // Phase 3 (§2.1): history through the shared data layer — fresh
+  // (<10 min) => no request at all on tab switch; stale => paint cached,
+  // revalidate in background; spinner only when there is nothing to show.
+  // History is immutable once settled, so this is the safest view to cache.
+  const historyForceFetchRef = useRef<boolean>(false);
+  const historyQuery = useCachedQuery<
+    Awaited<ReturnType<typeof EngineService.getHistoricalEvaluation>>
+  >(
+    EngineService.buildHistoricalEvaluationCacheKey('ALL', 0, {}),
+    'history',
+    () => {
+      const force = historyForceFetchRef.current;
+      historyForceFetchRef.current = false;
+      return EngineService.getHistoricalEvaluation('ALL', 0, force);
+    },
+    {
+      enabled: isLoadDataEnabled && !isLoadDataBlocked,
+      getEntry: () => EngineService.getCachedHistoricalEvaluationEntrySync('ALL', 0, {}),
+    }
+  );
+
   useEffect(() => {
-    if (isLoadDataBlocked) {
+    if (historyQuery.data) {
+      applyHistoryResult(historyQuery.data);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historyQuery.data]);
+
+  // Sync loading flags from the hook without ever clearing the initial
+  // spinner before the hook has run (no flash of an empty view).
+  useEffect(() => {
+    if (!isLoadDataEnabled || isLoadDataBlocked) {
       historyFetchSeqRef.current += 1;
-      lastHistorySyncKeyRef.current = '';
       setLoadError(null);
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
-    if (!isLoadDataEnabled) {
-      historyFetchSeqRef.current += 1;
-      lastHistorySyncKeyRef.current = '';
-      setLoadError(null);
+    if (historyQuery.isLoading) {
+      if (historyQuery.data) setIsRefreshing(true);
+      else setIsLoading(true);
+    } else if (historyQuery.data) {
       setIsLoading(false);
       setIsRefreshing(false);
-      return;
     }
-    const syncKey = `${reopenEpoch}:${refreshKey}`;
-    if (lastHistorySyncKeyRef.current === syncKey) {
-      return;
+  }, [historyQuery.isLoading, historyQuery.data, isLoadDataEnabled, isLoadDataBlocked]);
+
+  // A refreshKey bump is an explicit refresh request from the app; the
+  // manual Refresh button keeps using fetchHistory (with its rankings /
+  // catalog cascade) instead.
+  useEffect(() => {
+    if (refreshKey > 0 && refreshKey !== prevHistoryRefreshKeyRef.current) {
+      prevHistoryRefreshKeyRef.current = refreshKey;
+      historyForceFetchRef.current = true;
+      historyQuery.refresh();
     }
-    const isRefreshBump = refreshKey !== prevHistoryRefreshKeyRef.current && refreshKey > 0;
-    prevHistoryRefreshKeyRef.current = refreshKey;
-    lastHistorySyncKeyRef.current = syncKey;
-    void fetchHistory(isRefreshBump, false);
-  }, [isLoadDataEnabled, isLoadDataBlocked, refreshKey, reopenEpoch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
 
   useEffect(() => {
     if (isLoadDataBlocked) {
@@ -1324,24 +1356,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   const canonicalMostLosingCount = hasPersistedRankings
     ? persistedRankings?.mostLosingCount ?? allMostLosingRefs.length
     : mostLosingLeagues.length;
-
-  const selectedLeagueLabel = useMemo(() => {
-    if (selectedLeague === 'ALL') return null;
-    if (selectedLeague === 'TOP_WINNING') {
-      return `Top Winning Leagues (${canonicalTopWinningCount})`;
-    }
-    if (selectedLeague === 'EXCLUDE_LOSING') {
-      return `Exclude Most Losing (${canonicalMostLosingCount})`;
-    }
-    if (selectedLeague === 'FAVORITES') return `Favorite Leagues (${favorites.length})`;
-    return leagueOptions.find((opt) => opt.value === selectedLeague)?.label || null;
-  }, [
-    leagueOptions,
-    selectedLeague,
-    favorites.length,
-    canonicalTopWinningCount,
-    canonicalMostLosingCount,
-  ]);
 
   // Build evaluated rows across all markets (including combos) for DB or Imported dataset
   const { allEvaluatedRows, categoryCounts } = useMemo(() => {

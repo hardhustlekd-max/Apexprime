@@ -70,7 +70,6 @@ import {
 interface FixturesListProps {
   fixtures: Fixture[];
   fixtureGroups?: LeagueGroupDTO[];
-  totalDatabaseCount?: number;
   liveScores?: LiveScore[];
   liveFixtures?: Fixture[];
   liveGroups?: LeagueGroupDTO[];
@@ -97,7 +96,6 @@ interface FixturesListProps {
   onSelectSortBy?: (s: 'DEFAULT' | 'PROB_DESC' | 'PROB_ASC' | 'HOME_DESC' | 'DRAW_DESC' | 'AWAY_DESC') => void;
   selectedFixtureId?: string | number;
   isProcessingActive?: boolean;
-  onTriggerFullSync?: () => void;
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
@@ -109,7 +107,6 @@ interface FixturesListProps {
 export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   fixtures,
   fixtureGroups,
-  totalDatabaseCount,
   liveScores,
   liveFixtures: propLiveFixtures = [],
   liveGroups = [],
@@ -135,7 +132,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   sortBy = 'DEFAULT',
   onSelectSortBy,
   selectedFixtureId,
-  onTriggerFullSync,
   refreshKey = 0,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
@@ -176,7 +172,7 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   const [historyGroups, setHistoryGroups] = useState<LeagueGroupDTO[]>(
     () => initialHistorySnapshot?.groups || []
   );
-  const [historySummary, setHistorySummary] = useState<{
+  const [, setHistorySummary] = useState<{
     upcomingFixturesInDb: number;
     totalPredictions: number;
     upcomingPredictions: number;
@@ -750,8 +746,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
       prev.probabilityRange !== probabilityRange ||
       prev.marketChoiceFilter !== marketChoiceFilter ||
       prev.sortBy !== sortBy;
-    const populatedSigChanged =
-      prev.sig !== '' && cardsLeagueGroupsSignature !== '' && prev.sig !== cardsLeagueGroupsSignature;
 
     prevResetDepsRef.current = {
       activeScope,

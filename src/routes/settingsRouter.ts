@@ -4,7 +4,7 @@ import zlib from 'zlib';
 import { Readable, Transform } from 'stream';
 import express, { Router } from 'express';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../core/auth.js';
-import { pruneAndCheckpointAuthDb, resetAuthDbToDefaults, saveUserPreferences } from '../core/authDb.js';
+import { resetAuthDbToDefaults, saveUserPreferences } from '../core/authDb.js';
 import { setActiveCalibrationProfile } from '../core/calibration.js';
 import { db } from '../core/db.js';
 import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
@@ -425,7 +425,7 @@ settingsRouter.post(
         });
       }
 
-      const restoreResult = await replaceSqliteDbFromFile(tempRestorePath);
+      await replaceSqliteDbFromFile(tempRestorePath);
       await db.init();
       await predictionsDb.init().catch(() => {});
       leaguePerformanceDb.recomputeAndPersistRankings();

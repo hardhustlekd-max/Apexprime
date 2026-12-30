@@ -24,6 +24,8 @@ import { TOTAL_ODDS_CATEGORY_SPECS } from '../core/featuredAccumulatorBuilder.js
 import { getHistoryMarketCategory, HISTORY_MARKET_CATEGORIES } from '../core/marketEvaluator.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import { EngineService } from '../services/engineService.js';
+import { ClientCache } from '../core/clientCache.js';
+import { useCachedQuery } from '../core/useCachedQuery.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
   Button,
@@ -43,7 +45,6 @@ interface DailyFeaturedTipProps {
   onAddCombo?: (selections: BetSelection[]) => void;
   selectedMarketByFixture: ReadonlyMap<string, string>;
   refreshKey?: number;
-  reopenEpoch?: number;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
 }
@@ -110,7 +111,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   onAddCombo,
   selectedMarketByFixture,
   refreshKey = 0,
-  reopenEpoch = 0,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
 }) => {
@@ -121,8 +121,6 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const initialSnap = initialSnapRef.current;
 
   const [data, setData] = useState<FeaturedTipsResponse | null>(() => initialSnap || null);
-  const dataRef = useRef<FeaturedTipsResponse | null>(data);
-  dataRef.current = data;
 
   const [isLoading, setIsLoading] = useState<boolean>(
     () => Boolean(isLoadDataEnabled && !initialSnap)
@@ -139,77 +137,68 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
 
-  const lastLoadKeyRef = useRef<string>('');
   const prevRefreshKeyRef = useRef<number>(refreshKey);
-  const isMountedRef = useRef<boolean>(true);
 
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
-
-  const loadFeaturedTips = useCallback(
-    async (force = false) => {
-      if (isLoadDataBlocked) {
-        // Blocked does not mean the cached accas are wrong — keep them
-        // on screen; the background refresh simply does not run.
-        if (isMountedRef.current) {
-          setIsLoading(false);
-          setIsRefreshing(false);
-        }
-        return;
-      }
-      if (!isLoadDataEnabled) {
-        if (isMountedRef.current) {
-          setIsLoading(false);
-          setIsRefreshing(false);
-        }
-        return;
-      }
-      if (force) {
-        setIsRefreshing(true);
-      } else if (!dataRef.current) {
-        setIsLoading(true);
-      }
-      try {
-        const res = await EngineService.getFeaturedTips(force);
-        if (isMountedRef.current && res) {
-          setData(res);
-        }
-      } catch (err) {
-        console.error('Failed to load accumulators:', err);
-      } finally {
-        if (isMountedRef.current) {
-          setIsLoading(false);
-          setIsRefreshing(false);
-        }
-      }
+  // Phase 3 (§2.1): accas through the shared data layer — fresh (<10 min)
+  // => no request at all on tab switch; stale => paint cached, revalidate
+  // in background; spinner only when there is nothing to show.
+  const forceFetchRef = useRef<boolean>(false);
+  const featuredQuery = useCachedQuery<FeaturedTipsResponse>(
+    'featured-tips',
+    'featured',
+    () => {
+      const force = forceFetchRef.current;
+      forceFetchRef.current = false;
+      return EngineService.getFeaturedTips(force);
     },
-    [isLoadDataEnabled, isLoadDataBlocked]
+    {
+      enabled: isLoadDataEnabled && !isLoadDataBlocked,
+      getEntry: () => ClientCache.getCachedFeaturedTipsSync(),
+    }
   );
 
   useEffect(() => {
-    if (isLoadDataBlocked) {
-      lastLoadKeyRef.current = '';
-      // Keep the loaded accas visible under a transient blocked gate.
+    if (featuredQuery.data) {
+      setData(featuredQuery.data);
+    }
+  }, [featuredQuery.data]);
+
+  // Sync loading flags from the hook without ever clearing the initial
+  // spinner before the hook has run (no flash of an empty view).
+  useEffect(() => {
+    if (!isLoadDataEnabled || isLoadDataBlocked) {
+      // Blocked does not mean the cached accas are wrong — keep them on
+      // screen; the background refresh simply does not run.
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
-    if (!isLoadDataEnabled) {
+    if (featuredQuery.isLoading) {
+      if (featuredQuery.data) setIsRefreshing(true);
+      else setIsLoading(true);
+    } else if (featuredQuery.data) {
       setIsLoading(false);
       setIsRefreshing(false);
-      return;
     }
-    const syncKey = `v2:${refreshKey}:${reopenEpoch}`;
-    if (lastLoadKeyRef.current === syncKey) return;
-    const isBump = refreshKey !== prevRefreshKeyRef.current && refreshKey > 0;
-    prevRefreshKeyRef.current = refreshKey;
-    lastLoadKeyRef.current = syncKey;
-    void loadFeaturedTips(isBump);
-  }, [isLoadDataEnabled, isLoadDataBlocked, loadFeaturedTips, refreshKey, reopenEpoch]);
+  }, [featuredQuery.isLoading, featuredQuery.data, isLoadDataEnabled, isLoadDataBlocked]);
+
+  // A refreshKey bump is an explicit rebuild request from the app (the
+  // manual Rebuild button uses rebuild() below instead).
+  useEffect(() => {
+    if (refreshKey > 0 && refreshKey !== prevRefreshKeyRef.current) {
+      prevRefreshKeyRef.current = refreshKey;
+      forceFetchRef.current = true;
+      featuredQuery.refresh();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
+
+  // Manual "Rebuild Slips" — a force refresh through the same hook.
+  const rebuild = useCallback(() => {
+    forceFetchRef.current = true;
+    featuredQuery.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const accumulatorsByTier = useMemo(() => {
     const map = new Map<AccumulatorTier, FeaturedAccumulatorGroupDTO>();
@@ -326,7 +315,7 @@ export const DailyFeaturedTip: React.FC<DailyFeaturedTipProps> = React.memo(({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void loadFeaturedTips(true)}
+          onClick={() => rebuild()}
           disabled={isRefreshing || !isLoadDataEnabled}
           className="shrink-0 whitespace-nowrap self-start sm:self-auto"
         >

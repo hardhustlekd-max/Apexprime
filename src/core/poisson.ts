@@ -52,7 +52,7 @@ import {
   toLeagueRuleContext,
 } from './leagueRules.js';
 import { getLeaguePopularityScore } from './leaguePriority.js';
-import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds, shinDevig3Way } from './oddsMath.js';
+import { powerDevig2Way, powerDevigOdds, shinDevig3Way } from './oddsMath.js';
 import {
   MONTE_CARLO_ITERATIONS,
   MONTE_CARLO_SIGMA_BASE,
@@ -71,7 +71,6 @@ import {
   CalibrationProfile,
   getCalibrationProfileForRegime,
 } from './calibration.js';
-import { ConvictionTier } from './types.js';
 import {
   simulateMatchMonteCarlo as runMatchMonteCarlo,
 } from './poissonMonteCarlo.js';
@@ -2172,7 +2171,7 @@ export class ApexEngine {
     }
 
     // 2. Schedule congestion detection from recent fixture dates (e.g. 3+ matches in 10 days)
-    const checkCongestion = (teamName: string, recent?: TeamFormMatch[]) => {
+    const checkCongestion = (recent?: TeamFormMatch[]) => {
       if (!recent || recent.length < 3) return false;
       const sortedDates = recent
         .map((m) => this.getDateMs(m.date))
@@ -2187,11 +2186,11 @@ export class ApexEngine {
       return false;
     };
 
-    if (checkCongestion(homeTeam, context?.recentMatchesHome)) {
+    if (checkCongestion(context?.recentMatchesHome)) {
       fatigueHome *= 0.95;
       tacticalNotes.push(`${homeTeam} schedule congestion (3 matches in ≤10d)`);
     }
-    if (checkCongestion(awayTeam, context?.recentMatchesAway)) {
+    if (checkCongestion(context?.recentMatchesAway)) {
       fatigueAway *= 0.95;
       tacticalNotes.push(`${awayTeam} schedule congestion (3 matches in ≤10d)`);
     }

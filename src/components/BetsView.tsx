@@ -3,6 +3,8 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { Fixture, SlipBet } from '../core/types.js';
 import { hasIndexedDbSupport, localDb } from '../core/localDb.js';
 import { EngineService } from '../services/engineService.js';
+import { ClientCache } from '../core/clientCache.js';
+import { useCachedQuery } from '../core/useCachedQuery.js';
 import { formatBirr } from '../core/formatters.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import { patchBetsWithLiveScores } from '../core/liveBetPatch.js';
@@ -87,7 +89,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     };
   }, []);
 
-  const loadBets = useCallback(async (isSilent = false) => {
+  const loadBets = useCallback(async (isSilent = false, force = false) => {
     if (!isLoadDataEnabled) {
       if (isMountedRef.current) {
         setIsLoading(false);
@@ -106,7 +108,10 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
       if (showSkeleton && isMountedRef.current) setIsLoading(true);
       else if (isMountedRef.current) setIsLiveSyncing(true);
 
-      const list = await EngineService.getBets(false, { signal: controller.signal });
+      // force=true runs the full /api/bets fetch (and the server-side bet
+      // evaluation in the bets router); force=false is the Phase 3 delta
+      // pull via EngineService.getBets.
+      const list = await EngineService.getBets(force, { signal: controller.signal });
       if (controller.signal.aborted || !isMountedRef.current) return;
       const safeList = Array.isArray(list) ? list : [];
       hasLoadedOnceRef.current = true;
@@ -180,7 +185,41 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     [bets, selectedBetId]
   );
 
-  // Smooth silent background polling every 10s only while Load Data is ON and tab is visible
+  // Phase 3 (§3.4): the mount/remount sync decision goes through the
+  // shared data layer. Dexie (useLiveQuery above) stays the source of
+  // truth for what renders; the hook only decides when a background delta
+  // pull is due — fresh (<60 s) => no request at all, stale => one delta
+  // pull in the background. The hook's data is applied only while Dexie
+  // has not reported yet, so it can never clobber Dexie rows.
+  const betsQuery = useCachedQuery<SlipBet[]>(
+    'bets',
+    'bets',
+    () => EngineService.getBets(false),
+    {
+      enabled: isLoadDataEnabled && !isLoadDataBlocked,
+      getEntry: () => ClientCache.getCachedBetsSync(),
+    }
+  );
+
+  useEffect(() => {
+    if (betsQuery.data && liveDbBets === undefined) {
+      hasLoadedOnceRef.current = true;
+      setBets(betsQuery.data);
+      setIsLoading(false);
+    }
+  }, [betsQuery.data, liveDbBets]);
+
+  const prevBetsRefreshKeyRef = useRef<number>(refreshKey);
+  useEffect(() => {
+    if (refreshKey > 0 && refreshKey !== prevBetsRefreshKeyRef.current) {
+      prevBetsRefreshKeyRef.current = refreshKey;
+      betsQuery.refresh();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
+
+  // Sync the loading flag from the hook without ever clearing the initial
+  // spinner before the hook has run (no flash of an empty view).
   useEffect(() => {
     if (isLoadDataBlocked) {
       // Keep the loaded bets (and the selected bet) on screen under a
@@ -194,16 +233,21 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
       setIsLiveSyncing(false);
       return;
     }
-
-    void loadBets(hasLoadedOnceRef.current);
-  }, [isLoadDataEnabled, isLoadDataBlocked, loadBets, refreshKey]);
+    if (betsQuery.isLoading && bets.length === 0 && liveDbBets === undefined) {
+      setIsLoading(true);
+    } else if (betsQuery.data) {
+      setIsLoading(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [betsQuery.isLoading, betsQuery.data, isLoadDataEnabled, isLoadDataBlocked]);
 
   // No polling here anymore. The app's single live loop (App.tsx) fetches
   // live scores once per tick; this view patches its legs from that delta.
-  // A full getBets() runs only on mount / refresh / manual Refresh, or
-  // once when a live leg finishes (so the server can settle the bet).
-  // The old 10 s full refetch ran even while this tab was mounted-but-
-  // hidden, on top of the app's two live intervals.
+  // A delta pull runs on mount / refresh (via the hook above); a full
+  // getBets() runs only on manual Refresh or once when a live leg finishes
+  // (so the server can settle the bet). The old 10 s full refetch ran even
+  // while this tab was mounted-but-hidden, on top of the app's two live
+  // intervals.
   const prevLiveScoreIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!liveScores || !isLoadDataEnabled) return;
@@ -221,7 +265,8 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
       setBets(patched);
     }
     if (finishedChanged || disappearedLive) {
-      void loadBets(true);
+      // Force a full fetch so the server evaluates/settles the bet now.
+      void loadBets(true, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveScores]);
@@ -251,7 +296,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
           <Button
             variant="secondary"
             size="xs"
-            onClick={() => void loadBets(true)}
+            onClick={() => void loadBets(true, true)}
             disabled={isLoading || !isLoadDataEnabled}
           >
             <span>{isLoading || isLiveSyncing ? 'Refreshing...' : 'Refresh'}</span>

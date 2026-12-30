@@ -34,7 +34,6 @@ interface LeagueStandingsProps {
   isLoadingPreloaded?: boolean;
   highlightTeams?: { homeTeam?: string; awayTeam?: string };
   compact?: boolean;
-  onTriggerFullSync?: () => void;
   refreshKey?: number;
   reopenEpoch?: number;
   isLoadDataEnabled?: boolean;
@@ -54,7 +53,6 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   isLoadingPreloaded = false,
   highlightTeams,
   compact = false,
-  onTriggerFullSync,
   refreshKey = 0,
   reopenEpoch = 0,
   isLoadDataEnabled = true,

@@ -1,6 +1,5 @@
 import { evaluateMarketOutcome } from './marketEvaluator.js';
 import {
-  classifyFeaturedMarketTier,
   PRECISION_MIN_COMPLETENESS_SCORE,
 } from './featuredAccumulatorBuilder.js';
 import { isSqliteEnabled, sqliteDb } from './sqliteClient.js';

@@ -4,7 +4,7 @@ import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanStr, findRegisteredMelbetLeague, isExcludedLeague, isHardExcludedMatch, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
-import { getFixtureSortableDateTime, getLeaguePopularityScore, sortFixturesForHydration } from '../core/leaguePriority.js';
+import { getLeaguePopularityScore, sortFixturesForHydration } from '../core/leaguePriority.js';
 import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 import { melbetOddsService } from './melbetOddsService.js';
@@ -12,7 +12,6 @@ import { melbetOddsService } from './melbetOddsService.js';
 import {
   CircuitState,
   convertHistoricalMatchToFixture,
-  CYRILLIC_REGEX,
   extractShotsFromStatsArray,
   FLASHSCORE_FEED_BASE,
   FLASHSCORE_NINJA_BASE,
@@ -40,9 +39,7 @@ import {
   getCurrentSeason,
   getSeasonForDateStr,
   getUtcDateStr,
-  matchesDateFilter,
   normalizeDateStr,
-  normalizeTimeStr,
   getStandardDateStr,
 } from '../core/dateUtils.js';
 import { formatErrorDetails, loggerService } from './loggerService.js';
@@ -61,7 +58,6 @@ import {
   resolveTeamCohort,
   teamMatchScore,
   H2H_PARSER_VERSION,
-  ScrapedRawMatch,
 } from '../core/feedParser.js';
 
 // Rotation cursors for tail coverage (skipped-matches fix): persisted in the
@@ -111,8 +107,6 @@ export class FlashscoreScraperService {
   // links cache (5–30 min, see getCountryHubLinks) and the 8s live-scores cache
   // in fixturesWorkerService (deliberately short: live polls run every 10s),
   // so there is no safe Flashscore TTL left to lengthen.
-  private upcomingMultiDaySyncPromise: Promise<Fixture[]> | null = null;
-  private lastMultiDaySyncAt = 0;
   private inFlightH2HRequests = new Map<string, Promise<HeadToHeadMeasurement>>();
   private inFlightStandingsRequests = new Map<string, Promise<LeagueStandingTable | null>>();
   private countryHubLinksCache = new Map<string, { fetchedAt: number; links: Array<{ path: string; slug: string; text: string }> }>();
@@ -673,7 +667,6 @@ export class FlashscoreScraperService {
    * Clears in-memory caches for fresh scraping
    */
   public clearCaches(): void {
-    this.lastMultiDaySyncAt = 0;
     this.countryHubLinksCache.clear();
   }
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef, useTransition, lazy, Suspense } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, useTransition, lazy, Suspense } from 'react';
 import { Header } from './components/Header.js';
 import { DesktopSidebar } from './components/DesktopSidebar.js';
 import { FixturesList } from './components/FixturesList.js';
@@ -69,7 +69,7 @@ import { getUtcDateStr, matchesResolvedDateFilter, resolveDateFilter } from './c
 import { resolveFixtureAlignment } from './core/feedParser.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
-import { loggerService, TerminalLogEntry } from './services/loggerService.js';
+import { TerminalLogEntry } from './services/loggerService.js';
 import type { SyncJobState } from './services/syncJobService.js';
 import { applyColorTheme, getActiveColorThemeId, setThemeMode, getSavedThemeMode } from './core/themeEngine.js';
 import { ClientCache } from './core/clientCache.js';
@@ -134,10 +134,9 @@ export default function App() {
   // between visits in some flows. (It used to be a constant 1, so the
   // view's open-effect could never fire twice.)
   const [historyOpenEpoch, setHistoryOpenEpoch] = useState<number>(1);
-  // Same for Accas + Standings: they are keep-alive now (see the render
-  // below), so an open-epoch bump is what triggers their background
-  // revalidation when the user returns to them.
-  const [accasOpenEpoch, setAccasOpenEpoch] = useState<number>(1);
+  // Same for Standings: it is keep-alive now (see the render below), so
+  // an open-epoch bump is what triggers its background revalidation when
+  // the user returns to it.
   const [standingsOpenEpoch, setStandingsOpenEpoch] = useState<number>(1);
   // Window scroll position per tab, so switching tabs and coming back
   // returns to where the user was instead of the top (or wherever the
@@ -170,9 +169,6 @@ export default function App() {
       });
       if (tab === 'HISTORY') {
         setHistoryOpenEpoch((v) => v + 1);
-      }
-      if (tab === 'ACCAS') {
-        setAccasOpenEpoch((v) => v + 1);
       }
       if (tab === 'STANDINGS') {
         setStandingsOpenEpoch((v) => v + 1);
@@ -390,7 +386,7 @@ export default function App() {
   // invalidate fixtures, and standings must not invalidate history.
   const [betsRefreshVersion, setBetsRefreshVersion] = useState<number>(0);
   const [standingsRefreshVersion, setStandingsRefreshVersion] = useState<number>(0);
-  const [historyRefreshVersion, setHistoryRefreshVersion] = useState<number>(0);
+  const [historyRefreshVersion] = useState<number>(0);
   const [accasRefreshVersion, setAccasRefreshVersion] = useState<number>(0);
   // Phase 2 (§2.2): tabs visited this session — Fixtures + Bets stay
   // mounted-but-hidden once visited, so their state survives switching.
@@ -2494,7 +2490,6 @@ export default function App() {
                     <FixturesList
                       fixtures={fixtures}
                       fixtureGroups={fixtureGroups}
-                      totalDatabaseCount={totalDatabaseCount}
                       liveScores={liveScores}
                       liveFixtures={liveFixtures}
                       liveGroups={liveGroups}
@@ -2521,7 +2516,6 @@ export default function App() {
                       onSelectSortBy={setSortBy}
                       selectedFixtureId={selectedDetailFixture?.id}
                       isProcessingActive={isProcessingActive}
-                      onTriggerFullSync={handleResetAndSyncData}
                       refreshKey={dataRefreshVersion}
                       isLoadDataEnabled={isDataInteractive}
                       isLoadDataBlocked={isLoadDataBlocked}
@@ -2555,7 +2549,6 @@ export default function App() {
                     onAddCombo={handleAddComboSelections}
                     selectedMarketByFixture={selectedMarketByFixture}
                     refreshKey={accasRefreshVersion}
-                    reopenEpoch={accasOpenEpoch}
                     isLoadDataEnabled={isDataInteractive}
                     isLoadDataBlocked={isLoadDataBlocked}
                   />
@@ -2567,7 +2560,6 @@ export default function App() {
                   <LeagueStandings
                     selectedLeague={selectedLeague}
                     onSelectLeague={handleSelectLeague}
-                    onTriggerFullSync={handleResetAndSyncData}
                     refreshKey={standingsRefreshVersion}
                     reopenEpoch={standingsOpenEpoch}
                     isLoadDataEnabled={isDataInteractive}
@@ -2581,7 +2573,6 @@ export default function App() {
                   <Suspense fallback={<LazyViewFallback />}>
                     <PredictionHistoryView
                       isProcessingActive={isProcessingActive}
-                      onTriggerFullSync={handleResetAndSyncData}
                       onSelectDetail={handleSelectFixture}
                       refreshKey={historyRefreshVersion}
                       reopenEpoch={historyOpenEpoch}

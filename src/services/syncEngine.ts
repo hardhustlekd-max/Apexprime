@@ -19,7 +19,6 @@ export interface SyncStatusSnapshot {
 
 const META_LAST_SYNC_TS = 'last_sync_timestamp';
 const META_LAST_SYNC_WALL_TIME = 'last_synced_at';
-const SYNC_PULL_DEBOUNCE_MS = 1200;
 const SYNC_PUSH_DEBOUNCE_MS = 250;
 const SYNC_REQUEST_TIMEOUT_MS = 20_000;
 const MAX_OUTBOX_ATTEMPTS = 8;
@@ -34,7 +33,6 @@ let currentSnapshot: SyncStatusSnapshot = {
 };
 
 let initialized = false;
-let isSyncing = false;
 let inFlightSync: Promise<void> | null = null;
 let pendingFlushAfterCurrent = false;
 let activeSyncController: AbortController | null = null;
@@ -67,10 +65,6 @@ function notifyTablesUpdated(tables: SyncTableName[]): void {
 
 export function getSyncStatusSnapshot(): SyncStatusSnapshot {
   return currentSnapshot;
-}
-
-export function isSyncMutexLocked(): boolean {
-  return isSyncing;
 }
 
 export function subscribeSyncStatus(listener: SyncListener): () => void {
@@ -458,11 +452,9 @@ export async function pushOutbox(signal?: AbortSignal): Promise<boolean> {
   }
 
   let ok = false;
-  isSyncing = true;
   inFlightSync = (async () => {
     ok = await runPushOutboxInternal(signal);
   })().finally(() => {
-    isSyncing = false;
     inFlightSync = null;
   });
   await inFlightSync;
@@ -486,11 +478,9 @@ export async function pullSync(options?: { force?: boolean; signal?: AbortSignal
   }
 
   let ok = false;
-  isSyncing = true;
   inFlightSync = (async () => {
     ok = await runPullSyncInternal(options);
   })().finally(() => {
-    isSyncing = false;
     inFlightSync = null;
   });
   await inFlightSync;
@@ -515,7 +505,6 @@ export async function flushAndSync(options?: { force?: boolean; signal?: AbortSi
     return inFlightSync;
   }
 
-  isSyncing = true;
   inFlightSync = (async () => {
     try {
       do {
@@ -526,21 +515,11 @@ export async function flushAndSync(options?: { force?: boolean; signal?: AbortSi
       } while (pendingFlushAfterCurrent && isBrowserOnline() && !options?.signal?.aborted);
     } finally {
       pendingFlushAfterCurrent = false;
-      isSyncing = false;
       inFlightSync = null;
     }
   })();
 
   return inFlightSync;
-}
-
-export function schedulePullSync(delayMs = SYNC_PULL_DEBOUNCE_MS): void {
-  if (!hasIndexedDbSupport()) return;
-  if (pullTimer) clearTimeout(pullTimer);
-  pullTimer = setTimeout(() => {
-    pullTimer = null;
-    void pullSync();
-  }, delayMs);
 }
 
 function schedulePushFlush(delayMs = SYNC_PUSH_DEBOUNCE_MS): void {

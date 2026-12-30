@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useId } from 'react';
+import React, { useMemo, useState } from 'react';
 import { TrendingUp } from 'lucide-react';
 import { TeamEloTrendPoint } from '../core/types.js';
 import { Card, SectionHeader, TeamName } from './ui/index.js';
@@ -56,7 +56,6 @@ export const EloTrendChartCard: React.FC<EloTrendChartCardProps> = ({
   awayTrend,
   isLoading = false,
 }) => {
-  const uid = useId().replace(/:/g, '');
   const [focus, setFocus] = useState<SeriesFocus>('BOTH');
   const [activeSlot, setActiveSlot] = useState<number>(5);
 
@@ -149,14 +148,6 @@ export const EloTrendChartCard: React.FC<EloTrendChartCardProps> = ({
     return coords
       .map((c, idx) => `${idx === 0 ? 'M' : 'L'} ${chartGeometry.xForSlot(c.slot).toFixed(1)} ${chartGeometry.yForElo(c.elo).toFixed(1)}`)
       .join(' ');
-  };
-
-  const buildAreaD = (coords: SlotCoordinate[]) => {
-    if (coords.length < 2) return '';
-    const baseY = (chartGeometry.padTop + chartGeometry.plotH).toFixed(1);
-    const firstX = chartGeometry.xForSlot(coords[0].slot).toFixed(1);
-    const lastX = chartGeometry.xForSlot(coords[coords.length - 1].slot).toFixed(1);
-    return `${buildPathD(coords)} L ${lastX} ${baseY} L ${firstX} ${baseY} Z`;
   };
 
   const homeCoordAtSlot = useMemo(

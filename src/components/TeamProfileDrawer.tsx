@@ -24,7 +24,6 @@ import {
   COHORT_LABELS,
   formatPct,
   formatSigned,
-  getZoneToneClass,
   HomeAwaySplitCard,
   SingleTeamEloChart,
   StandingAppearanceCard,

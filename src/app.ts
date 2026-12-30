@@ -28,7 +28,7 @@ const LARGE_PAYLOAD_PATHS = new Set([
   '/api/settings/browser-db-restore',
 ]);
 
-export function createApp(): Express {
+function createApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
 

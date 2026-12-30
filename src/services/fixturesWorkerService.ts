@@ -1,26 +1,22 @@
-import crypto from 'crypto';
 import { db } from '../core/db.js';
-import { LeagueModelAccuracyRecord, predictionsDb } from '../core/predictionsDb.js';
+import { predictionsDb } from '../core/predictionsDb.js';
 import { createEmptyFeaturedEvaluationSummary, featuredTipsDb } from '../core/featuredTipsDb.js';
 import { leaguePerformanceDb } from '../core/leaguePerformanceDb.js';
 import { createEmptyValueEdgeSummary, valueEdgeDb } from '../core/valueEdgeDb.js';
-import { DbMutationDomain, getSqliteGateState, isSqliteEnabled, registerDbMutationListener } from '../core/sqliteClient.js';
+import { DbMutationDomain, FIXTURE_DELETIONS_WIPE_SENTINEL, getSqliteGateState, isSqliteEnabled, registerDbMutationListener, sqliteDb } from '../core/sqliteClient.js';
 import { getScrapingGateState, isScrapingEnabled } from '../core/scrapingGate.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 import {
   cleanFixtureId,
   DEFAULT_ENGINE_SETTINGS,
   FavoriteLeagueEntry,
-  FeaturedAccumulatorGroupDTO,
   FeaturedGateFunnel,
-  FeaturedMarketTier,
   FeaturedSlateDiagnostics,
   FeaturedTipComboOptionDTO,
   FeaturedTipDTO,
   FeaturedTipLegRecord,
   FeaturedTipsResponse,
   Fixture,
-  LeagueGroupDTO,
   LeagueOptionDTO,
   MarketOption,
   ScrapedMarketOdds,
@@ -42,13 +38,10 @@ import {
 import { ApexEngine } from '../core/poisson.js';
 import { inferEffectiveMinDepthFromPrediction } from '../core/poissonMarkets.js';
 import { resolveTierRuleFallback } from '../core/leagueRules.js';
-import { computeTeamFormTrend } from '../core/formTrend.js';
 import { getFixtureKickoffMs, getFixtureUtcDate, getUtcDateStr, isMatchStarted, matchesResolvedDateFilter, normalizeDateStr, resolveDateFilter } from '../core/dateUtils.js';
 import { cleanStr, getLeagueAliases, isHardExcludedMatch, isSimulationLeague, matchesLeague } from '../core/leagueMapper.js';
 import {
   CompetitionContext,
-  foldLatinAccents,
-  getTeamJoinKey,
   resolveFixtureAlignment,
   resolveTeamCohort,
   teamMatchScore,
@@ -60,7 +53,6 @@ import {
   matchesMostLosingLeagueRefs,
   matchesTopWinningLeagueRefs,
   MostLosingLeagueRef,
-  rankTopWinningLeagues,
   TopWinningLeagueInput,
   TopWinningLeagueRef,
   TopWinningLeagueStat,
@@ -72,40 +64,32 @@ import {
   sortFixturesByPopularityInPlace,
 } from '../core/leaguePriority.js';
 import {
-  extractMelbetOddFromScraped,
   getHistoryMarketCategory,
-  hasMinOddsFloorViolation,
   isCoinFlipMarketKey,
   isDisallowedMarketKey,
   normalizeMarketKey,
-  parseUpcomingMarketFilter,
 } from '../core/marketEvaluator.js';
-import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
-import { DEFAULT_POPULAR_MARKET_KEYS } from '../core/marketActivity.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
 import { melbetOddsService } from './melbetOddsService.js';
 import { LiveScore } from '../providers/types.js';
 
 import {
+  classifyFixtureDelta,
+  deltaSinceToIso,
+  DELTA_MAX_ROWS,
+  FixturesDeltaResponse,
+} from '../core/fixtureDelta.js';
+import {
   buildGroupsForFixtures,
   buildSlimFixture,
   CachedSerializedResponse,
-  computePrecomputedFields,
   extractMelbetOddsServer,
-  format1,
-  getFeaturedMarketCategory,
-  getShortMarketLabel,
-  getTipProbForSort,
   makeEtag,
-  mapMarketToPickType,
   MarketFilterOption,
   normTeamKey,
   resolveMarketPickForMarkets,
-  round1,
-  satisfiesOddsStandard,
   SortByOption,
   sortFixturesForQuery,
-  WORKER_TRIVIAL_EXTREME_KEYS,
   WorkerIndexedRecord,
   WorkerQueryParams,
 } from './fixturesWorkerHelpers.js';
@@ -1206,6 +1190,153 @@ class FixturesWorkerService {
       resolvedDateFilter: params.dateFilter || 'TODAY',
       serverTimestamp: Date.now(),
     };
+  }
+
+  /**
+   * Phase 3 (§4.2.3): fixtures delta — only rows whose `updated_at` is
+   * newer than `since`, filtered by the same league/date/search parameters
+   * as `queryUpcomingFixtures`. Rows that left the upcoming set (finished,
+   * cancelled, postponed, or deleted) come back as `removedIds`. A delta
+   * whose `since` predates a full wipe, or that would carry more than
+   * DELTA_MAX_ROWS changes, answers `fullRefreshRecommended` and the
+   * client falls back to a full fetch. The returned fixtures are the
+   * list-projection shape (same mapper as the index build); the client
+   * patches them into its cached list in place by fixture id.
+   */
+  public queryFixturesDelta(
+    params: WorkerQueryParams & { since: number }
+  ): FixturesDeltaResponse {
+    const serverTimestamp = Date.now();
+    const sinceIso = deltaSinceToIso(params.since);
+    const totalCount = (() => {
+      try {
+        return db.getUpcomingFixturesCount();
+      } catch {
+        return 0;
+      }
+    })();
+
+    // Tombstones (row-by-row deletes) + the full-wipe sentinel, if any.
+    let tombstonedIds: string[] = [];
+    let wipedSince = false;
+    try {
+      const rows = sqliteDb
+        .prepare('SELECT id, deleted_at FROM fixture_deletions WHERE deleted_at > ?')
+        .all(params.since) as Array<{ id: string; deleted_at: number }>;
+      for (const r of rows) {
+        if (r.id === FIXTURE_DELETIONS_WIPE_SENTINEL) wipedSince = true;
+        else tombstonedIds.push(String(r.id));
+      }
+      // Prune tombstones older than the delta window so the table stays small.
+      try {
+        sqliteDb
+          .prepare('DELETE FROM fixture_deletions WHERE deleted_at < ?')
+          .run(serverTimestamp - 24 * 60 * 60 * 1000);
+      } catch {}
+    } catch {
+      tombstonedIds = [];
+      wipedSince = false;
+    }
+
+    if (!isSqliteEnabled()) {
+      return {
+        success: true,
+        changed: [],
+        removedIds: [],
+        serverTimestamp,
+        fullRefreshRecommended: false,
+        totalCount: 0,
+      };
+    }
+
+    const league = params.league || 'ALL';
+    const upperLeague = league.toUpperCase();
+    const isFavoritesFilter = upperLeague === 'FAVORITES';
+    const isTopWinningFilter = upperLeague === 'TOP_WINNING';
+    const isExcludeLosingFilter = upperLeague === 'EXCLUDE_LOSING';
+    const resolvedFavoriteLeagues = isFavoritesFilter
+      ? (params.favoriteLeagues && params.favoriteLeagues.length > 0
+          ? params.favoriteLeagues
+          : db.getSettings()?.favoriteLeagues || [])
+      : [];
+    const resolvedTopWinningLeagues = isTopWinningFilter ? this.getTopWinningLeagueRefs() : [];
+    const resolvedMostLosingLeagues = isExcludeLosingFilter ? this.getMostLosingLeagueRefs() : [];
+
+    const rawDateFilter = (params.dateFilter || 'TODAY').trim();
+    const effectiveRawFilter =
+      rawDateFilter.toUpperCase() === 'AUTO' || rawDateFilter === '' ? 'TODAY' : rawDateFilter;
+    const resolvedDateObj = resolveDateFilter(effectiveRawFilter);
+    const activeSingleDateObj = params.date ? resolveDateFilter(params.date) : null;
+    const search = (params.search || '').trim().toLowerCase();
+    const startDate = params.startDate;
+    const endDate = params.endDate;
+
+    // Changed rows first (DB-side updated_at filter, terminal rows
+    // included so they can be classified into removedIds), then the
+    // query's league/date/search filters applied with the same helpers
+    // queryUpcomingFixtures uses.
+    const rows = db.getUpcomingFixtures({
+      skipSort: true,
+      listProjection: true,
+      updatedSince: sinceIso,
+      includeTerminal: true,
+      limit: DELTA_MAX_ROWS + 1,
+    });
+    const marketFilter = (params.marketFilter || 'MOST_LIKELY').toUpperCase();
+    const popularMarkets =
+      marketFilter === 'POPULAR' && Array.isArray(params.popularMarkets)
+        ? params.popularMarkets.slice(0, 3)
+        : undefined;
+    const activeSettings = db.getSettings() || DEFAULT_ENGINE_SETTINGS;
+    const filtered = rows.filter((f) => {
+      if (isSimulationLeague(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+        return false;
+      }
+      if (isFavoritesFilter) {
+        if (!matchesAnyFavoriteLeague(f.league, f.leagueName, resolvedFavoriteLeagues)) return false;
+      } else if (isTopWinningFilter) {
+        if (!matchesTopWinningLeagueRefs(f.league, f.leagueName, resolvedTopWinningLeagues)) return false;
+      } else if (isExcludeLosingFilter) {
+        if (matchesMostLosingLeagueRefs(f.league, f.leagueName, resolvedMostLosingLeagues)) return false;
+      } else if (league !== 'ALL' && !matchesLeague(f.league, f.leagueName, league)) {
+        return false;
+      }
+      if (search) {
+        const blob = `${f.homeTeam || ''} ${f.awayTeam || ''} ${f.leagueName || ''}`.toLowerCase();
+        if (!blob.includes(search)) return false;
+      }
+      if (activeSingleDateObj) {
+        if (!matchesResolvedDateFilter(f, activeSingleDateObj)) return false;
+      } else if (startDate && endDate) {
+        const fixtureDate = getFixtureUtcDate(f) || f.matchDate;
+        if (fixtureDate < startDate || fixtureDate > endDate) return false;
+      } else if (effectiveRawFilter !== 'ALL') {
+        if (!matchesResolvedDateFilter(f, resolvedDateObj)) return false;
+      }
+      return true;
+    });
+
+    // Shape changed rows exactly like the full query does (slim fixture +
+    // resolved market pick), so a delta patch is a drop-in replacement for
+    // the cached entry. Rows the market filter excludes are dropped, as in
+    // the full query.
+    const slimmed: Fixture[] = [];
+    for (const f of filtered) {
+      const activeMarketPick = resolveMarketPickForMarkets(
+        (f as any).markets,
+        marketFilter,
+        popularMarkets,
+        (f as any).marketOdds
+      );
+      if (activeMarketPick === null) continue;
+      const { slimFixture } = buildSlimFixture(f, f.timestamp, activeSettings);
+      slimmed.push(activeMarketPick ? { ...slimFixture, activeMarketPick } : slimFixture);
+    }
+
+    return classifyFixtureDelta(slimmed, tombstonedIds, serverTimestamp, totalCount, {
+      wipedSince,
+      maxRows: DELTA_MAX_ROWS,
+    });
   }
 
   public async queryUpcomingFixtures(

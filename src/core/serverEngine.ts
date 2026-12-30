@@ -25,7 +25,6 @@ import { loggerService } from '../services/loggerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { getLeagueAliases, cleanStr, isSimulationLeague, isHardExcludedMatch, mapTournamentToLeagueCode, getMatchesForLeague, hasAnyMatchesForLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getCurrentSeason, getSeasonForDateStr, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
-import { OnDemandParser } from './onDemandParser.js';
 import {
   CompetitionContext,
   parseHeadToHeadFeedText,
@@ -100,7 +99,7 @@ export class ServerEngine {
     this.singleFixtureIndexCache = null;
   }
 
-  private static getOrBuildSingleFixtureCaches(allMatches: HistoricalMatch[]): {
+  private static getOrBuildSingleFixtureCaches(): {
     volatilityLookup: LeagueVolatilityLookup;
     standingsStrengthIndex: StandingsStrengthIndex;
     leagueRuleLookup: LeagueRuleLookup;
@@ -917,7 +916,7 @@ export class ServerEngine {
       standingsStrengthIndexOverride === undefined ||
       (!options?.leagueRule && !options?.leagueRuleLookup) ||
       eloRatingsMap === undefined
-        ? this.getOrBuildSingleFixtureCaches(allMatches)
+        ? this.getOrBuildSingleFixtureCaches()
         : null;
 
     const effectiveVolLookup = volatilityLookup ?? sharedSingleCaches?.volatilityLookup ?? null;

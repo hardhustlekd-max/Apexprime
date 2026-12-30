@@ -40,10 +40,6 @@ interface SessionAtomSnapshot {
 // Works alongside HttpOnly Partitioned cookies for maximum preview iframe compatibility.
 let inMemoryAuthToken: string | null = null;
 
-export function getInMemoryAuthToken(): string | null {
-  return inMemoryAuthToken;
-}
-
 export function setInMemoryAuthToken(token: string | null): void {
   inMemoryAuthToken = token && token.trim() ? token.trim() : null;
 }

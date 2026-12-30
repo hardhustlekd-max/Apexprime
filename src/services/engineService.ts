@@ -47,8 +47,15 @@ import {
   getLocalBets,
   getLocalEngineSettings,
   getLocalLeagueStandings,
+  getSyncStatusSnapshot,
+  pullSync,
   queueMutation,
 } from './syncEngine.js';
+import {
+  applyFixtureDelta,
+  FixturesDeltaResponse,
+  patchFixtureGroups,
+} from '../core/fixtureDelta.js';
 
 let localSettings: EngineSettings = {
   rollingMatchWindow: 15,
@@ -139,9 +146,7 @@ export class EngineService {
           externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         }
         const timeoutMs = isGet ? 25000 : 75000;
-        let timedOut = false;
         const timeoutId = setTimeout(() => {
-          timedOut = true;
           controller.abort();
         }, timeoutMs);
 
@@ -296,14 +301,9 @@ export class EngineService {
       params?.marketFilter === 'POPULAR' && params?.popularMarkets?.length
         ? params.popularMarkets.slice(0, 3).join(',')
         : '';
-    const favKey =
-      params?.league === 'FAVORITES'
-        ? (params.favLeagues ?? buildFavoriteFilterTokens()).join('|')
-        : '';
     return [
       'query',
       params?.league || 'ALL',
-      favKey,
       params?.dateFilter || 'TODAY',
       params?.startDate || '',
       params?.endDate || '',
@@ -335,6 +335,103 @@ export class EngineService {
       favLeagues: resolvedFavLeagues,
     });
     return ClientCache.getCachedQueryResponseSync(cacheKey)?.data || null;
+  }
+
+  /** Phase 3: the full cache entry (data + timestamp) for a fixtures query. */
+  public static getCachedQueryFixturesEntrySync(params?: {
+    league?: string;
+    favLeagues?: string[];
+    dateFilter?: string;
+    startDate?: string;
+    endDate?: string;
+    search?: string;
+    sortBy?: string;
+    marketFilter?: string;
+    popularMarkets?: string[];
+  }): { data: FixturesQueryResponse; etag?: string; timestamp: number } | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const resolvedFavLeagues =
+      params?.league === 'FAVORITES'
+        ? (params.favLeagues ?? buildFavoriteFilterTokens())
+        : undefined;
+    const cacheKey = this.buildQueryFixturesCacheKey({
+      ...params,
+      favLeagues: resolvedFavLeagues,
+    });
+    return ClientCache.getCachedQueryResponseSync(cacheKey) || null;
+  }
+
+  /** Shared query-string builder for /api/fixtures and /api/fixtures/delta. */
+  private static buildFixturesUrlParams(params?: {
+    league?: string;
+    favLeagues?: string[];
+    dateFilter?: string;
+    startDate?: string;
+    endDate?: string;
+    search?: string;
+    sortBy?: string;
+    marketFilter?: string;
+    popularMarkets?: string[];
+  }): URLSearchParams {
+    const urlParams = new URLSearchParams();
+    if (params?.league && params.league !== 'ALL') urlParams.set('league', params.league);
+    if (params?.league === 'FAVORITES') {
+      urlParams.set('favLeagues', JSON.stringify(getFavoriteLeagues()));
+    }
+    if (params?.dateFilter) urlParams.set('dateFilter', params.dateFilter);
+    if (params?.startDate) urlParams.set('startDate', params.startDate);
+    if (params?.endDate) urlParams.set('endDate', params.endDate);
+    if (params?.search && params.search.trim()) urlParams.set('search', params.search.trim());
+    if (params?.sortBy && params.sortBy !== 'DEFAULT') urlParams.set('sortBy', params.sortBy);
+    if (params?.marketFilter && params.marketFilter !== 'MOST_LIKELY') {
+      urlParams.set('marketFilter', params.marketFilter);
+    }
+    if (params?.marketFilter === 'POPULAR' && params?.popularMarkets?.length) {
+      urlParams.set('popularMarkets', params.popularMarkets.slice(0, 3).join(','));
+    }
+    return urlParams;
+  }
+
+  /**
+   * Phase 3 (§4.2.3): fetches only fixtures changed since `sinceMs` for
+   * the same query. Returns null on any failure (network, non-OK status,
+   * bad payload) — the caller falls back to a full fetch.
+   */
+  public static async getFixturesDelta(
+    sinceMs: number,
+    params?: {
+      league?: string;
+      favLeagues?: string[];
+      dateFilter?: string;
+      startDate?: string;
+      endDate?: string;
+      search?: string;
+      sortBy?: string;
+      marketFilter?: string;
+      popularMarkets?: string[];
+    },
+    options?: { signal?: AbortSignal }
+  ): Promise<FixturesDeltaResponse | null> {
+    if (!Number.isFinite(sinceMs) || sinceMs <= 0) return null;
+    try {
+      const urlParams = this.buildFixturesUrlParams(params);
+      urlParams.set('since', String(Math.floor(sinceMs)));
+      const res = await fetch(`/api/fixtures/delta?${urlParams.toString()}`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: buildClientAuthHeaders({ Accept: 'application/json' }),
+        cache: 'no-cache',
+        signal: options?.signal ?? AbortSignal.timeout(15000),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as FixturesDeltaResponse & { success?: boolean };
+      if (!data || data.success !== true || !Array.isArray(data.changed) || !Array.isArray(data.removedIds)) {
+        return null;
+      }
+      return data;
+    } catch {
+      return null;
+    }
   }
 
   public static async queryFixtures(
@@ -377,22 +474,7 @@ export class EngineService {
       return cached.data;
     }
 
-    const urlParams = new URLSearchParams();
-    if (params?.league && params.league !== 'ALL') urlParams.set('league', params.league);
-    if (params?.league === 'FAVORITES') {
-      urlParams.set('favLeagues', JSON.stringify(getFavoriteLeagues()));
-    }
-    if (params?.dateFilter) urlParams.set('dateFilter', params.dateFilter);
-    if (params?.startDate) urlParams.set('startDate', params.startDate);
-    if (params?.endDate) urlParams.set('endDate', params.endDate);
-    if (params?.search && params.search.trim()) urlParams.set('search', params.search.trim());
-    if (params?.sortBy && params.sortBy !== 'DEFAULT') urlParams.set('sortBy', params.sortBy);
-    if (params?.marketFilter && params.marketFilter !== 'MOST_LIKELY') {
-      urlParams.set('marketFilter', params.marketFilter);
-    }
-    if (params?.marketFilter === 'POPULAR' && params?.popularMarkets?.length) {
-      urlParams.set('popularMarkets', params.popularMarkets.slice(0, 3).join(','));
-    }
+    const urlParams = this.buildFixturesUrlParams(params);
     if (options?.forceRefresh) urlParams.set('force', '1');
 
     const qs = urlParams.toString();
@@ -419,6 +501,34 @@ export class EngineService {
         }
       } catch {
         // Signature check is advisory; fall through to the normal fetch.
+      }
+    }
+
+    // Phase 3 (§4.2.3): the signature says something changed (or is
+    // unknown) and we hold a stale cached payload — fetch only the
+    // fixtures that changed since the cached entry, and patch them into
+    // it in place by fixture id. No full payload, no blanking, no spinner
+    // while the cached list is on screen. Any delta failure (or a
+    // fullRefreshRecommended answer) falls through to the full fetch below.
+    if (!options?.forceRefresh && cached?.data && Array.isArray(cached.data.fixtures)) {
+      const delta = await this.getFixturesDelta(cached.timestamp, params, {
+        signal: options?.signal,
+      });
+      if (delta && !delta.fullRefreshRecommended) {
+        const patchedFixtures = applyFixtureDelta(
+          cached.data.fixtures,
+          delta.changed,
+          delta.removedIds
+        );
+        const patched: FixturesQueryResponse = {
+          ...cached.data,
+          fixtures: patchedFixtures,
+          groups: patchFixtureGroups(cached.data.groups || [], patchedFixtures),
+          count: patchedFixtures.length,
+          totalDatabaseCount: delta.totalCount || cached.data.totalDatabaseCount,
+        };
+        void ClientCache.setCachedQueryResponse(cacheKey, patched, undefined, delta.serverTimestamp);
+        return patched;
       }
     }
 
@@ -1859,6 +1969,47 @@ export class EngineService {
     return this.inFlightLiveScoresPromise;
   }
 
+  /** Shared cache key for history evaluation (also the useCachedQuery key). */
+  public static buildHistoricalEvaluationCacheKey(
+    league = 'ALL',
+    limit = 200,
+    options?: {
+      search?: string;
+      sortBy?: string;
+      marketFilter?: string;
+      popularMarkets?: string[];
+    }
+  ): string {
+    const search = (options?.search || '').trim();
+    const sortBy = options?.sortBy || 'DEFAULT';
+    const marketFilter = options?.marketFilter || 'MOST_LIKELY';
+    const popularKey =
+      marketFilter === 'POPULAR' && options?.popularMarkets?.length
+        ? options.popularMarkets.slice(0, 3).join(',')
+        : '';
+    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
+    return `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
+  }
+
+  /** Phase 3: the full history cache entry (data + timestamp) for the hook. */
+  public static getCachedHistoricalEvaluationEntrySync(
+    league = 'ALL',
+    limit = 200,
+    options?: {
+      search?: string;
+      sortBy?: string;
+      marketFilter?: string;
+      popularMarkets?: string[];
+    }
+  ): { data: { matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }; timestamp: number } | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const cacheKey = this.buildHistoricalEvaluationCacheKey(league, limit, options);
+    return (
+      ClientCache.getEntrySync<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey) ||
+      null
+    );
+  }
+
   public static getCachedHistoricalEvaluationSnapshotSync(
     league = 'ALL',
     limit = 200,
@@ -1881,15 +2032,7 @@ export class EngineService {
     } | null;
   } | null {
     if (this.isClientLoadDataBlocked()) return null;
-    const search = (options?.search || '').trim();
-    const sortBy = options?.sortBy || 'DEFAULT';
-    const marketFilter = options?.marketFilter || 'MOST_LIKELY';
-    const popularKey =
-      marketFilter === 'POPULAR' && options?.popularMarkets?.length
-        ? options.popularMarkets.slice(0, 3).join(',')
-        : '';
-    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
-    const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
+    const cacheKey = this.buildHistoricalEvaluationCacheKey(league, limit, options);
     const cached = ClientCache.getEntrySync<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
     return cached?.data || null;
   }
@@ -1959,8 +2102,7 @@ export class EngineService {
       marketFilter === 'POPULAR' && options?.popularMarkets?.length
         ? options.popularMarkets.slice(0, 3).join(',')
         : '';
-    const favKey = league === 'FAVORITES' ? buildFavoriteFilterTokens().join('|') : '';
-    const cacheKey = `history_v2_${league}_${favKey}_${limit}_${search.toLowerCase()}_${sortBy}_${marketFilter}_${popularKey}`;
+    const cacheKey = this.buildHistoricalEvaluationCacheKey(league, limit, options);
     const inFlightKey = `${cacheKey}:${refresh ? 'refresh' : 'normal'}`;
     const existingInFlight = this.inFlightHistoryPromises.get(inFlightKey);
     if (existingInFlight) {
@@ -2279,6 +2421,32 @@ export class EngineService {
     }
     const promise = (async () => {
       try {
+        // Phase 3 (§3.4): delta-pull only — Dexie is the source of truth
+        // and the list itself never needs a full refetch. Pull only rows
+        // changed since the last sync (GET /api/sync?since=, via pullSync),
+        // then read the list back from Dexie. Skipped entirely when the
+        // last sync was <60 s ago and rows are already held locally.
+        if (!force) {
+          const lastSyncedAt = getSyncStatusSnapshot().lastSyncedAt ?? 0;
+          if (existingCache && existingCache.length > 0 && Date.now() - lastSyncedAt < 60_000) {
+            return existingCache;
+          }
+          await pullSync({ signal: options?.signal });
+          if (options?.signal?.aborted) {
+            return existingCache || [];
+          }
+          const freshLocal = await getLocalBets();
+          if (freshLocal.length > 0) {
+            this.cachedBetsList = freshLocal;
+            this.cachedBetsTime = Date.now();
+            ClientCache.setCachedBets(freshLocal);
+            return freshLocal;
+          }
+          if (existingCache) return existingCache;
+        }
+        // Full fetch only as a fallback: nothing local at all (first run
+        // before any sync), or an explicit force refresh — which also runs
+        // the server-side bet evaluation in the bets router.
         const serverData = await this.safeJsonFetch('/api/bets', {
           cache: 'no-store',
           signal: options?.signal,

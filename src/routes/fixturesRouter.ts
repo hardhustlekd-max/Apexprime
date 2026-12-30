@@ -13,6 +13,7 @@ import { loggerService } from '../services/loggerService.js';
 import { OnDemandParser } from '../core/onDemandParser.js';
 import { isPopulatedH2HMeasurement, mergeH2HMeasurements } from '../core/feedParser.js';
 import { fixturesWorkerService } from '../services/fixturesWorkerService.js';
+import { DELTA_MAX_AGE_MS, parseDeltaSince } from '../core/fixtureDelta.js';
 import { getMatchDetailById } from '../services/matchDetailService.js';
 import { getTeamFullProfile } from '../services/teamProfileService.js';
 import {
@@ -156,6 +157,65 @@ fixturesRouter.get('/', async (req, res) => {
     });
     console.error('[FixturesRouter] Error fetching fixtures:', err);
     res.status(500).json({ success: false, error: 'Failed to fetch predictions' });
+  }
+});
+
+fixturesRouter.get('/delta', async (req, res) => {
+  try {
+    // Phase 3 (§4.2.3): only fixtures changed since `since` (Unix ms or
+    // ISO). The client patches them into its cached list in place by
+    // fixture id instead of refetching the full payload. Registered before
+    // `/:id` so "delta" is not treated as a fixture id.
+    const since = parseDeltaSince(req.query.since);
+    if (since === null) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing or invalid since parameter (Unix ms or ISO date required).',
+      });
+    }
+    if (Date.now() - since > DELTA_MAX_AGE_MS) {
+      // Baseline too old to trust — tell the client to full-fetch.
+      return res.status(200).json({
+        success: true,
+        changed: [],
+        removedIds: [],
+        serverTimestamp: Date.now(),
+        fullRefreshRecommended: true,
+        totalCount: 0,
+      });
+    }
+    const leagueFilter = req.query.league as string | undefined;
+    const favoriteLeagues = parseFavoriteLeaguesParam(req.query.favLeagues);
+    const dateFilter = req.query.dateFilter as string | undefined;
+    const dateParam = req.query.date as string | undefined;
+    const startDate = req.query.startDate as string | undefined;
+    const endDate = req.query.endDate as string | undefined;
+    const search = req.query.search as string | undefined;
+    const sortBy = req.query.sortBy as string | undefined;
+    const marketFilter = req.query.marketFilter as string | undefined;
+    const popularMarketsRaw = typeof req.query.popularMarkets === 'string' ? req.query.popularMarkets : undefined;
+    const popularMarkets = popularMarketsRaw
+      ? popularMarketsRaw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 3)
+      : undefined;
+
+    const delta = fixturesWorkerService.queryFixturesDelta({
+      since,
+      league: leagueFilter,
+      favoriteLeagues,
+      date: dateParam,
+      dateFilter,
+      startDate,
+      endDate,
+      search,
+      sortBy,
+      marketFilter,
+      popularMarkets,
+    });
+    res.setHeader('Cache-Control', 'private, no-cache');
+    return res.status(200).json(delta);
+  } catch (err: any) {
+    console.error('[FixturesRouter] Error computing fixtures delta:', err);
+    res.status(500).json({ success: false, error: 'Failed to compute fixtures delta' });
   }
 });
 

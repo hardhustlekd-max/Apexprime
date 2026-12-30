@@ -2542,12 +2542,3 @@ export function buildHistorySqliteTempFileExport(hydrated: HydratedHistoryExport
     throw err;
   }
 }
-
-export function buildHistorySqliteBufferExport(hydrated: HydratedHistoryExport): Buffer {
-  const exported = buildHistorySqliteTempFileExport(hydrated);
-  try {
-    return fs.readFileSync(exported.tmpPath);
-  } finally {
-    exported.cleanup();
-  }
-}

@@ -1,18 +1,16 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Clock, History, Target, Trophy, Copy, Check, ShieldCheck, TrendingUp } from 'lucide-react';
-import { cleanFixtureId, Fixture, HeadToHeadMeasurement, LeagueStandingEntry, LeagueStandingTable, MarketOption, BetSelection, TeamFormMatch } from '../core/types.js';
+import { ArrowLeft, History, Target, Trophy, Copy, Check, ShieldCheck, TrendingUp } from 'lucide-react';
+import { Fixture, HeadToHeadMeasurement, LeagueStandingEntry, LeagueStandingTable, MarketOption, BetSelection } from '../core/types.js';
 import { parseDynamicStatistics, StatCategoryGroup } from '../core/statisticsParser.js';
 import { EngineService } from '../services/engineService.js';
 import { LeagueStandings } from './LeagueStandings.js';
 import { getProbValue } from '../core/formatters.js';
 import { teamMatchScore, resolveFixtureAlignment, resolveTeamSide } from '../core/feedParser.js';
-import { resolveDisplayCompetitionName } from '../core/leagueMapper.js';
-import { formatMatchDateTime, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr } from '../core/dateUtils.js';
+import { formatMatchDateTime } from '../core/dateUtils.js';
 import {
   usePersistedState,
   useRestoredContainerScroll,
-  useVisibilityPausedInterval,
 } from '../core/workspacePersistence.js';
 import {
   isLeagueFavorited,
@@ -53,7 +51,6 @@ export interface MatchDetailViewProps {
 
 import {
   buildStandingsCacheKey,
-  CachedMatchDetailEntry,
   clearMatchDetailMemoryCache,
   COMBO_SUBFILTER_META,
   ComboSubFilter,
@@ -75,7 +72,6 @@ import {
   mergeRichFixture,
   normalizeCompetitionTag,
   pickRicherH2H,
-  TeamLeagueGroup,
 } from './matchDetail/matchDetailHelpers.js';
 
 export { clearMatchDetailMemoryCache };

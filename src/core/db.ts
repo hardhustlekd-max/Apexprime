@@ -1,4 +1,4 @@
-import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, TeamFormMatch, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, LeagueRuleTier, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection, LeagueRegistryEntry, HydrationTask, HydrationTaskType, HydrationTaskStatus } from './types.js';
+import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, TeamFormMatch, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection, LeagueRegistryEntry, HydrationTask, HydrationTaskType, HydrationTaskStatus } from './types.js';
 import { getCurrentSeason, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
 import { loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
@@ -10,7 +10,6 @@ import {
   resolveFixtureAlignment,
   resolveTeamCohort,
   teamMatchScore,
-  foldLatinAccents,
   isPopulatedH2HMeasurement,
   alignH2HMeasurementToFixture,
   projectSingleH2HMeasurementToHistorical,
@@ -29,6 +28,8 @@ import {
   registerDbMutationListener,
   registerSqliteCloseHook,
   trySilentSqliteReindexOnMalformed,
+  recordFixtureDeletions,
+  FIXTURE_DELETIONS_WIPE_SENTINEL,
 } from './sqliteClient.js';
 import { CalibrationProfile, setActiveCalibrationProfile } from './calibration.js';
 import { safeJsonParse } from './safeJson.js';
@@ -152,13 +153,18 @@ export class FootballDB {
 
     try {
       const runDelete = sqliteDb.transaction(() => {
+        const resetTs = Date.now();
         sqliteDb.exec('DELETE FROM historical_matches;');
         sqliteDb.exec('DELETE FROM upcoming_fixtures;');
+        // Phase 3 delta sync: a full wipe invalidates every cached delta
+        // baseline — record the wipe sentinel so a delta with an older
+        // `since` answers fullRefreshRecommended instead of silently
+        // returning an empty change set.
+        recordFixtureDeletions(sqliteDb, [FIXTURE_DELETIONS_WIPE_SENTINEL], resetTs);
         sqliteDb.exec('DELETE FROM flashscore_scraped_matches;');
         sqliteDb.exec('DELETE FROM predictions;');
         sqliteDb.exec('DELETE FROM prediction_measurements_cache;');
         sqliteDb.exec('DELETE FROM match_odds_cache;');
-        const resetTs = Date.now();
         sqliteDb.prepare('UPDATE league_standings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL').run(resetTs, resetTs);
         sqliteDb.prepare('UPDATE league_performance_rankings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL').run(resetTs, resetTs);
         sqliteDb.exec('DELETE FROM melbet_value_edge_recommendations;');
@@ -706,16 +712,22 @@ export class FootballDB {
   clearAllPredictionData(): void {
     if (!isSqliteEnabled()) return;
     try {
+      const now = new Date().toISOString();
       const clearTx = sqliteDb.transaction(() => {
-        sqliteDb.exec(`
+        // Phase 3 delta sync: this wipes the prediction payload every cached
+        // fixture carries, so it must bump updated_at like every other
+        // upcoming_fixtures write — otherwise a delta client never learns
+        // the predictions were cleared.
+        sqliteDb.prepare(`
           UPDATE upcoming_fixtures
           SET prediction_json = NULL,
               markets_json = NULL,
               best_value_market_json = NULL,
               home_stats_json = NULL,
               away_stats_json = NULL,
-              measurements_json = NULL
-        `);
+              measurements_json = NULL,
+              updated_at = ?
+        `).run(now);
         sqliteDb.exec('DELETE FROM prediction_measurements_cache;');
       });
       clearTx();
@@ -931,12 +943,16 @@ export class FootballDB {
           .prepare('SELECT id, league, league_name, league_url, stage, home_team, away_team FROM upcoming_fixtures')
           .all() as any[];
         const delUp = sqliteDb.prepare('DELETE FROM upcoming_fixtures WHERE id = ?');
+        const deletedIds: string[] = [];
         for (const r of upRows) {
           if (isSimulationLeague(r.league, r.league_name, undefined, r.league_url, r.stage, r.home_team, r.away_team)) {
             delUp.run(r.id);
+            deletedIds.push(String(r.id));
             removed++;
           }
         }
+        // Phase 3 delta sync: record tombstones so delta clients drop them.
+        if (deletedIds.length > 0) recordFixtureDeletions(sqliteDb, deletedIds);
 
         const predRows = sqliteDb
           .prepare('SELECT fixture_id, league, league_name, stage, home_team, away_team FROM predictions')
@@ -1140,6 +1156,15 @@ export class FootballDB {
       skipSort?: boolean;
       skipPredictionBlobs?: boolean;
       listProjection?: boolean;
+      /**
+       * Phase 3 delta sync: only return rows whose `updated_at` (ISO text)
+       * is strictly newer than this value. When set, callers usually also
+       * set `includeTerminal` so fixtures that left the upcoming set
+       * (FINISHED / CANCELLED / POSTPONED) are returned for classification
+       * into `removedIds` instead of silently disappearing from the delta.
+       */
+      updatedSince?: string;
+      includeTerminal?: boolean;
     },
     _dateFilterLegacy?: string
   ): Fixture[] {
@@ -1152,6 +1177,8 @@ export class FootballDB {
       let skipSort = false;
       let skipPredictionBlobs = false;
       let listProjection = false;
+      let updatedSince: string | undefined;
+      let includeTerminal = false;
 
       if (typeof filterOrLeague === 'object' && filterOrLeague !== null) {
         leagueFilter = filterOrLeague.league;
@@ -1161,6 +1188,8 @@ export class FootballDB {
         skipSort = Boolean(filterOrLeague.skipSort);
         skipPredictionBlobs = Boolean(filterOrLeague.skipPredictionBlobs);
         listProjection = Boolean(filterOrLeague.listProjection);
+        updatedSince = filterOrLeague.updatedSince;
+        includeTerminal = Boolean(filterOrLeague.includeTerminal);
       } else {
         leagueFilter = typeof filterOrLeague === 'string' ? filterOrLeague : undefined;
         dateFilter = _dateFilterLegacy;
@@ -1180,8 +1209,19 @@ export class FootballDB {
            score_json, prediction_json, markets_json, best_value_market_json, market_odds_json`
         : '*';
 
-      let query = `SELECT ${selectCols} FROM upcoming_fixtures WHERE UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`;
+      // Phase 3 delta sync: when a caller asks for terminal rows as well,
+      // the status exclusion is skipped so finished/cancelled fixtures can
+      // be classified into removedIds; otherwise the upcoming list keeps
+      // its long-standing "not finished" shape.
+      let query = includeTerminal
+        ? `SELECT ${selectCols} FROM upcoming_fixtures WHERE 1 = 1`
+        : `SELECT ${selectCols} FROM upcoming_fixtures WHERE UPPER(COALESCE(status, 'SCHEDULED')) NOT IN ('FINISHED', 'FT', 'AET', 'AP', 'CANCELLED', 'CANCELED', 'POSTPONED', 'ABANDONED', 'SUSPENDED')`;
       const params: any[] = [];
+
+      if (updatedSince) {
+        query += ' AND updated_at > ?';
+        params.push(updatedSince);
+      }
 
       if (leagueFilter && leagueFilter !== 'ALL') {
         query += " AND UPPER(league) = ?";
@@ -3450,9 +3490,14 @@ export class FootballDB {
           for (const id of invalidIds) {
             cacheDeleted += delStmt.run(id).changes;
           }
-          const clrStmt = sqliteDb.prepare("UPDATE upcoming_fixtures SET market_odds_json = NULL WHERE id = ?");
+          // Phase 3 delta sync: clearing the odds changes the served
+          // fixture, so bump updated_at.
+          const clrStmt = sqliteDb.prepare(
+            "UPDATE upcoming_fixtures SET market_odds_json = NULL, updated_at = ? WHERE id = ?"
+          );
+          const now = new Date().toISOString();
           for (const id of invalidUpcomingIds) {
-            upcomingCleared += clrStmt.run(id).changes;
+            upcomingCleared += clrStmt.run(now, id).changes;
           }
         });
         tx();
@@ -4287,7 +4332,8 @@ export class FootballDB {
         SET flashscore_id = COALESCE(NULLIF(?, ''), flashscore_id),
             league_url = COALESCE(NULLIF(?, ''), league_url),
             completeness_score = COALESCE(?, completeness_score),
-            missing_pillars_json = COALESCE(?, missing_pillars_json)
+            missing_pillars_json = COALESCE(?, missing_pillars_json),
+            updated_at = ?
         WHERE id = ?
       `;
 
@@ -4306,6 +4352,7 @@ export class FootballDB {
         }
       }
       const tx = sqliteDb.transaction((rows: typeof updates) => {
+        const now = new Date().toISOString();
         for (const u of rows) {
           if (!u?.id) continue;
           stmt.run(
@@ -4315,6 +4362,7 @@ export class FootballDB {
               ? u.completenessScore
               : null,
             Array.isArray(u.missingPillars) ? JSON.stringify(u.missingPillars) : null,
+            now,
             u.id
           );
         }
@@ -4527,6 +4575,8 @@ export class FootballDB {
           }
         });
         txFix(badFixtureIds);
+        // Phase 3 delta sync: record tombstones so delta clients drop them.
+        recordFixtureDeletions(sqliteDb, badFixtureIds);
       }
 
       if (upcomingRemoved > 0 || registryRemoved > 0) {

@@ -365,10 +365,6 @@ function normSpacedTeam(name?: string): string {
     .replace(/\bshafa\s+baku\b/g, 'safa baku');
 }
 
-function normCoreTeam(name?: string): string {
-  return normSpacedTeam(name).replace(TEAM_AFFIX_REGEX, ' ').replace(/\s+/g, ' ').trim();
-}
-
 const COMMON_TEAM_TOKEN_SYNONYMS: Record<string, string> = {
   utd: 'united',
   u: 'united',

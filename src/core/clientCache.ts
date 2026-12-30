@@ -13,6 +13,7 @@ import {
   ValueEdgeEvaluationResponse,
 } from './types.js';
 import { LiveScore } from '../providers/types.js';
+import { patchFixtureGroups } from './fixtureDelta.js';
 
 const KNOWN_APP_INDEXED_DBS = [
   'football_engine_sqlite_backup',
@@ -156,6 +157,8 @@ async function deleteDexiePayloads(prefixes: string[]): Promise<void> {
     const { localDb } = await import('./localDb.js');
     if (prefixes.length === 0) {
       await localDb.cached_payloads.clear();
+      // Phase 3: fixture snapshots are per-query fixtures payloads too.
+      await localDb.fixture_snapshots.clear().catch(() => {});
       return;
     }
     await Promise.all(
@@ -163,6 +166,9 @@ async function deleteDexiePayloads(prefixes: string[]): Promise<void> {
         localDb.cached_payloads.where('key').startsWith(prefix).delete()
       )
     );
+    if (prefixes.some((p) => p === 'fixtures' || p.startsWith('fixtures:'))) {
+      await localDb.fixture_snapshots.clear().catch(() => {});
+    }
   } catch {}
 }
 
@@ -254,7 +260,7 @@ export const CACHE_POLICIES: Record<string, { freshMs: number; staleMs: number }
   featured: { freshMs: 10 * 60_000, staleMs: 30 * 60_000 },
   standings: { freshMs: 15 * 60_000, staleMs: 60 * 60_000 },
   rankings: { freshMs: 15 * 60_000, staleMs: 60 * 60_000 },
-  bets: { freshMs: Number.POSITIVE_INFINITY, staleMs: Number.POSITIVE_INFINITY },
+  bets: { freshMs: 60_000, staleMs: 60_000 }, // Phase 3: Dexie is the source of truth; a background delta pull runs at most once a minute
   history: { freshMs: 10 * 60_000, staleMs: 60 * 60_000 },
   settings: { freshMs: 5 * 60_000, staleMs: 30 * 60_000 },
   leagues: { freshMs: 15 * 60_000, staleMs: 60 * 60_000 },
@@ -272,10 +278,6 @@ export function getCacheStatus(
   if (age < policy.freshMs) return 'fresh';
   if (age < policy.staleMs) return 'stale';
   return 'expired';
-}
-
-export function isCacheFresh(entry: CacheEntry<any> | null | undefined, policyKey: string): boolean {
-  return getCacheStatus(entry, policyKey) === 'fresh';
 }
 
 const MAX_QUERY_CACHE_ENTRIES = 16;
@@ -397,6 +399,35 @@ export class ClientCache {
         }
         restored += 1;
       }
+      // Phase 3: fixture_snapshots (Dexie v3) is the reload fallback for
+      // query keys that have no cached_payloads entry left. Snapshots store
+      // fixtures only, so groups are rebuilt from the fixture list.
+      try {
+        const snaps = await localDb.fixture_snapshots.toArray();
+        for (const snap of snaps) {
+          if (!Array.isArray(snap.fixtures) || snap.fixtures.length === 0) continue;
+          if (now - (snap.updated_at || 0) > DEXIE_PAYLOAD_MAX_AGE_MS) {
+            void localDb.fixture_snapshots.delete(snap.key).catch(() => {});
+            continue;
+          }
+          if (this.queryCache.has(snap.key)) continue;
+          const fixtures = snap.fixtures as Fixture[];
+          const entry: CacheEntry<FixturesQueryResponse> = {
+            data: {
+              success: true,
+              provider: 'FLASHSCORE',
+              count: fixtures.length,
+              totalDatabaseCount: fixtures.length,
+              resolvedDateFilter: 'TODAY',
+              fixtures,
+              groups: patchFixtureGroups([], fixtures),
+            },
+            timestamp: snap.updated_at,
+          };
+          lruSet(this.queryCache, snap.key, entry, MAX_QUERY_CACHE_ENTRIES);
+          restored += 1;
+        }
+      } catch {}
       return restored;
     } catch {
       return 0;
@@ -477,9 +508,17 @@ export class ClientCache {
   public static async setCachedQueryResponse(
     key: string,
     data: FixturesQueryResponse,
-    etag?: string
+    etag?: string,
+    timestamp?: number
   ): Promise<void> {
-    const entry: CacheEntry<FixturesQueryResponse> = { data, etag, timestamp: Date.now() };
+    // Phase 3: a delta-patched entry is stamped with the delta's
+    // serverTimestamp (not Date.now()) so the next delta's `since` is
+    // exact even when the client clock is skewed.
+    const entry: CacheEntry<FixturesQueryResponse> = {
+      data,
+      etag,
+      timestamp: typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : Date.now(),
+    };
     lruSet(this.queryCache, key, entry, MAX_QUERY_CACHE_ENTRIES);
     if (data.success && Array.isArray(data.fixtures)) {
       const compactEntry = {
@@ -490,6 +529,14 @@ export class ClientCache {
       scheduleSessionSlotWrite(SESSION_SLOT_KEYS.fixtures, { key, entry: compactEntry }, 650_000);
       writeMultiSlot(SESSION_SLOT_KEYS.fixtures, key, compactEntry);
       persistPayloadToDexie(`fixtures:${key}`, compactEntry);
+      // Phase 3: the same compacted list also lands in the dedicated
+      // fixture_snapshots table (Dexie v3) as the reload fallback.
+      void (async () => {
+        try {
+          const { saveFixtureSnapshot } = await import('./localDb.js');
+          await saveFixtureSnapshot(key, compactEntry.data.fixtures || []);
+        } catch {}
+      })();
     }
   }
 

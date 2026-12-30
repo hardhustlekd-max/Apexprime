@@ -1,5 +1,5 @@
 import { cleanFixtureId, DEFAULT_ENGINE_SETTINGS, Fixture, LeagueCode, MarketKey, ScrapedMarketOdds } from '../core/types.js';
-import { getUtcDateStr, isMatchStarted, matchesDateFilter } from '../core/dateUtils.js';
+import { isMatchStarted, matchesDateFilter } from '../core/dateUtils.js';
 import { foldLatinAccents, resolveTeamCohort, teamMatchScore } from '../core/feedParser.js';
 import {
   classifyLeagueTier,
@@ -8,7 +8,6 @@ import {
   extractCountryAndTitle,
   getLeagueAliases,
   isHardExcludedMatch,
-  isSimulationLeague,
   isSpecialOrFakeMatch,
   mapTournamentToLeagueCode,
   registerMelbetLeagues,
@@ -257,7 +256,6 @@ export class MelbetOddsService {
   private listingCache: { fetchedAt: number; games: MelbetGameSummary[] } | null = null;
   private listingPromise: Promise<MelbetGameSummary[]> | null = null;
   private upcomingSyncPromise: Promise<Fixture[]> | null = null;
-  private lastUpcomingSyncAt = 0;
   private searchCache = new Map<string, { fetchedAt: number; games: MelbetGameSummary[] }>();
   private inFlightSearches = new Map<string, Promise<MelbetGameSummary[]>>();
   private gameMatchCache = new Map<string, { resolvedAt: number; gameId: number | null; isLive: boolean }>();
@@ -1537,7 +1535,6 @@ export class MelbetOddsService {
       }
       if (!this.upcomingSyncPromise) {
         this.upcomingSyncPromise = runMelbetUpcomingScrape().finally(() => {
-          this.lastUpcomingSyncAt = Date.now();
           this.upcomingSyncPromise = null;
         });
       }
@@ -1621,8 +1618,7 @@ export class MelbetOddsService {
 
   private parseGameZipToOdds(
     gameZipVal: any,
-    melbetGameId: number,
-    lookup: MelbetFixtureLookup
+    melbetGameId: number
   ): ScrapedMarketOdds | null {
     const groups: MelbetMarketGroup[] = Array.isArray(gameZipVal?.GE) ? gameZipVal.GE : [];
     const summaryEvents: MelbetRawEvent[] = Array.isArray(gameZipVal?.E) ? gameZipVal.E : [];
@@ -1981,7 +1977,7 @@ export class MelbetOddsService {
     }
 
     if (!gz?.Value) return null;
-    return this.parseGameZipToOdds(gz.Value, activeGameId, lookup);
+    return this.parseGameZipToOdds(gz.Value, activeGameId);
   }
 
   public getOddsTtlMsForFixture(info?: {
@@ -2521,17 +2517,7 @@ export class MelbetOddsService {
         try {
           const baseOdds = this.parseGameZipToOdds(
             { E: matchedGame.E },
-            matchedGame.I,
-            {
-              matchId: f.id,
-              homeTeam: f.homeTeam,
-              awayTeam: f.awayTeam,
-              matchDate: f.matchDate,
-              kickOffTime: f.kickOffTime,
-              timestamp: f.timestamp,
-              leagueName: f.leagueName || f.league,
-              status: f.status,
-            }
+            matchedGame.I
           );
           if (baseOdds && baseOdds.marketOddsByKey && Object.keys(baseOdds.marketOddsByKey).length > 0) {
             f.marketOdds = baseOdds;

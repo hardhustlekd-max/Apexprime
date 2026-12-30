@@ -10,7 +10,11 @@
  * ClientCache (bounded LRU + ≤3 session slots per type). This module only
  * decides, dedups, and measures.
  */
-import { CacheEntry, CACHE_POLICIES, getCacheStatus, CacheStatus } from './clientCache.js';
+import { CacheEntry, getCacheStatus, CacheStatus } from './clientCache.js';
+// Phase 3: the in-place delta patch lives here per the plan (§3.3) —
+// re-exported from the pure fixtureDelta module so views and services
+// share the one implementation.
+export { applyFixtureDelta, patchFixtureGroups } from './fixtureDelta.js';
 
 export type { CacheStatus };
 
@@ -29,10 +33,6 @@ export function statusOf<T>(entry: CacheEntry<T> | null | undefined, policyKey: 
     ageMs: entry ? Date.now() - entry.timestamp : Number.POSITIVE_INFINITY,
     updatedAt: entry?.timestamp ?? null,
   };
-}
-
-export function policyFor(policyKey: string): { freshMs: number; staleMs: number } {
-  return CACHE_POLICIES[policyKey] || CACHE_POLICIES.fixtures;
 }
 
 /** In-flight background revalidations, one per key. */
@@ -58,10 +58,6 @@ export function revalidateInBackground<T>(
   void p.finally(() => {
     if (inFlight.get(key) === p) inFlight.delete(key);
   });
-}
-
-export function isRevalidating(key: string): boolean {
-  return inFlight.has(key);
 }
 
 /** Measurement (§6.4): requests / cache hits per key, logged on tab switch. */
