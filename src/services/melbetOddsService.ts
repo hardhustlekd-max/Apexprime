@@ -256,6 +256,18 @@ export class MelbetOddsService {
   private listingCache: { fetchedAt: number; games: MelbetGameSummary[] } | null = null;
   private listingPromise: Promise<MelbetGameSummary[]> | null = null;
   private upcomingSyncPromise: Promise<Fixture[]> | null = null;
+  /**
+   * Health of the last full Melbet upcoming scrape (scrapeUpcomingFixtures).
+   * The Melbet availability gate reads this: a failed/outage scrape must
+   * fall back to scraping all matches instead of trusting a partial or
+   * stale slate. Set false at the start of every scrape run and only true
+   * when the run meets the existing healthy-full-scrape bar.
+   */
+  private lastMelbetScrapeHealth: { healthy: boolean; at: number } = { healthy: false, at: 0 };
+
+  public getLastMelbetScrapeHealth(): { healthy: boolean; at: number } {
+    return this.lastMelbetScrapeHealth;
+  }
   private searchCache = new Map<string, { fetchedAt: number; games: MelbetGameSummary[] }>();
   private inFlightSearches = new Map<string, Promise<MelbetGameSummary[]>>();
   private gameMatchCache = new Map<string, { resolvedAt: number; gameId: number | null; isLive: boolean }>();
@@ -1177,6 +1189,9 @@ export class MelbetOddsService {
     }
 
     const runMelbetUpcomingScrape = async (): Promise<Fixture[]> => {
+      // A scrape in flight has not proven Melbet healthy yet; readers during
+      // the run see unhealthy (conservative: availability gate falls back).
+      this.lastMelbetScrapeHealth = { healthy: false, at: Date.now() };
       const explicitHorizonDays =
         typeof options?.horizonDays === 'number' && Number.isFinite(options.horizonDays) && options.horizonDays > 0
           ? options.horizonDays
@@ -1477,6 +1492,10 @@ export class MelbetOddsService {
         champs.length > 0 &&
         failedChamps < Math.max(1, Math.floor(champs.length * 0.25)) &&
         scrapedFixtures.length > 0;
+
+      // Record scrape health for the Melbet availability gate (see
+      // getLastMelbetScrapeHealth): only a healthy run may gate scraping.
+      this.lastMelbetScrapeHealth = { healthy: isHealthyFullScrape, at: Date.now() };
 
       if (isHealthyFullScrape && this.hasActiveMelbetLeaguesLoaded()) {
         db.purgeNonMelbetLeagues((code, leagueName, country, stage) =>

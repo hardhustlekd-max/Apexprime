@@ -331,12 +331,18 @@ export class FlashscoreScraperService {
   /**
    * Scrapes multi-day upcoming Flashscore fixtures (days 0..7) and saves them into flashscore_scraped_matches
    * so that upcoming Melbet fixtures can always be aligned to Flashscore IDs for H2H and recent form hydration.
+   * Returns the scraped fixtures as well as the count: the Full Data Sync
+   * uses them as the upcoming universe for the Melbet availability gate
+   * (Flashscore first, Melbet availability second).
    */
-  async syncUpcomingFlashscoreMatches(options?: { shouldStop?: () => boolean }): Promise<number> {
-    if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return 0;
+  async syncUpcomingFlashscoreMatches(options?: {
+    shouldStop?: () => boolean;
+  }): Promise<{ count: number; fixtures: Fixture[] }> {
+    if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return { count: 0, fixtures: [] };
     await melbetOddsService.getActiveMelbetLeagues().catch(() => []);
     const dayOffsets = [0, 1, 2, 3, 4, 5, 6, 7];
     const scrapedMatchesForDb: any[] = [];
+    const scrapedFixtures: Fixture[] = [];
     const registryEntries: Array<{
       leagueKey: string;
       leagueCode: string;
@@ -429,6 +435,27 @@ export class FlashscoreScraperService {
             ],
             statistics: m.statistics || [],
           });
+          scrapedFixtures.push({
+            id: `fs_${m.matchId}`,
+            providerId: 'FLASHSCORE',
+            league: code as LeagueCode,
+            leagueName: name,
+            matchDate: dateStr,
+            kickOffTime,
+            timestamp: Math.floor(matchDateObj.getTime() / 1000),
+            homeTeam: m.homeTeam,
+            awayTeam: m.awayTeam,
+            homeBadge: m.homeBadge ? `${STATIC_IMAGE_BASE}${m.homeBadge}` : undefined,
+            awayBadge: m.awayBadge ? `${STATIC_IMAGE_BASE}${m.awayBadge}` : undefined,
+            status: m.statusCode === '2' ? 'LIVE' : 'SCHEDULED',
+            stage: m.tournament,
+            information: [
+              { category: 'Source', value: 'Flashscore Scraping Feed' },
+              { category: 'Country', value: m.country },
+              { category: 'Competition', value: name },
+            ],
+            statistics: m.statistics || [],
+          });
         }
       } catch {}
     }
@@ -446,7 +473,7 @@ export class FlashscoreScraperService {
         message: `Synchronized ${scrapedMatchesForDb.length} upcoming Flashscore matches across days 0..7 into match index`,
       });
     }
-    return scrapedMatchesForDb.length;
+    return { count: scrapedMatchesForDb.length, fixtures: scrapedFixtures };
   }
 
   /**
@@ -3637,6 +3664,13 @@ export class FlashscoreScraperService {
       deadlineMs?: number;
       skipFreshMs?: number;
       maxHtmlTargets?: number;
+      /**
+       * Melbet availability gate: when set, only leagues in this set are
+       * attempted (leagues with at least one Melbet-available upcoming
+       * match). Standings are league-level, so this is the per-league form
+       * of "only scrape for matches on Melbet". Unset = previous behaviour.
+       */
+      onlyLeagueCodes?: Set<string>;
     }
   ): Promise<{
     totalAttempted: number;
@@ -3853,7 +3887,12 @@ export class FlashscoreScraperService {
     // Filter out fresh placeholder keys before scheduling network work
     const targets = Array.from(dedupMap.entries())
       .filter(([k]) => !k.startsWith('fresh:'))
-      .map(([, v]) => v);
+      .map(([, v]) => v)
+      .filter(
+        (t) =>
+          !options?.onlyLeagueCodes ||
+          options.onlyLeagueCodes.has(cleanStr(t.leagueCode || '').toLowerCase())
+      );
 
     // Direct ZE+ZC feed targets execute fast; HTML-only fallback targets are prioritized & capped
     const isCupOrKnockout = (name: string, code: string): boolean => {

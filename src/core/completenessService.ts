@@ -13,6 +13,12 @@ import {
   HeadToHeadMeasurement,
   LeagueStandingTable,
 } from './types.js';
+import {
+  isFixtureGatedOutBySnapshot,
+  isMelbetAvailabilitySnapshotFresh,
+  MELBET_AVAILABILITY_SETTING_KEY,
+  MelbetAvailabilitySnapshot,
+} from '../services/melbetAvailability.js';
 
 export interface MissingLeagueImpact {
   leagueCode: string;
@@ -118,6 +124,24 @@ export class CompletenessService {
     const registryList = db.getLeagueRegistryAll();
     const registryByCode = new Map(registryList.map((r) => [r.leagueCode.toLowerCase(), r]));
     const histCountByLeague = db.getLeagueRegistryMatchCountMap();
+
+    // Melbet availability funnel (from the last Full Data Sync snapshot):
+    // how many of the listed upcoming fixtures are on Melbet vs not.
+    // No fresh snapshot means the counts stay unset.
+    let melbetAvailableCount: number | undefined;
+    let melbetNotAvailableCount: number | undefined;
+    let melbetAvailabilityFallback: boolean | undefined;
+    const availabilitySnapshot = db.getAppSettingJson<MelbetAvailabilitySnapshot>(
+      MELBET_AVAILABILITY_SETTING_KEY
+    );
+    if (isMelbetAvailabilitySnapshotFresh(availabilitySnapshot) && availabilitySnapshot) {
+      melbetAvailabilityFallback = availabilitySnapshot.fallbackUsed;
+      melbetNotAvailableCount = 0;
+      for (const f of unstarted) {
+        if (isFixtureGatedOutBySnapshot(f, availabilitySnapshot)) melbetNotAvailableCount++;
+      }
+      melbetAvailableCount = unstarted.length - melbetNotAvailableCount;
+    }
 
     const leagueCountCache = new Map<string, number>();
     const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
@@ -332,6 +356,9 @@ export class CompletenessService {
       highData90PlusCount,
       highData90PlusPct: pct(highData90PlusCount),
       avgCompletenessPct: Number(((scoreSum / n) * 100).toFixed(1)),
+      ...(melbetAvailableCount !== undefined
+        ? { melbetAvailableCount, melbetNotAvailableCount, melbetAvailabilityFallback }
+        : {}),
       pillars: {
         metadataPct: pct(metadataCount),
         homeDepth6PlusPct: pct(homeDepth6PlusCount),

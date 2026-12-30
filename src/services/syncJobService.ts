@@ -15,13 +15,22 @@ import { fixturesWorkerService } from './fixturesWorkerService.js';
 import { formatErrorDetails, loggerService } from './loggerService.js';
 import { cleanFixtureId, Fixture, SyncJobStepAction, SyncJobStepRecord } from '../core/types.js';
 import { getRelativeDateStr, isMatchStarted } from '../core/dateUtils.js';
-import { isSimulationLeague } from '../core/leagueMapper.js';
+import { cleanStr, isSimulationLeague } from '../core/leagueMapper.js';
 import { LiveScore } from '../providers/types.js';
 import { getRuntimeMemoryStats, runtimeConstraints } from '../core/runtimeProfile.js';
 import { invalidatePublicPerformanceCache } from './publicMetricsService.js';
 import { completenessService } from '../core/completenessService.js';
 import { hydrationWorkerService } from './hydrationWorkerService.js';
 import { getLeaguePopularityScore } from '../core/leaguePriority.js';
+import {
+  buildMelbetAvailabilitySnapshot,
+  filterFixturesByMelbetAvailabilitySnapshot,
+  isFixtureGatedOutBySnapshot,
+  isMelbetAvailabilitySnapshotFresh,
+  matchFixturesToMelbet,
+  MELBET_AVAILABILITY_SETTING_KEY,
+  MelbetAvailabilitySnapshot,
+} from './melbetAvailability.js';
 
 export async function collectEngineStatsSummary() {
   const baseStats = db.getStatsSummary();
@@ -120,6 +129,14 @@ export interface SyncJobState {
   matchesCount: number;
   skippedCount?: number;
   upcomingCount: number;
+  /** Melbet availability funnel (Stage 2): Flashscore upcoming universe. */
+  flashscoreUpcomingCount?: number;
+  /** Melbet availability funnel: upcoming matches found on Melbet. */
+  melbetAvailableCount?: number;
+  /** Melbet availability funnel: upcoming matches not on Melbet (listed, not scraped). */
+  melbetSkippedCount?: number;
+  /** True when the Melbet check itself failed and the run fell back to scraping all matches. */
+  melbetAvailabilityFallback?: boolean;
   predictionsCount: number;
   historicalPredictionsCount: number;
   livePredictionsCount: number;
@@ -1132,15 +1149,60 @@ export class SyncJobService {
       // STAGE 2 (12% -> 44%): Discover Schedules & History (Parallel Origins)
       // Lane A: Melbet schedules (+ top listing base odds)
       // Lane B: Flashscore upcoming -> incremental 7d historical results
+      // Then the Melbet availability gate: Flashscore is the upcoming
+      // universe; only matches Melbet lists flow into backfill and Stages 3/4.
       // =========================================================================
       let upcoming: Fixture[] = [];
       let historicalMatchesCount = 0;
+      // Melbet availability gate state (computed in Stage 2, consumed by
+      // Stages 3/4): `upcoming` is narrowed to Melbet-available fixtures;
+      // the full Flashscore upcoming set is what the gate was checked against.
+      let melbetGateActive = false;
+      let melbetFallbackUsed = false;
+      let flashscoreUpcomingCount = 0;
+      let melbetAvailableCount = 0;
+      let melbetSkippedCount = 0;
+      let availableFixtureIds = new Set<string>();
 
       if (shouldSkipStep(2)) {
         // No row limit: db.getUpcomingFixtures defaults to 100000 rows, which
         // is the safety bound; the old limit: 4000 silently dropped fixtures.
         upcoming = db.getUpcomingFixtures({ skipSort: true });
         historicalMatchesCount = db.getStatsSummary().totalMatches;
+        // Resumed job: Stage 2 ran in the previous attempt — reuse the
+        // persisted Melbet availability snapshot so Stages 3/4 stay gated
+        // without re-running discovery. A stale/missing snapshot, or one
+        // recorded with the Melbet-outage fallback, means ungated (previous
+        // behaviour).
+        const resumedSnapshot = db.getAppSettingJson<MelbetAvailabilitySnapshot>(
+          MELBET_AVAILABILITY_SETTING_KEY
+        );
+        if (
+          isMelbetAvailabilitySnapshotFresh(resumedSnapshot) &&
+          resumedSnapshot &&
+          !resumedSnapshot.fallbackUsed
+        ) {
+          melbetGateActive = true;
+          availableFixtureIds = new Set(resumedSnapshot.availableIds);
+          flashscoreUpcomingCount = resumedSnapshot.flashscoreUpcomingCount;
+          melbetAvailableCount = resumedSnapshot.melbetAvailableCount;
+          melbetSkippedCount = resumedSnapshot.melbetNotAvailableCount;
+          const beforeGate = upcoming.length;
+          upcoming = upcoming.filter((f) => availableFixtureIds.has(f.id));
+          loggerService.addLog({
+            level: 'INFO',
+            category: 'SCRAPER',
+            source: 'MelbetAvailabilityGate',
+            message: `Resumed sync: reusing Melbet availability snapshot (${melbetAvailableCount} available, ${melbetSkippedCount} not on Melbet; ${beforeGate} -> ${upcoming.length} fixtures for scraping)`,
+            details: {
+              jobId,
+              flashscoreUpcomingCount,
+              melbetAvailableCount,
+              melbetSkippedCount,
+              checkedAt: resumedSnapshot.checkedAt,
+            },
+          });
+        }
       } else {
         this.updateProgress(jobId, {
           progress: 14,
@@ -1169,6 +1231,9 @@ export class SyncJobService {
         // Discovery-lane safety watchdogs (were ~3.7-min hard caps that could
         // truncate schedule/history discovery mid-run); the 90-min job
         // watchdog is the real bound.
+        // Stage 1 of the new flow: the Flashscore upcoming slate is the
+        // universe; Lane A below fetches the Melbet slate to gate it against.
+        let flashscoreUpcoming: Fixture[] = [];
         const melbetSchedScope = createScopedController(900_000, 'Melbet schedule discovery deadline reached');
         const laneMelbet = this.runStepWithTimeout(jobId, 'Melbet upcoming discovery', 910_000, async () => {
           const fixtures = await melbetOddsService.scrapeUpcomingFixtures({
@@ -1207,11 +1272,12 @@ export class SyncJobService {
           .finally(() => melbetSchedScope.cleanup());
 
         const laneFlashscore = this.runStepWithTimeout(jobId, 'Flashscore discovery & 7d history', 910_000, async () => {
-          await flashscoreScraperService.syncUpcomingFlashscoreMatches({
+          const fsUpcoming = await flashscoreScraperService.syncUpcomingFlashscoreMatches({
             shouldStop: () => this.isTerminated(jobId),
           });
+          flashscoreUpcoming = fsUpcoming.fixtures;
           laneFsPct = 40;
-          emitStage2Progress('Flashscore schedules synced; fetching 7-day incremental results...');
+          emitStage2Progress(`Flashscore schedules synced (${fsUpcoming.count.toLocaleString()} upcoming); fetching 7-day incremental results...`);
           if (this.isTerminated(jobId)) return 0;
 
           const histRes = await flashscoreScraperService.syncHistoricalData(7, false, {
@@ -1253,6 +1319,101 @@ export class SyncJobService {
           upcoming = melbetSettled.value;
         } else if (upcoming.length === 0) {
           upcoming = db.getUpcomingFixtures({ skipSort: true });
+        }
+
+        // --- Melbet availability gate (end of Stage 2) ---
+        // Stage 1 fetched ALL upcoming matches from Flashscore; Stage 2
+        // compares each to the Melbet slate. A match is available when
+        // Melbet lists it (team names + UTC kickoff date, same cleanStr
+        // keying the odds prefetch uses). The join is pure in-memory over
+        // the two slates above — no extra Melbet requests, and the result
+        // is cached in the snapshot for this run. Matches not on Melbet
+        // are saved as fs_ rows so they stay listed without a prediction,
+        // and only the available set flows into backfill (below) and
+        // Stages 3/4. If the Melbet check itself failed (down / feed
+        // error / timeout), the gate falls back to scraping all matches
+        // for this run instead of silently skipping everything.
+        const melbetHealth = melbetOddsService.getLastMelbetScrapeHealth();
+        if (flashscoreUpcoming.length > 0) {
+          const gate = matchFixturesToMelbet(flashscoreUpcoming, upcoming, {
+            melbetHealthy: melbetHealth.healthy,
+          });
+          flashscoreUpcomingCount = flashscoreUpcoming.length;
+          melbetAvailableCount = gate.availableFlashscore.length;
+          melbetSkippedCount = gate.notAvailable.length;
+          melbetFallbackUsed = gate.fallbackUsed;
+          melbetGateActive = !gate.fallbackUsed;
+          availableFixtureIds = new Set(gate.availableMelbet.map((f) => f.id));
+          upcoming = gate.availableMelbet;
+          try {
+            db.setAppSettingJson(
+              MELBET_AVAILABILITY_SETTING_KEY,
+              buildMelbetAvailabilitySnapshot(gate, flashscoreUpcoming.length)
+            );
+          } catch {}
+          if (gate.notAvailable.length > 0) {
+            try {
+              await db.saveUpcomingFixtures(gate.notAvailable);
+            } catch (saveErr: any) {
+              logSyncError('WARN', 'DATABASE', 'Stage 2 Save Non-Melbet Fixtures', saveErr, {
+                count: gate.notAvailable.length,
+              });
+            }
+          }
+          const funnelMsg = `Melbet availability gate: ${flashscoreUpcomingCount.toLocaleString()} Flashscore upcoming · ${melbetAvailableCount.toLocaleString()} on Melbet · ${melbetSkippedCount.toLocaleString()} not on Melbet (listed, not scraped)${gate.fallbackUsed ? ' · Melbet check FAILED — falling back to scraping all matches' : ''}`;
+          loggerService.addLog({
+            level: gate.fallbackUsed ? 'WARN' : 'SUCCESS',
+            category: 'SCRAPER',
+            source: 'MelbetAvailabilityGate',
+            message: funnelMsg,
+            details: {
+              jobId,
+              flashscoreUpcomingCount,
+              melbetAvailableCount,
+              melbetSkippedCount,
+              melbetHealthy: melbetHealth.healthy,
+              melbetScrapeAt: melbetHealth.at ? new Date(melbetHealth.at).toISOString() : null,
+              fallbackUsed: gate.fallbackUsed,
+            },
+          });
+          this.recordStepAction(
+            jobId,
+            2,
+            'melbet-gate',
+            `Melbet gate: ${melbetAvailableCount.toLocaleString()}/${flashscoreUpcomingCount.toLocaleString()} upcoming on Melbet (${melbetSkippedCount.toLocaleString()} listed without scraping)${gate.fallbackUsed ? ' — Melbet check failed, scraping all' : ''}`,
+            gate.fallbackUsed ? 'warn' : 'done',
+            true
+          );
+          this.updateProgress(jobId, {
+            progress: 37,
+            stepIndex: 2,
+            totalSteps: totalStages,
+            upcomingCount: upcoming.length,
+            matchesCount: historicalMatchesCount,
+            flashscoreUpcomingCount,
+            melbetAvailableCount,
+            melbetSkippedCount,
+            melbetAvailabilityFallback: melbetFallbackUsed,
+          });
+        } else {
+          // Flashscore lane produced nothing (Flashscore down or empty
+          // slate): keep the previous behaviour — the Melbet slate as-is,
+          // ungated — so a Flashscore outage does not empty the sync.
+          loggerService.addLog({
+            level: 'WARN',
+            category: 'SCRAPER',
+            source: 'MelbetAvailabilityGate',
+            message: `Melbet availability gate skipped: Flashscore discovery returned 0 upcoming fixtures; using Melbet slate (${upcoming.length} fixtures) as-is`,
+            details: { jobId, melbetCount: upcoming.length },
+          });
+          this.recordStepAction(
+            jobId,
+            2,
+            'melbet-gate',
+            'Melbet gate skipped (no Flashscore slate); using Melbet slate as-is',
+            'warn',
+            true
+          );
         }
 
         if (this.isTerminated(jobId)) return;
@@ -1394,6 +1555,10 @@ export class SyncJobService {
           totalSteps: totalStages,
           upcomingCount: upcoming.length,
           matchesCount: historicalMatchesCount,
+          flashscoreUpcomingCount,
+          melbetAvailableCount,
+          melbetSkippedCount,
+          melbetAvailabilityFallback: melbetFallbackUsed,
         });
         this.setStepStatus(jobId, 2, 'done');
         trimTransientMemory();
@@ -1540,6 +1705,16 @@ export class SyncJobService {
           // hard cap); no maxHtmlTargets is passed any more, so
           // syncAllCatalogStandings rotates HTML-only targets across syncs
           // via a persisted cursor instead of stopping at 24/50.
+          // Melbet gate: standings are league-level, so gate them by the
+          // leagues of Melbet-available matches; ungated runs keep the
+          // previous all-catalog behaviour.
+          const availableLeagueCodes = melbetGateActive
+            ? new Set(
+                upcoming
+                  .map((f) => cleanStr(f.league || '').toLowerCase())
+                  .filter((c) => Boolean(c))
+              )
+            : undefined;
           if (!this.isTerminated(jobId)) {
             const standingsSoftTimeoutMs = 20 * 60 * 1000;
             const standingsScope = createScopedController(
@@ -1573,6 +1748,7 @@ export class SyncJobService {
                     signal: standingsScope.controller.signal,
                     deadlineMs: standingsScope.deadlineMs,
                     skipFreshMs: options.resetDatabase ? 0 : 6 * 3600_000,
+                    ...(availableLeagueCodes ? { onlyLeagueCodes: availableLeagueCodes } : {}),
                   }
                 )
             )
@@ -1972,6 +2148,89 @@ export class SyncJobService {
         if (options.autoCalculatePredictions !== false && isSqliteEnabled() && !this.isTerminated(jobId)) {
           let unpredictedUpcoming = getUnstartedUpcomingFixturesForPrediction();
           await yieldToEventLoop();
+          // Melbet gate: predict only matches on Melbet. Fixtures outside
+          // the gate keep their rows (listed without a prediction); a match
+          // that was available before and is not now keeps its last
+          // prediction marked stale per the engine's stale-prediction rule
+          // (Fix 7: stale on the 1st consecutive miss, removed on the 2nd).
+          // The 70% data-availability gate still runs inside the engine on
+          // the Melbet-available subset — a Melbet match without enough
+          // history is skipped by the 70% gate, not by this check.
+          let melbetGatedOutCount = 0;
+          let melbetStaleKeptCount = 0;
+          let melbetStaleRemovedCount = 0;
+          if (melbetGateActive) {
+            const gatedOut = unpredictedUpcoming.filter(
+              (f) =>
+                !availableFixtureIds.has(f.id) &&
+                !(cleanFixtureId(f.id) && availableFixtureIds.has(cleanFixtureId(f.id)))
+            );
+            melbetGatedOutCount = gatedOut.length;
+            if (gatedOut.length > 0) {
+              unpredictedUpcoming = unpredictedUpcoming.filter(
+                (f) =>
+                  availableFixtureIds.has(f.id) ||
+                  Boolean(cleanFixtureId(f.id) && availableFixtureIds.has(cleanFixtureId(f.id)))
+              );
+              const withPred = gatedOut.filter(
+                (f) => Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined
+              );
+              if (withPred.length > 0) {
+                try {
+                  const existingMap = predictionsDb.getPredictionsByIds(withPred.map((f) => f.id));
+                  const toKeepStale: Fixture[] = [];
+                  const toDelete: string[] = [];
+                  for (const f of withPred) {
+                    const existing =
+                      existingMap.get(f.id) ??
+                      (cleanFixtureId(f.id) ? existingMap.get(cleanFixtureId(f.id)) : undefined);
+                    if (!existing?.prediction) continue;
+                    const prevStreak = existing.prediction.gateFailStreak ?? 0;
+                    if (prevStreak < 1) {
+                      existing.prediction.stalePrediction = true;
+                      existing.prediction.gateFailStreak = prevStreak + 1;
+                      toKeepStale.push(existing);
+                    } else {
+                      toDelete.push(f.id);
+                    }
+                  }
+                  if (toKeepStale.length > 0) {
+                    predictionsDb.savePredictionsSync(toKeepStale, { quiet: true });
+                    melbetStaleKeptCount = toKeepStale.length;
+                  }
+                  if (toDelete.length > 0) {
+                    predictionsDb.removePredictionsSync(toDelete);
+                    db.clearPredictionsOnUpcomingFixtures(toDelete);
+                    melbetStaleRemovedCount = toDelete.length;
+                  }
+                } catch (staleErr: any) {
+                  logSyncError('WARN', 'PREDICTION', 'Stage 4 Melbet Stale Marking', staleErr, {
+                    gatedOut: withPred.length,
+                  });
+                }
+              }
+              loggerService.addLog({
+                level: 'INFO',
+                category: 'PREDICTION',
+                source: 'MelbetAvailabilityGate',
+                message: `Melbet gate: ${melbetGatedOutCount} upcoming fixtures not on Melbet excluded from prediction (${melbetStaleKeptCount} kept stale, ${melbetStaleRemovedCount} removed after 2nd consecutive miss)`,
+                details: {
+                  jobId,
+                  melbetGatedOutCount,
+                  melbetStaleKeptCount,
+                  melbetStaleRemovedCount,
+                },
+              });
+              this.recordStepAction(
+                jobId,
+                4,
+                'melbet-gate',
+                `Melbet gate: ${melbetGatedOutCount} fixtures not on Melbet excluded from prediction`,
+                'done',
+                true
+              );
+            }
+          }
           if (unpredictedUpcoming.length > 0) {
             this.updateProgress(jobId, {
               progress: 87,
@@ -2104,7 +2363,12 @@ export class SyncJobService {
 
       if (isSqliteEnabled() && isScrapingEnabled() && !this.isTerminated(jobId)) {
         try {
-          hydrationWorkerService.enqueueMissingDataForUpcoming();
+          // Melbet gate: post-sync hydration only for Melbet-available
+          // matches (freshest in-memory allow-list); ungated runs keep the
+          // previous behaviour.
+          hydrationWorkerService.enqueueMissingDataForUpcoming(
+            melbetGateActive ? { onlyFixtureIds: availableFixtureIds } : undefined
+          );
         } catch (hydErr: any) {
           logSyncError('WARN', 'ENGINE', 'Stage 4 Post-Sync Hydration Enqueue', hydErr);
         }
@@ -2116,9 +2380,13 @@ export class SyncJobService {
       const updatedStats = await collectEngineStatsSummary();
       const totalStoredPredictions = updatedStats.predictionsCount;
 
+      const melbetFunnelSuffix =
+        flashscoreUpcomingCount > 0
+          ? ` · Melbet ${melbetAvailableCount}/${flashscoreUpcomingCount} on Melbet${melbetFallbackUsed ? ' (fallback: Melbet check failed)' : ''}`
+          : '';
       const finalMessage = isResetMode
-        ? `Sync complete: ${historicalMatchesCount.toLocaleString()} historical, ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${(calculatedPredictionsCount || totalStoredPredictions).toLocaleString()} predicted`
-        : `Sync complete: ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${standingsSaved.toLocaleString()} standings, ${liveEnrichedCount.toLocaleString()} live`;
+        ? `Sync complete: ${historicalMatchesCount.toLocaleString()} historical, ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${(calculatedPredictionsCount || totalStoredPredictions).toLocaleString()} predicted${melbetFunnelSuffix}`
+        : `Sync complete: ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${standingsSaved.toLocaleString()} standings, ${liveEnrichedCount.toLocaleString()} live${melbetFunnelSuffix}`;
 
       const now = Date.now();
       this.updateProgress(jobId, {
@@ -2129,6 +2397,10 @@ export class SyncJobService {
         currentStep: 'Completed',
         matchesCount: historicalMatchesCount,
         upcomingCount: upcomingTotal,
+        flashscoreUpcomingCount,
+        melbetAvailableCount,
+        melbetSkippedCount,
+        melbetAvailabilityFallback: melbetFallbackUsed,
         oddsCount: oddsCaptured,
         standingsCount: standingsSaved,
         h2hCount: h2hHydrated,
@@ -2146,8 +2418,14 @@ export class SyncJobService {
         level: 'SUCCESS',
         category: 'DATABASE',
         source: 'SyncJobService',
-        message: `4-stage Full Data Sync ${jobId} completed in ${((now - job.startTime) / 1000).toFixed(1)}s (${upcomingTotal} upcoming, ${oddsCaptured} odds, ${standingsSaved} standings, ${liveEnrichedCount} live)`,
-        details: { stats: updatedStats },
+        message: `4-stage Full Data Sync ${jobId} completed in ${((now - job.startTime) / 1000).toFixed(1)}s (${upcomingTotal} upcoming, ${oddsCaptured} odds, ${standingsSaved} standings, ${liveEnrichedCount} live${flashscoreUpcomingCount > 0 ? `; Melbet gate ${melbetAvailableCount}/${flashscoreUpcomingCount} on Melbet, ${melbetSkippedCount} not on Melbet${melbetFallbackUsed ? ' (fallback: Melbet check failed)' : ''}` : ''})`,
+        details: {
+          stats: updatedStats,
+          flashscoreUpcomingCount,
+          melbetAvailableCount,
+          melbetSkippedCount,
+          melbetAvailabilityFallback: melbetFallbackUsed,
+        },
       });
 
       if (isSqliteEnabled() && isScrapingEnabled()) {
@@ -2256,8 +2534,39 @@ export class SyncJobService {
 
       if (!isSqliteEnabled() || this.isTerminated(jobId)) return;
 
+      // Melbet availability gate (same rule as the Full Data Sync): this job
+      // only hydrates and predicts matches a fresh snapshot says are on
+      // Melbet. No fresh snapshot (or one recorded with the Melbet-outage
+      // fallback) means ungated — previous behaviour. Fixtures the snapshot
+      // never saw (listed after it was taken) pass through as available.
+      let predictionGateActive = false;
+      let predictionGateExcludedCount = 0;
+      const applyPredictionMelbetGate = (slate: Fixture[]): Fixture[] => {
+        const snapshot = db.getAppSettingJson<MelbetAvailabilitySnapshot>(
+          MELBET_AVAILABILITY_SETTING_KEY
+        );
+        if (!isMelbetAvailabilitySnapshotFresh(snapshot) || !snapshot || snapshot.fallbackUsed) {
+          return slate;
+        }
+        predictionGateActive = true;
+        const gated = filterFixturesByMelbetAvailabilitySnapshot(slate, snapshot);
+        const excluded = slate.length - gated.length;
+        if (excluded > 0) {
+          predictionGateExcludedCount += excluded;
+          loggerService.addLog({
+            level: 'INFO',
+            category: 'PREDICTION',
+            source: 'MelbetAvailabilityGate',
+            message: `Prediction job ${jobId}: Melbet gate excluded ${excluded} upcoming fixtures not on Melbet (${gated.length} remain)`,
+            details: { jobId, excluded, remaining: gated.length, checkedAt: snapshot.checkedAt },
+          });
+        }
+        return gated;
+      };
+
       this.recordStepAction(jobId, 1, 'slate-query', 'Querying unstarted upcoming fixtures from SQLite', 'running', true);
       let upcoming = getUnstartedUpcomingFixturesForPrediction();
+      upcoming = applyPredictionMelbetGate(upcoming);
       this.touchHeartbeat(jobId);
 
       const initialCount = upcoming.length;
@@ -2265,7 +2574,7 @@ export class SyncJobService {
         jobId,
         1,
         'slate-query',
-        `Queued ${initialCount.toLocaleString()} unstarted upcoming fixtures`,
+        `Queued ${initialCount.toLocaleString()} unstarted upcoming fixtures${predictionGateExcludedCount > 0 ? ` (${predictionGateExcludedCount} not on Melbet excluded)` : ''}`,
         'done',
         true
       );
@@ -2310,6 +2619,8 @@ export class SyncJobService {
           predictionsCount: predictionsDb.count('all'),
           message: options.resetData
             ? 'Existing prediction data reset; no upcoming fixtures found in database.'
+            : predictionGateActive && predictionGateExcludedCount > 0
+            ? 'No Melbet-available upcoming fixtures to update.'
             : backfilledCompleted > 0
             ? `Updated ${backfilledCompleted} stored prediction(s) to include all markets & combo bet predictions; no upcoming fixtures pending.`
             : 'No upcoming fixtures found in database to update.',
@@ -2426,6 +2737,7 @@ export class SyncJobService {
       // Re-query unstarted upcoming fixtures after hydration so newly scraped metadata/odds are attached
       // and any fixtures that kicked off during Step 2 are excluded cleanly before purging upcoming predictions.
       upcoming = getUnstartedUpcomingFixturesForPrediction();
+      upcoming = applyPredictionMelbetGate(upcoming);
       const totalCount = upcoming.length;
       ServerEngine.invalidateHistoricalUniverseCache();
 
@@ -2446,7 +2758,18 @@ export class SyncJobService {
           true
         );
         await this.runStepWithTimeout(jobId, 'Refreshing upcoming prediction slate', 300_000, async () => {
-          await predictionsDb.clearPredictions('upcoming', 'update_predictions');
+          if (predictionGateActive) {
+            // Gated slate: only clear predictions for fixtures actually
+            // being recalculated, so predictions for matches outside the
+            // Melbet gate are never wiped. Still skip started matches,
+            // like the blanket clear does.
+            const clearIds = upcoming
+              .filter((f) => !isMatchStarted(f))
+              .map((f) => f.id);
+            predictionsDb.removePredictionsSync(clearIds);
+          } else {
+            await predictionsDb.clearPredictions('upcoming', 'update_predictions');
+          }
         });
         this.recordStepAction(
           jobId,
@@ -2603,7 +2926,7 @@ export class SyncJobService {
       if (isSqliteEnabled()) {
         try {
           if (isScrapingEnabled()) {
-            hydrationWorkerService.enqueueMissingDataForUpcoming();
+            hydrationWorkerService.enqueueMissingDataForUpcoming({ onlyMelbetAvailable: true });
           } else {
             completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
           }
@@ -2612,7 +2935,12 @@ export class SyncJobService {
 
       const finalStats = await collectEngineStatsSummary();
       const totalPredictionsCount = finalStats.predictionsCount;
-      const finalMessage = `Successfully calculated all-market & combo predictions for ${predictedCount} upcoming matches (${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data, ${skippedCount} skipped).`;
+      const finalMessage =
+        `Successfully calculated all-market & combo predictions for ${predictedCount} upcoming matches ` +
+        `(${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data, ${skippedCount} skipped)` +
+        (predictionGateExcludedCount > 0
+          ? ` (${predictionGateExcludedCount} not on Melbet excluded).`
+          : '.');
 
       const now = Date.now();
       this.updateProgress(jobId, {
@@ -2632,8 +2960,8 @@ export class SyncJobService {
         level: 'SUCCESS',
         category: 'PREDICTION',
         source: 'SyncJobService',
-        message: `Prediction update job ${jobId} completed: ${predictedCount} predicted (${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data), ${skippedCount} skipped`,
-        details: { predictedCount, skippedCount, melbetOddsCount, highData90Count, totalUpcoming: totalCount, totalPredictionsCount },
+        message: `Prediction update job ${jobId} completed: ${predictedCount} predicted (${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data), ${skippedCount} skipped${predictionGateExcludedCount > 0 ? `, ${predictionGateExcludedCount} not on Melbet excluded` : ''}`,
+        details: { predictedCount, skippedCount, melbetOddsCount, highData90Count, totalUpcoming: totalCount, totalPredictionsCount, melbetGateExcludedCount: predictionGateExcludedCount },
       });
 
       if (isSqliteEnabled() && isScrapingEnabled()) {

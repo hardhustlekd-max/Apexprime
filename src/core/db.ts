@@ -851,12 +851,19 @@ export class FootballDB {
   purgeUnstartedLegacyUpcomingFixtures(): number {
     if (!isSqliteEnabled()) return 0;
     try {
+      // Spare rows updated in the last 2 days: the Full Data Sync saves
+      // Flashscore-only (not on Melbet) fixtures as fs_ rows every run so
+      // they stay listed without a prediction. Without this, a sync whose
+      // Flashscore lane fails would purge those rows in the Melbet lane
+      // before they could be re-saved. Genuinely stale legacy rows (old or
+      // missing updated_at) are still purged.
       const res = sqliteDb
         .prepare(
           `DELETE FROM upcoming_fixtures
            WHERE id NOT LIKE 'mb_%'
              AND COALESCE(UPPER(provider_id), '') != 'MELBET'
              AND UPPER(COALESCE(status, 'SCHEDULED')) IN ('SCHEDULED', 'TIMED')
+             AND (updated_at IS NULL OR datetime(updated_at) < datetime('now', '-2 days'))
              AND (
                prediction_json IS NULL
                OR EXISTS (

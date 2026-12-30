@@ -14,6 +14,11 @@ import { fixturesWorkerService } from './fixturesWorkerService.js';
 import { invalidatePublicPerformanceCache } from './publicMetricsService.js';
 import { loggerService } from './loggerService.js';
 import {
+  filterFixturesByMelbetAvailabilitySnapshot,
+  MELBET_AVAILABILITY_SETTING_KEY,
+  MelbetAvailabilitySnapshot,
+} from './melbetAvailability.js';
+import {
   cleanFixtureId,
   Fixture,
   HydrationTask,
@@ -95,6 +100,19 @@ export class HydrationWorkerService {
      * fleet hydrates on demand / via an explicit full sync.
      */
     todayOnly?: boolean;
+    /**
+     * Melbet availability gate: when true, only fixtures a fresh (<24h)
+     * availability snapshot says are on Melbet are enqueued. No fresh
+     * snapshot (or one recorded with the Melbet-outage fallback) means
+     * ungated — previous behaviour.
+     */
+    onlyMelbetAvailable?: boolean;
+    /**
+     * Melbet availability gate with an explicit allow-list (the Full Data
+     * Sync passes its in-memory available-fixture ids — freshest). Takes
+     * precedence over onlyMelbetAvailable.
+     */
+    onlyFixtureIds?: Set<string>;
   }): { enqueuedCount: number; summary: DetailedCompletenessSummary } {
     if (!isSqliteEnabled()) {
       return {
@@ -106,7 +124,7 @@ export class HydrationWorkerService {
     flashscoreScraperService.seedAndSyncLeagueRegistry();
     const summary = completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
 
-    const upcoming = db
+    let upcoming = db
       .getUpcomingFixtures({
         skipSort: true,
         skipPredictionBlobs: true,
@@ -118,6 +136,18 @@ export class HydrationWorkerService {
           isUnstartedActiveFixture(f) &&
           !isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)
       );
+
+    // Melbet gate: hydration (H2H / odds / standings / shots follow-ups) only
+    // runs for matches on Melbet; the rest stay listed without further scraping.
+    if (options?.onlyFixtureIds) {
+      const allowed = options.onlyFixtureIds;
+      upcoming = upcoming.filter((f) => allowed.has(f.id));
+    } else if (options?.onlyMelbetAvailable) {
+      const snapshot = db.getAppSettingJson<MelbetAvailabilitySnapshot>(
+        MELBET_AVAILABILITY_SETTING_KEY
+      );
+      upcoming = filterFixturesByMelbetAvailabilitySnapshot(upcoming, snapshot);
+    }
 
     if (upcoming.length === 0) {
       return { enqueuedCount: 0, summary };
@@ -377,7 +407,7 @@ export class HydrationWorkerService {
       // user sees today; the rest waits for an explicit sync job or
       // user-triggered action.
       if (runtimeConstraints.isLowMemoryMode) {
-        this.enqueueMissingDataForUpcoming({ todayOnly: true });
+        this.enqueueMissingDataForUpcoming({ todayOnly: true, onlyMelbetAvailable: true });
         const refreshedStats = db.getHydrationQueueStats();
         if (refreshedStats.pending > 0) {
           this.start();
@@ -388,7 +418,7 @@ export class HydrationWorkerService {
       if (upcomingCount > 0) {
         const summary = completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
         if (summary.report.totalUpcoming > 0 && summary.report.highData90PlusCount < summary.report.totalUpcoming) {
-          this.enqueueMissingDataForUpcoming();
+          this.enqueueMissingDataForUpcoming({ onlyMelbetAvailable: true });
           const refreshedStats = db.getHydrationQueueStats();
           if (refreshedStats.pending > 0) {
             this.start();

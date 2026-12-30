@@ -1745,6 +1745,12 @@ export interface DataCompletenessReport {
   highData90PlusCount: number;
   highData90PlusPct: number;
   avgCompletenessPct: number;
+  /** Melbet availability funnel (from the last Full Data Sync snapshot):
+   * upcoming fixtures on Melbet vs not. Unset when no fresh snapshot exists. */
+  melbetAvailableCount?: number;
+  melbetNotAvailableCount?: number;
+  /** True when the snapshot was recorded with the Melbet-outage fallback. */
+  melbetAvailabilityFallback?: boolean;
   pillars: {
     metadataPct: number;
     homeDepth6PlusPct: number;
