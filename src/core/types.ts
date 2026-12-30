@@ -360,7 +360,7 @@ export interface TacticalContextBreakdown {
   };
 }
 
-export type ConvictionTier = 'ELITE' | 'HIGH' | 'MEDIUM' | 'SKIP';
+export type ConvictionTier = 'ELITE' | 'HIGH' | 'MEDIUM' | 'LOW' | 'SKIP';
 
 export interface MostLikelyOutcome {
   selection: string;
@@ -617,6 +617,18 @@ export interface PoissonPrediction {
   /** #2 — MLE lambda/mu when the parallel Dixon–Coles MLE ran. */
   mleHomeLambda?: number;
   mleAwayMu?: number;
+  /** Fix 6 (skipped matches) — prediction was emitted for a thin-data
+   * fixture (both teams depth 2–5) with attack/defence strengths shrunk
+   * toward the league average. Such predictions are capped at LOW
+   * conviction and never enter featured accumulators. */
+  thinDataShrunk?: boolean;
+  /** Fix 7 (skipped matches) — consecutive runs this fixture failed the
+   * 70% availability gate while an older prediction was kept stale.
+   * Reset (absent) whenever a fresh prediction is computed. */
+  gateFailStreak?: number;
+  /** Fix 7 — true while the stored prediction is retained past a gate
+   * failure instead of being deleted (first-strike keep). */
+  stalePrediction?: boolean;
 }
 
 export interface TeamFormTrendSummary {
@@ -1176,6 +1188,17 @@ export interface EngineSettings {
   formDecayRateOverride?: number;
   /** #4 — use OLS-fitted shot-threat weights (default true; false = old hard-coded weights, for A/B). */
   useFittedShotWeights?: boolean;
+  /** Fix 6 (skipped matches) — predict thin-data fixtures (both teams
+   * valid, depth 2–5) with extra shrinkage toward the league average
+   * instead of skipping them. Predictions are capped at LOW conviction,
+   * need a doubled EV bar for a pick, and are excluded from featured
+   * accumulators. Default ON: the synthetic A/B harness
+   * (scripts/engine-ab.ts `runThinDataAB`, n=200, depths 2–5) shows
+   * extra shrinkage is a wash vs no shrinkage (RPS 0.2168 vs 0.2163,
+   * LL 1.0428 vs 1.0418; holdout RPS 0.2051 vs 0.2055) and thin
+   * predictions overall sit close to full-history defaults
+   * (RPS 0.2168 vs 0.2147). Set false to go back to skipping them. */
+  predictThinDataWithShrinkage?: boolean;
 }
 
 export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
@@ -1190,6 +1213,10 @@ export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
   minEvBase: 0.03,
   kellyBaseFraction: 0.25,
   monteCarloSigmaBase: 0.13,
+  /** Fix 6 — thin-data predictions on by default (see the
+   * predictThinDataWithShrinkage doc; synthetic A/B shows no material
+   * degradation). */
+  predictThinDataWithShrinkage: true,
 };
 
 export function cleanFixtureId(id?: string): string {

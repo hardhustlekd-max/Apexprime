@@ -2400,6 +2400,11 @@ export class ApexEngine {
       excludeFixtureId?: string;
       leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
       eloIsAlreadyCausal?: boolean;
+      /** Fix 6 — extra shrinkage (0–0.9) pulling attack/defence strengths
+       * toward the league average (1.0) for thin-data fixtures. 0 =
+       * off (default); the gate in serverEngine passes
+       * (6 − minDepth) × 0.1 for depth 2–5. */
+      thinDataShrinkage?: number;
     }
   ): { prediction: PoissonPrediction; homeStats: TeamStatsSummary; awayStats: TeamStatsSummary } {
     const beforeDateStr = options?.beforeDate ? normalizeDateStr(options.beforeDate) : '';
@@ -3125,6 +3130,24 @@ export class ApexEngine {
       const aTableBlend = 0.34 * awaySnap.reliabilityWeight;
       awayAttackPower = (1 - aTableBlend) * awayAttackPower + aTableBlend * attackAnchorAway;
       awayDefensePower = (1 - aTableBlend) * awayDefensePower + aTableBlend * defenseAnchorAway;
+    }
+
+    // Fix 6 (skipped matches) — thin-data extra shrinkage. The powers
+    // above already carry Empirical Bayes shrinkage toward the league
+    // average (hShrink/aShrink, prior weight 8·V_L); for teams with only
+    // 2–5 matches of history that is not enough, so pull the
+    // attack/defence strengths a further (6 − minDepth) × 10% toward 1.0
+    // (league average) before λ/μ are formed. Elo, H2H and schedule
+    // multipliers are left untouched: Elo already regresses unknown
+    // teams to the league prior, and the H2H multipliers are bounded
+    // ±4% with their own Bayesian shrinkage.
+    const thinDataShrinkage = Math.max(0, Math.min(0.9, options?.thinDataShrinkage ?? 0));
+    if (thinDataShrinkage > 0) {
+      const keep = 1 - thinDataShrinkage;
+      homeAttackPower = 1 + (homeAttackPower - 1) * keep;
+      homeDefensePower = 1 + (homeDefensePower - 1) * keep;
+      awayAttackPower = 1 + (awayAttackPower - 1) * keep;
+      awayDefensePower = 1 + (awayDefensePower - 1) * keep;
     }
 
     const homeCombinedPower = Math.pow(Math.max(0.25, homeAttackPower * awayDefensePower), POWER_EXPONENT);
@@ -4292,6 +4315,10 @@ export class ApexEngine {
       // #2: MLE lambda when the parallel source ran (flag-gated).
       mleHomeLambda,
       mleAwayMu,
+      // Fix 6: mark thin-data predictions so calculateMarkets caps the
+      // conviction at LOW, doubles the EV bar for a pick, and downstream
+      // consumers (featured accumulators) can exclude them.
+      thinDataShrunk: thinDataShrinkage > 0 ? true : undefined,
     };
 
     return { prediction, homeStats, awayStats };

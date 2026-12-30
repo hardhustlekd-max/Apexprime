@@ -485,7 +485,26 @@ export class HydrationWorkerService {
 
       if (tasks.length === 0) {
         if (this.processedInSession > 0) {
-          completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
+          // Fix 9 — re-gate fixtures skipped in earlier runs now that
+          // hydration has landed (same tick, no new loop), then record
+          // the per-sync skip numbers. There is no time-series table
+          // for these yet — the snapshot below is persisted via the log
+          // (loggerService) and per-fixture completeness scores; a
+          // queryable skip-rate history needs a new table (not added).
+          await this.repredictUpgradedFixtures(new Set(), new Set(), {
+            includePreviouslySkipped: true,
+          });
+          const summary = completenessService.evaluateFleetCompleteness({ persist: true, quiet: true });
+          loggerService.addLog({
+            level: 'INFO',
+            category: 'PREDICTION',
+            source: 'HydrationWorker',
+            message: `Post-hydration skip-rate snapshot: ${summary.report.eligible70PlusPct}% eligible (>=70%), ${summary.report.highData90PlusPct}% >=90%, avg ${summary.report.avgCompletenessPct}% across ${summary.report.totalUpcoming} upcoming; pillars odds ${summary.report.pillars.melbetOddsPct}% / H2H ${summary.report.pillars.h2hPct}% / standings ${summary.report.pillars.standingsPct}% / context ${summary.report.pillars.contextPct}%`,
+            details: {
+              report: summary.report,
+              topMissingLeagues: summary.topMissingLeagues.slice(0, 10),
+            },
+          });
           try {
             ServerEngine.invalidateHistoricalUniverseCache();
             ServerEngine.ensureVolatilitiesAndRulesFresh();
@@ -713,10 +732,15 @@ export class HydrationWorkerService {
    * Re-evaluates touched unstarted matches and automatically calculates/upgrades predictions
    * whenever completeness crosses >=70% eligibility, reaches >=90%, or jumps by >=10%.
    * Never touches LIVE, started, or FINISHED matches.
+   * Fix 9 — with `includePreviouslySkipped`, also re-gates fixtures that
+   * were skipped in earlier runs (no prediction yet, completeness < 0.70)
+   * so hydration landing late still rescues them instead of waiting for
+   * the next full sync.
    */
   private async repredictUpgradedFixtures(
     touchedFixtureIds: Set<string>,
-    touchedLeagueCodes: Set<string>
+    touchedLeagueCodes: Set<string>,
+    options?: { includePreviouslySkipped?: boolean }
   ): Promise<void> {
     if (!isSqliteEnabled() || this.stopRequested || this.pauseCheck?.()) return;
 
@@ -730,7 +754,13 @@ export class HydrationWorkerService {
       .filter((f) => {
         if (touchedFixtureIds.has(f.id)) return true;
         const lCode = (f.league || '').toLowerCase().trim();
-        return Boolean(lCode && touchedLeagueCodes.has(lCode));
+        if (lCode && touchedLeagueCodes.has(lCode)) return true;
+        if (options?.includePreviouslySkipped) {
+          const hasPred = Boolean((f as any)._hasExistingPrediction) || Boolean(f.prediction);
+          const score = typeof f.completenessScore === 'number' ? f.completenessScore : 0;
+          if (!hasPred && score < 0.7) return true;
+        }
+        return false;
       })
       .sort((a, b) => getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b))
       .slice(0, runtimeConstraints.isLowMemoryMode ? 25 : 80);
@@ -752,6 +782,7 @@ export class HydrationWorkerService {
 
     const leagueCountCache = new Map<string, number>();
     const targetsToRepredict: Fixture[] = [];
+    let previouslySkippedTargets = 0;
     const completenessUpdates: Array<{
       id: string;
       flashscoreId?: string;
@@ -798,6 +829,9 @@ export class HydrationWorkerService {
 
       if (crossedEligibility || crossed90 || jumped10) {
         targetsToRepredict.push(f);
+        // Fix 9 — how many of these were previously skipped (no
+        // prediction, below the gate) and are now rescued by hydration.
+        if (!hasExistingPred && prevScore < 0.7) previouslySkippedTargets++;
       }
     }
 
@@ -811,7 +845,10 @@ export class HydrationWorkerService {
         40,
         undefined,
         {
-          skipRemoteH2H: true,
+          // Fix 4 — enable the prediction loop's own H2H fetch for
+          // fixtures whose H2H missed the 450-fixture prefetch. Bounded
+          // by the repredict target list (<= 25 low-memory / 80).
+          skipRemoteH2H: false,
           alreadyClearedUpcoming: false,
           collectFixtures: false,
           shouldCancel: () => this.stopRequested || Boolean(this.pauseCheck?.()),
@@ -828,7 +865,7 @@ export class HydrationWorkerService {
           level: 'SUCCESS',
           category: 'PREDICTION',
           source: 'HydrationWorker',
-          message: `Auto-repredicted ${res.predictedCount} upgraded unstarted matches after background hydration`,
+          message: `Auto-repredicted ${res.predictedCount} upgraded unstarted matches after background hydration${previouslySkippedTargets > 0 ? ` (incl. ${previouslySkippedTargets} previously skipped)` : ''}`,
         });
       }
     }

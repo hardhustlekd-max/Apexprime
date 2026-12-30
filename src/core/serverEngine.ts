@@ -34,6 +34,8 @@ import {
   isPopulatedH2HMeasurement,
   buildH2HProjectionKey,
   projectSingleH2HMeasurementToHistorical,
+  diagnoseTeamHistoryMiss,
+  TeamHistoryMissDiagnosis,
 } from './feedParser.js';
 import { checkpointSqliteWal, isSqliteEnabled, shrinkSqliteMemory, sqliteDb } from './sqliteClient.js';
 import { isMemoryPressured, runtimeConstraints } from './runtimeProfile.js';
@@ -818,6 +820,9 @@ export class ServerEngine {
       leagueRuleLookup?: LeagueRuleLookup | null;
       leagueRule?: LeagueRuleProfile | LeagueRuleContext | null;
       eloIsAlreadyCausal?: boolean;
+      /** Fix 6 — extra shrinkage toward the league average for thin-data
+       * fixtures; spread through to predictMatch (see poisson.ts). */
+      thinDataShrinkage?: number;
     }
   ): Fixture {
     // Standardize date/time for the incoming fixture
@@ -1211,8 +1216,12 @@ export class ServerEngine {
       leagueCountCache?: Map<string, number>;
       standingsTable?: LeagueStandingTable | null;
       quiet?: boolean;
+      /** Fix 8 — when provided, 0-depth teams are diagnosed (cross-cohort
+       * / variant-name history) and the result recorded here, keyed by
+       * team name. Diagnostic only; never changes the gate outcome. */
+      matchMissDiagnostics?: Map<string, TeamHistoryMissDiagnosis>;
     }
-  ): { score: number; isEligible: boolean; missingFields: string[]; effectiveMinDepth?: number } {
+  ): { score: number; isEligible: boolean; missingFields: string[]; effectiveMinDepth?: number; thinDataCandidate?: boolean } {
     let score = 0;
     const missingFields: string[] = [];
 
@@ -1246,6 +1255,7 @@ export class ServerEngine {
         isEligible: false,
         missingFields,
         effectiveMinDepth: 0,
+        thinDataCandidate: false,
       };
     }
 
@@ -1276,6 +1286,22 @@ export class ServerEngine {
     const actualAwayDepth = Math.max(awayMatchesCount, awayRecentCount);
     const hasAwayStandingsDepth = awayStandingsPlayed >= 2;
     const effectiveAwayDepth = Math.max(actualAwayDepth, hasAwayStandingsDepth ? awayStandingsPlayed : 0);
+
+    // Fix 8 — diagnostic only: a team with 0 history and no standings
+    // depth may still have history bucketed under another cohort or a
+    // variant name. Record it for the run's matching-miss report; this
+    // never feeds back into depth or eligibility.
+    const diagnostics = precomputed?.matchMissDiagnostics;
+    if (diagnostics && diagnostics.size < 500) {
+      if (actualHomeDepth === 0 && !hasHomeStandingsDepth && fixture.homeTeam && !diagnostics.has(fixture.homeTeam)) {
+        const d = diagnoseTeamHistoryMiss(fixture.homeTeam, allMatches, fixtureCompCtx);
+        if (d) diagnostics.set(fixture.homeTeam, d);
+      }
+      if (actualAwayDepth === 0 && !hasAwayStandingsDepth && fixture.awayTeam && !diagnostics.has(fixture.awayTeam)) {
+        const d = diagnoseTeamHistoryMiss(fixture.awayTeam, allMatches, fixtureCompCtx);
+        if (d) diagnostics.set(fixture.awayTeam, d);
+      }
+    }
 
     const hasTeamInfoOrStanding =
       actualHomeDepth >= 1 || actualAwayDepth >= 1 || Boolean(standingsPair.homeMatch || standingsPair.awayMatch);
@@ -1377,11 +1403,25 @@ export class ServerEngine {
       console.warn(`[ServerEngine] Match ${fixture.id} (${fixture.homeTeam} vs ${fixture.awayTeam}) ineligible for prediction: score ${roundedScore}, minDepth=${effectiveMinDepth}, missing: ${missingFields.join(', ')}`);
     }
 
+    // Fix 6 — thin-data candidate: both teams have valid history
+    // (depth ≥ 2 or standings played ≥ 2) but the shallowest is only
+    // 2–5 deep, so the score cannot reach 0.70 on depth alone. The hard
+    // floor (0–1 matches, no standings rescue) stays in place: such
+    // fixtures are never candidates.
+    const thinDataCandidate =
+      hasValidHomeHistory &&
+      hasValidAwayHistory &&
+      hasHome &&
+      hasAway &&
+      effectiveMinDepth >= 2 &&
+      effectiveMinDepth <= 5;
+
     return {
       score: roundedScore,
       isEligible,
       missingFields,
       effectiveMinDepth,
+      thinDataCandidate,
     };
   }
 
@@ -1405,11 +1445,23 @@ export class ServerEngine {
     melbetOddsCount: number;
     highData90Count: number;
     simplexNormalizedCount: number;
+    /** Fix 7 — fixtures whose previous prediction was kept stale on a
+     * first consecutive gate failure instead of being deleted. */
+    staleKeptCount: number;
+    /** Fix 6 — predictions emitted for thin-data fixtures (depth 2–5)
+     * with extra shrinkage, capped at LOW conviction. */
+    thinDataPredictedCount: number;
     fixtures: Fixture[];
   }> {
     const skipRemoteH2H = options?.skipRemoteH2H ?? false;
     const collectFixtures = options?.collectFixtures ?? true;
     const settings: EngineSettings = db.getSettings() || { ...DEFAULT_ENGINE_SETTINGS };
+    // Fix 6 — thin-data predictions are flag-gated, default ON (opt-out:
+    // set predictThinDataWithShrinkage: false to go back to skipping).
+    // The synthetic A/B harness (scripts/engine-ab.ts `runThinDataAB`)
+    // shows extra shrinkage is a wash vs no shrinkage and thin
+    // predictions sit close to full-history defaults, so the flag ships on.
+    const thinDataEnabled = settings.predictThinDataWithShrinkage !== false;
 
     const seenIds = new Set<string>();
     const validFixtures: Fixture[] = [];
@@ -1452,6 +1504,8 @@ export class ServerEngine {
         melbetOddsCount: 0,
         highData90Count: 0,
         simplexNormalizedCount: 0,
+        staleKeptCount: 0,
+        thinDataPredictedCount: 0,
         fixtures: [],
       };
     }
@@ -1558,13 +1612,25 @@ export class ServerEngine {
     let melbetOddsCount = 0;
     let highData90Count = 0;
     let simplexNormalizedCount = 0;
+    let staleKeptCount = 0;
+    let thinDataPredictedCount = 0;
     let processed = 0;
     const skipReasons = {
       missingTeamHistory: 0,
       below70Score: 0,
       missingMetadata: 0,
       errors: 0,
+      /** Lossy-bucket fix (§8): fixtures failing on 2+ causes at once.
+       * The buckets above now overlap, so their sum can exceed
+       * skippedCount; multiCause counts the overlap. */
+      multiCause: 0,
+      /** Fix 8 — 0-depth teams whose history exists under another cohort
+       * (cohort) or a variant name (nameVariant), per the diagnostics. */
+      matchingMissCohort: 0,
+      matchingMissNameVariant: 0,
     };
+    // Fix 8 — per-run matching-miss diagnostics, keyed by team name.
+    const matchMissDiagnostics = new Map<string, TeamHistoryMissDiagnosis>();
     const allEnriched: Fixture[] = [];
     const effectiveChunkSize = runtimeConstraints.isLowMemoryMode
       ? Math.max(10, Math.min(chunkSize, runtimeConstraints.workerChunkSize))
@@ -1595,6 +1661,13 @@ export class ServerEngine {
         const unpredictedToUpdate: Fixture[] = [];
         const clearUpcomingPredictionIds: string[] = [];
         const skippedIds: string[] = [];
+        // Fix 7 — first-strike keeps: existing fixtures whose stored
+        // prediction is retained (marked stale, streak bumped) instead
+        // of deleted; re-saved with the rest of the chunk below.
+        const staleKeptFixtures: Fixture[] = [];
+        // Lazily loaded on first gate failure in this chunk (only when a
+        // fixture actually has an existing prediction to keep).
+        let existingPredMap: Map<string, Fixture> | null = null;
         const newMeasurementsBatch: Array<{ fixtureId: string; h2h: HeadToHeadMeasurement }> = [];
 
         let sliceStartMs = Date.now();
@@ -1706,9 +1779,20 @@ export class ServerEngine {
               leagueCountCache,
               standingsTable: fixtureStandings,
               quiet: true,
+              matchMissDiagnostics,
             });
 
-            if (availability.isEligible) {
+            // Fix 6 — thin-data path: both teams valid at depth 2–5 but
+            // below 0.70. Predict with extra shrinkage toward the league
+            // average (flag-gated) instead of skipping; the prediction is
+            // capped at LOW conviction in calculateMarkets.
+            const isThinDataCandidate =
+              !availability.isEligible && availability.thinDataCandidate === true && thinDataEnabled;
+            const thinDataShrinkage = isThinDataCandidate
+              ? (6 - Math.min(5, Math.max(2, availability.effectiveMinDepth ?? 2))) * 0.1
+              : 0;
+
+            if (availability.isEligible || isThinDataCandidate) {
               const causalEloMap = await getCausalEloForDate(f.matchDate);
               if (options?.shouldCancel?.()) break;
               const enriched = this.predictFixtureUnified(
@@ -1730,6 +1814,7 @@ export class ServerEngine {
                   beforeDate: f.matchDate,
                   excludeFixtureId: f.id,
                   eloIsAlreadyCausal: true,
+                  thinDataShrinkage: thinDataShrinkage > 0 ? thinDataShrinkage : undefined,
                 }
               );
               if (enriched.prediction) {
@@ -1770,25 +1855,84 @@ export class ServerEngine {
               predictedChunk.push(enriched);
               if (collectFixtures) allEnriched.push(enriched);
               predictedCount++;
+              if (isThinDataCandidate) thinDataPredictedCount++;
             } else {
+              // Fix 7 — stop deleting predictions on a transient skip.
+              // A fixture that fails the gate keeps its existing
+              // prediction (marked stale, fail streak +1) on the first
+              // consecutive failure; it is deleted only on the second
+              // consecutive failure, or immediately once the fixture is
+              // finished/cancelled or its match date is > 7 days old.
+              // The streak lives on the stored prediction record itself
+              // (prediction.gateFailStreak) and resets whenever a fresh
+              // prediction is computed.
+              let keptStaleFixture: Fixture | null = null;
               if (hasExistingPred) {
-                clearUpcomingPredictionIds.push(f.id);
+                const statusUp = String(f.status || 'SCHEDULED').toUpperCase();
+                const isFinishedLike =
+                  statusUp === 'FINISHED' ||
+                  statusUp === 'FT' ||
+                  statusUp === 'AET' ||
+                  statusUp === 'AP' ||
+                  statusUp === 'POSTPONED' ||
+                  statusUp === 'CANCELLED' ||
+                  statusUp === 'CANCELED' ||
+                  statusUp === 'LIVE' ||
+                  (f as any).match_state === 'completed';
+                const agedOut =
+                  isFinishedLike || (Boolean(normMatchDate) && normMatchDate < getRelativeDateStr(-7));
+                if (!existingPredMap) {
+                  existingPredMap = predictionsDb.getPredictionsByIds(chunkIds);
+                }
+                const existing = existingPredMap.get(f.id) ?? existingPredMap.get(cleanId);
+                const prevStreak = existing?.prediction?.gateFailStreak ?? 0;
+                if (!agedOut && prevStreak < 1 && existing?.prediction) {
+                  existing.prediction.stalePrediction = true;
+                  existing.prediction.gateFailStreak = prevStreak + 1;
+                  staleKeptFixtures.push(existing);
+                  keptStaleFixture = existing;
+                  staleKeptCount++;
+                } else {
+                  clearUpcomingPredictionIds.push(f.id);
+                }
               } else if (cachedOdds && !f.marketOdds) {
                 unpredictedToUpdate.push({ ...fWithOdds, prediction: undefined });
               }
               if (collectFixtures) {
-                allEnriched.push({ ...fWithOdds, prediction: undefined });
+                allEnriched.push(
+                  keptStaleFixture ? { ...keptStaleFixture } : { ...fWithOdds, prediction: undefined }
+                );
               }
+              // Lossy-bucket fix (§8): record every cause that applies
+              // instead of counting each fixture once under
+              // missingTeamHistory. The buckets now overlap (their sum
+              // can exceed skippedCount); multiCause counts fixtures
+              // failing on 2+ causes. This changes accounting only —
+              // never the gate outcome.
               const missingSet = new Set(availability.missingFields);
+              let causeCount = 0;
               if (missingSet.has('home_historical_depth') || missingSet.has('away_historical_depth') || missingSet.has('team_info_or_league_standing_missing')) {
                 skipReasons.missingTeamHistory++;
-              } else if (availability.score < 0.70) {
-                skipReasons.below70Score++;
-              } else {
-                skipReasons.missingMetadata++;
+                causeCount++;
               }
-              skippedIds.push(f.id);
-              skippedCount++;
+              if (availability.score < 0.70) {
+                skipReasons.below70Score++;
+                causeCount++;
+              }
+              if (
+                missingSet.has('homeTeam_info_unavailable') ||
+                missingSet.has('awayTeam_info_unavailable') ||
+                missingSet.has('matchDate') ||
+                missingSet.has('league')
+              ) {
+                skipReasons.missingMetadata++;
+                causeCount++;
+              }
+              if (causeCount >= 2) skipReasons.multiCause++;
+              if (!keptStaleFixture) {
+                skippedIds.push(f.id);
+                skippedCount++;
+              }
             }
           } catch (fixtureErr: any) {
             loggerService.addLog({
@@ -1820,6 +1964,7 @@ export class ServerEngine {
           predictedChunk.length > 0 ||
           clearUpcomingPredictionIds.length > 0 ||
           unpredictedToUpdate.length > 0 ||
+          staleKeptFixtures.length > 0 ||
           (skippedIds.length > 0 && !options?.alreadyClearedUpcoming)
         ) {
           try {
@@ -1830,6 +1975,12 @@ export class ServerEngine {
               if (predictedChunk.length > 0) {
                 db.saveUpcomingFixturesSync(predictedChunk, { skipPredictionRecovery: true });
                 predictionsDb.savePredictionsSync(predictedChunk, { quiet: true });
+              }
+              if (staleKeptFixtures.length > 0) {
+                // Fix 7 — re-save kept-stale predictions so the bumped
+                // gateFailStreak / stalePrediction marker persists on
+                // the stored prediction record.
+                predictionsDb.savePredictionsSync(staleKeptFixtures, { quiet: true });
               }
               if (clearUpcomingPredictionIds.length > 0) {
                 db.clearPredictionsOnUpcomingFixtures(clearUpcomingPredictionIds);
@@ -1862,6 +2013,7 @@ export class ServerEngine {
         chunkScrapedMap.clear();
         predictedChunk.length = 0;
         unpredictedToUpdate.length = 0;
+        staleKeptFixtures.length = 0;
         newMeasurementsBatch.length = 0;
 
         processed += chunk.length;
@@ -1895,18 +2047,65 @@ export class ServerEngine {
 
     checkpointSqliteWal('PASSIVE');
 
+    // Fix 8 — aggregate the per-team matching-miss diagnostics recorded
+    // during the gate into run-level counters and a top-missed-names list.
+    // Diagnostic only; the cohort guard is untouched.
+    const topMatchingMisses: Array<{
+      team: string;
+      kind: 'cohort' | 'nameVariant';
+      candidate: string;
+      candidateCohort: string;
+      candidateMatches: number;
+    }> = [];
+    for (const d of matchMissDiagnostics.values()) {
+      if (d.cohortMismatches.length > 0) {
+        skipReasons.matchingMissCohort++;
+        const top = d.cohortMismatches[0];
+        topMatchingMisses.push({
+          team: d.teamName,
+          kind: 'cohort',
+          candidate: top.rawName,
+          candidateCohort: top.cohort,
+          candidateMatches: top.matchCount,
+        });
+      }
+      if (d.nameVariantMisses.length > 0) {
+        skipReasons.matchingMissNameVariant++;
+        const top = d.nameVariantMisses[0];
+        topMatchingMisses.push({
+          team: d.teamName,
+          kind: 'nameVariant',
+          candidate: top.rawName,
+          candidateCohort: top.cohort,
+          candidateMatches: top.matchCount,
+        });
+      }
+    }
+    topMatchingMisses.sort((a, b) => b.candidateMatches - a.candidateMatches);
+    const topMatchingMissesLogged = topMatchingMisses.slice(0, 10);
+    if (topMatchingMissesLogged.length > 0) {
+      console.warn(
+        `[ServerEngine] Matching misses (diagnostic only, cohort guard intact): ${topMatchingMissesLogged
+          .map((m) => `${m.team} (${m.kind} → ${m.candidate} [${m.candidateCohort}, ${m.candidateMatches} matches])`)
+          .join('; ')}`
+      );
+    }
+
     const skipBreakdownParts: string[] = [];
     if (skipReasons.missingTeamHistory > 0) skipBreakdownParts.push(`${skipReasons.missingTeamHistory} missing team history/standings`);
     if (skipReasons.below70Score > 0) skipBreakdownParts.push(`${skipReasons.below70Score} <70% data`);
     if (skipReasons.missingMetadata > 0) skipBreakdownParts.push(`${skipReasons.missingMetadata} missing metadata`);
     if (skipReasons.errors > 0) skipBreakdownParts.push(`${skipReasons.errors} errors`);
+    if (skipReasons.multiCause > 0) skipBreakdownParts.push(`${skipReasons.multiCause} multi-cause (buckets overlap)`);
     const skipBreakdownText = skipBreakdownParts.length > 0 ? `: ${skipBreakdownParts.join(', ')}` : '';
+    const staleKeptText = staleKeptCount > 0 ? `, ${staleKeptCount} kept stale (1st gate fail)` : '';
+    const thinDataText = thinDataPredictedCount > 0 ? `, ${thinDataPredictedCount} thin-data LOW` : '';
 
     loggerService.addLog({
       level: 'INFO',
       category: 'PREDICTION',
       source: 'ServerEngine',
-      message: `All-market & combo prediction update completed for ${validFixtures.length} matches: ${predictedCount} predicted (${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data), ${skippedCount} skipped${skipBreakdownText}`,
+      message: `All-market & combo prediction update completed for ${validFixtures.length} matches: ${predictedCount} predicted (${melbetOddsCount} w/ Melbet odds, ${highData90Count} >=90% data${thinDataText}), ${skippedCount} skipped${skipBreakdownText}${staleKeptText}`,
       details: {
         total: validFixtures.length,
         predictedCount,
@@ -1914,7 +2113,14 @@ export class ServerEngine {
         melbetOddsCount,
         highData90Count,
         simplexNormalizedCount,
+        staleKeptCount,
+        thinDataPredictedCount,
         skipReasons,
+        matchingMisses: {
+          cohort: skipReasons.matchingMissCohort,
+          nameVariant: skipReasons.matchingMissNameVariant,
+          top: topMatchingMissesLogged,
+        },
       },
     });
 
@@ -1924,6 +2130,8 @@ export class ServerEngine {
       melbetOddsCount,
       highData90Count,
       simplexNormalizedCount,
+      staleKeptCount,
+      thinDataPredictedCount,
       fixtures: allEnriched,
     };
   }

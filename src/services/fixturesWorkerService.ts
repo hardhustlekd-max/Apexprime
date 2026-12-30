@@ -1883,6 +1883,14 @@ class FixturesWorkerService {
       const mostLikelyMarketKey = ml?.marketKey ? normalizeMarketKey(ml.marketKey) : undefined;
       const convictionTier = ml?.convictionTier;
 
+      // Fix 6 (skipped matches) — thin-data predictions (depth 2–5, shrunk
+      // toward the league average) are capped at LOW conviction and must
+      // never enter featured accumulators, including via fallback passes.
+      if (f.prediction?.thinDataShrunk === true) {
+        gateFunnel.rejectedDataQuality++;
+        continue;
+      }
+
       // Melbet odds present (required for the >=1.20 odds selection rule)
       if (!rec.marketOdds || rec.marketOdds.provider !== 'MELBET') {
         gateFunnel.rejectedOddsUnavailable++;

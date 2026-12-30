@@ -169,8 +169,12 @@ function getPredictionStepTitles(resetData: boolean): string[] {
   ];
 }
 
-export const FULL_SYNC_MAX_DURATION_MS = 16 * 60 * 1000; // 16 min cap for parallel 4-stage global sync + predictions
-export const PREDICTION_JOB_MAX_DURATION_MS = 16 * 60 * 1000; // 16 min cap for huge fixture lists
+// 90-min safety watchdogs (were 16-min hard caps): the job watchdog and boot
+// recovery treat a job older than this as expired/runaway and fail it
+// gracefully with a log line. They are runaway guards, not coverage caps —
+// the lanes below are bounded by them instead of by per-lane minute caps.
+export const FULL_SYNC_MAX_DURATION_MS = 90 * 60 * 1000; // 90 min safety watchdog for parallel 4-stage global sync + predictions
+export const PREDICTION_JOB_MAX_DURATION_MS = 90 * 60 * 1000; // 90 min safety watchdog for huge fixture lists
 export const JOB_INACTIVITY_TIMEOUT_MS = 120 * 1000; // 120s without progress/heartbeat = stalled
 const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 5000;
@@ -1090,7 +1094,7 @@ export class SyncJobService {
             'running',
             true
           );
-          await this.runStepWithTimeout(jobId, 'Database purge', 25_000, async () => {
+          await this.runStepWithTimeout(jobId, 'Database purge', 120_000, async () => {
             await db.clearAllData(options.resetRawFeeds ?? true, 'fullsync');
             await predictionsDb.clearAll('fullsync');
             flashscoreScraperService.clearCaches();
@@ -1112,7 +1116,7 @@ export class SyncJobService {
             'running',
             true
           );
-          await this.runStepWithTimeout(jobId, 'Stale match reconciliation', 25_000, () =>
+          await this.runStepWithTimeout(jobId, 'Stale match reconciliation', 120_000, () =>
             predictionsDb.reconcileStaleMatches()
           );
           this.recordStepAction(jobId, 1, 'reconcile', 'Existing records verified & reconciled (merge mode)', 'done', true);
@@ -1133,7 +1137,9 @@ export class SyncJobService {
       let historicalMatchesCount = 0;
 
       if (shouldSkipStep(2)) {
-        upcoming = db.getUpcomingFixtures({ skipSort: true, limit: 4000 });
+        // No row limit: db.getUpcomingFixtures defaults to 100000 rows, which
+        // is the safety bound; the old limit: 4000 silently dropped fixtures.
+        upcoming = db.getUpcomingFixtures({ skipSort: true });
         historicalMatchesCount = db.getStatsSummary().totalMatches;
       } else {
         this.updateProgress(jobId, {
@@ -1160,8 +1166,11 @@ export class SyncJobService {
           });
         };
 
-        const melbetSchedScope = createScopedController(220_000, 'Melbet schedule discovery deadline reached');
-        const laneMelbet = this.runStepWithTimeout(jobId, 'Melbet upcoming discovery', 230_000, async () => {
+        // Discovery-lane safety watchdogs (were ~3.7-min hard caps that could
+        // truncate schedule/history discovery mid-run); the 90-min job
+        // watchdog is the real bound.
+        const melbetSchedScope = createScopedController(900_000, 'Melbet schedule discovery deadline reached');
+        const laneMelbet = this.runStepWithTimeout(jobId, 'Melbet upcoming discovery', 910_000, async () => {
           const fixtures = await melbetOddsService.scrapeUpcomingFixtures({
             forceRefresh: true,
             manualFullSync: true,
@@ -1193,11 +1202,11 @@ export class SyncJobService {
               'warn',
               true
             );
-            return db.getUpcomingFixtures({ skipSort: true, limit: 4000 });
+            return db.getUpcomingFixtures({ skipSort: true });
           })
           .finally(() => melbetSchedScope.cleanup());
 
-        const laneFlashscore = this.runStepWithTimeout(jobId, 'Flashscore discovery & 7d history', 220_000, async () => {
+        const laneFlashscore = this.runStepWithTimeout(jobId, 'Flashscore discovery & 7d history', 910_000, async () => {
           await flashscoreScraperService.syncUpcomingFlashscoreMatches({
             shouldStop: () => this.isTerminated(jobId),
           });
@@ -1243,7 +1252,7 @@ export class SyncJobService {
         if (melbetSettled.status === 'fulfilled' && Array.isArray(melbetSettled.value) && melbetSettled.value.length > 0) {
           upcoming = melbetSettled.value;
         } else if (upcoming.length === 0) {
-          upcoming = db.getUpcomingFixtures({ skipSort: true, limit: 4000 });
+          upcoming = db.getUpcomingFixtures({ skipSort: true });
         }
 
         if (this.isTerminated(jobId)) return;
@@ -1310,10 +1319,11 @@ export class SyncJobService {
               }
               const lowAlignment = Array.from(leagueStats.values())
                 .filter((l) => l.total > 0 && l.aligned / l.total < 0.35)
-                .sort((a, b) => b.total - a.total || b.pop - a.pop)
-                .slice(0, runtimeConstraints.isLowMemoryMode ? 22 : 30);
+                .sort((a, b) => b.total - a.total || b.pop - a.pop);
+              // No per-run league cap (was top 22/30): every low-alignment
+              // league is attempted, bounded only by the safety deadline below.
 
-              const alignDeadline = Date.now() + 35_000;
+              const alignDeadline = Date.now() + 120_000;
               for (let i = 0; i < lowAlignment.length; i += 4) {
                 if (this.isTerminated(jobId) || Date.now() >= alignDeadline) break;
                 await Promise.allSettled(
@@ -1344,17 +1354,20 @@ export class SyncJobService {
             }
           })();
 
-          const backfillDeadlineMs = runtimeConstraints.isLowMemoryMode ? 70_000 : 85_000;
+          // No maxLeagues cap and no 70s/85s backfill deadline: the service
+          // ranks thin archives by deficit and rotates a persisted cursor so
+          // leagues beyond the old top-32/42 cut are reached on later syncs.
+          // The 20-min deadline below is a safety watchdog only, and the
+          // step timeout sits above it.
           const backfillTask = this.runStepWithTimeout(
             jobId,
             'Active league archive backfill',
-            backfillDeadlineMs + 5_000,
+            25 * 60 * 1000,
             () =>
               flashscoreScraperService.syncHistoricalArchivesForUpcomingLeagues(upcoming, {
-                maxLeagues: runtimeConstraints.isLowMemoryMode ? 32 : 42,
                 minHistoricalThreshold: 50,
                 maxSeasons: 2,
-                deadlineMs: backfillDeadlineMs,
+                deadlineMs: 20 * 60 * 1000,
                 shouldStop: () => this.isTerminated(jobId),
               })
           ).catch((bfErr: any) => {
@@ -1430,15 +1443,19 @@ export class SyncJobService {
           });
         };
 
-        // Lane A: Melbet Odds (isolated AbortController + strict budget)
+        // Lane A: Melbet Odds — budget is the remaining 90-min job watchdog
+        // minus a Stage 4 reserve. The old 3.5-min (low-memory) / 5.5-min
+        // cap truncated odds for the tail of the fixture list; there is no
+        // per-fixture or per-lane minute cap any more. Per-league batching
+        // already happens inside prefetchOddsForUpcomingFixtures via the
+        // top-listing games preload (one GetChampZip-style fetch covering
+        // the top 1000 games) before per-fixture GetGameZip fallbacks.
         const maxJobEndAt = job.startTime + FULL_SYNC_MAX_DURATION_MS;
         const reserveForStage4Ms = 105_000;
         const remainingBudgetMs = Math.max(45_000, maxJobEndAt - Date.now() - reserveForStage4Ms);
-        const melbetCapMs = runtimeConstraints.isLowMemoryMode ? 3.5 * 60_000 : 5.5 * 60_000;
         const melbetTimeoutMs = Math.min(
           Math.max(90_000, upcoming.length * 400),
-          remainingBudgetMs,
-          melbetCapMs
+          remainingBudgetMs
         );
         const melbetScope = createScopedController(
           Math.max(40_000, melbetTimeoutMs - 5_000),
@@ -1518,9 +1535,13 @@ export class SyncJobService {
 
         // Lane B: Flashscore serialized sub-pipeline (prevents origin 429s)
         const laneFlashscoreEnrich = (async () => {
-          // B1. League Standings (0 -> 0.35) with abort signal + deadline + circuit breaker + fresh skip
+          // B1. League Standings (0 -> 0.35) with abort signal + circuit breaker + fresh skip.
+          // The 20-min timeout is a safety watchdog only (was an 80s/115s
+          // hard cap); no maxHtmlTargets is passed any more, so
+          // syncAllCatalogStandings rotates HTML-only targets across syncs
+          // via a persisted cursor instead of stopping at 24/50.
           if (!this.isTerminated(jobId)) {
-            const standingsSoftTimeoutMs = runtimeConstraints.isLowMemoryMode ? 80_000 : 115_000;
+            const standingsSoftTimeoutMs = 20 * 60 * 1000;
             const standingsScope = createScopedController(
               standingsSoftTimeoutMs,
               'Standings sync deadline reached'
@@ -1552,7 +1573,6 @@ export class SyncJobService {
                     signal: standingsScope.controller.signal,
                     deadlineMs: standingsScope.deadlineMs,
                     skipFreshMs: options.resetDatabase ? 0 : 6 * 3600_000,
-                    maxHtmlTargets: runtimeConstraints.isLowMemoryMode ? 24 : 50,
                   }
                 )
             )
@@ -1594,18 +1614,20 @@ export class SyncJobService {
             emitStage3Progress();
           }
 
-          // B2. H2H & Recent Form (0.35 -> 0.65)
+          // B2. H2H & Recent Form (0.35 -> 0.65) — no fixture cap (was 450
+          // priority fixtures) and a 20-min safety watchdog (was 90s), so
+          // H2H is prefetched for all upcoming fixtures.
           if (!this.isTerminated(jobId)) {
             laneSummaries.fs = 'H2H & form';
-            this.recordStepAction(jobId, 3, 'h2h', `Hydrating H2H & form (${Math.min(450, upcoming.length)} priority matches)`, 'running', true);
+            this.recordStepAction(jobId, 3, 'h2h', `Hydrating H2H & form (all ${upcoming.length.toLocaleString()} upcoming matches)`, 'running', true);
             h2hHydrated = await this.runStepWithTimeout(
               jobId,
               'H2H prefetch',
-              90_000,
+              20 * 60 * 1000,
               () =>
                 flashscoreScraperService.prefetchH2HForUpcomingFixtures(
                   upcoming,
-                  450,
+                  0,
                   runtimeConstraints.isLowMemoryMode ? 4 : 6,
                   () => this.isTerminated(jobId)
                 )
@@ -1626,10 +1648,12 @@ export class SyncJobService {
             emitStage3Progress();
           }
 
-          // B3. Shot Telemetry (0.65 -> 0.95) with abort signal + deadline + worker pool + circuit breaker
+          // B3. Shot Telemetry (0.65 -> 0.95) with abort signal + worker pool + circuit breaker.
+          // No team cap (was 40/70) and no fixture-window cap; the 10-min
+          // timeout is a safety watchdog only (was 30s/38s).
           if (!this.isTerminated(jobId)) {
             laneSummaries.fs = 'shots';
-            const shotSoftTimeoutMs = runtimeConstraints.isLowMemoryMode ? 30_000 : 38_000;
+            const shotSoftTimeoutMs = 10 * 60 * 1000;
             const shotScope = createScopedController(shotSoftTimeoutMs, 'Shot telemetry deadline reached');
             let shotMeta = {
               enriched: 0,
@@ -1646,9 +1670,10 @@ export class SyncJobService {
               () =>
                 flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(
                   upcoming,
-                  runtimeConstraints.isLowMemoryMode ? 40 : 70,
+                  0,
                   runtimeConstraints.scraperMaxConcurrency,
                   {
+                    fixtureWindowLimit: 0,
                     shouldStop: () => this.isTerminated(jobId) || Date.now() >= shotScope.deadlineMs,
                     signal: shotScope.controller.signal,
                     deadlineMs: shotScope.deadlineMs,
@@ -1703,7 +1728,7 @@ export class SyncJobService {
             liveScores = await this.runStepWithTimeout(
               jobId,
               'Live scores scrape',
-              20_000,
+              60_000,
               () => flashscoreScraperService.getLiveScores()
             ).catch((liveErr: any) => {
               logSyncError('ERROR', 'SCRAPER', 'Stage 3 Live Scores Scrape', liveErr);
@@ -1717,6 +1742,74 @@ export class SyncJobService {
 
         await Promise.allSettled([laneMelbetOdds, laneFlashscoreEnrich]);
         if (this.isTerminated(jobId)) return;
+
+        // Second cheap odds pass, before Stage 4 gates on the data:
+        // prefetchOddsForUpcomingFixtures only processes fixtures still
+        // missing/expired Melbet odds, so re-running it over the
+        // still-odds-less subset retries whatever the first lane missed
+        // (scope abort, transient failure). No gate-failure list is
+        // reachable here — recalculateUpcomingFromDbInChunks returns only
+        // skippedCount, not fixture ids — so "still missing odds" is the
+        // proxy for "failed the gate for want of odds".
+        if (isSqliteEnabled() && upcoming.length > 0) {
+          try {
+            const oddsFixtureIds = db.getMelbetOddsFixtureIds(upcoming.map((f) => f.id));
+            const stillMissingOdds = upcoming.filter((f) => {
+              const cid = cleanFixtureId(f.id);
+              return !(
+                oddsFixtureIds.has(cid) ||
+                oddsFixtureIds.has(f.id) ||
+                f.marketOdds?.provider === 'MELBET'
+              );
+            });
+            if (stillMissingOdds.length > 0) {
+              const secondPassBudgetMs = Math.max(
+                45_000,
+                job.startTime + FULL_SYNC_MAX_DURATION_MS - Date.now() - reserveForStage4Ms
+              );
+              const secondScope = createScopedController(
+                Math.max(40_000, secondPassBudgetMs - 5_000),
+                'Stage 3 Melbet odds second pass budget reached'
+              );
+              try {
+                const secondCount = await this.runStepWithTimeout(
+                  jobId,
+                  'Melbet market odds second pass',
+                  secondPassBudgetMs,
+                  () =>
+                    melbetOddsService.prefetchOddsForUpcomingFixtures(
+                      stillMissingOdds,
+                      0,
+                      runtimeConstraints.scraperMaxConcurrency,
+                      undefined,
+                      {
+                        forceRefreshAll: isResetMode,
+                        skipPredictionSync: true,
+                        shouldStop: () =>
+                          this.isTerminated(jobId) || Date.now() >= secondScope.deadlineMs,
+                        signal: secondScope.controller.signal,
+                      }
+                    )
+                );
+                oddsCaptured += secondCount;
+                this.recordStepAction(
+                  jobId,
+                  3,
+                  'melbet-odds',
+                  `Melbet odds second pass: ${stillMissingOdds.length} still missing, ${secondCount} more captured (${oddsCaptured} total)`,
+                  'done',
+                  true
+                );
+              } finally {
+                secondScope.cleanup();
+              }
+            }
+          } catch (secondOddsErr: any) {
+            logSyncError('WARN', 'SCRAPER', 'Stage 3 Melbet Odds Second Pass', secondOddsErr, {
+              oddsCaptured,
+            });
+          }
+        }
 
         this.updateProgress(jobId, {
           progress: 82,
@@ -1736,7 +1829,7 @@ export class SyncJobService {
         liveScores = await this.runStepWithTimeout(
           jobId,
           'Live scores scrape',
-          20_000,
+          60_000,
           () => flashscoreScraperService.getLiveScores()
         ).catch((liveErr: any) => {
           logSyncError('WARN', 'SCRAPER', 'Stage 3 Live Scores Scrape (Skipped)', liveErr);
@@ -1842,7 +1935,7 @@ export class SyncJobService {
             stage4CalProfile = await this.runStepWithTimeout(
               jobId,
               'Probability calibration',
-              110_000,
+              600_000,
               () =>
                 ServerEngine.ensureCalibrationProfileFreshAsync(freshVol.allMatches, {
                   onProgress: (text) => {
@@ -1925,7 +2018,10 @@ export class SyncJobService {
                       });
                     },
                     {
-                      skipRemoteH2H: true,
+                      // H2H fetch enabled in the prediction loop (was
+                      // skipRemoteH2H: true, so fixtures outside the
+                      // prefetch never got the 0.06 H2H pillar).
+                      skipRemoteH2H: false,
                       alreadyClearedUpcoming: false,
                       collectFixtures: false,
                       shouldCancel: () => this.isTerminated(jobId),
@@ -2238,7 +2334,7 @@ export class SyncJobService {
         });
         this.recordStepAction(jobId, 2, 'reset-slate', 'Clearing prior prediction slate, market values & caches', 'running', true);
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        await this.runStepWithTimeout(jobId, 'Resetting existing prediction data', 90_000, async () => {
+        await this.runStepWithTimeout(jobId, 'Resetting existing prediction data', 300_000, async () => {
           await predictionsDb.clearPredictions('all', 'reset_predictions');
           db.clearAllPredictionData();
         });
@@ -2247,7 +2343,9 @@ export class SyncJobService {
 
       if (this.isTerminated(jobId)) return;
 
-      // Step 2: Hydrate fresh Melbet odds (respecting kickoff-proximity TTLs) + bounded H2H context BEFORE calculating predictions
+      // Step 2: Hydrate fresh Melbet odds (respecting kickoff-proximity TTLs) + H2H context BEFORE calculating predictions.
+      // No fixture caps here any more (odds were capped at 120 fixtures /
+      // 35s, H2H at 450 / 75s); the 10/20-min timeouts are safety watchdogs.
       if (isScrapingEnabled() && isSqliteEnabled() && !this.isTerminated(jobId)) {
         this.updateProgress(jobId, {
           progress: 18,
@@ -2261,11 +2359,11 @@ export class SyncJobService {
         await this.runStepWithTimeout(
           jobId,
           'Melbet odds hydration',
-          35_000,
+          10 * 60 * 1000,
           () =>
             melbetOddsService.prefetchOddsForUpcomingFixtures(
               upcoming,
-              120,
+              0,
               6,
               (_p, _t, fetched) => {
                 predOddsCaptured = fetched;
@@ -2299,12 +2397,12 @@ export class SyncJobService {
         this.recordStepAction(jobId, 2, 'hydrate-h2h', 'Hydrating missing H2H & recent team form profiles', 'running', true);
         const h2hHydrated = await this.runStepWithTimeout(
           jobId,
-          'Bounded H2H hydration',
-          75_000,
+          'H2H hydration',
+          20 * 60 * 1000,
           async () => {
             return flashscoreScraperService.prefetchH2HForUpcomingFixtures(
               upcoming,
-              450,
+              0,
               8,
               () => this.isTerminated(jobId)
             );
@@ -2347,7 +2445,7 @@ export class SyncJobService {
           'running',
           true
         );
-        await this.runStepWithTimeout(jobId, 'Refreshing upcoming prediction slate', 90_000, async () => {
+        await this.runStepWithTimeout(jobId, 'Refreshing upcoming prediction slate', 300_000, async () => {
           await predictionsDb.clearPredictions('upcoming', 'update_predictions');
         });
         this.recordStepAction(
@@ -2428,7 +2526,9 @@ export class SyncJobService {
               });
             },
             {
-              skipRemoteH2H: true,
+              // H2H fetch enabled in the prediction loop (was
+              // skipRemoteH2H: true — see the Stage 4 call site above).
+              skipRemoteH2H: false,
               alreadyClearedUpcoming: true,
               collectFixtures: false,
               shouldCancel: () => this.isTerminated(jobId),

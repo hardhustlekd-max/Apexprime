@@ -87,8 +87,12 @@ export const runtimeConstraints = {
   // non-low-memory mode; freshness is still guarded by the signature check in
   // ServerEngine.getUnifiedHistoricalUniverse (any DB change invalidates it).
   historicalUniverseTtlMs: 10 * 60 * 1000,
-  scraperMaxConcurrency: isLowMemoryMode ? 1 : 6,
-  hydrationBatchLimit: isLowMemoryMode ? 1 : 6,
+  // Ingestion caps raised (skipped-matches fix): low-memory concurrency 1 -> 3
+  // so the odds/H2H/standings lanes are not serialized to a single request.
+  // The memory governor (soft/hard/critical RSS ratios + heap limit above)
+  // is untouched and still sheds load under pressure.
+  scraperMaxConcurrency: isLowMemoryMode ? 3 : 6,
+  hydrationBatchLimit: isLowMemoryMode ? 3 : 6,
   sqlitePageCacheKB: isLowMemoryMode ? 3072 : 49152,
   sqliteMmapBytes: 0,
   sqliteTempStore: isLowMemoryMode ? 'FILE' : 'MEMORY',

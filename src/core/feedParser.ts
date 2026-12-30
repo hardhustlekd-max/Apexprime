@@ -652,6 +652,200 @@ function pushBucketItem<T>(map: Map<string, TeamIndexEntry<T>[]>, key: string, i
 }
 
 /**
+ * Builds (once per universe array, WeakMap-cached) the cohort-isolated
+ * team index used by getTeamHistoricalMatches and by
+ * diagnoseTeamHistoryMiss (Fix 8). Extracted so the diagnostic can reuse
+ * the exact same buckets instead of rebuilding them.
+ */
+function getOrBuildTeamUniverseIndex<
+  T extends { homeTeam: string; awayTeam: string; div?: string; leagueName?: string; stage?: string }
+>(allMatches: T[]): TeamUniverseIndex<T> {
+  let index = teamUniverseIndexCache.get(allMatches) as TeamUniverseIndex<T> | undefined;
+  if (index) return index;
+
+  const byKey = new Map<string, TeamIndexEntry<T>>();
+  const byCohort = new Map<TeamCategory, TeamCohortBucket<T>>();
+
+  const getOrCreateCohortBucket = (cohort: TeamCategory): TeamCohortBucket<T> => {
+    let cb = byCohort.get(cohort);
+    if (!cb) {
+      cb = {
+        byCompact: new Map(),
+        byCanonicalCompact: new Map(),
+        byCoreCompact: new Map(),
+        byToken: new Map(),
+        byHead5: new Map(),
+        byGram5: new Map(),
+      };
+      byCohort.set(cohort, cb);
+    }
+    return cb;
+  };
+
+  const addMatchForTeam = (raw: string, match: T) => {
+    if (!raw) return;
+    const cohort = resolveTeamCohort(raw, {
+      div: match.div,
+      leagueName: match.leagueName,
+      stage: match.stage,
+    });
+    const bucketKey = `${cohort}::${raw}`;
+    let entry = byKey.get(bucketKey);
+    if (!entry) {
+      const baseProfile = getTeamProfile(raw);
+      if (!baseProfile) return;
+      const profile: TeamProfile =
+        baseProfile.category === cohort ? baseProfile : { ...baseProfile, category: cohort };
+      entry = { rawName: raw, profile, matches: [] };
+      byKey.set(bucketKey, entry);
+
+      const cb = getOrCreateCohortBucket(cohort);
+      pushBucketItem(cb.byCompact, profile.compact, entry);
+      if (profile.canonicalCompact) pushBucketItem(cb.byCanonicalCompact, profile.canonicalCompact, entry);
+      if (profile.coreCompact) pushBucketItem(cb.byCoreCompact, profile.coreCompact, entry);
+      for (let t = 0; t < profile.canonicalTokens.length; t++) {
+        pushBucketItem(cb.byToken, profile.canonicalTokens[t], entry);
+      }
+      if (profile.compact.length >= 5) {
+        pushBucketItem(cb.byHead5, profile.compact.slice(0, 5), entry);
+        const maxStart = profile.compact.length - 5;
+        for (let g = 0; g <= maxStart; g++) {
+          pushBucketItem(cb.byGram5, profile.compact.slice(g, g + 5), entry);
+        }
+      }
+    }
+    const list = entry.matches;
+    if (list[list.length - 1] !== match) {
+      list.push(match);
+    }
+  };
+
+  for (let i = 0; i < allMatches.length; i++) {
+    const m = allMatches[i];
+    addMatchForTeam(m.homeTeam, m);
+    if (m.awayTeam !== m.homeTeam) {
+      addMatchForTeam(m.awayTeam, m);
+    }
+  }
+
+  index = {
+    byCohort,
+    resultCache: new Map<string, T[]>(),
+  };
+  teamUniverseIndexCache.set(allMatches, index);
+  return index;
+}
+
+export interface TeamHistoryMissCandidate {
+  rawName: string;
+  cohort: TeamCategory;
+  matchCount: number;
+  score: number;
+}
+
+export interface TeamHistoryMissDiagnosis {
+  teamName: string;
+  targetCohort: TeamCategory;
+  sameCohortDepth: number;
+  /** Same compact/canonical name exists under a different cohort (e.g.
+   * the fixture's competition text classifies it senior while its
+   * history is bucketed youth, or vice versa). The cohort guard is
+   * working as designed — count these, never merge them. */
+  cohortMismatches: TeamHistoryMissCandidate[];
+  /** A variant name that scores > 0 once the cohort guard is ignored —
+   * history the normal lookup missed only because of the cohort split. */
+  nameVariantMisses: TeamHistoryMissCandidate[];
+}
+
+/**
+ * Fix 8 (skipped matches) — diagnostic only. For a team whose
+ * same-cohort history lookup returns 0, checks whether history exists
+ * under a different cohort or a variant name. Uses the same bucket keys
+ * as getTeamHistoricalMatches, scoring candidates with the cohort
+ * overridden to the target's cohort (scoreTeamProfiles itself returns 0
+ * across categories, so the override is what makes the comparison
+ * possible). Never broadens matching: callers must only count/log the
+ * result, never feed it back into depth.
+ */
+export function diagnoseTeamHistoryMiss<
+  T extends { homeTeam: string; awayTeam: string; div?: string; leagueName?: string; stage?: string }
+>(
+  teamName: string,
+  allMatches: T[],
+  competitionContext?: CompetitionContext | string | null
+): TeamHistoryMissDiagnosis | null {
+  if (!teamName || !allMatches || allMatches.length === 0) return null;
+  const sameCohortDepth = getTeamHistoricalMatches(teamName, allMatches, competitionContext).length;
+  const targetCohort = resolveTeamCohort(teamName, competitionContext);
+  const baseTargetProfile = getTeamProfile(teamName);
+  if (!baseTargetProfile) return null;
+  const targetProfile: TeamProfile =
+    baseTargetProfile.category === targetCohort
+      ? baseTargetProfile
+      : { ...baseTargetProfile, category: targetCohort };
+
+  const index = getOrBuildTeamUniverseIndex(allMatches);
+  const candidates = new Set<TeamIndexEntry<T>>();
+  const collectFrom = (cb: TeamCohortBucket<T>) => {
+    const collect = (arr?: TeamIndexEntry<T>[]) => {
+      if (!arr) return;
+      for (let i = 0; i < arr.length; i++) candidates.add(arr[i]);
+    };
+    collect(cb.byCompact.get(targetProfile.compact));
+    if (targetProfile.canonicalCompact) collect(cb.byCanonicalCompact.get(targetProfile.canonicalCompact));
+    if (targetProfile.coreCompact) collect(cb.byCoreCompact.get(targetProfile.coreCompact));
+    for (let i = 0; i < targetProfile.canonicalTokens.length; i++) {
+      collect(cb.byToken.get(targetProfile.canonicalTokens[i]));
+    }
+    if (targetProfile.compact.length >= 5) {
+      collect(cb.byGram5.get(targetProfile.compact.slice(0, 5)));
+      const maxStart = targetProfile.compact.length - 5;
+      for (let g = 0; g <= maxStart; g++) {
+        collect(cb.byHead5.get(targetProfile.compact.slice(g, g + 5)));
+      }
+    }
+  };
+
+  for (const [cohort, cb] of index.byCohort) {
+    if (cohort === targetCohort) continue;
+    collectFrom(cb);
+  }
+
+  const cohortMismatches: TeamHistoryMissCandidate[] = [];
+  const nameVariantMisses: TeamHistoryMissCandidate[] = [];
+  for (const item of candidates) {
+    // Score ignoring the cohort split: the candidate's own cohort is
+    // replaced by the target's so scoreTeamProfiles can compare names.
+    const crossProfile: TeamProfile =
+      item.profile.category === targetCohort ? item.profile : { ...item.profile, category: targetCohort };
+    const score = scoreTeamProfiles(targetProfile, crossProfile);
+    if (score <= 0) continue;
+    const cand: TeamHistoryMissCandidate = {
+      rawName: item.rawName,
+      cohort: item.profile.category,
+      matchCount: item.matches.length,
+      score,
+    };
+    const sameName =
+      item.profile.compact === targetProfile.compact ||
+      (Boolean(item.profile.canonicalCompact) && item.profile.canonicalCompact === targetProfile.canonicalCompact);
+    if (sameName) cohortMismatches.push(cand);
+    else nameVariantMisses.push(cand);
+  }
+  const byCount = (a: TeamHistoryMissCandidate, b: TeamHistoryMissCandidate) =>
+    b.matchCount - a.matchCount || b.score - a.score;
+  cohortMismatches.sort(byCount);
+  nameVariantMisses.sort(byCount);
+  return {
+    teamName,
+    targetCohort,
+    sameCohortDepth,
+    cohortMismatches: cohortMismatches.slice(0, 3),
+    nameVariantMisses: nameVariantMisses.slice(0, 3),
+  };
+}
+
+/**
  * Fast WeakMap-indexed team historical match lookup with strict cohort isolation
  * (Senior vs Women vs U17/U19/U21/U23 Youth vs Reserve B/II/Atletic/Castilla vs Small-Sided).
  */
@@ -664,79 +858,7 @@ export function getTeamHistoricalMatches<
 ): T[] {
   if (!teamName || !allMatches || allMatches.length === 0) return [];
 
-  let index = teamUniverseIndexCache.get(allMatches) as TeamUniverseIndex<T> | undefined;
-  if (!index) {
-    const byKey = new Map<string, TeamIndexEntry<T>>();
-    const byCohort = new Map<TeamCategory, TeamCohortBucket<T>>();
-
-    const getOrCreateCohortBucket = (cohort: TeamCategory): TeamCohortBucket<T> => {
-      let cb = byCohort.get(cohort);
-      if (!cb) {
-        cb = {
-          byCompact: new Map(),
-          byCanonicalCompact: new Map(),
-          byCoreCompact: new Map(),
-          byToken: new Map(),
-          byHead5: new Map(),
-          byGram5: new Map(),
-        };
-        byCohort.set(cohort, cb);
-      }
-      return cb;
-    };
-
-    const addMatchForTeam = (raw: string, match: T) => {
-      if (!raw) return;
-      const cohort = resolveTeamCohort(raw, {
-        div: match.div,
-        leagueName: match.leagueName,
-        stage: match.stage,
-      });
-      const bucketKey = `${cohort}::${raw}`;
-      let entry = byKey.get(bucketKey);
-      if (!entry) {
-        const baseProfile = getTeamProfile(raw);
-        if (!baseProfile) return;
-        const profile: TeamProfile =
-          baseProfile.category === cohort ? baseProfile : { ...baseProfile, category: cohort };
-        entry = { rawName: raw, profile, matches: [] };
-        byKey.set(bucketKey, entry);
-
-        const cb = getOrCreateCohortBucket(cohort);
-        pushBucketItem(cb.byCompact, profile.compact, entry);
-        if (profile.canonicalCompact) pushBucketItem(cb.byCanonicalCompact, profile.canonicalCompact, entry);
-        if (profile.coreCompact) pushBucketItem(cb.byCoreCompact, profile.coreCompact, entry);
-        for (let t = 0; t < profile.canonicalTokens.length; t++) {
-          pushBucketItem(cb.byToken, profile.canonicalTokens[t], entry);
-        }
-        if (profile.compact.length >= 5) {
-          pushBucketItem(cb.byHead5, profile.compact.slice(0, 5), entry);
-          const maxStart = profile.compact.length - 5;
-          for (let g = 0; g <= maxStart; g++) {
-            pushBucketItem(cb.byGram5, profile.compact.slice(g, g + 5), entry);
-          }
-        }
-      }
-      const list = entry.matches;
-      if (list[list.length - 1] !== match) {
-        list.push(match);
-      }
-    };
-
-    for (let i = 0; i < allMatches.length; i++) {
-      const m = allMatches[i];
-      addMatchForTeam(m.homeTeam, m);
-      if (m.awayTeam !== m.homeTeam) {
-        addMatchForTeam(m.awayTeam, m);
-      }
-    }
-
-    index = {
-      byCohort,
-      resultCache: new Map<string, T[]>(),
-    };
-    teamUniverseIndexCache.set(allMatches, index);
-  }
+  const index = getOrBuildTeamUniverseIndex(allMatches);
 
   const targetCohort = resolveTeamCohort(teamName, competitionContext);
   const cacheKey = `${targetCohort}::${teamName}`;

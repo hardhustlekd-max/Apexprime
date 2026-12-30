@@ -310,3 +310,46 @@ test('Monte Carlo 1X2 probabilities agree with the analytic matrix within MC err
   assert.ok(Math.abs(mc.awayWinProb - prediction.awayWinProb) < 0.06, `MC away ${mc.awayWinProb} vs matrix ${prediction.awayWinProb}`);
   assert.ok(Math.abs(mc.over25Prob - prediction.over25Prob) < 0.06, `MC O2.5 ${mc.over25Prob} vs matrix ${prediction.over25Prob}`);
 });
+
+test('thin-data shrinkage pulls attack strength toward the league average and marks the prediction (Fix 6)', () => {
+  // Alpha: 3 dominant wins; Beta: 3 heavy defeats; the rest of the league
+  // plays balanced 1-1 football so the league average is ~1.2 goals.
+  const thinHistory: HistoricalMatch[] = [
+    { id: 'thin_1', div: 'TEST', season: '2026', matchDate: '2026-06-01', homeTeam: 'Alpha FC', awayTeam: 'Gamma Town', fthg: 4, ftag: 0, ftr: 'H' },
+    { id: 'thin_2', div: 'TEST', season: '2026', matchDate: '2026-06-08', homeTeam: 'Beta United', awayTeam: 'Alpha FC', fthg: 0, ftag: 4, ftr: 'A' },
+    { id: 'thin_3', div: 'TEST', season: '2026', matchDate: '2026-06-15', homeTeam: 'Alpha FC', awayTeam: 'Delta City', fthg: 5, ftag: 1, ftr: 'H' },
+    { id: 'thin_4', div: 'TEST', season: '2026', matchDate: '2026-06-02', homeTeam: 'Beta United', awayTeam: 'Gamma Town', fthg: 0, ftag: 3, ftr: 'A' },
+    { id: 'thin_5', div: 'TEST', season: '2026', matchDate: '2026-06-09', homeTeam: 'Delta City', awayTeam: 'Beta United', fthg: 4, ftag: 1, ftr: 'H' },
+    { id: 'thin_6', div: 'TEST', season: '2026', matchDate: '2026-06-16', homeTeam: 'Beta United', awayTeam: 'Epsilon FC', fthg: 1, ftag: 4, ftr: 'A' },
+  ];
+  const fillerTeams = ['Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Rovers'];
+  for (let i = 0; i < 24; i++) {
+    const h = fillerTeams[i % fillerTeams.length];
+    const a = fillerTeams[(i + 1) % fillerTeams.length];
+    thinHistory.push({
+      id: `thin_f${i}`,
+      div: 'TEST',
+      season: '2026',
+      matchDate: `2026-05-${String((i % 28) + 1).padStart(2, '0')}`,
+      homeTeam: h,
+      awayTeam: a,
+      fthg: 1,
+      ftag: 1,
+      ftr: 'D',
+    });
+  }
+  const callOpts = { calibrationProfile: null };
+  const base = ApexEngine.predictMatch('Alpha FC', 'Beta United', thinHistory, DEFAULT_ENGINE_SETTINGS, null, thinHistory, undefined, null, undefined, null, { leagueId: 'TEST', leagueName: 'Test League' }, null, callOpts);
+  const shrunk = ApexEngine.predictMatch('Alpha FC', 'Beta United', thinHistory, DEFAULT_ENGINE_SETTINGS, null, thinHistory, undefined, null, undefined, null, { leagueId: 'TEST', leagueName: 'Test League' }, null, { ...callOpts, thinDataShrinkage: 0.4 });
+  assert.equal(base.prediction.thinDataShrunk, undefined);
+  assert.equal(shrunk.prediction.thinDataShrunk, true);
+  // Alpha's attack strength is well above the league average (1.0) on
+  // 3 dominant matches; extra shrinkage must pull it toward 1.0
+  // without flipping it below the average.
+  assert.ok(base.prediction.homeAttackStrength > 1.1, `base attack ${base.prediction.homeAttackStrength} should be well above 1.0`);
+  assert.ok(
+    shrunk.prediction.homeAttackStrength < base.prediction.homeAttackStrength,
+    `shrunk attack ${shrunk.prediction.homeAttackStrength} should be below base ${base.prediction.homeAttackStrength}`
+  );
+  assert.ok(shrunk.prediction.homeAttackStrength > 1.0, `shrunk attack ${shrunk.prediction.homeAttackStrength} should stay above the league average`);
+});

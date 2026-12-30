@@ -42,6 +42,14 @@ export const FRAGILE_BAND_KEYS = new Set<MarketOption['key']>([
   'COMBO_X_BTTS',
 ]);
 
+/**
+ * Fix 6 (skipped matches) — thin-data predictions (both teams depth 2–5,
+ * strengths shrunk toward the league average) get no pick unless the
+ * stats-EV edge clears this multiple of the normal per-market EV bar.
+ * The prediction itself is still shown, capped at LOW conviction.
+ */
+export const THIN_DATA_EV_MULTIPLIER = 2;
+
 const PAIR_COMPLEMENT: Partial<Record<MarketOption['key'], MarketOption['key']>> = {
   OVER_15: 'UNDER_15',
   UNDER_15: 'OVER_15',
@@ -344,6 +352,14 @@ export function calculatePredictionMarkets(
 } {
   const markets: MarketOption[] = [];
 
+  // Fix 6 — thin-data predictions are marked on the prediction by
+  // predictMatch (thinDataShrunk). They are capped at LOW conviction
+  // below and need THIN_DATA_EV_MULTIPLIER × the normal EV bar for a
+  // pick; they must never enter featured accumulators (LOW earns no
+  // conviction bonus there, and the fixturesWorker acca gate must skip
+  // LOW-tier legs — see the Fix 6 report note).
+  const isThinData = prediction.thinDataShrunk === true;
+
   // Downstream Risk & Staking Filter scaled by V_L
   const vL = Math.max(
     0.75,
@@ -448,6 +464,8 @@ export function calculatePredictionMarkets(
         passesMinOdds &&
         !EXCLUDED_TIP_KEYS.has(key) &&
         passesCoinFlipFloor &&
+        // Fix 6: thin-data picks need 2× the normal EV bar.
+        (!isThinData || evEdge >= minEvForKey * THIN_DATA_EV_MULTIPLIER) &&
         (!bestValueBet || evEdge > bestValueBet.evEdge)
       ) {
         bestValueBet = {
@@ -456,7 +474,7 @@ export function calculatePredictionMarkets(
           probability: evProb,
           marketOdds: decOdds,
           evEdge,
-          minEvRequired: minEvForKey,
+          minEvRequired: isThinData ? Number((minEvForKey * THIN_DATA_EV_MULTIPLIER).toFixed(4)) : minEvForKey,
           kellyFraction: kellyStakeFraction,
         };
       }
@@ -1052,6 +1070,13 @@ export function calculatePredictionMarkets(
     } else {
       convictionTier = 'SKIP';
       selectionReason = `Below ${activeRule.tierLabel} >=${Math.round(minMediumProb * 100)}% floor (${(p * 100).toFixed(1)}%, depth=${inferredMinDepth}); Skip advised`;
+    }
+
+    // Fix 6: thin-data predictions never reach ELITE/HIGH (or MEDIUM) —
+    // cap at LOW. SKIP stays SKIP (no pick either way).
+    if (isThinData && convictionTier !== 'SKIP') {
+      convictionTier = 'LOW';
+      selectionReason = `Thin-data prediction (depth=${inferredMinDepth}, strengths shrunk to league avg); low confidence`;
     }
 
     if (convictionTier === 'SKIP') {

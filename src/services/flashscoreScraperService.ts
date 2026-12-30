@@ -64,6 +64,46 @@ import {
   ScrapedRawMatch,
 } from '../core/feedParser.js';
 
+// Rotation cursors for tail coverage (skipped-matches fix): persisted in the
+// existing app_settings kv store (no new table). Each cursor records the last
+// league attempted, so the next sync starts after it and leagues beyond an
+// old top-N cut are reached within N syncs instead of being re-ranked out.
+const BACKFILL_ROTATION_CURSOR_KEY = 'backfill_rotation_cursor_v1';
+const STANDINGS_ROTATION_CURSOR_KEY = 'standings_rotation_cursor_v1';
+
+function readRotationCursor(key: string): string | null {
+  try {
+    const raw = db.getAppSettingJson<{ lastLeagueCode?: string }>(key);
+    const code = typeof raw?.lastLeagueCode === 'string' ? raw.lastLeagueCode.toLowerCase().trim() : '';
+    return code || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeRotationCursor(key: string, leagueCode: string): void {
+  try {
+    db.setAppSettingJson(key, {
+      lastLeagueCode: leagueCode.toLowerCase(),
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {}
+}
+
+// Round-robin rotation: start the list just after the cursor league (wrapping
+// around), so a sync cut short by its safety watchdog still covers a
+// different slice next time. Returns the list unchanged when there is no
+// usable cursor.
+function rotateListAfterCursor<T>(
+  list: T[],
+  codeOf: (item: T) => string,
+  cursorCode: string | null
+): T[] {
+  if (!cursorCode || list.length <= 1) return list;
+  const idx = list.findIndex((item) => codeOf(item) === cursorCode);
+  if (idx < 0 || idx === list.length - 1) return list;
+  return [...list.slice(idx + 1), ...list.slice(0, idx + 1)];
+}
 
 export class FlashscoreScraperService {
   // perf/free-tier: the old CACHE_TTL_MS / lastFetchTime fields were dead code
@@ -1124,7 +1164,7 @@ export class FlashscoreScraperService {
       const upcomingList =
         extraUpcoming && extraUpcoming.length > 0
           ? extraUpcoming
-          : db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 5000 });
+          : db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true });
       for (const f of upcomingList) {
         if (!f?.league) continue;
         const parsed = this.parseCountryAndTournament(f.leagueName, undefined);
@@ -1738,8 +1778,8 @@ export class FlashscoreScraperService {
     try {
       const histCountMap = db.getLeagueRegistryMatchCountMap();
       const registryByCode = new Map(db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r]));
-      const activeUpcoming = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 5000 });
-      const activeLeagues = new Map<string, { code: string; name: string; count: number; pop: number }>();
+      const activeUpcoming = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true });
+      const activeLeagues = new Map<string, { code: string; name: string; count: number; pop: number; hist: number }>();
 
       for (const f of activeUpcoming) {
         if (!f.league) continue;
@@ -1761,13 +1801,17 @@ export class FlashscoreScraperService {
             name: f.leagueName || c,
             count: 1,
             pop: getLeaguePopularityScore(f.league, f.leagueName, f.stage),
+            hist: curHist,
           });
         }
       }
 
-      const topUnderCovered = Array.from(activeLeagues.values())
-        .sort((a, b) => b.count - a.count || b.pop - a.pop)
-        .slice(0, 60);
+      // Deficit-driven, uncapped (was top 60 by upcoming count): every
+      // active league with < 60 historical matches gets an archive target,
+      // thinnest first.
+      const topUnderCovered = Array.from(activeLeagues.values()).sort(
+        (a, b) => a.hist - b.hist || b.count - a.count || b.pop - a.pop
+      );
 
       for (const item of topUnderCovered) {
         if (options?.shouldStop?.()) break;
@@ -1860,7 +1904,6 @@ export class FlashscoreScraperService {
   public async syncHistoricalArchivesForUpcomingLeagues(
     upcoming: Fixture[],
     options?: {
-      maxLeagues?: number;
       minHistoricalThreshold?: number;
       maxSeasons?: number;
       deadlineMs?: number;
@@ -1871,14 +1914,16 @@ export class FlashscoreScraperService {
       return { leaguesAttempted: 0, matchesInserted: 0 };
     }
 
-    const maxLeagues = options?.maxLeagues ?? 45;
     const minHistoricalThreshold = options?.minHistoricalThreshold ?? 50;
     const maxSeasons = options?.maxSeasons ?? 2;
-    const deadlineAt = Date.now() + (options?.deadlineMs ?? 90_000);
+    // Safety watchdog only (was a 70s/85s hard cap that truncated the tail):
+    // abort gracefully, never a coverage cap. The 90-min job watchdog in
+    // syncJobService is the outer bound.
+    const deadlineAt = Date.now() + (options?.deadlineMs ?? 20 * 60 * 1000);
 
     const histCountMap = db.getLeagueRegistryMatchCountMap();
     const registryByCode = new Map(db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r]));
-    const activeLeagues = new Map<string, { code: string; name: string; count: number; pop: number; url?: string }>();
+    const activeLeagues = new Map<string, { code: string; name: string; count: number; pop: number; hist: number; url?: string }>();
 
     for (const f of upcoming) {
       if (!f?.league || f.status === 'FINISHED' || f.status === 'CANCELLED') continue;
@@ -1898,14 +1943,32 @@ export class FlashscoreScraperService {
           name: f.leagueName || c,
           count: 1,
           pop: getLeaguePopularityScore(f.league, f.leagueName, f.stage),
+          hist: curHist,
           url: f.leagueUrl,
         });
       }
     }
 
-    const candidates = Array.from(activeLeagues.values())
-      .sort((a, b) => b.count - a.count || b.pop - a.pop)
-      .slice(0, maxLeagues);
+    // Deficit-driven, not upcoming-count-driven: the thinnest archives go
+    // first (deficit = threshold - archived matches), then the most upcoming
+    // fixtures, then popularity. No maxLeagues slice any more (was top
+    // 32/42). A persisted rotation cursor round-robins the start point, so
+    // leagues past the old cut are reached on subsequent syncs when the
+    // watchdog binds. Note: below70Count from the completeness report is not
+    // used here — it needs a full fleet evaluation (universe rebuild) that
+    // would cost a second universe build mid-sync; archive deficit is the
+    // cheap proxy for the same thin leagues.
+    const ranked = Array.from(activeLeagues.values()).sort(
+      (a, b) =>
+        minHistoricalThreshold - a.hist - (minHistoricalThreshold - b.hist) ||
+        b.count - a.count ||
+        b.pop - a.pop
+    );
+    const candidates = rotateListAfterCursor(
+      ranked,
+      (l) => l.code,
+      readRotationCursor(BACKFILL_ROTATION_CURSOR_KEY)
+    );
 
     if (candidates.length === 0) {
       return { leaguesAttempted: 0, matchesInserted: 0 };
@@ -1949,6 +2012,7 @@ export class FlashscoreScraperService {
       ? Math.max(1, runtimeConstraints.scraperMaxConcurrency)
       : 6;
     let leaguesAttempted = 0;
+    const attemptedCodes: string[] = [];
 
     for (let i = 0; i < targets.length; i += batchSize) {
       if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.() || Date.now() >= deadlineAt) {
@@ -1959,6 +2023,7 @@ export class FlashscoreScraperService {
       await Promise.allSettled(
         batch.map(async (t) => {
           if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return;
+          attemptedCodes.push(t.code);
           try {
             const archived = await this.scrapeLeagueArchive(t.path, t.code, maxSeasons, false);
             for (const am of archived) {
@@ -1995,6 +2060,11 @@ export class FlashscoreScraperService {
 
     if (regUpdates.length > 0) {
       db.upsertLeagueRegistryBatch(regUpdates);
+    }
+    // Advance the rotation cursor to the last league actually attempted, so
+    // the next sync starts after it.
+    if (attemptedCodes.length > 0) {
+      writeRotationCursor(BACKFILL_ROTATION_CURSOR_KEY, attemptedCodes[attemptedCodes.length - 1]);
     }
     let inserted = 0;
     if (collected.length > 0) {
@@ -2354,7 +2424,9 @@ export class FlashscoreScraperService {
    */
   async prefetchH2HForUpcomingFixtures(
     upcoming: Fixture[],
-    limit = 140,
+    // limit <= 0 means all candidates (was 140): H2H is prefetched for every
+    // upcoming fixture, bounded only by the caller's safety watchdog.
+    limit = 0,
     concurrency = 6,
     shouldStop?: () => boolean,
     options?: { allowLocalFallback?: boolean }
@@ -2652,7 +2724,8 @@ export class FlashscoreScraperService {
    */
   public async enrichHistoricalShotStatsForUpcomingTeams(
     upcoming: Fixture[],
-    limit = 70,
+    // limit <= 0 means the 1000-target safety bound (was 70 teams).
+    limit = 0,
     concurrency = 6,
     shouldStopOrOpts?:
       | (() => boolean)
@@ -2676,10 +2749,11 @@ export class FlashscoreScraperService {
     const deadlineMs = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.deadlineMs : undefined;
     const onProgress = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.onProgress : undefined;
     const onComplete = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.onComplete : undefined;
+    // fixtureWindowLimit <= 0 means all sorted fixtures (was 120).
     const fixtureWindowLimit =
       typeof shouldStopOrOpts === 'object' && shouldStopOrOpts?.fixtureWindowLimit !== undefined
         ? shouldStopOrOpts.fixtureWindowLimit
-        : 120;
+        : 0;
     const isStopped = () =>
       Boolean(
         !isScrapingEnabled() ||
@@ -3721,7 +3795,7 @@ export class FlashscoreScraperService {
 
     // 1. Seed active upcoming leagues first (highest priority: 3)
     try {
-      const activeUpcoming = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true, limit: 4000 });
+      const activeUpcoming = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true });
       for (const f of activeUpcoming) {
         if (!f.league || f.status === 'FINISHED' || f.status === 'CANCELLED') continue;
         const codeLower = cleanStr(f.league).toLowerCase();
@@ -3811,16 +3885,21 @@ export class FlashscoreScraperService {
     const directTargets = targets
       .filter((t) => Boolean(t.tournamentId && t.tournamentStageId))
       .sort((a, b) => b.priority - a.priority);
-    const maxHtmlTargets =
-      options?.maxHtmlTargets !== undefined
-        ? options.maxHtmlTargets
-        : runtimeConstraints.isLowMemoryMode
-        ? 24
-        : 50;
-    const htmlTargets = targets
+    // HTML-only targets are uncapped now (was max 24/50): every catalog
+    // league is attempted, rotated by a persisted cursor so a sync cut short
+    // by its safety watchdog covers a different slice next time. An explicit
+    // maxHtmlTargets option is still honoured when a caller passes one.
+    const htmlTargetsAll = targets
       .filter((t) => !(t.tournamentId && t.tournamentStageId) && !isCupOrKnockout(t.leagueName, t.leagueCode))
-      .sort((a, b) => b.priority - a.priority)
-      .slice(0, maxHtmlTargets);
+      .sort((a, b) => b.priority - a.priority || a.leagueCode.localeCompare(b.leagueCode));
+    const htmlTargets =
+      options?.maxHtmlTargets !== undefined && options.maxHtmlTargets > 0
+        ? htmlTargetsAll.slice(0, options.maxHtmlTargets)
+        : rotateListAfterCursor(
+            htmlTargetsAll,
+            (t) => t.leagueCode,
+            readRotationCursor(STANDINGS_ROTATION_CURSOR_KEY)
+          );
 
     const totalAttempted = directTargets.length + htmlTargets.length;
     let processed = 0;
@@ -3877,7 +3956,12 @@ export class FlashscoreScraperService {
       }
     };
 
-    const runBatches = async (list: CatalogTarget[], concurrency: number, allowDiscoveryForPriority: boolean) => {
+    const runBatches = async (
+      list: CatalogTarget[],
+      concurrency: number,
+      allowDiscoveryForPriority: boolean,
+      onAttempt?: (t: CatalogTarget) => void
+    ) => {
       for (let i = 0; i < list.length; i += concurrency) {
         if (isStopped() || circuitBroken) break;
         const batch = list.slice(i, i + concurrency);
@@ -3907,6 +3991,7 @@ export class FlashscoreScraperService {
                 });
               }
             } finally {
+              onAttempt?.(t);
               processed++;
               onProgress?.(processed, totalAttempted, savedCount);
             }
@@ -3918,8 +4003,16 @@ export class FlashscoreScraperService {
     };
 
     await runBatches(directTargets, runtimeConstraints.isLowMemoryMode ? 3 : 8, false);
+    let lastHtmlTargetCode = '';
     if (!isStopped() && !circuitBroken) {
-      await runBatches(htmlTargets, runtimeConstraints.isLowMemoryMode ? 2 : 5, true);
+      await runBatches(htmlTargets, runtimeConstraints.isLowMemoryMode ? 2 : 5, true, (t) => {
+        lastHtmlTargetCode = t.leagueCode;
+      });
+    }
+    // Advance the rotation cursor to the last HTML target attempted, so the
+    // next sync starts after it.
+    if (lastHtmlTargetCode) {
+      writeRotationCursor(STANDINGS_ROTATION_CURSOR_KEY, lastHtmlTargetCode);
     }
 
     const aborted = isStopped();

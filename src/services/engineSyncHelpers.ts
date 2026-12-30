@@ -304,8 +304,12 @@ export function waitForPollOrReconnect(delayMs: number, signal?: AbortSignal): P
 
 export const SYNC_POLL_DEFAULTS = {
   INACTIVITY_TIMEOUT_MS: 120_000,
-  FULL_SYNC_MAX_DURATION_MS: 16 * 60 * 1000,
-  PREDICTIONS_MAX_DURATION_MS: 18 * 60 * 1000,
+  // 90-min safety watchdogs (were 16/18-min hard caps): the client-side poller
+  // gives up and cancels a runaway job after this long; they no longer cut off
+  // healthy long syncs. Keep in step with FULL_SYNC_MAX_DURATION_MS /
+  // PREDICTION_JOB_MAX_DURATION_MS in syncJobService.ts.
+  FULL_SYNC_MAX_DURATION_MS: 90 * 60 * 1000,
+  PREDICTIONS_MAX_DURATION_MS: 90 * 60 * 1000,
 };
 
 export async function pollBackgroundSyncJob(

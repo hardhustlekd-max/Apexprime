@@ -21,6 +21,12 @@
  * hold-out separately. If hold-out RPS/log-loss does not improve, the
  * change is overfitting.
  *
+ * Thin-data A/B (Fix 5 / Fix 6, skipped matches): runThinDataAB truncates
+ * both teams of each eval fixture to their most recent 2–5 matches and
+ * compares predictions with and without extra shrinkage toward the league
+ * average, plus the 4–5/4–5 no-odds band the softened gate would newly
+ * admit. See that function's header for the design and caveats.
+ *
  * Usage: npx tsx scripts/engine-ab.ts [evalMatches] [outJsonPath]
  */
 import { ApexEngine } from '../src/core/poisson.js';
@@ -450,6 +456,221 @@ function runDevigComparison(universe: GenMatch[], evalMatches: GenMatch[]) {
   return { n, shinBrier: shinBrier / n, powBrier: powBrier / n, shinLl: shinLl / n, powLl: powLl / n, longN, shinLongBrier: longN ? shinLongBrier / longN : 0, powLongBrier: longN ? powLongBrier / longN : 0 };
 }
 
+/**
+ * Fix 5 / Fix 6 (skipped matches) — thin-data A/B.
+ *
+ * The production gate is a depth gate: teams with 2–5 matches of history
+ * score 0.55–0.67 and are skipped unless odds/H2H/tactical context fills
+ * the gap. This section measures, on the SAME seeded synthetic universe
+ * (independent ground truth, leak-free causal priors), what happens if
+ * those fixtures are predicted anyway:
+ *
+ *  - Thin prior: for each eval fixture, both teams are truncated to
+ *    their most recent K matches (K cycles deterministically 2..5),
+ *    every older match involving them is dropped — i.e. the DB only
+ *    holds K matches for that team. All other teams keep full history,
+ *    so the league baseline stays intact (it loses only the dropped
+ *    thin-team matches, noted, not hidden).
+ *  - Fix 6: T0 = engine as-is on the thin prior; T1 = T1 + extra
+ *    shrinkage of attack/defence strengths toward the league average
+ *    (thinDataShrinkage = (6 − minDepth) × 0.1), LOW-capped conviction
+ *    and the doubled EV bar for a pick (the shipped calculateMarkets
+ *    behaviour — the prediction carries thinDataShrunk, so the pick
+ *    gating is measured, not assumed).
+ *  - Fix 5: the 4–5/4–5 band with NO odds is the only pair the softened
+ *    band (0.22 instead of 0.20) newly admits (0.67 → 0.71; with odds
+ *    it already scores 0.80). So the Fix 5 comparison is that band,
+ *    with odds (already eligible today, T0) vs without odds (newly
+ *    admitted, stats-only): if the no-odds predictions are materially
+ *    worse on RPS/log-loss, the softening is not supported.
+ *  - No old-eligible no-odds baseline exists inside the thin set (with
+ *    depths ≤ 5 and no odds, the old bands top out at 0.67), so the
+ *    with-odds same-band comparison above is the honest control.
+ *
+ * All numbers here are SYNTHETIC (seeded generator, soft book) — the
+ * local production DB has 6 historical matches and the production
+ * walk-forward returns 0 evaluated matches. Treat RPS differences
+ * < ~0.005 and ROI differences < ~10pp at these n as noise.
+ */
+function gateBand(depth: number, fix5: boolean): number {
+  if (depth >= 6) return 0.25;
+  if (fix5 && depth >= 4) return 0.22;
+  if (depth >= 3) return 0.2;
+  return 0.14; // valid (depth >= 2)
+}
+
+function gateScore(depthH: number, depthA: number, hasOdds: boolean, fix5: boolean): number {
+  return Number((0.15 + gateBand(depthH, fix5) + gateBand(depthA, fix5) + 0.12 + (hasOdds ? 0.13 : 0)).toFixed(2));
+}
+
+function buildThinPrior(
+  prior: GenMatch[],
+  homeTeam: string,
+  awayTeam: string,
+  homeK: number,
+  awayK: number
+): GenMatch[] {
+  const homeRecent = new Set(
+    prior.filter((m) => m.homeTeam === homeTeam || m.awayTeam === homeTeam).slice(-homeK)
+  );
+  const awayRecent = new Set(
+    prior.filter((m) => m.homeTeam === awayTeam || m.awayTeam === awayTeam).slice(-awayK)
+  );
+  return prior.filter((m) => {
+    const involvesHome = m.homeTeam === homeTeam || m.awayTeam === homeTeam;
+    const involvesAway = m.homeTeam === awayTeam || m.awayTeam === awayTeam;
+    if (involvesHome && !homeRecent.has(m)) return false;
+    if (involvesAway && !awayRecent.has(m)) return false;
+    return true;
+  });
+}
+
+interface ThinBucket {
+  samples: Array<{ pH: number; pD: number; pA: number; actual: 'H' | 'D' | 'A' }>;
+  holdoutSamples: Array<{ pH: number; pD: number; pA: number; actual: 'H' | 'D' | 'A' }>;
+  bvCount: number;
+  bvProfit: number;
+  hoBvCount: number;
+  hoBvProfit: number;
+}
+
+function thinBucketSummary(name: string, b: ThinBucket) {
+  const n = b.samples.length || 1;
+  const ll = b.samples.reduce(
+    (s, x) => s - Math.log(Math.max(1e-6, x.actual === 'H' ? x.pH : x.actual === 'D' ? x.pD : x.pA)),
+    0
+  ) / n;
+  const rps = computeRankedProbabilityScore(
+    b.samples.map((s) => ({ leagueId: 'x', leagueName: 'x', actual: s.actual, pHome: s.pH, pDraw: s.pD, pAway: s.pA }))
+  );
+  const hoN = b.holdoutSamples.length || 1;
+  const hoLl = b.holdoutSamples.reduce(
+    (s, x) => s - Math.log(Math.max(1e-6, x.actual === 'H' ? x.pH : x.actual === 'D' ? x.pD : x.pA)),
+    0
+  ) / hoN;
+  const hoRps = computeRankedProbabilityScore(
+    b.holdoutSamples.map((s) => ({ leagueId: 'x', leagueName: 'x', actual: s.actual, pHome: s.pH, pDraw: s.pD, pAway: s.pA }))
+  );
+  return {
+    variant: name,
+    n: b.samples.length,
+    rps,
+    logLoss: Number(ll.toFixed(4)),
+    bestValueCount: b.bvCount,
+    bestValueRoiPct: b.bvCount > 0 ? Number(((b.bvProfit / b.bvCount) * 100).toFixed(2)) : 0,
+    holdout: {
+      n: b.holdoutSamples.length,
+      rps: hoRps,
+      logLoss: Number(hoLl.toFixed(4)),
+      bestValueRoiPct: b.hoBvCount > 0 ? Number(((b.hoBvProfit / b.hoBvCount) * 100).toFixed(2)) : 0,
+      bestValueCount: b.hoBvCount,
+    },
+  };
+}
+
+function runThinDataAB(
+  universe: GenMatch[],
+  evalMatches: GenMatch[],
+  settings: EngineSettings,
+  holdoutStart: string
+) {
+  const rng = mulberry32(777);
+  const mkBucket = (): ThinBucket => ({ samples: [], holdoutSamples: [], bvCount: 0, bvProfit: 0, hoBvCount: 0, hoBvProfit: 0 });
+  const t0 = mkBucket();
+  const t1 = mkBucket();
+  const f5withOdds = mkBucket();
+  const f5noOdds = mkBucket();
+  let newlyIncludedFix5 = 0;
+
+  for (let k = 0; k < evalMatches.length; k++) {
+    const m = evalMatches[k];
+    const homeK = 2 + (k % 4);
+    const awayK = 2 + ((k + 1) % 4);
+    const prior = universe.filter((u) => u.matchDate < m.matchDate);
+    const thinPrior = buildThinPrior(prior, m.homeTeam, m.awayTeam, homeK, awayK);
+    const thinLeagueHist = thinPrior.filter((u) => u.div === m.div);
+    const depthH = thinPrior.filter((u) => u.homeTeam === m.homeTeam || u.awayTeam === m.homeTeam).length;
+    const depthA = thinPrior.filter((u) => u.homeTeam === m.awayTeam || u.awayTeam === m.awayTeam).length;
+    const minDepth = Math.min(depthH, depthA);
+    const isHoldout = m.matchDate >= holdoutStart;
+    const { open } = marketOddsFor(m, rng);
+    const opts = { calibrationProfile: null, beforeDate: m.matchDate, excludeFixtureId: m.id };
+
+    const pushSample = (
+      b: ThinBucket,
+      pred: { homeWinProb: number; drawProb: number; awayWinProb: number },
+      bestValueBet?: { key: string; marketOdds?: number }
+    ) => {
+      const pSum = pred.homeWinProb + pred.drawProb + pred.awayWinProb || 1;
+      const s = {
+        pH: pred.homeWinProb / pSum,
+        pD: pred.drawProb / pSum,
+        pA: pred.awayWinProb / pSum,
+        actual: m.ftr,
+      };
+      b.samples.push(s);
+      if (isHoldout) b.holdoutSamples.push(s);
+      if (bestValueBet) {
+        const out = evaluateMarketOutcome(bestValueBet.key, m.fthg, m.ftag);
+        if (out === 'WON' || out === 'LOST') {
+          const profit = out === 'WON' ? (bestValueBet.marketOdds ?? 1) - 1 : -1;
+          b.bvCount++;
+          b.bvProfit += profit;
+          if (isHoldout) {
+            b.hoBvCount++;
+            b.hoBvProfit += profit;
+          }
+        }
+      }
+    };
+
+    // Fix 6, T0: thin prior, engine as-is, with odds.
+    const { prediction: pred0 } = ApexEngine.predictMatch(
+      m.homeTeam, m.awayTeam, thinLeagueHist, settings, null, thinPrior, undefined, null, undefined, open,
+      { leagueId: m.div, leagueName: m.leagueName }, null, opts
+    );
+    const bv0 = ApexEngine.calculateMarkets(pred0, settings, m.homeTeam, m.awayTeam, open).bestValueBet;
+    pushSample(t0, pred0, bv0);
+
+    // Fix 6, T1: thin prior + extra shrinkage toward the league average.
+    const shrink = (6 - Math.min(5, Math.max(2, minDepth))) * 0.1;
+    const { prediction: pred1 } = ApexEngine.predictMatch(
+      m.homeTeam, m.awayTeam, thinLeagueHist, settings, null, thinPrior, undefined, null, undefined, open,
+      { leagueId: m.div, leagueName: m.leagueName }, null, { ...opts, thinDataShrinkage: shrink }
+    );
+    const mkts1 = ApexEngine.calculateMarkets(pred1, settings, m.homeTeam, m.awayTeam, open);
+    pushSample(t1, pred1, mkts1.bestValueBet);
+
+    // Fix 5: the 4–5/4–5 band, no odds, is the only pair the softened
+    // band newly admits (old 0.67 → new 0.71). Compare its stats-only
+    // predictions against the same band with odds (already eligible).
+    const oldNoOdds = gateScore(depthH, depthA, false, false);
+    const newNoOdds = gateScore(depthH, depthA, false, true);
+    if (oldNoOdds < 0.7 && newNoOdds >= 0.7) {
+      newlyIncludedFix5++;
+      pushSample(f5withOdds, pred0, bv0);
+      const { prediction: predNoOdds } = ApexEngine.predictMatch(
+        m.homeTeam, m.awayTeam, thinLeagueHist, settings, null, thinPrior, undefined, null, undefined, undefined,
+        { leagueId: m.div, leagueName: m.leagueName }, null, opts
+      );
+      pushSample(f5noOdds, predNoOdds);
+    }
+  }
+
+  const out = {
+    thinOverallT0_noShrinkage: thinBucketSummary('T0_thin_no_shrinkage', t0),
+    thinOverallT1_withShrinkage: thinBucketSummary('T1_thin_with_shrinkage', t1),
+    fix5_newlyIncluded_withOdds: thinBucketSummary('F5_band_4_5_with_odds', f5withOdds),
+    fix5_newlyIncluded_noOdds: thinBucketSummary('F5_band_4_5_no_odds', f5noOdds),
+    fix5_newlyIncludedCount: newlyIncludedFix5,
+  };
+  console.log(`THIN-DATA AB (synthetic, n=${evalMatches.length} eval, depths cycle 2..5):`);
+  console.log(`  T0 thin, no shrinkage : n=${out.thinOverallT0_noShrinkage.n} RPS=${out.thinOverallT0_noShrinkage.rps} LL=${out.thinOverallT0_noShrinkage.logLoss} | BV n=${out.thinOverallT0_noShrinkage.bestValueCount} ROI=${out.thinOverallT0_noShrinkage.bestValueRoiPct}% | holdout RPS=${out.thinOverallT0_noShrinkage.holdout.rps} LL=${out.thinOverallT0_noShrinkage.holdout.logLoss}`);
+  console.log(`  T1 thin, +shrinkage   : n=${out.thinOverallT1_withShrinkage.n} RPS=${out.thinOverallT1_withShrinkage.rps} LL=${out.thinOverallT1_withShrinkage.logLoss} | BV n=${out.thinOverallT1_withShrinkage.bestValueCount} ROI=${out.thinOverallT1_withShrinkage.bestValueRoiPct}% | holdout RPS=${out.thinOverallT1_withShrinkage.holdout.rps} LL=${out.thinOverallT1_withShrinkage.holdout.logLoss}`);
+  console.log(`  Fix5 newly admitted (4-5/4-5, no odds) n=${newlyIncludedFix5}: with-odds RPS=${out.fix5_newlyIncluded_withOdds.rps} LL=${out.fix5_newlyIncluded_withOdds.logLoss} | no-odds RPS=${out.fix5_newlyIncluded_noOdds.rps} LL=${out.fix5_newlyIncluded_noOdds.logLoss} | holdout no-odds RPS=${out.fix5_newlyIncluded_noOdds.holdout.rps} LL=${out.fix5_newlyIncluded_noOdds.holdout.logLoss}`);
+  return out;
+}
+
 function main() {
   const evalArg = Number(process.argv[2] || 120);
   const outPath = process.argv[3];
@@ -490,8 +711,10 @@ function main() {
     console.log(`${name}: n=${r.n} RPS=${r.rps} LL=${r.logLoss} Brier=${r.brier} ECE=${r.ece} statsRPS=${r.statsRps} statsLL=${r.statsLogLoss} | BV n=${r.bestValueCount} ROI=${r.bestValueRoiPct}% CLVbeat=${r.bestValueClvBeatRate} | blendedEV n=${r.blendedEvCount} ROI=${r.blendedEvRoiPct}% | globalEV n=${r.globalEvCount} ROI=${r.globalEvRoiPct}% | holdout RPS=${r.holdout?.rps} LL=${r.holdout?.logLoss} BV_ROI=${r.holdout?.bestValueRoiPct}% (n=${r.holdout?.bestValueCount}) [${((Date.now() - t0) / 1000).toFixed(0)}s]`);
     results.push(r);
   }
+  // Fix 5 / Fix 6 thin-data A/B (synthetic; see runThinDataAB header).
+  const thinDataAB = runThinDataAB(universe, evalMatches, base, holdoutStart);
   if (outPath) {
-    fs.writeFileSync(outPath, JSON.stringify({ generatedAt: new Date().toISOString(), universeMatches: universe.length, evalMatches: evalMatches.length, holdoutStart, devig, results }, null, 2));
+    fs.writeFileSync(outPath, JSON.stringify({ generatedAt: new Date().toISOString(), universeMatches: universe.length, evalMatches: evalMatches.length, holdoutStart, devig, results, thinDataAB }, null, 2));
     console.log(`Wrote ${outPath}`);
   }
 }

@@ -54,6 +54,7 @@ import {
 } from '../services/syncJobService.js';
 import { MelbetOddsService } from '../services/melbetOddsService.js';
 import { isScrapingEnabled, setScrapingGateEnabled } from './scrapingGate.js';
+import { diagnoseTeamHistoryMiss, getTeamHistoricalMatches } from './feedParser.js';
 
 function createSampleHistory(leagueCode = 'E0', leagueName = 'Premier League', count = 48): HistoricalMatch[] {
   const teams = ['Alpha FC', 'Beta United', 'Gamma Town', 'Delta City', 'Epsilon FC', 'Zeta Athletic'];
@@ -2434,8 +2435,8 @@ test('Full Data Sync pipeline ordering, timeout unification, and cup filtering a
   assert.equal(FULL_SYNC_STEP_TITLES[2], 'Enrich Odds, Context & Standings');
   assert.equal(FULL_SYNC_STEP_TITLES[3], 'Calibrate, Predict & Index');
 
-  // Unified timeout constants
-  assert.equal(FULL_SYNC_MAX_DURATION_MS, 16 * 60 * 1000);
+  // Unified timeout constants: 90-min safety watchdogs (were 16-min hard caps)
+  assert.equal(FULL_SYNC_MAX_DURATION_MS, 90 * 60 * 1000);
   assert.equal(JOB_INACTIVITY_TIMEOUT_MS, 120 * 1000);
 
   // Cup/knockout tournament detector filters knockout competitions from HTML standings
@@ -2668,3 +2669,122 @@ test('loggerService records only ERROR entries for the error popup modal and dro
 
 
 
+
+test('gate flags thin-data fixtures (depth 2–5, both valid) as candidates but never the 0–1 hard floor (Fix 6)', () => {
+  const thinHistory: HistoricalMatch[] = [
+    { id: 'thin_1', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-01', homeTeam: 'Alpha FC', awayTeam: 'Gamma Town', fthg: 4, ftag: 0, ftr: 'H' },
+    { id: 'thin_2', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-08', homeTeam: 'Beta United', awayTeam: 'Alpha FC', fthg: 0, ftag: 4, ftr: 'A' },
+    { id: 'thin_3', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-15', homeTeam: 'Alpha FC', awayTeam: 'Delta City', fthg: 5, ftag: 1, ftr: 'H' },
+    { id: 'thin_4', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-02', homeTeam: 'Beta United', awayTeam: 'Gamma Town', fthg: 0, ftag: 3, ftr: 'A' },
+    { id: 'thin_5', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-09', homeTeam: 'Delta City', awayTeam: 'Beta United', fthg: 4, ftag: 1, ftr: 'H' },
+    { id: 'thin_6', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-16', homeTeam: 'Beta United', awayTeam: 'Epsilon FC', fthg: 1, ftag: 4, ftr: 'A' },
+  ];
+  const baseFixture: Fixture = {
+    id: 'thin_gate_1',
+    providerId: 'thin_gate_1',
+    league: 'E0',
+    leagueName: 'Premier League',
+    homeTeam: 'Alpha FC',
+    awayTeam: 'Beta United',
+    matchDate: '2026-07-10',
+    kickOffTime: '15:00',
+    status: 'SCHEDULED',
+  };
+  // No odds / H2H / tactical: 0.15 + 0.20 + 0.20 + 0.12 = 0.67 — below
+  // the 0.70 gate, but both teams are valid at depth 3–4.
+  const thin = ServerEngine.calculateDataAvailability(baseFixture, thinHistory, null, { quiet: true });
+  assert.equal(thin.score, 0.67);
+  assert.equal(thin.isEligible, false);
+  assert.equal(thin.thinDataCandidate, true);
+  assert.equal(thin.effectiveMinDepth, 3);
+
+  // Hard floor: a team with 0 matches and no standings rescue is never
+  // a thin-data candidate, whatever the score.
+  const floored = ServerEngine.calculateDataAvailability(
+    { ...baseFixture, id: 'thin_gate_2', awayTeam: 'Nowhere Rovers' },
+    thinHistory,
+    null,
+    { quiet: true }
+  );
+  assert.equal(floored.isEligible, false);
+  assert.equal(floored.thinDataCandidate, false);
+  assert.equal(floored.effectiveMinDepth, 0);
+
+  // Deep history stays a normal eligible fixture, not a candidate.
+  const deepHistory = createSampleHistory('E0', 'Premier League', 60);
+  const deep = ServerEngine.calculateDataAvailability(baseFixture, deepHistory, null, { quiet: true });
+  assert.equal(deep.isEligible, true);
+  assert.equal(deep.thinDataCandidate, false);
+});
+
+test('thin-data predictions are capped at LOW conviction and need 2x EV for a pick (Fix 6)', () => {
+  const history = createSampleHistory('E0', 'Premier League', 60);
+  const { prediction } = ApexEngine.predictMatch('Alpha FC', 'Beta United', history, DEFAULT_ENGINE_SETTINGS);
+  const odds: ScrapedMarketOdds = {
+    provider: 'MELBET',
+    fetchedAt: new Date().toISOString(),
+    homeOdds: 2.35,
+    drawOdds: 3.45,
+    awayOdds: 3.1,
+    over15Odds: 1.48,
+    over25Odds: 2.15,
+    under25Odds: 1.72,
+    bttsYesOdds: 1.95,
+    bttsNoOdds: 1.85,
+  };
+  const uncapped = calculatePredictionMarkets(prediction, DEFAULT_ENGINE_SETTINGS, 'Alpha FC', 'Beta United', odds, {
+    effectiveMinDepth: 4,
+  });
+  const capped = calculatePredictionMarkets(
+    { ...prediction, thinDataShrunk: true },
+    DEFAULT_ENGINE_SETTINGS,
+    'Alpha FC',
+    'Beta United',
+    odds,
+    { effectiveMinDepth: 4 }
+  );
+  // The cap never produces ELITE/HIGH/MEDIUM; an actionable uncapped
+  // outcome becomes LOW, a SKIP stays SKIP.
+  assert.ok(
+    capped.mostLikelyOutcome?.convictionTier === 'LOW' || capped.mostLikelyOutcome?.convictionTier === 'SKIP',
+    `capped tier should be LOW or SKIP, got ${capped.mostLikelyOutcome?.convictionTier}`
+  );
+  if (
+    uncapped.mostLikelyOutcome &&
+    ['ELITE', 'HIGH', 'MEDIUM'].includes(uncapped.mostLikelyOutcome.convictionTier || '')
+  ) {
+    assert.equal(capped.mostLikelyOutcome?.convictionTier, 'LOW');
+  }
+  // The doubled EV bar gates only the pick: the market list (probs, EV
+  // flags, Kelly) is identical between the two runs.
+  assert.deepEqual(capped.markets, uncapped.markets);
+  // A pick that clears only the normal bar must not survive the thin bar.
+  if (uncapped.bestValueBet && uncapped.bestValueBet.evEdge < 2 * (uncapped.bestValueBet.minEvRequired ?? 0)) {
+    assert.equal(capped.bestValueBet, undefined);
+  }
+  if (capped.bestValueBet) {
+    // A surviving thin-data pick clears the doubled EV bar it records
+    // (minEvRequired is the doubled bar).
+    assert.ok(capped.bestValueBet.minEvRequired !== undefined);
+    assert.ok(capped.bestValueBet.evEdge >= (capped.bestValueBet.minEvRequired ?? 0));
+  }
+});
+
+test('matching-miss diagnostic finds same-name history under another cohort without merging it (Fix 8)', () => {
+  // Alpha FC's history is bucketed SENIOR; the fixture context below
+  // classifies the same name as a youth side, so the normal lookup
+  // returns 0 — the diagnostic must report the senior history as a
+  // cohort mismatch, never as usable depth.
+  const history: HistoricalMatch[] = [
+    { id: 'mm_1', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-01', homeTeam: 'Alpha FC', awayTeam: 'Gamma Town', fthg: 2, ftag: 1, ftr: 'H' },
+    { id: 'mm_2', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-08', homeTeam: 'Beta United', awayTeam: 'Alpha FC', fthg: 1, ftag: 1, ftr: 'D' },
+  ];
+  const youthCtx = { div: 'E0', leagueName: 'Premier League U21', stage: 'U21 League' };
+  assert.equal(getTeamHistoricalMatches('Alpha FC', history, youthCtx).length, 0);
+  const diag = diagnoseTeamHistoryMiss('Alpha FC', history, youthCtx);
+  assert.ok(diag);
+  assert.equal(diag.sameCohortDepth, 0);
+  assert.ok(diag.cohortMismatches.length > 0, 'same-name senior history should be reported as a cohort mismatch');
+  assert.equal(diag.cohortMismatches[0].rawName, 'Alpha FC');
+  assert.equal(diag.cohortMismatches[0].matchCount, 2);
+});
