@@ -29,7 +29,7 @@ import {
 } from '../core/types.js';
 import { LiveScore } from '../providers/types.js';
 import { loggerService, TerminalLogEntry } from './loggerService.js';
-import { ClientCache, wipeAllBrowserIndexedDbs } from '../core/clientCache.js';
+import { ClientCache, getCacheStatus, wipeAllBrowserIndexedDbs } from '../core/clientCache.js';
 import { buildFavoriteFilterTokens, getFavoriteLeagues } from '../core/favoriteLeagues.js';
 import { buildClientAuthHeaders, clearInMemoryAuthToken } from '../lib/authClient.js';
 import {
@@ -283,6 +283,11 @@ export class EngineService {
     return fetchPromise;
   }
 
+  /** Phase 1 (§1.1): fresh entry => no request at all. */
+  private static isEntryFresh(entry: { timestamp: number; stale?: boolean } | null | undefined, policyKey: string): boolean {
+    return getCacheStatus(entry as any, policyKey) === 'fresh';
+  }
+
   public static buildQueryFixturesCacheKey(params?: {
     league?: string;
     favLeagues?: string[];
@@ -314,6 +319,35 @@ export class EngineService {
       params?.marketFilter || 'MOST_LIKELY',
       popularKey,
     ].join('_');
+  }
+
+  public static getCachedQueryFixturesUpdatedAtSync(params?: {
+    league?: string;
+    favLeagues?: string[];
+    dateFilter?: string;
+    startDate?: string;
+    endDate?: string;
+    search?: string;
+    sortBy?: string;
+    marketFilter?: string;
+    popularMarkets?: string[];
+  }): number | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const resolvedFavLeagues =
+      params?.league === 'FAVORITES'
+        ? (params.favLeagues ?? buildFavoriteFilterTokens())
+        : undefined;
+    const cacheKey = this.buildQueryFixturesCacheKey({ ...params, favLeagues: resolvedFavLeagues });
+    return ClientCache.getCachedQueryResponseSync(cacheKey)?.timestamp ?? null;
+  }
+
+  public static getCachedLeagueStandingsEntryUpdatedAtSync(
+    leagueCode: string,
+    context?: { leagueUrl?: string; leagueName?: string; homeTeam?: string; awayTeam?: string }
+  ): number | null {
+    if (this.isClientLoadDataBlocked()) return null;
+    const key = this.buildLeagueStandingsCacheKey(leagueCode, context);
+    return ClientCache.getCachedLeagueStandingsSync(key)?.timestamp ?? null;
   }
 
   public static getCachedQueryFixturesSnapshotSync(params?: {
@@ -375,6 +409,9 @@ export class EngineService {
       favLeagues: resolvedFavLeagues,
     });
     const cached = await ClientCache.getCachedQueryResponse(cacheKey);
+    if (!options?.forceRefresh && cached?.data && this.isEntryFresh(cached, 'fixtures')) {
+      return cached.data;
+    }
 
     const urlParams = new URLSearchParams();
     if (params?.league && params.league !== 'ALL') urlParams.set('league', params.league);
@@ -396,6 +433,30 @@ export class EngineService {
 
     const qs = urlParams.toString();
     const url = qs ? `/api/fixtures?${qs}` : '/api/fixtures';
+
+    // Phase 2 (§4.2.1): stale entry + matching server signature => nothing
+    // changed, return cached without downloading/parsing the full payload.
+    if (!options?.forceRefresh && cached?.data && cached.etag) {
+      try {
+        const sigParams = new URLSearchParams(urlParams);
+        sigParams.set('signature', '1');
+        const sigRes = await fetch(`/api/fixtures?${sigParams.toString()}`, {
+          method: 'GET',
+          credentials: 'include',
+          headers: buildClientAuthHeaders({ Accept: 'application/json' }),
+          cache: 'no-cache',
+          signal: AbortSignal.timeout(5000),
+        });
+        if (sigRes.ok) {
+          const sigData = (await sigRes.json()) as { signature?: string | null };
+          if (sigData?.signature && sigData.signature === cached.etag) {
+            return cached.data;
+          }
+        }
+      } catch {
+        // Signature check is advisory; fall through to the normal fetch.
+      }
+    }
 
     const fetchHeaders: Record<string, string> = { Accept: 'application/json' };
     if (!options?.forceRefresh && cached?.etag) {
@@ -485,6 +546,9 @@ export class EngineService {
     const requestPromise = (async () => {
       const rawCached = await ClientCache.getCachedFeaturedTips();
       const cached = rawCached?.data?.regime === 'TOTAL_ODDS' ? rawCached : null;
+      if (!forceRefresh && cached && this.isEntryFresh(cached, 'featured')) {
+        return cached.data;
+      }
       const url = forceRefresh
         ? '/api/fixtures/featured-tips?force=1'
         : '/api/fixtures/featured-tips';
@@ -810,6 +874,9 @@ export class EngineService {
 
     const requestPromise = (async () => {
       const cached = await ClientCache.getCachedLeagues();
+      if (!forceRefresh && cached?.data && this.isEntryFresh(cached, 'leagues')) {
+        return cached.data;
+      }
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (cached?.etag && !forceRefresh) {
         headers['If-None-Match'] = cached.etag;
@@ -873,6 +940,9 @@ export class EngineService {
     }
     const task = (async () => {
       const cached = ClientCache.getCachedStandingsCatalogSync();
+      if (!forceRefresh && cached?.data && this.isEntryFresh(cached, 'standings')) {
+        return cached.data;
+      }
       const serverData = await this.safeJsonFetch('/api/fixtures/standings/catalog', forceRefresh ? { cache: 'no-store' } : undefined);
       if (serverData?.sqliteBlocked) {
         return { syncedCount: 0, leagues: [] };
@@ -955,6 +1025,9 @@ export class EngineService {
 
     const task = (async (): Promise<LeagueStandingTable | null> => {
       const cached = ClientCache.getCachedLeagueStandingsSync(cacheKey);
+      if (!context?.forceRefresh && cached?.data && this.isEntryFresh(cached, 'standings')) {
+        return cached.data;
+      }
       const params = new URLSearchParams();
       if (context?.leagueUrl) params.set('leagueUrl', context.leagueUrl);
       if (context?.leagueName) params.set('leagueName', context.leagueName);
@@ -1204,8 +1277,10 @@ export class EngineService {
     }
     const resetData = Boolean(options?.resetData);
 
-    // Clear stale client query cache before starting prediction calculation (preserve auth & fallback DB backup)
-    await ClientCache.clearDynamicData().catch(() => {});
+    // Clear stale fixture/history caches before starting prediction calculation.
+    // Standings, bets and settings stay cached (Phase 1 §1.3 scoped invalidation).
+    await ClientCache.clearScope('fixtures').catch(() => {});
+    await ClientCache.clearScope('history').catch(() => {});
 
     let startRes = await this.safeJsonFetch('/api/settings/update-predictions', {
       method: 'POST',
@@ -1415,8 +1490,10 @@ export class EngineService {
     }
     const resetData = Boolean(options?.resetData);
 
-    // 0. Clear stale dynamic client caches while preserving session cookies & fallback DB snapshot
-    await ClientCache.clearDynamicData().catch(() => {});
+    // 0. Clear stale fixture/history caches while preserving session cookies & fallback DB snapshot.
+    // Standings, bets and settings stay cached (Phase 1 §1.3 scoped invalidation).
+    await ClientCache.clearScope('fixtures').catch(() => {});
+    await ClientCache.clearScope('history').catch(() => {});
 
     // 1. Initiate async background sync job respecting resetData choice
     const startRes = await this.startSyncJob(
@@ -1676,6 +1753,9 @@ export class EngineService {
 
     const requestPromise = (async (): Promise<LiveFixturesResponse> => {
       const cached = await ClientCache.getCachedLiveFixtures(cacheKey);
+      if (cached?.data && this.isEntryFresh(cached, 'live')) {
+        return cached.data;
+      }
 
       const urlParams = new URLSearchParams();
       if (league !== 'ALL') urlParams.set('league', league);
@@ -1905,6 +1985,9 @@ export class EngineService {
 
     const requestPromise = (async () => {
       const cached = await ClientCache.getEntry<{ matches: Fixture[]; groups: LeagueGroupDTO[]; summary: any }>(cacheKey);
+      if (!refresh && cached?.data && this.isEntryFresh(cached, 'history')) {
+        return cached.data;
+      }
 
       const params = new URLSearchParams();
       if (league !== 'ALL') params.set('league', league);
@@ -2615,6 +2698,9 @@ export class EngineService {
 
     const task = (async (): Promise<LeaguePerformanceRankingsResponse> => {
       const cached = await ClientCache.getCachedLeaguePerformanceRankings();
+      if (!forceRefresh && cached?.data && this.isEntryFresh(cached, 'rankings')) {
+        return cached.data;
+      }
       const url = forceRefresh
         ? '/api/stats/league-rankings?refresh=1'
         : '/api/stats/league-rankings';

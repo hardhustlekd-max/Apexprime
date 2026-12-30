@@ -72,6 +72,56 @@ fixturesRouter.get('/', async (req, res) => {
     const pageSize = rawPageSize !== undefined && Number.isFinite(rawPageSize) && rawPageSize >= 1 ? Math.min(250, rawPageSize) : undefined;
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
 
+    // Phase 2 (§4.2.1): signature-only answer — one map lookup, no payload build.
+    if (req.query.signature === '1' && !forceRefresh) {
+      const sig = fixturesWorkerService.getFixturesSignature({
+        league: leagueFilter,
+        favoriteLeagues,
+        date: dateParam,
+        dateFilter,
+        startDate,
+        endDate,
+        search,
+        sortBy,
+        marketFilter,
+        popularMarkets,
+        page,
+        pageSize,
+      });
+      return res.status(200).json({
+        success: true,
+        signature: sig.signature,
+        count: sig.count,
+        resolvedDateFilter: sig.resolvedDateFilter,
+        serverTimestamp: sig.serverTimestamp,
+      });
+    }
+
+    // Phase 1 (§1.6): cheap 304 — compare the client's ETag against the last
+    // good payload's ETag BEFORE building a new payload, so a tab-switch
+    // revalidation costs one map lookup instead of a full query/build.
+    if (!forceRefresh && req.headers['if-none-match']) {
+      const sig = fixturesWorkerService.getFixturesSignature({
+        league: leagueFilter,
+        favoriteLeagues,
+        date: dateParam,
+        dateFilter,
+        startDate,
+        endDate,
+        search,
+        sortBy,
+        marketFilter,
+        popularMarkets,
+        page,
+        pageSize,
+      });
+      if (sig.signature && isEtagMatch(req.headers['if-none-match'], sig.signature)) {
+        res.setHeader('ETag', sig.signature);
+        res.setHeader('Cache-Control', 'private, no-cache, stale-while-revalidate=60');
+        return res.status(304).end();
+      }
+    }
+
     const result = await fixturesWorkerService.queryUpcomingFixtures({
       league: leagueFilter,
       favoriteLeagues,

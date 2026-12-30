@@ -3,6 +3,9 @@ import { Trophy, Search } from 'lucide-react';
 import { LeagueStandingGroup, LeagueStandingTable, StandingsCatalogItem } from '../core/types.js';
 import { teamMatchScore } from '../core/feedParser.js';
 import { EngineService } from '../services/engineService.js';
+import { ClientCache } from '../core/clientCache.js';
+import { useCachedQuery } from '../core/useCachedQuery.js';
+import { DataFreshnessBadge } from './DataFreshness.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
   isLeagueFavorited,
@@ -142,6 +145,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   const [isFetchingStandings, setIsFetchingStandings] = useState<boolean>(
     () => preloadedStandings === undefined && isLoadDataEnabled && !initialStandingsSnap
   );
+  const [standingsUpdatedAt, setStandingsUpdatedAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const isMountedRef = useRef<boolean>(true);
   const standingsAbortRef = useRef<AbortController | null>(null);
@@ -158,42 +162,35 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   const standingsData = usingPreloaded ? preloadedStandings : fetchedStandingsData;
   const isLoading = usingPreloaded ? isLoadingPreloaded : isFetchingStandings;
 
-  const fetchCatalog = useCallback(async (forceRefresh = false) => {
-    if (isLoadDataBlocked) {
-      if (isMountedRef.current) {
-        setCatalog([]);
-        setSyncedCount(0);
-        setIsLoadingCatalog(false);
-      }
-      return;
+  // Phase 2 (§2.1): standings catalog through the shared data layer —
+  // fresh (<15 min) => no request at all; stale => paint cached, revalidate
+  // in background; spinner only when there is nothing to show.
+  const catalogQuery = useCachedQuery<{ syncedCount: number; leagues: StandingsCatalogItem[] }>(
+    compact ? null : 'standings-catalog',
+    'standings',
+    () => EngineService.getStandingsCatalog(),
+    {
+      enabled: !compact && isLoadDataEnabled && !isLoadDataBlocked,
+      getEntry: () => ClientCache.getCachedStandingsCatalogSync(),
     }
-    if (compact || !isLoadDataEnabled) {
-      if (isMountedRef.current) {
-        setIsLoadingCatalog(false);
-      }
-      return;
+  );
+
+  useEffect(() => {
+    if (!catalogQuery.data) return;
+    if (catalogQuery.data.leagues.length > 0 || catalogLengthRef.current === 0) {
+      setCatalog(catalogQuery.data.leagues);
+      setSyncedCount(catalogQuery.data.syncedCount);
     }
-    try {
-      if (catalogLengthRef.current === 0 && isMountedRef.current) {
-        setIsLoadingCatalog(true);
-      }
-      const res = await EngineService.getStandingsCatalog(forceRefresh);
-      if (!isMountedRef.current) return;
-      if (res.leagues.length > 0 || catalogLengthRef.current === 0) {
-        setCatalog(res.leagues);
-        setSyncedCount(res.syncedCount);
-      }
-      if (res.syncedCount === 0 && res.leagues.length > 0) {
-        setAvailabilityFilter('ALL');
-      }
-    } catch {
-      // Non-fatal; active league query still executes
-    } finally {
-      if (isMountedRef.current) {
-        setIsLoadingCatalog(false);
-      }
+    if (catalogQuery.data.syncedCount === 0 && catalogQuery.data.leagues.length > 0) {
+      setAvailabilityFilter('ALL');
     }
-  }, [compact, isLoadDataEnabled, isLoadDataBlocked]);
+  }, [catalogQuery.data]);
+
+  useEffect(() => {
+    if (!compact && isLoadDataEnabled) {
+      setIsLoadingCatalog(catalogQuery.isLoading && catalogLengthRef.current === 0);
+    }
+  }, [catalogQuery.isLoading, compact, isLoadDataEnabled]);
 
   const fetchStandings = useCallback(async (leagueCode: string, forceRefresh = false) => {
     if (isLoadDataBlocked) {
@@ -233,6 +230,9 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
 
     if (hasRows(cachedSnap)) {
       if (isMountedRef.current) {
+        setStandingsUpdatedAt(
+          EngineService.getCachedLeagueStandingsEntryUpdatedAtSync(cleanCode, queryContext)
+        );
         setFetchedStandingsData(cachedSnap);
         setError(null);
         setIsFetchingStandings(false);
@@ -248,6 +248,7 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
       });
       if (controller.signal.aborted || !isMountedRef.current) return;
       if (hasRows(data)) {
+        setStandingsUpdatedAt(Date.now());
         setFetchedStandingsData(data);
         setError(null);
         return;
@@ -282,11 +283,13 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   const prevCatalogRefreshKeyRef = useRef<number>(refreshKey);
   const prevStandingsRefreshKeyRef = useRef<number>(refreshKey);
 
+  // Catalog refreshes are driven by the data layer now (refreshKey bumps
+  // only re-run the hook when the key changes; fresh entries make no request).
   useEffect(() => {
-    const isRefreshBump = refreshKey !== prevCatalogRefreshKeyRef.current && refreshKey > 0;
     prevCatalogRefreshKeyRef.current = refreshKey;
-    void fetchCatalog(isRefreshBump);
-  }, [fetchCatalog, refreshKey]);
+    if (refreshKey > 0) catalogQuery.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
 
   useEffect(() => {
     if (externalSelectedLeague === 'FAVORITES' && favorites.length > 0) {
@@ -681,11 +684,18 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
           title="Standings"
           icon={<Trophy className="w-4 h-4" />}
           action={
-            catalog.length > 0 ? (
-              <span className="text-xs font-normal tabular-nums text-theme-sub whitespace-nowrap">
-                {syncedCount} synced tables · {catalog.length} catalog leagues
-              </span>
-            ) : undefined
+            <span className="flex items-center gap-2">
+              <DataFreshnessBadge
+                updatedAt={standingsUpdatedAt}
+                stale={standingsUpdatedAt != null && Date.now() - standingsUpdatedAt > 15 * 60_000}
+                onRefresh={() => void fetchStandings(currentLeague)}
+              />
+              {catalog.length > 0 ? (
+                <span className="text-xs font-normal tabular-nums text-theme-sub whitespace-nowrap">
+                  {syncedCount} synced tables · {catalog.length} catalog leagues
+                </span>
+              ) : null}
+            </span>
           }
           size="md"
           className="w-full"

@@ -72,6 +72,8 @@ import { loggerService, TerminalLogEntry } from './services/loggerService.js';
 import type { SyncJobState } from './services/syncJobService.js';
 import { applyColorTheme, getActiveColorThemeId, setThemeMode, getSavedThemeMode } from './core/themeEngine.js';
 import { ClientCache } from './core/clientCache.js';
+import { logTabSwitch } from './core/dataCache.js';
+import { DataFreshnessBadge } from './components/DataFreshness.js';
 import {
   getRootWorkspaceState,
   saveRootWorkspaceState,
@@ -159,6 +161,13 @@ export default function App() {
   const handleSelectTab = useCallback(
     (tab: 'FIXTURES' | 'ACCAS' | 'STANDINGS' | 'HISTORY' | 'BETS') => {
       if (tab === activeTabRef.current) return;
+      logTabSwitch(activeTabRef.current, tab);
+      setVisitedTabs((prev) => {
+        if (prev.has(tab)) return prev;
+        const next = new Set(prev);
+        next.add(tab);
+        return next;
+      });
       getSharedBackNavigationCoordinator().pushViewHistory({
         activeTab: activeTabRef.current,
         activeScope: activeScopeRef.current,
@@ -365,6 +374,16 @@ export default function App() {
   const [isCalculatingPredictions, setIsCalculatingPredictions] = useState<boolean>(false);
   const [activeSyncJob, setActiveSyncJob] = useState<SyncJobState | null>(null);
   const [dataRefreshVersion, setDataRefreshVersion] = useState<number>(0);
+  // Phase 1 (§4.3): per-table refresh versions — a bet settling must not
+  // invalidate fixtures, and standings must not invalidate history.
+  const [betsRefreshVersion, setBetsRefreshVersion] = useState<number>(0);
+  const [standingsRefreshVersion, setStandingsRefreshVersion] = useState<number>(0);
+  const [historyRefreshVersion, setHistoryRefreshVersion] = useState<number>(0);
+  const [accasRefreshVersion, setAccasRefreshVersion] = useState<number>(0);
+  // Phase 2 (§2.2): tabs visited this session — Fixtures + Bets stay
+  // mounted-but-hidden once visited, so their state survives switching.
+  const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set(['FIXTURES']));
+  const [fixturesUpdatedAt, setFixturesUpdatedAt] = useState<number | null>(null);
   const [sqliteGate, setSqliteGate] = useState<SqliteGateState | null>(null);
   const [scrapingGate, setScrapingGate] = useState<ScrapingGateState | null>(null);
   const [hasResolvedLoadDataGate, setHasResolvedLoadDataGate] = useState<boolean>(false);
@@ -953,6 +972,7 @@ export default function App() {
         const cachedSnap = EngineService.getCachedQueryFixturesSnapshotSync(queryInput);
         if (cachedSnap && cachedSnap.success && Array.isArray(cachedSnap.fixtures)) {
           hasInstantMatch = true;
+          setFixturesUpdatedAt(EngineService.getCachedQueryFixturesUpdatedAtSync(queryInput));
           setFixtures(cachedSnap.fixtures);
           setFixtureGroups(cachedSnap.groups || []);
           setTotalDatabaseCount(cachedSnap.totalDatabaseCount ?? cachedSnap.fixtures.length);
@@ -985,6 +1005,7 @@ export default function App() {
       }
 
       if (res?.success && Array.isArray(res.fixtures)) {
+        setFixturesUpdatedAt(Date.now());
         setFixtures(res.fixtures);
         setFixtureGroups(res.groups || []);
         setTotalDatabaseCount(res.totalDatabaseCount ?? res.fixtures.length);
@@ -1184,8 +1205,12 @@ export default function App() {
     if (signal?.aborted) return;
 
     lastLiveScoresSigRef.current = '';
-    // Evict stale dynamic query caches BEFORE pulling fresh data from Server SQLite
-    await ClientCache.clearDynamicData().catch(() => {});
+    // Phase 1 (§1.5/§4.3): do NOT wipe the cache here. Mark the scopes stale
+    // instead — the data layer revalidates them in the background and the
+    // user keeps seeing content. Delta sync first, then stale-only revalidation.
+    ClientCache.markStale('fixtures');
+    ClientCache.markStale('history');
+    ClientCache.markStale('leagues');
     await flushAndSync({ force: true, signal }).catch(() => {});
 
     const gateReady = await fetchSettingsAndProviders();
@@ -1202,7 +1227,7 @@ export default function App() {
     const activeDateFilter = params.dateFilter || 'TODAY';
 
     const [catalog, fixturesRes, scores, liveRes, , perfRes] = await Promise.all([
-      EngineService.getLeaguesCatalog(true),
+      EngineService.getLeaguesCatalog(),
       EngineService.queryFixtures(
         {
           league: params.selectedLeague,
@@ -1212,7 +1237,7 @@ export default function App() {
           marketFilter: params.marketChoiceFilter,
           popularMarkets: activePopularMarkets,
         },
-        { forceRefresh: true, signal }
+        { signal }
       ),
       EngineService.getLiveScores(),
       activeScope === 'LIVE'
@@ -1225,8 +1250,8 @@ export default function App() {
             limit: 200,
           })
         : Promise.resolve(null),
-      EngineService.getFeaturedTips(true).catch(() => null),
-      EngineService.getLeaguePerformanceRankings(true).catch(() => null),
+      EngineService.getFeaturedTips().catch(() => null),
+      EngineService.getLeaguePerformanceRankings().catch(() => null),
     ]);
 
     if (signal?.aborted) return;
@@ -1267,15 +1292,31 @@ export default function App() {
 
     setIsLoadingFixtures(false);
     setIsLoadingLivePredictions(false);
-    setDataRefreshVersion((v) => {
-      const next = v + 1;
-      skipFixturesRefreshVersionRef.current = next;
-      skipLiveRefreshVersionRef.current = next;
-      return next;
-    });
+    // No global dataRefreshVersion bump here: the scopes were marked stale
+    // above, so each view revalidates only its own data on next use, and
+    // EngineService returns fresh cached data with no request at all.
   }, [activeScope, fetchSettingsAndProviders]);
 
   reloadAllUiDataAfterWakeRef.current = reloadAllUiDataAfterProcess;
+
+  // Phase 2 (§2.6): prefetch the next most likely tab (Accas) once, when
+  // idle and only after the current view is fresh. One tab only, one time.
+  const hasPrefetchedNextTabRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!isDataInteractive || hasPrefetchedNextTabRef.current) return;
+    hasPrefetchedNextTabRef.current = true;
+    const run = () => {
+      if (document.hidden) return;
+      void EngineService.getFeaturedTips().catch(() => {});
+      void EngineService.getStandingsCatalog().catch(() => {});
+    };
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      const id = (window as any).requestIdleCallback(run, { timeout: 4000 });
+      return () => (window as any).cancelIdleCallback?.(id);
+    }
+    const timer = setTimeout(run, 2000);
+    return () => clearTimeout(timer);
+  }, [isDataInteractive]);
 
   const popularMarketsKey = marketChoiceFilter === 'POPULAR' ? popularMarkets.join(',') : '';
   const activeFavoritesFilterKey =
@@ -1669,7 +1710,13 @@ export default function App() {
         });
       }
       if (tables.includes('bets')) {
-        setDataRefreshVersion((v) => v + 1);
+        setBetsRefreshVersion((v) => v + 1);
+      }
+      if (tables.includes('league_standings') || tables.includes('league_performance_rankings')) {
+        setStandingsRefreshVersion((v) => v + 1);
+      }
+      if (tables.includes('featured_tip_legs') || tables.includes('featured_accumulators')) {
+        setAccasRefreshVersion((v) => v + 1);
       }
     };
     window.addEventListener('dexie-sync-updated', onDexieSyncUpdated);
@@ -2385,7 +2432,19 @@ export default function App() {
               />
 
               {activeTab === 'FIXTURES' && (
-                <div key={`fixtures-tab-${uiReloadEpoch}`} className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className="mb-2 flex items-center justify-end">
+                  <DataFreshnessBadge
+                    updatedAt={fixturesUpdatedAt}
+                    stale={
+                      fixturesUpdatedAt != null &&
+                      Date.now() - fixturesUpdatedAt > 5 * 60_000
+                    }
+                    onRefresh={() => void fetchFixtures({ forceRefresh: true })}
+                  />
+                </div>
+              )}
+              {(activeTab === 'FIXTURES' || visitedTabs.has('FIXTURES')) && (
+                <div className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${activeTab !== 'FIXTURES' ? 'hidden' : ''} ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   {/* Master Feed Column */}
                   <div className="col-span-12 lg:col-span-7 xl:col-span-7 min-w-0">
                     <FixturesList
@@ -2446,13 +2505,13 @@ export default function App() {
               )}
 
               {activeTab === 'ACCAS' && (
-                <div key={`accas-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <DailyFeaturedTip
                     onSelectDetail={handleSelectFixture}
                     onAddSelection={handleToggleSelection}
                     onAddCombo={handleAddComboSelections}
                     selectedMarketByFixture={selectedMarketByFixture}
-                    refreshKey={dataRefreshVersion}
+                    refreshKey={accasRefreshVersion}
                     isLoadDataEnabled={isDataInteractive}
                     isLoadDataBlocked={isLoadDataBlocked}
                   />
@@ -2460,12 +2519,12 @@ export default function App() {
               )}
 
               {activeTab === 'STANDINGS' && (
-                <div key={`standings-tab-${uiReloadEpoch}`} className={`max-w-6xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`max-w-6xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <LeagueStandings
                     selectedLeague={selectedLeague}
                     onSelectLeague={handleSelectLeague}
                     onTriggerFullSync={handleResetAndSyncData}
-                    refreshKey={dataRefreshVersion}
+                    refreshKey={standingsRefreshVersion}
                     isLoadDataEnabled={isDataInteractive}
                     isLoadDataBlocked={isLoadDataBlocked}
                   />
@@ -2473,13 +2532,13 @@ export default function App() {
               )}
 
               {activeTab === 'HISTORY' && (
-                <div key={`history-tab-${uiReloadEpoch}`} className={`max-w-5xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+                <div className={`max-w-5xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <Suspense fallback={<LazyViewFallback />}>
                     <PredictionHistoryView
                       isProcessingActive={isProcessingActive}
                       onTriggerFullSync={handleResetAndSyncData}
                       onSelectDetail={handleSelectFixture}
-                      refreshKey={dataRefreshVersion}
+                      refreshKey={historyRefreshVersion}
                       reopenEpoch={historyOpenEpoch}
                       onShowToast={showNotification}
                       isLoadDataEnabled={isDataInteractive}
@@ -2490,12 +2549,12 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'BETS' && (
-                <div key={`bets-tab-${uiReloadEpoch}`} className={`max-w-4xl mx-auto w-full ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
+              {(activeTab === 'BETS' || visitedTabs.has('BETS')) && (
+                <div className={`max-w-4xl mx-auto w-full ${activeTab !== 'BETS' ? 'hidden' : ''} ${isProcessingActive ? 'pointer-events-none opacity-40 select-none' : ''}`}>
                   <Suspense fallback={<LazyViewFallback />}>
                     <BetsView
                       onSelectDetail={handleSelectFixture}
-                      refreshKey={dataRefreshVersion}
+                      refreshKey={betsRefreshVersion}
                       isLoadDataEnabled={isDataInteractive}
                       isLoadDataBlocked={isLoadDataBlocked}
                     />

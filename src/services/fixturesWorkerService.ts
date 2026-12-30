@@ -1173,6 +1173,41 @@ class FixturesWorkerService {
     });
   }
 
+  /**
+   * Phase 2 (§4.2.1): cheap fixtures signature — no payload build, no index
+   * rebuild, no scrape. Returns the ETag of the last good payload for this
+   * exact query when one exists and is <10 min old; otherwise signature is
+   * null, meaning "changed / unknown — fetch the full payload". The client
+   * compares it with the ETag of its cached payload: equal => no fetch at
+   * all on a tab switch. Advisory only: the client's staleMs window still
+   * bounds how long a signature may be trusted.
+   */
+  public getFixturesSignature(params: WorkerQueryParams = {}): {
+    signature: string | null;
+    count: number;
+    resolvedDateFilter: string;
+    serverTimestamp: number;
+  } {
+    const staleKey = this.buildStaleFixturesKey(params);
+    if (staleKey) {
+      const stale = this.staleQueryCache.get(staleKey);
+      if (stale && Date.now() - stale.timestamp < this.STALE_MAX_AGE_MS) {
+        return {
+          signature: stale.etag,
+          count: stale.count ?? 0,
+          resolvedDateFilter: stale.resolvedDateFilter || params.dateFilter || 'TODAY',
+          serverTimestamp: Date.now(),
+        };
+      }
+    }
+    return {
+      signature: null,
+      count: 0,
+      resolvedDateFilter: params.dateFilter || 'TODAY',
+      serverTimestamp: Date.now(),
+    };
+  }
+
   public async queryUpcomingFixtures(
     params: WorkerQueryParams = {}
   ): Promise<{ jsonPayload: string; etag: string; resolvedDateFilter: string; count: number }> {

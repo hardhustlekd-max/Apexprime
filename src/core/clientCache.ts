@@ -65,6 +65,44 @@ function scheduleSessionSlotWrite(slotKey: string, payload: unknown, maxChars = 
   sessionWriteTimers.set(slotKey, timer);
 }
 
+const MAX_MULTI_SLOTS = 3;
+
+function multiSlotKey(slotKey: string): string {
+  return `${slotKey}_multi_v1`;
+}
+
+function readMultiSlot<T>(slotKey: string): Array<{ key: string; entry: CacheEntry<T> }> {
+  if (typeof window === 'undefined' || !window.sessionStorage) return [];
+  try {
+    const raw = window.sessionStorage.getItem(multiSlotKey(slotKey));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Array<{ key: string; entry: CacheEntry<T> }>;
+    return Array.isArray(parsed) ? parsed.filter((e) => e?.key && e?.entry?.data) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeMultiSlot<T>(slotKey: string, key: string, entry: CacheEntry<T>, maxChars = 650_000): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    const slots = readMultiSlot<T>(slotKey).filter((s) => s.key !== key);
+    slots.unshift({ key, entry });
+    const kept = slots.slice(0, MAX_MULTI_SLOTS);
+    const serialized = JSON.stringify(kept);
+    if (serialized.length <= maxChars) {
+      window.sessionStorage.setItem(multiSlotKey(slotKey), serialized);
+    }
+  } catch {}
+}
+
+function clearMultiSlot(slotKey: string): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    window.sessionStorage.removeItem(multiSlotKey(slotKey));
+  } catch {}
+}
+
 function clearAllSessionSlots(): void {
   for (const timer of sessionWriteTimers.values()) {
     clearTimeout(timer);
@@ -74,6 +112,7 @@ function clearAllSessionSlots(): void {
   try {
     for (const key of Object.values(SESSION_SLOT_KEYS)) {
       window.sessionStorage.removeItem(key);
+      clearMultiSlot(key);
     }
   } catch {}
 }
@@ -147,6 +186,59 @@ export interface CacheEntry<T> {
   data: T;
   etag?: string;
   timestamp: number;
+  /** Set by markStale(): entry is usable but must be revalidated in background. */
+  stale?: boolean;
+}
+
+export type CacheStatus = 'fresh' | 'stale' | 'expired';
+export type CacheScope =
+  | 'fixtures' | 'live' | 'featured' | 'standings' | 'history'
+  | 'bets' | 'settings' | 'leagues' | 'rankings' | 'all';
+
+/** Phase 1/2 (UI caching plan §2.1): per-data fresh/stale windows.
+ * Fresh = return cached, no request at all. Stale = paint cached, revalidate
+ * in background. Expired = fetch (paint cached underneath if any exists). */
+export const CACHE_POLICIES: Record<string, { freshMs: number; staleMs: number }> = {
+  fixtures: { freshMs: 5 * 60_000, staleMs: 10 * 60_000 },
+  fixturesLive: { freshMs: 30_000, staleMs: 2 * 60_000 },
+  live: { freshMs: 10_000, staleMs: 30_000 },
+  featured: { freshMs: 10 * 60_000, staleMs: 30 * 60_000 },
+  standings: { freshMs: 15 * 60_000, staleMs: 60 * 60_000 },
+  rankings: { freshMs: 15 * 60_000, staleMs: 60 * 60_000 },
+  bets: { freshMs: Number.POSITIVE_INFINITY, staleMs: Number.POSITIVE_INFINITY },
+  history: { freshMs: 10 * 60_000, staleMs: 60 * 60_000 },
+  settings: { freshMs: 5 * 60_000, staleMs: 30 * 60_000 },
+  leagues: { freshMs: 15 * 60_000, staleMs: 60 * 60_000 },
+  teamProfile: { freshMs: 90_000, staleMs: 5 * 60_000 },
+};
+
+export function getCacheStatus(
+  entry: CacheEntry<any> | null | undefined,
+  policyKey: string
+): CacheStatus {
+  if (!entry?.data) return 'expired';
+  if (entry.stale) return 'stale';
+  const policy = CACHE_POLICIES[policyKey] || CACHE_POLICIES.fixtures;
+  const age = Date.now() - entry.timestamp;
+  if (age < policy.freshMs) return 'fresh';
+  if (age < policy.staleMs) return 'stale';
+  return 'expired';
+}
+
+export function isCacheFresh(entry: CacheEntry<any> | null | undefined, policyKey: string): boolean {
+  return getCacheStatus(entry, policyKey) === 'fresh';
+}
+
+export function formatUpdatedAgo(timestamp: number | null | undefined): string {
+  if (!timestamp) return 'never';
+  const secs = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (secs < 10) return 'just now';
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
 }
 
 const MAX_QUERY_CACHE_ENTRIES = 16;
@@ -236,6 +328,11 @@ export class ClientCache {
         lruSet(this.genericCache, key, saved.entry, MAX_GENERIC_CACHE_ENTRIES);
         return saved.entry;
       }
+      const multi = readMultiSlot<T>(SESSION_SLOT_KEYS.history).find((s) => s.key === key);
+      if (multi?.entry?.data) {
+        lruSet(this.genericCache, key, multi.entry, MAX_GENERIC_CACHE_ENTRIES);
+        return multi.entry;
+      }
     }
     return null;
   }
@@ -250,21 +347,16 @@ export class ClientCache {
     if (key.startsWith('history_v2_ALL_') && data && typeof data === 'object') {
       const histData = data as { matches?: Fixture[]; groups?: any[]; summary?: any };
       if (Array.isArray(histData.matches)) {
-        scheduleSessionSlotWrite(
-          SESSION_SLOT_KEYS.history,
-          {
-            key,
-            entry: {
-              etag,
-              timestamp: entry.timestamp,
-              data: {
-                ...histData,
-                matches: histData.matches.slice(0, 120).map(compactFixtureForSession),
-              },
-            },
+        const histEntry = {
+          etag,
+          timestamp: entry.timestamp,
+          data: {
+            ...histData,
+            matches: histData.matches.slice(0, 120).map(compactFixtureForSession),
           },
-          600_000
-        );
+        };
+        scheduleSessionSlotWrite(SESSION_SLOT_KEYS.history, { key, entry: histEntry }, 600_000);
+        writeMultiSlot(SESSION_SLOT_KEYS.history, key, histEntry, 600_000);
       }
     }
   }
@@ -283,6 +375,13 @@ export class ClientCache {
       lruSet(this.queryCache, key, saved.entry, MAX_QUERY_CACHE_ENTRIES);
       return saved.entry;
     }
+    const multi = readMultiSlot<FixturesQueryResponse>(SESSION_SLOT_KEYS.fixtures).find(
+      (s) => s.key === key
+    );
+    if (multi?.entry?.data) {
+      lruSet(this.queryCache, key, multi.entry, MAX_QUERY_CACHE_ENTRIES);
+      return multi.entry;
+    }
     return null;
   }
 
@@ -298,18 +397,13 @@ export class ClientCache {
     const entry: CacheEntry<FixturesQueryResponse> = { data, etag, timestamp: Date.now() };
     lruSet(this.queryCache, key, entry, MAX_QUERY_CACHE_ENTRIES);
     if (data.success && Array.isArray(data.fixtures)) {
-      scheduleSessionSlotWrite(
-        SESSION_SLOT_KEYS.fixtures,
-        {
-          key,
-          entry: {
-            etag,
-            timestamp: entry.timestamp,
-            data: compactFixturesResponseForSession(data),
-          },
-        },
-        650_000
-      );
+      const compactEntry = {
+        etag,
+        timestamp: entry.timestamp,
+        data: compactFixturesResponseForSession(data),
+      };
+      scheduleSessionSlotWrite(SESSION_SLOT_KEYS.fixtures, { key, entry: compactEntry }, 650_000);
+      writeMultiSlot(SESSION_SLOT_KEYS.fixtures, key, compactEntry);
     }
   }
 
@@ -470,6 +564,13 @@ export class ClientCache {
       lruSet(this.standingsTableCache, key, saved.entry, MAX_STANDINGS_CACHE_ENTRIES);
       return saved.entry;
     }
+    const multi = readMultiSlot<LeagueStandingTable>(SESSION_SLOT_KEYS.standingsTable).find(
+      (s) => s.key === key
+    );
+    if (multi?.entry?.data) {
+      lruSet(this.standingsTableCache, key, multi.entry, MAX_STANDINGS_CACHE_ENTRIES);
+      return multi.entry;
+    }
     return null;
   }
 
@@ -477,6 +578,7 @@ export class ClientCache {
     const entry: CacheEntry<LeagueStandingTable> = { data, etag, timestamp: Date.now() };
     lruSet(this.standingsTableCache, key, entry, MAX_STANDINGS_CACHE_ENTRIES);
     scheduleSessionSlotWrite(SESSION_SLOT_KEYS.standingsTable, { key, entry }, 300_000);
+    writeMultiSlot(SESSION_SLOT_KEYS.standingsTable, key, entry, 300_000);
   }
 
   public static getCachedBetsSync(): CacheEntry<SlipBet[]> | null {
@@ -616,6 +718,82 @@ export class ClientCache {
     this.featuredTipsCache = null;
     this.featuredTipsEvalCache = null;
     this.valueEdgeEvalCache = null;
+  }
+
+  /** Mark one scope stale (usable, background-revalidated) instead of deleting it. */
+  public static markStale(scope: CacheScope): void {
+    const staleEntry = <T>(e: CacheEntry<T> | null | undefined): void => {
+      if (e) e.stale = true;
+    };
+    const staleMap = <T>(m: Map<string, CacheEntry<T>>): void => {
+      for (const e of m.values()) e.stale = true;
+    };
+    if (scope === 'fixtures' || scope === 'all') {
+      staleMap(this.queryCache);
+      staleEntry(this.fullUpcomingSnapshot);
+    }
+    if (scope === 'live' || scope === 'all') {
+      staleMap(this.liveFixturesCache);
+      staleEntry(this.liveScoresCache);
+    }
+    if (scope === 'featured' || scope === 'all') {
+      staleEntry(this.featuredTipsCache);
+      staleEntry(this.featuredTipsEvalCache);
+      staleEntry(this.valueEdgeEvalCache);
+    }
+    if (scope === 'standings' || scope === 'all') {
+      staleMap(this.standingsTableCache);
+      staleEntry(this.standingsCatalogCache);
+    }
+    if (scope === 'history' || scope === 'all') staleMap(this.genericCache);
+    if (scope === 'bets' || scope === 'all') staleEntry(this.betsCache);
+    if (scope === 'leagues' || scope === 'all') {
+      staleEntry(this.leaguesCache);
+      staleEntry(this.leagueRankingsCache);
+    }
+    if (scope === 'rankings' || scope === 'all') staleEntry(this.leagueRankingsCache);
+    if (scope === 'settings' || scope === 'all') {
+      // Settings have no timestamped entry; nothing to mark — explicit
+      // invalidation on save already replaces the cached value.
+    }
+  }
+
+  /** Targeted clear for one scope. Full clear is reserved for logout,
+   * database restore/replace and factory reset (clearDynamicData). */
+  public static async clearScope(scope: CacheScope): Promise<void> {
+    if (scope === 'all') return this.clearDynamicData();
+    if (scope === 'fixtures') {
+      this.queryCache.clear();
+      this.liveFixturesCache.clear();
+      this.fullUpcomingSnapshot = null;
+      this.featuredTipsCache = null;
+      this.featuredTipsEvalCache = null;
+      this.valueEdgeEvalCache = null;
+      clearMultiSlot(SESSION_SLOT_KEYS.fixtures);
+    } else if (scope === 'live') {
+      this.liveFixturesCache.clear();
+      this.liveScoresCache = null;
+    } else if (scope === 'featured') {
+      this.featuredTipsCache = null;
+      this.featuredTipsEvalCache = null;
+      this.valueEdgeEvalCache = null;
+    } else if (scope === 'standings') {
+      this.standingsTableCache.clear();
+      this.standingsCatalogCache = null;
+      clearMultiSlot(SESSION_SLOT_KEYS.standingsTable);
+    } else if (scope === 'history') {
+      for (const k of Array.from(this.genericCache.keys())) {
+        if (k.startsWith('history_v2_ALL_')) this.genericCache.delete(k);
+      }
+      clearMultiSlot(SESSION_SLOT_KEYS.history);
+    } else if (scope === 'bets') {
+      this.clearCachedBets();
+    } else if (scope === 'leagues' || scope === 'rankings') {
+      this.leaguesCache = null;
+      this.leagueRankingsCache = null;
+    } else if (scope === 'settings') {
+      this.settingsCache = null;
+    }
   }
 
   public static async clearDynamicData(): Promise<void> {
