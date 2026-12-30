@@ -62,8 +62,19 @@ function samplePoisson(lambda: number, rng: () => number): number {
 }
 
 /**
- * Competition-variance Monte Carlo match simulation.
- * Samples lambda_sim ~ Gamma(mu = lambda_pred, sigma = sigma_base * V_L) before Poisson scoreline realization.
+ * Competition-variance Monte Carlo match simulation (#10).
+ *
+ * The simulation now agrees with the analytic Dixon-Coles matrix by
+ * construction:
+ * - ONE shared Gamma tempo multiplier per iteration (the analytic matrix
+ *   uses shared-tempo Gauss-Hermite integration; independent lambdas were
+ *   a different, weaker model), with sigma = 0.13 * V_L matching the
+ *   analytic overdispersion (was 0.22).
+ * - Dixon-Coles tau correction applied as importance weights on the
+ *   (0,0)/(0,1)/(1,0)/(1,1) cells, so MC 1X2 / O2.5 / BTTS probabilities
+ *   match the matrix within Monte-Carlo error.
+ * - Default iterations 2000 (350 gave +-2.7pp SE on a 50% probability).
+ * P10-P90 goal ranges come from the simulated (shared-tempo) lambdas.
  */
 export function simulateMatchMonteCarlo(
   homeLambda: number,
@@ -73,37 +84,54 @@ export function simulateMatchMonteCarlo(
     iterations?: number;
     sigmaBase?: number;
     seedKey?: string;
+    /** Dixon-Coles rho for the tau correction (default: fitted default). */
+    rho?: number;
   }
 ): MonteCarloSimulationSummary {
   const vL = Math.max(0.75, Math.min(1.35, volatilityCoefficient || 1.0));
-  const sigmaBase = Math.max(0.05, Math.min(0.6, options?.sigmaBase ?? 0.22));
+  const sigmaBase = Math.max(0.05, Math.min(0.6, options?.sigmaBase ?? 0.13));
   const sigmaEffective = Number((sigmaBase * vL).toFixed(4));
-  const iterations = Math.max(50, Math.min(10000, Math.round(options?.iterations ?? 400)));
+  const iterations = Math.max(50, Math.min(10000, Math.round(options?.iterations ?? 2000)));
+  const rho = Number.isFinite(options?.rho) ? (options!.rho as number) : -0.065;
   const rng = createSeededRng(
     options?.seedKey || `${homeLambda.toFixed(3)}_${awayMu.toFixed(3)}_${vL.toFixed(3)}`
   );
 
-  let homeWins = 0;
-  let draws = 0;
-  let awayWins = 0;
-  let over25 = 0;
-  let btts = 0;
+  // DC tau for a realised scoreline, using the base lambdas (as in the matrix).
+  const tau = (hg: number, ag: number): number => {
+    if (hg === 0 && ag === 0) return Math.max(0.01, 1 - homeLambda * awayMu * rho);
+    if (hg === 0 && ag === 1) return Math.max(0.01, 1 + homeLambda * rho);
+    if (hg === 1 && ag === 0) return Math.max(0.01, 1 + awayMu * rho);
+    if (hg === 1 && ag === 1) return Math.max(0.01, 1 - rho);
+    return 1;
+  };
+
+  let wHomeWins = 0;
+  let wDraws = 0;
+  let wAwayWins = 0;
+  let wOver25 = 0;
+  let wBtts = 0;
+  let wTotal = 0;
   const hLambdas = new Float64Array(iterations);
   const aMus = new Float64Array(iterations);
 
   for (let i = 0; i < iterations; i++) {
-    const hSimLambda = sampleGammaMeanStd(homeLambda, sigmaEffective, rng);
-    const aSimMu = sampleGammaMeanStd(awayMu, sigmaEffective, rng);
+    // Shared tempo: one Gamma draw scales BOTH lambdas (correlated goals).
+    const tempo = sampleGammaMeanStd(1.0, sigmaEffective, rng);
+    const hSimLambda = Math.max(0.05, homeLambda * tempo);
+    const aSimMu = Math.max(0.05, awayMu * tempo);
     hLambdas[i] = hSimLambda;
     aMus[i] = aSimMu;
 
     const hg = samplePoisson(hSimLambda, rng);
     const ag = samplePoisson(aSimMu, rng);
-    if (hg > ag) homeWins++;
-    else if (hg === ag) draws++;
-    else awayWins++;
-    if (hg + ag >= 3) over25++;
-    if (hg > 0 && ag > 0) btts++;
+    const w = tau(hg, ag);
+    wTotal += w;
+    if (hg > ag) wHomeWins += w;
+    else if (hg === ag) wDraws += w;
+    else wAwayWins += w;
+    if (hg + ag >= 3) wOver25 += w;
+    if (hg > 0 && ag > 0) wBtts += w;
   }
 
   hLambdas.sort();
@@ -115,11 +143,11 @@ export function simulateMatchMonteCarlo(
   return {
     iterations,
     sigmaEffective,
-    homeWinProb: Number((homeWins / iterations).toFixed(3)),
-    drawProb: Number((draws / iterations).toFixed(3)),
-    awayWinProb: Number((awayWins / iterations).toFixed(3)),
-    over25Prob: Number((over25 / iterations).toFixed(3)),
-    bttsProb: Number((btts / iterations).toFixed(3)),
+    homeWinProb: Number((wHomeWins / (wTotal || 1)).toFixed(3)),
+    drawProb: Number((wDraws / (wTotal || 1)).toFixed(3)),
+    awayWinProb: Number((wAwayWins / (wTotal || 1)).toFixed(3)),
+    over25Prob: Number((wOver25 / (wTotal || 1)).toFixed(3)),
+    bttsProb: Number((wBtts / (wTotal || 1)).toFixed(3)),
     homeGoalsP10: pct(hLambdas, 0.1),
     homeGoalsP50: pct(hLambdas, 0.5),
     homeGoalsP90: pct(hLambdas, 0.9),
@@ -128,5 +156,3 @@ export function simulateMatchMonteCarlo(
     awayGoalsP90: pct(aMus, 0.9),
   };
 }
-
-

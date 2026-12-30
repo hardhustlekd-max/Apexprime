@@ -21,6 +21,13 @@ export interface CalibrationProfile {
   regime?: 'ODDS_ANCHORED' | 'STATS_ONLY';
   oneX2: OneX2CalibrationParams;
   binary: Partial<Record<MarketKey, BinaryPlattParams>>;
+  /**
+   * #5 — per-tier × market Platt params, keyed `${tier}::${marketKey}`.
+   * Only cells with >= 150 samples exist; everything else falls back to
+   * the global binary profile (a per-league Platt on 40 samples is worse
+   * than the global one). Fit with fitTierMarketPlatt.
+   */
+  tierMarket?: Partial<Record<string, BinaryPlattParams>>;
 }
 
 export interface OneX2CalibrationSample {
@@ -539,14 +546,41 @@ export function applyCalibrationToOneX2(
 export function applyPlattCalibration(
   rawProb: number,
   marketKey: MarketKey,
-  profile?: CalibrationProfile | null
+  profile?: CalibrationProfile | null,
+  /** #5: league tier — uses the tier×market cell when it exists, else global. */
+  tier?: string | null
 ): number {
   const p = clampProb(rawProb);
-  const params = profile?.binary?.[marketKey];
+  // #5: per-tier × market Platt with shrinkage to the global profile.
+  const tierParams =
+    tier && profile?.tierMarket ? profile.tierMarket[`${tier}::${marketKey}`] : undefined;
+  const params = tierParams ?? profile?.binary?.[marketKey];
   if (!params) return p;
   if (Math.abs(params.slope - 1) < 1e-4 && Math.abs(params.intercept) < 1e-4) {
     return p;
   }
   const cal = sigmoid(params.slope * logit(p) + params.intercept);
   return Math.max(0.01, Math.min(0.99, cal));
+}
+
+/**
+ * #5 — fit a per-tier × market Platt cell, shrunk toward the global fit.
+ * Returns null when the cell has < 150 samples (fall back to global).
+ * Shrinkage weight n / (n + 150) on slope/intercept toward the global params.
+ */
+export function fitTierMarketPlatt(
+  samples: BinaryCalibrationSample[],
+  globalParams: BinaryPlattParams | undefined,
+  minSamples = 150
+): BinaryPlattParams | null {
+  const n = samples.length;
+  if (n < minSamples) return null;
+  const cell = fitBinaryPlatt(samples, minSamples);
+  if (!globalParams) return cell;
+  const w = n / (n + 150);
+  return {
+    slope: Number((w * cell.slope + (1 - w) * globalParams.slope).toFixed(4)),
+    intercept: Number((w * cell.intercept + (1 - w) * globalParams.intercept).toFixed(4)),
+    n,
+  };
 }

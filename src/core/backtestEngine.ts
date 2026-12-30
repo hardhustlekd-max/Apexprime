@@ -26,6 +26,7 @@ import {
   scoreOverUnderCandidate,
 } from './marketEvaluator.js';
 import { normalizeDateStr, parseDateMsNoon } from './dateUtils.js';
+import { shinDevigOdds } from './oddsMath.js';
 import { getTeamHistoricalMatches, teamMatchScore } from './feedParser.js';
 import { cleanStr, getCompetitionHomeAdvantageScale, isSimulationLeague } from './leagueMapper.js';
 import {
@@ -144,6 +145,18 @@ export interface WalkForwardRealModelReport {
     baselineEce: number;
     ruleEce: number;
   };
+  /**
+   * #7 measurement / §5 rule 3: tuning hold-out — the last 3 months of the
+   * eval span, which no grid search ever touches. If hold-out RPS/log-loss
+   * does not improve, a tuned change is overfitting, however good the
+   * tuned-span numbers look.
+   */
+  tuningHoldout?: {
+    startDate: string;
+    evaluatedMatches: number;
+    tuningSpan: TierBacktestMetrics;
+    holdoutSpan: TierBacktestMetrics;
+  };
 }
 
 export interface ValueAndClvMetrics {
@@ -157,6 +170,10 @@ export interface ValueAndClvMetrics {
   bestValueWon: number;
   bestValueAvgEdge: number;
   bestValueFlatRoiPct: number;
+  /** #1: best-value EV is computed from p_stats, never the blended probs. */
+  bestValueStatsEv: boolean;
+  /** #6: CLV de-vigging method used for the audit (Shin for 1X2). */
+  clvDevigMethod: 'SHIN_1X2';
 }
 
 export interface SettledPredictionsAuditReport {
@@ -355,6 +372,8 @@ export function auditSettledPredictions(options?: {
       bestValueWon: 0,
       bestValueAvgEdge: 0,
       bestValueFlatRoiPct: 0,
+      bestValueStatsEv: true,
+      clvDevigMethod: 'SHIN_1X2',
     },
   };
 
@@ -480,10 +499,11 @@ export function auditSettledPredictions(options?: {
           odds.awayOdds &&
           odds.awayOdds > 1.01
         ) {
-          const pOpenSum = 1 / odds.openingHomeOdds + 1 / odds.openingDrawOdds + 1 / odds.openingAwayOdds;
-          const pCloseSum = 1 / odds.homeOdds + 1 / odds.drawOdds + 1 / odds.awayOdds;
-          const pOpenH = pOpenSum > 0 ? (1 / odds.openingHomeOdds) / pOpenSum : 0;
-          const pCloseH = pCloseSum > 0 ? (1 / odds.homeOdds) / pCloseSum : 0;
+          // #6: Shin de-vigging for the CLV audit (was proportional
+          // de-margining, which biases CLV toward longshots). Compare the
+          // Shin fair home probability at open vs close.
+          const [pOpenH] = shinDevigOdds([odds.openingHomeOdds, odds.openingDrawOdds, odds.openingAwayOdds]);
+          const [pCloseH] = shinDevigOdds([odds.homeOdds, odds.drawOdds, odds.awayOdds]);
           if (pOpenH > 0 && pCloseH > 0) {
             clvPct = ((pCloseH - pOpenH) / pOpenH) * 100;
           }
@@ -734,6 +754,8 @@ export function auditSettledPredictions(options?: {
       bestValueWon,
       bestValueAvgEdge: bestValueCount > 0 ? Number((bestValueEdgeSum / bestValueCount).toFixed(4)) : 0,
       bestValueFlatRoiPct: bestValueCount > 0 ? Number(((bestValueProfitSum / bestValueCount) * 100).toFixed(2)) : 0,
+      bestValueStatsEv: true,
+      clvDevigMethod: 'SHIN_1X2',
     },
   };
 }
@@ -1075,6 +1097,8 @@ export function runRealModelWalkForwardBacktest(
   lastRuleRefreshCount = priorMatches.length;
 
   const oneX2Samples: VolatilityEvaluationSample[] = [];
+  // #7 measurement: eval date per 1X2 sample, for the tuning hold-out split.
+  const oneX2SampleDates: string[] = [];
   let oneX2Hits = 0;
   let sumPredH = 0;
   let sumPredD = 0;
@@ -1223,6 +1247,7 @@ export function runRealModelWalkForwardBacktest(
           pAway: pA,
         };
         oneX2Samples.push(volSample);
+        oneX2SampleDates.push(batchDate);
         depthCounters[depthBucketKey].samples.push(volSample);
 
         const predPick: 'H' | 'D' | 'A' = pH >= pD && pH >= pA ? 'H' : pA >= pD ? 'A' : 'D';
@@ -1395,6 +1420,28 @@ export function runRealModelWalkForwardBacktest(
         .sort((a, b) => b.count - a.count),
     },
   };
+
+  // #7 measurement: tuning hold-out = last 3 months of the eval span.
+  // No grid search ever touches it; report tuned vs hold-out separately.
+  if (oneX2Samples.length > 0 && oneX2SampleDates.length === oneX2Samples.length) {
+    const lastDateStr = oneX2SampleDates[oneX2SampleDates.length - 1];
+    const lastMs = Date.parse(`${lastDateStr}T12:00:00Z`);
+    if (Number.isFinite(lastMs)) {
+      const d = new Date(lastMs);
+      d.setUTCMonth(d.getUTCMonth() - 3);
+      const holdoutStart = d.toISOString().slice(0, 10);
+      const tuningSamples = oneX2Samples.filter((_, i) => oneX2SampleDates[i] < holdoutStart);
+      const holdoutSamples = oneX2Samples.filter((_, i) => oneX2SampleDates[i] >= holdoutStart);
+      if (tuningSamples.length > 0 && holdoutSamples.length > 0) {
+        report.tuningHoldout = {
+          startDate: holdoutStart,
+          evaluatedMatches: holdoutSamples.length,
+          tuningSpan: computeTierMetrics(tuningSamples),
+          holdoutSpan: computeTierMetrics(holdoutSamples),
+        };
+      }
+    }
+  }
 
   if (useLeagueRules && options?.includeBaselineComparison && report.evaluatedMatches > 0) {
     const baseline = runRealModelWalkForwardBacktest(validSorted, {

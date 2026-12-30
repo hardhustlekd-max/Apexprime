@@ -68,6 +68,15 @@ export interface ScrapedMarketOdds {
   openingAwayOdds?: number;
   openingOver25Odds?: number;
   oddsUpdatedAt?: string;
+  /** #7 odds staleness: when this odds snapshot was captured (ISO). */
+  oddsCapturedAt?: string;
+  /** #7: last pre-kickoff odds (closing line) for CLV, captured at kickoff. */
+  closingHomeOdds?: number;
+  closingDrawOdds?: number;
+  closingAwayOdds?: number;
+  closingOver25Odds?: number;
+  /** #7: age of the odds snapshot in minutes at prediction time. */
+  oddsAgeMinutes?: number;
   steamDeltaHome?: number;
   steamDeltaOver25?: number;
 }
@@ -587,6 +596,27 @@ export interface PoissonPrediction {
   bestValueBet?: ValueBetRecommendation;
   calibrationApplied?: boolean;
   calibrationVersion?: string;
+  /**
+   * #1 — stats-only probabilities (no market odds blended in). EV, best
+   * value and CLV must be computed from these, never from the blended
+   * headline probabilities. statsProbabilityMatrix is the stats-only
+   * scoreline matrix (same shape as probabilityMatrix).
+   */
+  statsHomeWinProb?: number;
+  statsDrawProb?: number;
+  statsAwayWinProb?: number;
+  statsOver15Prob?: number;
+  statsOver25Prob?: number;
+  statsOver35Prob?: number;
+  statsBttsProb?: number;
+  statsProbabilityMatrix?: number[][];
+  /** #1/#7 — market blend weight actually used, and odds snapshot age. */
+  marketBlendWeight?: number;
+  oddsCapturedAt?: string;
+  oddsAgeMinutes?: number;
+  /** #2 — MLE lambda/mu when the parallel Dixon–Coles MLE ran. */
+  mleHomeLambda?: number;
+  mleAwayMu?: number;
 }
 
 export interface TeamFormTrendSummary {
@@ -1130,6 +1160,22 @@ export interface EngineSettings {
   kellyBaseFraction?: number; // Baseline fractional Kelly before 1/V_L scaling (default 0.25)
   monteCarloSigmaBase?: number; // Baseline xG shock std dev before * V_L (default 0.22)
   favoriteLeagues?: FavoriteLeagueEntry[];
+  /** #2 — enable the parallel Dixon–Coles MLE lambda source (A/B only; default off). */
+  useMleLambda?: boolean;
+  /** #2 — log-space blend weight for the MLE lambda when enabled (0–0.5). */
+  mleBlendWeight?: number;
+  /** #1 — explicit market blend weight override (0–0.5); unset = tuned default. */
+  marketBlendWeightOverride?: number;
+  /** #9 — Elo K override (grid 16/20/28/36; unset = per-tier tuned default 28). */
+  eloK?: number;
+  /** #3 — Elo half-life in days override (unset = per-tier profile). */
+  eloHalfLifeDays?: number;
+  /** #9 — season-boundary Elo regression fraction (0–0.5; default 0.30). */
+  seasonRegressionFraction?: number;
+  /** #3 — explicit form-decay override for tuning grids (unset = per-tier profile). */
+  formDecayRateOverride?: number;
+  /** #4 — use OLS-fitted shot-threat weights (default true; false = old hard-coded weights, for A/B). */
+  useFittedShotWeights?: boolean;
 }
 
 export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
@@ -1143,7 +1189,7 @@ export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
   volatilityTemperatureAlpha: 1.0,
   minEvBase: 0.03,
   kellyBaseFraction: 0.25,
-  monteCarloSigmaBase: 0.22,
+  monteCarloSigmaBase: 0.13,
 };
 
 export function cleanFixtureId(id?: string): string {

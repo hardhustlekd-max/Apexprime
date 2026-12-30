@@ -10,7 +10,8 @@ import {
   ValueBetRecommendation,
 } from './types.js';
 import { resolveTierRuleFallback, toLeagueRuleContext } from './leagueRules.js';
-import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds } from './oddsMath.js';
+import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds, shinDevig3Way } from './oddsMath.js';
+import { evThresholdForMarket, kellyFractionForContext } from './engineTuning.js';
 
 const EXCLUDED_TIP_KEYS = new Set<MarketOption['key']>([
   'DOUBLE_CHANCE_12',
@@ -126,6 +127,203 @@ export function inferEffectiveMinDepthFromPrediction(
 }
 
 /**
+ * Derives every matrix-based market probability from ONE scoreline matrix
+ * + 1X2/totals marginals (#1). Used twice by calculatePredictionMarkets:
+ * once for the headline (blended) prediction for display, and once for the
+ * stats-only view so EV / Kelly / best value are computed from p_stats.
+ * The two calls share this exact code path so the stats view cannot drift.
+ */
+export function deriveMarketProbabilitiesFromMatrix(pred: PoissonPrediction): Partial<Record<MarketOption['key'], number>> {
+  const r3 = (v: number) => Number(Math.max(0.001, Math.min(0.999, v)).toFixed(3));
+  const over15 = pred.over15Prob ?? 0.75;
+  const over35 = pred.over35Prob ?? 0.25;
+  const mat = pred.probabilityMatrix;
+  const dc1XProb = Number(Math.min(0.99, pred.homeWinProb + pred.drawProb).toFixed(3));
+  const dcX2Prob = Number(Math.min(0.99, pred.awayWinProb + pred.drawProb).toFixed(3));
+  const dc12Prob = Number(Math.min(0.99, pred.homeWinProb + pred.awayWinProb).toFixed(3));
+  const dnbSum = pred.homeWinProb + pred.awayWinProb || 1.0;
+  const dnbHomeProb = Number((pred.homeWinProb / dnbSum).toFixed(3));
+  const dnbAwayProb = Number((pred.awayWinProb / dnbSum).toFixed(3));
+  void dnbHomeProb;
+  void dnbAwayProb;
+    let over45 = 0;
+    let homeOver05 = 0, homeOver15 = 0, homeOver25 = 0;
+    let awayOver05 = 0, awayOver15 = 0, awayOver25 = 0;
+    let homeCleanSheet = 0, awayCleanSheet = 0;
+    let homeWinToNil = 0, awayWinToNil = 0;
+    let hMinus1 = 0, aMinus1 = 0;
+    let mg13 = 0, mg24 = 0, mg25 = 0;
+    let c1O15 = 0, c2O15 = 0, c1O25 = 0, c2O25 = 0, c1O35 = 0, c2O35 = 0;
+    let c1U25 = 0, c2U25 = 0, c1U35 = 0, c2U35 = 0;
+    let cXU25 = 0, cXO15 = 0, cXBtts = 0;
+    let c1XO15 = 0, cX2O15 = 0, c12O15 = 0;
+    let c1XO25 = 0, cX2O25 = 0, c12O25 = 0;
+    let c1XU25 = 0, cX2U25 = 0, c1XU35 = 0, cX2U35 = 0, c12U35 = 0;
+    let c1XBtts = 0, cX2Btts = 0, c12Btts = 0;
+    let cBttsO25 = 0, cBttsO35 = 0, cBttsU35 = 0, cBttsNoU25 = 0;
+    let c1Btts = 0, c2Btts = 0;
+
+    if (mat && Array.isArray(mat) && mat.length > 0) {
+      for (let h = 0; h < mat.length; h++) {
+        if (!Array.isArray(mat[h])) continue;
+        for (let a = 0; a < mat[h].length; a++) {
+          const p = mat[h][a] || 0;
+          const tot = h + a;
+          const bothScored = h > 0 && a > 0;
+          if (tot >= 5) over45 += p;
+          if (h >= 1) homeOver05 += p;
+          if (h >= 2) homeOver15 += p;
+          if (h >= 3) homeOver25 += p;
+          if (a >= 1) awayOver05 += p;
+          if (a >= 2) awayOver15 += p;
+          if (a >= 3) awayOver25 += p;
+          if (a === 0) homeCleanSheet += p;
+          if (h === 0) awayCleanSheet += p;
+          if (h > a && a === 0) homeWinToNil += p;
+          if (a > h && h === 0) awayWinToNil += p;
+          if (h - a >= 2) hMinus1 += p;
+          if (a - h >= 2) aMinus1 += p;
+          if (tot >= 1 && tot <= 3) mg13 += p;
+          if (tot >= 2 && tot <= 4) mg24 += p;
+          if (tot >= 2 && tot <= 5) mg25 += p;
+
+          if (h > a && tot >= 2) c1O15 += p;
+          if (a > h && tot >= 2) c2O15 += p;
+          if (h > a && tot >= 3) c1O25 += p;
+          if (a > h && tot >= 3) c2O25 += p;
+          if (h > a && tot >= 4) c1O35 += p;
+          if (a > h && tot >= 4) c2O35 += p;
+          if (h > a && tot <= 2) c1U25 += p;
+          if (a > h && tot <= 2) c2U25 += p;
+          if (h > a && tot <= 3) c1U35 += p;
+          if (a > h && tot <= 3) c2U35 += p;
+          if (h === a && tot <= 2) cXU25 += p;
+          if (h === a && tot >= 2) cXO15 += p;
+          if (h === a && bothScored) cXBtts += p;
+
+          if (h >= a && tot >= 2) c1XO15 += p;
+          if (a >= h && tot >= 2) cX2O15 += p;
+          if (h !== a && tot >= 2) c12O15 += p;
+          if (h >= a && tot >= 3) c1XO25 += p;
+          if (a >= h && tot >= 3) cX2O25 += p;
+          if (h !== a && tot >= 3) c12O25 += p;
+          if (h >= a && tot <= 2) c1XU25 += p;
+          if (a >= h && tot <= 2) cX2U25 += p;
+          if (h >= a && tot <= 3) c1XU35 += p;
+          if (a >= h && tot <= 3) cX2U35 += p;
+          if (h !== a && tot <= 3) c12U35 += p;
+          if (h >= a && bothScored) c1XBtts += p;
+          if (a >= h && bothScored) cX2Btts += p;
+          if (h !== a && bothScored) c12Btts += p;
+
+          if (bothScored && tot >= 3) cBttsO25 += p;
+          if (bothScored && tot >= 4) cBttsO35 += p;
+          if (bothScored && tot <= 3) cBttsU35 += p;
+          if (!bothScored && tot <= 2) cBttsNoU25 += p;
+          if (h > a && bothScored) c1Btts += p;
+          if (a > h && bothScored) c2Btts += p;
+        }
+      }
+    } else {
+      over45 = Math.max(0.05, over35 * 0.4);
+      homeOver05 = Math.min(0.95, pred.homeWinProb + pred.drawProb * 0.6);
+      homeOver15 = Math.max(0.15, pred.homeWinProb * 0.7);
+      homeOver25 = Math.max(0.05, homeOver15 * 0.45);
+      awayOver05 = Math.min(0.90, pred.awayWinProb + pred.drawProb * 0.5);
+      awayOver15 = Math.max(0.10, pred.awayWinProb * 0.6);
+      awayOver25 = Math.max(0.03, awayOver15 * 0.4);
+      homeCleanSheet = Number((1 - awayOver05).toFixed(3));
+      awayCleanSheet = Number((1 - homeOver05).toFixed(3));
+      homeWinToNil = Math.max(0.05, pred.homeWinProb * 0.35);
+      awayWinToNil = Math.max(0.03, pred.awayWinProb * 0.35);
+      hMinus1 = Math.max(0.05, pred.homeWinProb * 0.45);
+      aMinus1 = Math.max(0.03, pred.awayWinProb * 0.4);
+      mg13 = 0.72;
+      mg24 = 0.60;
+      mg25 = 0.68;
+      c1O15 = Number((pred.homeWinProb * 0.78).toFixed(3));
+      c2O15 = Number((pred.awayWinProb * 0.75).toFixed(3));
+      c1O25 = Number((pred.homeWinProb * pred.over25Prob).toFixed(3));
+      c2O25 = Number((pred.awayWinProb * pred.over25Prob).toFixed(3));
+      c1O35 = Number((pred.homeWinProb * over35).toFixed(3));
+      c2O35 = Number((pred.awayWinProb * over35).toFixed(3));
+      c1U25 = Number((pred.homeWinProb * (1 - pred.over25Prob)).toFixed(3));
+      c2U25 = Number((pred.awayWinProb * (1 - pred.over25Prob)).toFixed(3));
+      c1U35 = Number((pred.homeWinProb * (1 - over35)).toFixed(3));
+      c2U35 = Number((pred.awayWinProb * (1 - over35)).toFixed(3));
+      cXU25 = Number((pred.drawProb * 0.75).toFixed(3));
+      cXO15 = Number((pred.drawProb * 0.65).toFixed(3));
+      cXBtts = Number((pred.drawProb * 0.65).toFixed(3));
+      c1XO15 = Number((dc1XProb * over15).toFixed(3));
+      cX2O15 = Number((dcX2Prob * over15).toFixed(3));
+      c12O15 = Number((dc12Prob * over15).toFixed(3));
+      c1XO25 = Number((dc1XProb * pred.over25Prob).toFixed(3));
+      cX2O25 = Number((dcX2Prob * pred.over25Prob).toFixed(3));
+      c12O25 = Number((dc12Prob * pred.over25Prob).toFixed(3));
+      c1XU25 = Number((dc1XProb * (1 - pred.over25Prob)).toFixed(3));
+      cX2U25 = Number((dcX2Prob * (1 - pred.over25Prob)).toFixed(3));
+      c1XU35 = Number((dc1XProb * (1 - over35)).toFixed(3));
+      cX2U35 = Number((dcX2Prob * (1 - over35)).toFixed(3));
+      c12U35 = Number((dc12Prob * (1 - over35)).toFixed(3));
+      c1XBtts = Number((dc1XProb * pred.bttsProb).toFixed(3));
+      cX2Btts = Number((dcX2Prob * pred.bttsProb).toFixed(3));
+      c12Btts = Number((dc12Prob * pred.bttsProb).toFixed(3));
+      cBttsO25 = Number((pred.bttsProb * 0.82).toFixed(3));
+      cBttsO35 = Number((pred.bttsProb * over35).toFixed(3));
+      cBttsU35 = Number((pred.bttsProb * (1 - over35)).toFixed(3));
+      cBttsNoU25 = Number(((1 - pred.bttsProb) * (1 - pred.over25Prob)).toFixed(3));
+      c1Btts = Number((pred.homeWinProb * pred.bttsProb).toFixed(3));
+      c2Btts = Number((pred.awayWinProb * pred.bttsProb).toFixed(3));
+    }
+
+
+  const out: Partial<Record<MarketOption['key'], number>> = {
+    HOME_WIN: r3(pred.homeWinProb),
+    DRAW: r3(pred.drawProb),
+    AWAY_WIN: r3(pred.awayWinProb),
+    DOUBLE_CHANCE_1X: r3(dc1XProb),
+    DOUBLE_CHANCE_X2: r3(dcX2Prob),
+    DOUBLE_CHANCE_12: r3(dc12Prob),
+    DNB_HOME: r3(dnbHomeProb),
+    DNB_AWAY: r3(dnbAwayProb),
+    OVER_15: r3(over15),
+    UNDER_15: r3(1 - over15),
+    OVER_25: r3(pred.over25Prob),
+    UNDER_25: r3(1 - pred.over25Prob),
+    OVER_35: r3(over35),
+    UNDER_35: r3(1 - over35),
+    OVER_45: r3(over45),
+    UNDER_45: r3(1 - over45),
+    BTTS_YES: r3(pred.bttsProb),
+    BTTS_NO: r3(1 - pred.bttsProb),
+    COMBO_1_OVER_15: r3(c1O15), COMBO_2_OVER_15: r3(c2O15),
+    COMBO_1_OVER_25: r3(c1O25), COMBO_2_OVER_25: r3(c2O25),
+    COMBO_1_OVER_35: r3(c1O35), COMBO_2_OVER_35: r3(c2O35),
+    COMBO_1_UNDER_25: r3(c1U25), COMBO_2_UNDER_25: r3(c2U25),
+    COMBO_1_UNDER_35: r3(c1U35), COMBO_2_UNDER_35: r3(c2U35),
+    COMBO_X_UNDER_25: r3(cXU25), COMBO_X_OVER_15: r3(cXO15), COMBO_X_BTTS: r3(cXBtts),
+    COMBO_1_BTTS: r3(c1Btts), COMBO_2_BTTS: r3(c2Btts),
+    COMBO_1X_OVER_15: r3(c1XO15), COMBO_X2_OVER_15: r3(cX2O15), COMBO_12_OVER_15: r3(c12O15),
+    COMBO_1X_OVER_25: r3(c1XO25), COMBO_X2_OVER_25: r3(cX2O25), COMBO_12_OVER_25: r3(c12O25),
+    COMBO_1X_UNDER_25: r3(c1XU25), COMBO_X2_UNDER_25: r3(cX2U25),
+    COMBO_1X_UNDER_35: r3(c1XU35), COMBO_X2_UNDER_35: r3(cX2U35), COMBO_12_UNDER_35: r3(c12U35),
+    COMBO_1X_BTTS: r3(c1XBtts), COMBO_X2_BTTS: r3(cX2Btts), COMBO_12_BTTS: r3(c12Btts),
+    COMBO_BTTS_OVER_25: r3(cBttsO25), COMBO_BTTS_OVER_35: r3(cBttsO35),
+    COMBO_BTTS_UNDER_35: r3(cBttsU35), COMBO_BTTS_NO_UNDER_25: r3(cBttsNoU25),
+    HOME_OVER_15: r3(homeOver15), HOME_UNDER_15: r3(1 - homeOver15),
+    HOME_OVER_25: r3(homeOver25), HOME_UNDER_25: r3(1 - homeOver25),
+    AWAY_OVER_15: r3(awayOver15), AWAY_UNDER_15: r3(1 - awayOver15),
+    AWAY_OVER_25: r3(awayOver25), AWAY_UNDER_25: r3(1 - awayOver25),
+    HOME_CLEAN_SHEET: r3(homeCleanSheet), AWAY_CLEAN_SHEET: r3(awayCleanSheet),
+    HOME_WIN_TO_NIL: r3(homeWinToNil), AWAY_WIN_TO_NIL: r3(awayWinToNil),
+    HANDICAP_HOME_MINUS_1: r3(hMinus1), HANDICAP_AWAY_MINUS_1: r3(aMinus1),
+    MULTIGOALS_1_3: r3(mg13), MULTIGOALS_2_4: r3(mg24), MULTIGOALS_2_5: r3(mg25),
+  };
+  return out;
+}
+
+
+/**
  * Computes all derived betting market probabilities, EV edges, Kelly stakes,
  * and conviction-gated most likely outcome from a Poisson prediction.
  */
@@ -153,11 +351,51 @@ export function calculatePredictionMarkets(
   );
   const minEvBase = settings?.minEvBase ?? 0.03;
   const kellyBase = settings?.kellyBaseFraction ?? 0.25;
-  const minEvEffective = Number((minEvBase * vL).toFixed(4));
-  const kellyFractionEffective = Number((kellyBase / vL).toFixed(4));
-
+  // #5: per-market-family EV thresholds replace the single global
+  // minEvEffective (computed per key inside addMarket). #1: EV is computed
+  // from p_stats, never from the blended headline probability.
   const oddsObj = marketOddsOverride || prediction.marketOdds;
   let bestValueBet: ValueBetRecommendation | undefined;
+
+  // #1: stats-only view of this prediction, derived through the exact same
+  // matrix code path as the headline markets (deriveMarketProbabilitiesFromMatrix).
+  const statsView: PoissonPrediction | null =
+    prediction.statsHomeWinProb !== undefined
+      ? {
+          ...prediction,
+          homeWinProb: prediction.statsHomeWinProb,
+          drawProb: prediction.statsDrawProb ?? prediction.drawProb,
+          awayWinProb: prediction.statsAwayWinProb ?? prediction.awayWinProb,
+          over15Prob: prediction.statsOver15Prob ?? prediction.over15Prob,
+          over25Prob: prediction.statsOver25Prob ?? prediction.over25Prob,
+          over35Prob: prediction.statsOver35Prob ?? prediction.over35Prob,
+          bttsProb: prediction.statsBttsProb ?? prediction.bttsProb,
+          probabilityMatrix: prediction.statsProbabilityMatrix ?? prediction.probabilityMatrix,
+        }
+      : null;
+  const statsDerived = statsView ? deriveMarketProbabilitiesFromMatrix(statsView) : null;
+
+  // Depth estimate for Kelly scaling (#4 regime change); the fuller
+  // inferredMinDepth is computed below for conviction gating.
+  const depthEstimate = (): number => {
+    const hasXg =
+      prediction.xgBreakdown?.homeRollingMatchesEvaluated !== undefined &&
+      prediction.xgBreakdown?.awayRollingMatchesEvaluated !== undefined;
+    const rolling = hasXg
+      ? Math.min(
+          prediction.xgBreakdown!.homeRollingMatchesEvaluated!,
+          prediction.xgBreakdown!.awayRollingMatchesEvaluated!
+        )
+      : Math.min(
+          prediction.measurements?.h2h?.homeRecentMatches?.length ?? 0,
+          prediction.measurements?.h2h?.awayRecentMatches?.length ?? 0
+        );
+    const played = Math.min(
+      prediction.standingsContext?.home?.played ?? 0,
+      prediction.standingsContext?.away?.played ?? 0
+    );
+    return Math.max(rolling, played >= 2 ? played : 0);
+  };
 
   const addMarket = (
     key: MarketOption['key'],
@@ -182,12 +420,17 @@ export function calculatePredictionMarkets(
     let kellyStakeFraction: number | undefined;
 
     if (decOdds && decOdds > 1.01) {
-      evEdge = Number((prob * decOdds - 1).toFixed(4));
-      isPositiveEV = passesMinOdds && evEdge >= minEvEffective;
+      // #1: EV from p_stats (statsDerived), not the blended headline prob.
+      // #5: per-market-family EV threshold instead of one global 3% × V_L.
+      const evProb = statsDerived?.[key] ?? prob;
+      const minEvForKey = evThresholdForMarket(key, vL, minEvBase);
+      evEdge = Number((evProb * decOdds - 1).toFixed(4));
+      isPositiveEV = passesMinOdds && evEdge >= minEvForKey;
       const b = decOdds - 1;
-      const fullKelly = Math.max(0, (prob * b - (1 - prob)) / b);
+      const fullKelly = Math.max(0, (evProb * b - (1 - evProb)) / b);
+      const kellyFrac = kellyFractionForContext({ kellyBase, vL, effectiveMinDepth: depthEstimate() });
       kellyStakeFraction = isPositiveEV
-        ? Number(Math.min(0.25, fullKelly * kellyFractionEffective).toFixed(4))
+        ? Number(Math.min(0.25, fullKelly * kellyFrac).toFixed(4))
         : 0;
 
       const isTwoWayNonCombo =
@@ -198,7 +441,7 @@ export function calculatePredictionMarkets(
         upperKey.startsWith('HOME_') ||
         upperKey.startsWith('AWAY_') ||
         upperKey.startsWith('MULTIGOALS_');
-      const passesCoinFlipFloor = isTwoWayNonCombo ? prob >= 0.55 : prob >= 0.45;
+      const passesCoinFlipFloor = isTwoWayNonCombo ? evProb >= 0.55 : evProb >= 0.45;
 
       if (
         isPositiveEV &&
@@ -210,10 +453,10 @@ export function calculatePredictionMarkets(
         bestValueBet = {
           key,
           name,
-          probability: prob,
+          probability: evProb,
           marketOdds: decOdds,
           evEdge,
-          minEvRequired: minEvEffective,
+          minEvRequired: minEvForKey,
           kellyFraction: kellyStakeFraction,
         };
       }
@@ -226,7 +469,7 @@ export function calculatePredictionMarkets(
       isBanker,
       marketOdds: decOdds && decOdds > 1.01 ? decOdds : undefined,
       evEdge,
-      minEvThreshold: decOdds && decOdds > 1.01 ? minEvEffective : undefined,
+      minEvThreshold: decOdds && decOdds > 1.01 ? evThresholdForMarket(key, vL, minEvBase) : undefined,
       isPositiveEV,
       kellyStakeFraction,
     });
@@ -525,7 +768,8 @@ export function calculatePredictionMarkets(
     const dO = byKey?.DRAW ?? oddsObj.drawOdds;
     const aO = byKey?.AWAY_WIN ?? oddsObj.awayOdds;
     if ((key === 'HOME_WIN' || key === 'DRAW' || key === 'AWAY_WIN') && hO && dO && aO && hO > 1.01 && dO > 1.01 && aO > 1.01) {
-      const [ph, pd, pa] = powerDevig3Way(hO, dO, aO);
+      // #6: Shin de-vigging for 1X2.
+      const [ph, pd, pa] = shinDevig3Way(hO, dO, aO);
       return key === 'HOME_WIN' ? ph : key === 'DRAW' ? pd : pa;
     }
     if (key === 'DOUBLE_CHANCE_1X' || key === 'DOUBLE_CHANCE_X2') {

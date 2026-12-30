@@ -13,8 +13,14 @@ import {
   LeagueRuleContext,
   LeagueRuleProfile,
   LeagueVolatilityRecord,
+  ScrapedMarketOdds,
 } from './types.js';
 import { ApexEngine, StandingsStrengthIndex } from './poisson.js';
+import {
+  ODDS_STALE_AFTER_MINUTES,
+  REPREDICT_NEAR_KICKOFF_MINUTES,
+  REPREDICT_ODDS_MOVE_PCT,
+} from './engineTuning.js';
 import { loggerService } from '../services/loggerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
 import { getLeagueAliases, cleanStr, isSimulationLeague, isHardExcludedMatch, mapTournamentToLeagueCode, getMatchesForLeague, hasAnyMatchesForLeague } from './leagueMapper.js';
@@ -1009,6 +1015,14 @@ export class ServerEngine {
       eloIsAlreadyCausal = true;
     }
 
+    // #7 — odds staleness: stamp the odds snapshot used for this prediction
+    // (capture time + age), and record the FIRST odds seen for the fixture
+    // as opening odds. Live predictions only — never fabricate stamps for
+    // historical eval dates. The stamped odds flow into the stored
+    // prediction (prediction.marketOdds / oddsCapturedAt) and drive the
+    // market-blend down-weighting for stale odds in predictMatch.
+    const stampedMarketOdds = this.stampOddsForPrediction(f, isHistoricalEvalDate);
+
     const { prediction, homeStats, awayStats } = ApexEngine.predictMatch(
       f.homeTeam,
       f.awayTeam,
@@ -1019,7 +1033,7 @@ export class ServerEngine {
       mergedTacticalInput,
       resolvedStandings,
       effectiveEloMap,
-      f.marketOdds,
+      stampedMarketOdds,
       {
         ...volCfg,
         leagueRule: resolvedLeagueRule,
@@ -1039,7 +1053,7 @@ export class ServerEngine {
       settings,
       f.homeTeam,
       f.awayTeam,
-      f.marketOdds,
+      stampedMarketOdds,
       {
         effectiveMinDepth: options?.effectiveMinDepth,
         leagueRule: resolvedLeagueRule,
@@ -1087,6 +1101,101 @@ export class ServerEngine {
       awayStats,
       measurements: prediction.measurements,
     };
+  }
+
+  /**
+   * #7 — Odds staleness helpers.
+   *
+   * `stampOddsForPrediction` attaches `oddsCapturedAt` + `oddsAgeMinutes`
+   * to the odds snapshot and records opening odds on first sight.
+   * `captureClosingOdds` records the last pre-kickoff odds as the closing
+   * line (call it from the sync job at kickoff) so CLV is measured from
+   * captured open/close, not approximated. `needsRepPrediction` says
+   * whether a stored prediction is stale enough to re-run near kickoff
+   * (kickoff within ~3h and odds moved >5%, or odds >30 min old).
+   * `repredictFixtureIfStale` runs predictFixtureUnified only when needed
+   * and returns the original fixture otherwise.
+   */
+  public static stampOddsForPrediction(
+    fixture: Fixture,
+    isHistoricalEval = false
+  ): ScrapedMarketOdds | null | undefined {
+    const odds = fixture.marketOdds;
+    if (!odds || isHistoricalEval) return odds;
+    const capturedAt = odds.oddsCapturedAt || odds.fetchedAt || new Date().toISOString();
+    const ageMinutes = Math.max(
+      0,
+      Math.round((Date.now() - Date.parse(capturedAt)) / 60000)
+    );
+    return {
+      ...odds,
+      oddsCapturedAt: capturedAt,
+      oddsAgeMinutes: Number.isFinite(ageMinutes) ? ageMinutes : undefined,
+      openingHomeOdds: odds.openingHomeOdds ?? odds.homeOdds,
+      openingDrawOdds: odds.openingDrawOdds ?? odds.drawOdds,
+      openingAwayOdds: odds.openingAwayOdds ?? odds.awayOdds,
+      openingOver25Odds: odds.openingOver25Odds ?? odds.over25Odds,
+    };
+  }
+
+  public static captureClosingOdds(
+    fixture: Fixture,
+    latestOdds?: ScrapedMarketOdds | null
+  ): Fixture {
+    const odds = latestOdds || fixture.marketOdds;
+    if (!odds || !fixture.marketOdds) return fixture;
+    return {
+      ...fixture,
+      marketOdds: {
+        ...fixture.marketOdds,
+        closingHomeOdds: odds.homeOdds ?? fixture.marketOdds.closingHomeOdds,
+        closingDrawOdds: odds.drawOdds ?? fixture.marketOdds.closingDrawOdds,
+        closingAwayOdds: odds.awayOdds ?? fixture.marketOdds.closingAwayOdds,
+        closingOver25Odds: odds.over25Odds ?? fixture.marketOdds.closingOver25Odds,
+      },
+    };
+  }
+
+  public static needsRepPrediction(
+    fixture: Fixture,
+    latestOdds?: ScrapedMarketOdds | null,
+    nowMs = Date.now()
+  ): boolean {
+    const pred = fixture.prediction;
+    if (!pred) return true;
+    const kickoffMs = fixture.timestamp
+      ? fixture.timestamp
+      : Date.parse(`${fixture.matchDate}T${fixture.kickOffTime || '00:00'}:00Z`);
+    if (!Number.isFinite(kickoffMs)) return false;
+    const minsToKickoff = (kickoffMs - nowMs) / 60000;
+    if (minsToKickoff < 0 || minsToKickoff > REPREDICT_NEAR_KICKOFF_MINUTES) return false;
+    const age = pred.oddsAgeMinutes;
+    if (age !== undefined && age > ODDS_STALE_AFTER_MINUTES) return true;
+    const oldOdds = pred.marketOdds;
+    const fresh = latestOdds || fixture.marketOdds;
+    if (!oldOdds || !fresh) return false;
+    const moved = (a?: number, b?: number) =>
+      a !== undefined && b !== undefined && a > 1.01 && b > 1.01 && Math.abs(b / a - 1) > REPREDICT_ODDS_MOVE_PCT;
+    return (
+      moved(oldOdds.homeOdds, fresh.homeOdds) ||
+      moved(oldOdds.drawOdds, fresh.drawOdds) ||
+      moved(oldOdds.awayOdds, fresh.awayOdds) ||
+      moved(oldOdds.over25Odds, fresh.over25Odds)
+    );
+  }
+
+  public static repredictFixtureIfStale(
+    fixture: Fixture,
+    allMatches: HistoricalMatch[],
+    settings: EngineSettings,
+    latestOdds?: ScrapedMarketOdds | null,
+    nowMs = Date.now()
+  ): Fixture {
+    if (!this.needsRepPrediction(fixture, latestOdds, nowMs)) return fixture;
+    const refreshed: Fixture = latestOdds
+      ? { ...fixture, marketOdds: { ...fixture.marketOdds, ...latestOdds, openingHomeOdds: fixture.marketOdds?.openingHomeOdds ?? latestOdds.homeOdds, openingDrawOdds: fixture.marketOdds?.openingDrawOdds ?? latestOdds.drawOdds, openingAwayOdds: fixture.marketOdds?.openingAwayOdds ?? latestOdds.awayOdds, openingOver25Odds: fixture.marketOdds?.openingOver25Odds ?? latestOdds.over25Odds } }
+      : fixture;
+    return this.predictFixtureUnified(refreshed, allMatches, settings);
   }
 
   /**

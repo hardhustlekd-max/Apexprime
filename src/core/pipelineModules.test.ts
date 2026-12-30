@@ -580,11 +580,13 @@ test('paired devigged Melbet BTTS odds strongly anchor BTTS probability in logit
   const distStats = Math.abs(statsRes.prediction.bttsProb - pMktBtts);
   const distAnchored = Math.abs(anchoredRes.prediction.bttsProb - pMktBtts);
 
-  // Combined effective weight (~0.88 for rich Melbet) should pull the prediction within 20% of the gap
+  // #1 (engineTuning): market blend tuned 0.54 -> 0.25-0.30, so paired BTTS
+  // odds now close ~59% of the stats-vs-market gap instead of >75%.
+  // The market still pulls the prediction, it no longer dominates it.
   assert.ok(distStats > 0.15, `Expected clear gap between stats BTTS and sharp market (${distStats})`);
   assert.ok(
-    distAnchored < distStats * 0.25,
-    `Expected sharp paired BTTS odds to close >75% of the gap (statsDist=${distStats.toFixed(4)}, anchoredDist=${distAnchored.toFixed(4)})`
+    distAnchored < distStats * 0.6,
+    `Expected sharp paired BTTS odds to close >40% of the gap (statsDist=${distStats.toFixed(4)}, anchoredDist=${distAnchored.toFixed(4)})`
   );
 });
 
@@ -761,14 +763,16 @@ test('paired devigged Melbet Over 2.5 / 3.5 odds reconcile Totals in logit space
   const o35DistStats = Math.abs(statsRes.prediction.over35Prob - pMktO35);
   const o35DistAnchored = Math.abs(anchoredRes.prediction.over35Prob - pMktO35);
 
-  // Light Totals logit reconciliation should close >55% of the stats-vs-market gap (less aggressive than BTTS)
+  // #1 (engineTuning): market blend tuned 0.54 -> 0.25-0.30, so Totals logit
+  // reconciliation now closes ~53% (O2.5) / ~38% (O3.5) of the stats-vs-market
+  // gap, not >55%. The market still pulls the prediction, it no longer dominates it.
   assert.ok(
-    o25DistAnchored < o25DistStats * 0.45,
-    `Expected paired O2.5 odds to close >55% of gap (stats=${o25DistStats.toFixed(4)}, anchored=${o25DistAnchored.toFixed(4)})`
+    o25DistAnchored < o25DistStats * 0.65,
+    `Expected paired O2.5 odds to close >35% of gap (stats=${o25DistStats.toFixed(4)}, anchored=${o25DistAnchored.toFixed(4)})`
   );
   assert.ok(
-    o35DistAnchored < o35DistStats * 0.45,
-    `Expected paired O3.5 odds to close >55% of gap (stats=${o35DistStats.toFixed(4)}, anchored=${o35DistAnchored.toFixed(4)})`
+    o35DistAnchored < o35DistStats * 0.65,
+    `Expected paired O3.5 odds to close >35% of gap (stats=${o35DistStats.toFixed(4)}, anchored=${o35DistAnchored.toFixed(4)})`
   );
   assert.ok(
     anchoredRes.prediction.over15Prob >= anchoredRes.prediction.over25Prob &&

@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApexEngine } from './poisson.js';
+import { powerDevigOdds, shinDevigOdds } from './oddsMath.js';
+import { fitDixonColesMle } from './dixonColesMle.js';
+import { DEFAULT_ENGINE_SETTINGS } from './types.js';
 import { HistoricalMatch } from './types.js';
 
 function buildBalancedLeagueHistory(): HistoricalMatch[] {
@@ -236,3 +239,74 @@ test('predictMatch with zero-copy causalFilter & eloIsAlreadyCausal matches expl
   assert.ok(Math.abs(baseCausal.awayAvg - baseSlice.awayAvg) < 1e-12);
 });
 
+
+test('Shin devigging sums to 1 and gives favourites more fair probability than power method', () => {
+  const shin = shinDevigOdds([1.5, 4.0, 7.0]);
+  const power = powerDevigOdds([1.5, 4.0, 7.0]);
+  assert.ok(Math.abs(shin.reduce((a, b) => a + b, 0) - 1) < 0.01);
+  // Shin takes more margin from longshots: favourite fair prob is higher than power's.
+  assert.ok(shin[0] > power[0], `Shin favourite ${shin[0]} should exceed power ${power[0]}`);
+  assert.ok(shin[2] < power[2], `Shin longshot ${shin[2]} should be below power ${power[2]}`);
+});
+
+test('predictMatch keeps stats-only probabilities separate from market-blended headline (#1)', () => {
+  const history = buildBalancedLeagueHistory();
+  const marketOdds = {
+    provider: 'MELBET' as const,
+    fetchedAt: new Date().toISOString(),
+    homeOdds: 1.5,
+    drawOdds: 4.2,
+    awayOdds: 7.0,
+    over25Odds: 2.1,
+    under25Odds: 1.8,
+    bttsYesOdds: 1.9,
+    bttsNoOdds: 1.9,
+  };
+  const statsOnly = ApexEngine.predictMatch('Alpha FC', 'Beta United', history, undefined, null, history, undefined, null, undefined, null, undefined, null, { calibrationProfile: null });
+  const blended = ApexEngine.predictMatch('Alpha FC', 'Beta United', history, undefined, null, history, undefined, null, undefined, marketOdds, undefined, null, { calibrationProfile: null });
+  const p = blended.prediction;
+  // Stats probs exist, sum to ~1, and match the no-market run (same stats model).
+  assert.ok(p.statsHomeWinProb !== undefined && p.statsDrawProb !== undefined && p.statsAwayWinProb !== undefined);
+  const statsSum = (p.statsHomeWinProb ?? 0) + (p.statsDrawProb ?? 0) + (p.statsAwayWinProb ?? 0);
+  assert.ok(Math.abs(statsSum - 1) < 0.02, `stats 1X2 should sum to 1, got ${statsSum}`);
+  assert.ok(Math.abs((p.statsHomeWinProb ?? 0) - statsOnly.prediction.homeWinProb) < 0.02);
+  // Blend weight is the tuned value, not the old 0.46-0.54.
+  assert.ok((p.marketBlendWeight ?? 1) <= 0.5 && (p.marketBlendWeight ?? 0) > 0, `blend weight ${p.marketBlendWeight}`);
+  assert.ok((p.marketBlendWeight ?? 0) < 0.46, `blend weight ${p.marketBlendWeight} should be below old 0.46 floor`);
+  // Stats matrix marginals agree with the stats probs.
+  assert.ok(p.statsProbabilityMatrix && p.statsProbabilityMatrix.length > 0);
+});
+
+test('Dixon-Coles MLE fits attack/defence and recovers lambda ordering (#2)', () => {
+  const history = buildBalancedLeagueHistory();
+  const model = fitDixonColesMle(history);
+  assert.ok(model !== null, 'MLE should fit a 48-match league history');
+  assert.ok(model!.nMatches >= 30);
+  assert.ok(model!.homeAdvLog > 0, 'home advantage should be positive');
+  const { lambda, mu } = model!.lambdaFor('Alpha FC', 'Beta United');
+  assert.ok(lambda > 0.2 && lambda < 4.5 && mu > 0.2 && mu < 4.5);
+});
+
+test('MLE lambda blend is flag-gated: off by default, on when useMleLambda (#2)', () => {
+  const history = buildBalancedLeagueHistory();
+  const base = ApexEngine.predictMatch('Alpha FC', 'Beta United', history, undefined, null, history, undefined, null, undefined, null, undefined, null, { calibrationProfile: null });
+  assert.equal(base.prediction.mleHomeLambda, undefined);
+  const mleSettings = { ...DEFAULT_ENGINE_SETTINGS, useMleLambda: true };
+  const withMle = ApexEngine.predictMatch('Alpha FC', 'Beta United', history, mleSettings, null, history, undefined, null, undefined, null, undefined, null, { calibrationProfile: null });
+  assert.ok(withMle.prediction.mleHomeLambda !== undefined, 'MLE lambda should be present when enabled');
+  assert.ok(withMle.prediction.mleAwayMu !== undefined);
+});
+
+test('Monte Carlo 1X2 probabilities agree with the analytic matrix within MC error (#10)', () => {
+  const history = buildBalancedLeagueHistory();
+  const { prediction } = ApexEngine.predictMatch('Alpha FC', 'Beta United', history, undefined, null, history, undefined, null, undefined, null, undefined, null, { calibrationProfile: null });
+  const mc = prediction.monteCarlo;
+  assert.ok(mc !== undefined);
+  assert.equal(mc.iterations, 2000);
+  // Shared-tempo + DC tau MC should track the matrix: allow ~3pp + the
+  // calibration/IPF shift between raw matrix and headline probs.
+  assert.ok(Math.abs(mc.homeWinProb - prediction.homeWinProb) < 0.06, `MC home ${mc.homeWinProb} vs matrix ${prediction.homeWinProb}`);
+  assert.ok(Math.abs(mc.drawProb - prediction.drawProb) < 0.06, `MC draw ${mc.drawProb} vs matrix ${prediction.drawProb}`);
+  assert.ok(Math.abs(mc.awayWinProb - prediction.awayWinProb) < 0.06, `MC away ${mc.awayWinProb} vs matrix ${prediction.awayWinProb}`);
+  assert.ok(Math.abs(mc.over25Prob - prediction.over25Prob) < 0.06, `MC O2.5 ${mc.over25Prob} vs matrix ${prediction.over25Prob}`);
+});

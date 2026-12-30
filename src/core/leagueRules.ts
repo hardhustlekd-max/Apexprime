@@ -5,6 +5,7 @@ import {
   getLeagueAliases,
 } from './leagueMapper.js';
 import { evaluateMarketOutcome } from './marketEvaluator.js';
+import { fitHomeAdvantageScale } from './engineTuning.js';
 import {
   Fixture,
   HistoricalMatch,
@@ -540,10 +541,14 @@ export function learnLeagueRules(
     let draws = 0;
     let homeWins = 0;
     let awayWins = 0;
+    let homeGoalsSum = 0;
+    let awayGoalsSum = 0;
     const totalGoalsList: number[] = [];
     for (const m of lMatches) {
       const tot = m.fthg + m.ftag;
       sumGoals += tot;
+      homeGoalsSum += m.fthg;
+      awayGoalsSum += m.ftag;
       totalGoalsList.push(tot);
       if (m.ftr === 'D') draws++;
       else if (m.ftr === 'H') homeWins++;
@@ -597,7 +602,13 @@ export function learnLeagueRules(
     const haEmpiricalRatio = clamp(0.75 + (empHaSpread / 0.16) * 0.25, 0.68, 1.08);
     const empiricalHaTarget = Math.min(compHaCap, prior.homeAdvScale * haEmpiricalRatio);
     const blendedHa = prior.homeAdvScale * (1 - empWeight * 0.5) + empiricalHaTarget * (empWeight * 0.5);
-    const homeAdvScale = Number(clamp(Math.min(blendedHa, compHaCap), 0.40, 1.10).toFixed(4));
+    // #5: also fit home advantage from the empirical home goal share
+    // (n >= 30, shrunk toward the tier prior with prior weight 120) and
+    // take the more conservative of the two fitted scales.
+    const goalShareHa = fitHomeAdvantageScale(homeGoalsSum, awayGoalsSum, n, prior.homeAdvScale);
+    const homeAdvScale = Number(
+      clamp(Math.min(Math.min(blendedHa, goalShareHa), compHaCap), 0.4, 1.1).toFixed(4)
+    );
 
     // Volatility + draw-rate + upset feedback tuning for hit rate & safe markets
     const excessDraw = Math.max(0, shrunkDrawRate - 0.26);

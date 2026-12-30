@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildTotalOddsAccumulators,
+  jointProbabilityFromMatrix,
   classifyFeaturedMarketTier,
   computePickEfficiencyScore,
   getTierRegime,
@@ -376,3 +377,39 @@ test('computePickEfficiencyScore ranks ELITE/HIGH conviction and engine primary 
   assert.ok(eliteHighAcc > coinFlip + 0.30, `expected strong separation, got ${eliteHighAcc} vs ${coinFlip}`);
 });
 
+
+test('same-fixture legs use exact joint probability from the matrix, not the product (#8)', () => {
+  // Home wins concentrate in high-scoring games: HOME_WIN = 0.30,
+  // OVER_2.5 = 0.45, joint = 0.20 — the product (0.135) understates it
+  // by a third. Multiplying independent probabilities is wrong here.
+  const matrix = [
+    [0.3, 0.05, 0.0],
+    [0.05, 0.1, 0.05],
+    [0.05, 0.2, 0.2],
+  ];
+  const joint = jointProbabilityFromMatrix(matrix, ['HOME_WIN', 'OVER_25']);
+  assert.ok(joint !== undefined);
+  const homeWin = matrix.flatMap((row, h) => row.map((p, a) => (h > a ? p : 0))).reduce((a, b) => a + b, 0);
+  const over25 = matrix.flatMap((row, h) => row.map((p, a) => (h + a >= 3 ? p : 0))).reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(homeWin - 0.3) < 1e-9, `homeWin ${homeWin}`);
+  assert.ok(Math.abs(over25 - 0.45) < 1e-9, `over25 ${over25}`);
+  assert.ok(Math.abs((joint ?? 0) - 0.2) < 1e-9, `joint ${joint} should be 0.2, not product 0.135`);
+  assert.ok(Math.abs(homeWin * over25 - 0.135) < 1e-9);
+});
+
+test('negative-EV slips are not published as available (#8)', () => {
+  const candidates = [
+    makeCandidate('neg_ev_1', 'L1', [makePick('OVER_15', 0.6, 1.6)], 0.95),
+    makeCandidate('neg_ev_2', 'L2', [makePick('OVER_15', 0.6, 1.6)], 0.95),
+    makeCandidate('neg_ev_3', 'L3', [makePick('OVER_15', 0.6, 1.6)], 0.95),
+  ];
+  const { accumulators } = buildTotalOddsAccumulators({
+    batchDate: '2026-12-22',
+    candidates,
+    specs: [TOTAL_ODDS_CATEGORY_SPECS[0]],
+  });
+  const acc = accumulators[0];
+  assert.equal(acc.available, false, '0.6 @ 1.60 legs are negative EV; slip must not be available');
+  assert.ok(acc.slipEv !== undefined && acc.slipEv < 0);
+  assert.ok(acc.unavailableReason?.includes('Negative slip EV'));
+});

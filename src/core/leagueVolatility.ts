@@ -23,6 +23,8 @@ export interface TierBacktestMetrics {
   matches: number;
   logLoss: number;
   brierScore: number;
+  /** Ranked probability score for ordered 1X2 outcomes (#7 measurement). */
+  rps: number;
   ece: number;
   classwiseEce: number;
   macroRocAuc: number;
@@ -238,10 +240,29 @@ export function computeTierMetrics(samples: VolatilityEvaluationSample[]): TierB
     matches: samples.length,
     logLoss: computeMulticlassLogLoss(samples),
     brierScore: computeBrierScore(samples),
+    rps: computeRankedProbabilityScore(samples),
     ece,
     classwiseEce,
     macroRocAuc: computeMacroOvRRocAuc(samples),
   };
+}
+
+/**
+ * Ranked probability score for ordered 1X2 outcomes (H > D > A).
+ * RPS = mean over matches of 0.5 * [(P(H) - 1[H])^2 + (P(H)+P(D) - 1[H or D])^2].
+ * The proper scoring rule for football 1X2; lower is better.
+ */
+export function computeRankedProbabilityScore(samples: VolatilityEvaluationSample[]): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (const s of samples) {
+    const pH = Math.max(0, Math.min(1, s.pHome));
+    const pD = Math.max(0, Math.min(1, s.pDraw));
+    const yH = s.actual === 'H' ? 1 : 0;
+    const yHD = s.actual === 'H' || s.actual === 'D' ? 1 : 0;
+    sum += 0.5 * ((pH - yH) ** 2 + (pH + pD - yHD) ** 2);
+  }
+  return Number((sum / samples.length).toFixed(4));
 }
 
 function computePercentile(sorted: number[], q: number): number {
@@ -362,7 +383,8 @@ function runChronologicalWalkForward(
     let pD = 0;
     let pA = 0;
     let totalP = 0;
-    const RHO = -0.105;
+    // #11: single rho source (was hard-coded -0.105, a third 'typical rho').
+    const RHO = DEFAULT_DIXON_COLES_RHO;
     for (let hg = 0; hg <= 6; hg++) {
       const phg = ApexEngine.poissonProb(hg, lambda);
       for (let ag = 0; ag <= 6; ag++) {
@@ -555,7 +577,9 @@ export function computeLeagueVolatilities(
   const teamElo = new Map<string, number>();
   const teamStats = new Map<string, { wN: number; wGfSum: number; wGaSum: number; count: number }>();
   const DECAY = 0.90;
-  const RHO = -0.105;
+  // #11: single rho source — fitted global rho (shrunk toward the default),
+  // not the old hard-coded -0.105 (a third, contradictory 'typical rho').
+  const RHO = globalRhoPrior;
   const lPriorW = 12;
 
   let allSumNegLogP = 0;

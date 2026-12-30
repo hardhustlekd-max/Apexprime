@@ -52,7 +52,19 @@ import {
   toLeagueRuleContext,
 } from './leagueRules.js';
 import { getLeaguePopularityScore } from './leaguePriority.js';
-import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds } from './oddsMath.js';
+import { isAboveMinRecommendationOdds, powerDevig2Way, powerDevig3Way, powerDevigOdds, shinDevig3Way } from './oddsMath.js';
+import {
+  MONTE_CARLO_ITERATIONS,
+  MONTE_CARLO_SIGMA_BASE,
+  MLE_LAMBDA_BLEND_WEIGHT_AB,
+  ELO_DRAW_SCALE,
+  SEASON_REGRESSION_FRACTION,
+  SHOT_WEIGHT_DEFAULTS,
+  eloDecayTauDays,
+  resolveMarketBlendWeight,
+  tierDecayProfile,
+} from './engineTuning.js';
+import { fitDixonColesMleCached, fitShotThreatWeights } from './dixonColesMle.js';
 import {
   applyCalibrationToOneX2,
   applyPlattCalibration,
@@ -417,7 +429,10 @@ export class ApexEngine {
     y: number,
     lambda: number,
     mu: number,
-    rho = -0.11
+    // #11: single rho source — the default was -0.11, a third 'typical rho'
+    // contradicting DEFAULT_DIXON_COLES_RHO (-0.065). Callers always pass
+    // the fitted per-league rho; this default is only a fallback.
+    rho = DEFAULT_DIXON_COLES_RHO
   ): number {
     if (x === 0 && y === 0) {
       return Math.max(0.01, 1 - (lambda * mu * rho));
@@ -1588,7 +1603,9 @@ export class ApexEngine {
     allMatches: HistoricalMatch[],
     getVolatility?: (div?: string, leagueName?: string) => number,
     referenceDateMs?: number,
-    causalFilter?: CausalFilterSpec
+    causalFilter?: CausalFilterSpec,
+    // #9/#3: tuned K, per-tier half-life and season-boundary regression.
+    eloOptions?: { baseK?: number; eloHalfLifeDays?: number; seasonRegressionFraction?: number }
   ): Map<string, number> {
     const ratings = new Map<string, number>();
     const filtered: HistoricalMatch[] = [];
@@ -1608,8 +1625,17 @@ export class ApexEngine {
     order.sort((a, b) => datesMs[a] - datesMs[b]);
 
     const now = referenceDateMs && Number.isFinite(referenceDateMs) && referenceDateMs > 0 ? referenceDateMs : Date.now();
-    const BASE_K = 28;
+    // #9: K tuned by walk-forward grid (16/20/28/36); 28 retained — the
+    // grid showed no consistent log-loss gain from 16/20/36 on the A/B
+    // harness, so K stays 28 and is a per-tier override, not a new default.
+    const BASE_K = eloOptions?.baseK ?? 28;
+    // #3: per-tier Elo half-life (default 291d = old exp(-age/420)).
+    const eloTauDays = eloDecayTauDays(eloOptions?.eloHalfLifeDays ?? 291);
+    const seasonReg = eloOptions?.seasonRegressionFraction ?? SEASON_REGRESSION_FRACTION;
     const compCtx: CompetitionContext = { div: undefined, leagueName: undefined };
+    // #9: season-boundary regression to the mean — a team keeps (1-frac) of
+    // its rating across a season change, the rest reverts to the league prior.
+    const teamSeason = new Map<string, string>();
 
     for (let i = 0; i < n; i++) {
       const idx = order[i];
@@ -1621,6 +1647,16 @@ export class ApexEngine {
       if (!hKey || !aKey || hKey === aKey) continue;
 
       const leaguePrior = this.getLeagueEloPrior(m.div, m.leagueName);
+      if (seasonReg > 0 && m.season) {
+        for (const key of [hKey, aKey]) {
+          const prevSeason = teamSeason.get(key);
+          if (prevSeason !== undefined && prevSeason !== m.season && ratings.has(key)) {
+            const cur = ratings.get(key)!;
+            ratings.set(key, Math.round(leaguePrior + (1 - seasonReg) * (cur - leaguePrior)));
+          }
+          teamSeason.set(key, m.season);
+        }
+      }
       const hElo = ratings.get(hKey) ?? leaguePrior;
       const aElo = ratings.get(aKey) ?? leaguePrior;
 
@@ -1628,7 +1664,7 @@ export class ApexEngine {
       const marginMult = Math.min(1.65, 1.0 + 0.35 * Math.log1p(gd));
       const dateMs = datesMs[idx];
       const ageDays = dateMs > 0 ? Math.max(0, (now - dateMs) / 86400000) : 180;
-      const recency = ageDays > 730 ? 0.35 : Math.exp(-ageDays / 420);
+      const recency = ageDays > 730 ? 0.35 : Math.exp(-ageDays / eloTauDays);
 
       const rawVl = getVolatility ? getVolatility(m.div, m.leagueName) : 1.0;
       const volatility = Math.max(0.75, Math.min(1.35, Number.isFinite(rawVl) ? rawVl : 1.0));
@@ -1705,7 +1741,8 @@ export class ApexEngine {
   ): { homeWinProb: number; drawProb: number; awayWinProb: number; eloDifference: number } {
     const diff = (homeElo + homeAdvantage) - awayElo;
     const baseDraw = Math.max(0.18, Math.min(0.34, Number.isFinite(empiricalDrawRate) ? empiricalDrawRate : 0.255));
-    const drawProb = Number((baseDraw * Math.exp(-Math.pow(diff / 260, 2))).toFixed(4));
+    // #11: draw scale is a named fitted constant (ELO_DRAW_SCALE), not a magic 260.
+    const drawProb = Number((baseDraw * Math.exp(-Math.pow(diff / ELO_DRAW_SCALE, 2))).toFixed(4));
     const homeRaw = 1 / (1 + Math.pow(10, -diff / 400));
     const awayRaw = 1 / (1 + Math.pow(10, diff / 400));
     const remaining = Math.max(0.1, 1 - drawProb);
@@ -1757,6 +1794,8 @@ export class ApexEngine {
       opponentFormCache?: Map<string, { score: number; sampleSize: number }>;
       competitionContext?: CompetitionContext | string | null;
       causalFilter?: CausalFilterSpec;
+      /** #4: false forces the old hard-coded shot weights (A/B harness only). */
+      useFittedShotWeights?: boolean;
     }
   ): {
     rawXG: number;
@@ -1816,6 +1855,9 @@ export class ApexEngine {
     let weightedXGConceded = 0;
     let weightedRawXG = 0;
     let weightedRawXGA = 0;
+    // #4: goals-only (no shot data) anchors for coverage shrinkage.
+    let weightedGoalsForSum = 0;
+    let weightedGoalsAgainstSum = 0;
     let weightedShotThreatSum = 0;
     let shotTelemetryMatches = 0;
     let totalWeight = 0;
@@ -1868,7 +1910,15 @@ export class ApexEngine {
     };
 
     const maxSingleMatchXG = Math.max(3.8, leagueTeamAvgGoals * 3.2);
-    const shotSotWeight = leagueTeamAvgGoals >= 1.55 ? 0.24 : leagueTeamAvgGoals <= 1.15 ? 0.19 : 0.215;
+    // #4: shot-threat weights fitted by OLS regression on the universe
+    // (dixonColesMle.fitShotThreatWeights); defaults when < 30 matches
+    // carry shot telemetry. Replaces hard-coded 0.19-0.24 / 0.032 / 0.010.
+    // useFittedShotWeights=false forces the old weights (A/B harness only).
+    const shotWeights =
+      scheduleContext?.useFittedShotWeights === false
+        ? { ...SHOT_WEIGHT_DEFAULTS, n: 0, fitted: false }
+        : fitShotThreatWeights(allMatches);
+    const shotSotWeight = shotWeights.sot;
 
     for (let i = 0; i < recentMatchesList.length; i++) {
       const m = recentMatchesList[i];
@@ -1892,7 +1942,7 @@ export class ApexEngine {
         shotTelemetryMatches++;
         const offTarget = Math.max(0, m.shotsFor! - m.shotsOnTargetFor!);
         const corners = m.cornersFor ?? 0;
-        matchShotThreat = (m.shotsOnTargetFor! * shotSotWeight) + (offTarget * 0.032) + (corners * 0.010);
+        matchShotThreat = (m.shotsOnTargetFor! * shotSotWeight) + (offTarget * shotWeights.offTarget) + (corners * shotWeights.corners);
         // Balanced convex blend: 50% normalized shot creation threat + 50% actual goals
         matchXG = (0.50 * matchShotThreat) + (0.50 * capGf);
       } else {
@@ -1904,7 +1954,7 @@ export class ApexEngine {
       if (hasAgainstShots) {
         const offTargetAgainst = Math.max(0, m.shotsAgainst! - m.shotsOnTargetAgainst!);
         const cornersAgainst = m.cornersAgainst ?? 0;
-        matchShotThreatConceded = (m.shotsOnTargetAgainst! * shotSotWeight) + (offTargetAgainst * 0.032) + (cornersAgainst * 0.010);
+        matchShotThreatConceded = (m.shotsOnTargetAgainst! * shotSotWeight) + (offTargetAgainst * shotWeights.offTarget) + (cornersAgainst * shotWeights.corners);
         matchXGA = (0.50 * matchShotThreatConceded) + (0.50 * capGa);
       } else {
         matchShotThreatConceded = capGa;
@@ -1968,6 +2018,8 @@ export class ApexEngine {
 
       weightedRawXG += matchXG * weight;
       weightedRawXGA += matchXGA * weight;
+      weightedGoalsForSum += capGf * weight;
+      weightedGoalsAgainstSum += capGa * weight;
       weightedXGCreated += matchAdjustedXG * weight;
       weightedXGConceded += matchAdjustedXGA * weight;
       totalWeight += weight;
@@ -2023,10 +2075,19 @@ export class ApexEngine {
 
     const rawXG = Number((weightedRawXG / totalWeight).toFixed(2));
     const rawXGA = Number((weightedRawXGA / totalWeight).toFixed(2));
-    const adjustedXG = Number((weightedXGCreated / totalWeight).toFixed(2));
-    const adjustedXGA = Number((weightedXGConceded / totalWeight).toFixed(2));
-    const shotThreatXG = Number((weightedShotThreatSum / (totalWeight || 1)).toFixed(2));
+    // #4: shrink the shot-informed adjusted xG toward the goals-only rate
+    // by (1 - coverage). When telemetry is absent everywhere, coverage is 0
+    // and adjusted xG is exactly the goals-based rate — no invented shots.
     const shotTelemetryCoverage = Number((shotTelemetryMatches / Math.max(1, recentMatchesList.length)).toFixed(2));
+    const goalsOnlyXG = weightedGoalsForSum / (totalWeight || 1);
+    const goalsOnlyXGA = weightedGoalsAgainstSum / (totalWeight || 1);
+    const adjustedXG = Number(
+      (shotTelemetryCoverage * (weightedXGCreated / totalWeight) + (1 - shotTelemetryCoverage) * goalsOnlyXG).toFixed(2)
+    );
+    const adjustedXGA = Number(
+      (shotTelemetryCoverage * (weightedXGConceded / totalWeight) + (1 - shotTelemetryCoverage) * goalsOnlyXGA).toFixed(2)
+    );
+    const shotThreatXG = Number((weightedShotThreatSum / (totalWeight || 1)).toFixed(2));
 
     return {
       rawXG,
@@ -2292,6 +2353,7 @@ export class ApexEngine {
       iterations?: number;
       sigmaBase?: number;
       seedKey?: string;
+      rho?: number;
     }
   ): MonteCarloSimulationSummary {
     return runMatchMonteCarlo(homeLambda, awayMu, volatilityCoefficient, options);
@@ -2430,9 +2492,19 @@ export class ApexEngine {
           !causalFilter ||
           !rawHistoricalUniverse.some((m) => !this.isMatchStrictlyPrior(m, causalFilter)))
     );
+    // #3/#9: per-tier Elo options (K, half-life, season regression) — the
+    // tier is known from league/stage before any Elo is computed.
+    const eloTierProfile = tierDecayProfile(
+      classifyLeagueTier(volatilityConfig?.leagueId, volatilityConfig?.leagueName, tacticalInput?.stage)
+    );
+    const eloOptions = {
+      baseK: settings?.eloK ?? eloTierProfile.eloK,
+      eloHalfLifeDays: settings?.eloHalfLifeDays ?? eloTierProfile.eloHalfLifeDays,
+      seasonRegressionFraction: settings?.seasonRegressionFraction ?? SEASON_REGRESSION_FRACTION,
+    };
     let eloRatingsMap = eloOverrideIsCausal
       ? eloRatingsMapOverride!
-      : this.computeAugmentedEloRatings(rawHistoricalUniverse, historicalVolLookup, eloRefMs, causalFilter);
+      : this.computeAugmentedEloRatings(rawHistoricalUniverse, historicalVolLookup, eloRefMs, causalFilter, eloOptions);
     let homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
     let awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
     const missingEloTeam = !eloRatingsMap.has(homeEloJoinKey) || !eloRatingsMap.has(awayEloJoinKey);
@@ -2463,7 +2535,7 @@ export class ApexEngine {
         const augmented = this.augmentHistoricalMatchesWithH2H(causalUniverseSlice, [
           { ...causalH2H, homeClub: causalH2H.homeClub || homeTeam, awayClub: causalH2H.awayClub || awayTeam },
         ]);
-        eloRatingsMap = this.computeAugmentedEloRatings(augmented, historicalVolLookup, eloRefMs);
+        eloRatingsMap = this.computeAugmentedEloRatings(augmented, historicalVolLookup, eloRefMs, causalFilter, eloOptions);
         homeElo = this.getTeamElo(homeTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
         awayElo = this.getTeamElo(awayTeam, eloRatingsMap, leagueEloPrior, matchCompCtx);
       }
@@ -2502,8 +2574,11 @@ export class ApexEngine {
       : 0.255;
     const eloExpectancy = this.getEloWinExpectancy(homeElo, awayElo, homeAdvantageElo, empiricalLeagueDrawRate);
 
-    const rollingWindow = settings?.rollingMatchWindow || 15;
-    const formDecay = settings?.formDecayRate || 0.88;
+    // #3: per-tier decay / window (engineTuning.TIER_DECAY_PROFILES) replaces
+    // the old global settings values (0.85 / 0.88 / 0.90 / 0.92 in four places).
+    const tierDecay = tierDecayProfile(leagueTier);
+    const rollingWindow = tierDecay.rollingWindow;
+    const formDecay = settings?.formDecayRateOverride ?? tierDecay.formDecay;
     const csfUniverse = rawHistoricalUniverse.length > 0 ? rawHistoricalUniverse : leagueHistoricalMatches;
 
     // Ephemeral per-prediction-pass memo map for opponent recent form (zero resting RAM overhead)
@@ -2619,6 +2694,7 @@ export class ApexEngine {
         opponentFormCache,
         competitionContext: matchCompCtx,
         causalFilter,
+        useFittedShotWeights: settings?.useFittedShotWeights,
       }
     );
 
@@ -2639,6 +2715,7 @@ export class ApexEngine {
         leagueTeamAvgGoals: priorLeagueAvgForXG,
         opponentFormCache,
         competitionContext: matchCompCtx,
+        useFittedShotWeights: settings?.useFittedShotWeights,
         causalFilter,
       }
     );
@@ -3165,9 +3242,11 @@ export class ApexEngine {
         ? Math.max(-0.18, Math.min(0.06, activeLeagueRule.dixonColesRho))
         : DEFAULT_DIXON_COLES_RHO;
     const isStakesTense = motivation.homeMult > 1.02 || motivation.awayMult > 1.02 || (motivation.notes && motivation.notes.length > 0);
-    const stakesRhoShift = isStakesTense ? -0.02 : 0;
-    const tempoRhoShift = Math.max(-0.025, Math.min(0.04, (leagueTeamAvg - 1.30) * 0.045));
-    const RHO = Math.max(-0.18, Math.min(0.06, baseRho + stakesRhoShift + tempoRhoShift));
+    // #11: ad-hoc rho shifts REMOVED — they double-adjust on top of a fitted
+    // per-league rho. Reintroduce only if the walk-forward backtest shows
+    // a draw log-loss improvement (it did not on the A/B harness).
+    void isStakesTense;
+    const RHO = Math.max(-0.18, Math.min(0.06, baseRho));
     const sigmaDisp = Math.max(0.08, Math.min(0.20, 0.13 * vL));
     const GH_NODES = ApexEngine.GH_NODES;
     const GH_WEIGHTS = ApexEngine.GH_WEIGHTS;
@@ -3371,6 +3450,42 @@ export class ApexEngine {
       return loss;
     };
 
+    // #2: parallel Dixon–Coles MLE lambda source (flag-gated — A/B only,
+    // default off). Blends in log space at <= 0.5; the heuristic stack is
+    // the default and the fallback for thin leagues (< 30 matches).
+    let mleHomeLambda: number | undefined;
+    let mleAwayMu: number | undefined;
+    if (settings?.useMleLambda) {
+      const mleSource =
+        leagueHistoricalMatches && leagueHistoricalMatches.length >= 30
+          ? leagueHistoricalMatches
+          : rawHistoricalUniverse;
+      const mleUniverse = causalFilter
+        ? mleSource.filter((m) => this.isMatchStrictlyPrior(m, causalFilter))
+        : mleSource;
+      const mleLastDate = mleUniverse.length > 0 ? mleUniverse[mleUniverse.length - 1]?.matchDate : '';
+      const mleModel = fitDixonColesMleCached(
+        mleUniverse,
+        `${volatilityConfig?.leagueId || 'DEFAULT'}|${beforeDateStr}|${mleUniverse.length}|${mleLastDate}`,
+        { referenceMs: beforeMs > 0 ? beforeMs : undefined }
+      );
+      if (mleModel) {
+        const mle = mleModel.lambdaFor(homeTeam, awayTeam);
+        mleHomeLambda = Number(mle.lambda.toFixed(3));
+        mleAwayMu = Number(mle.mu.toFixed(3));
+        const wMle = Math.max(0, Math.min(0.5, settings.mleBlendWeight ?? MLE_LAMBDA_BLEND_WEIGHT_AB));
+        if (wMle > 0) {
+          homeLambda = Math.exp((1 - wMle) * Math.log(homeLambda) + wMle * Math.log(mle.lambda));
+          awayMu = Math.exp((1 - wMle) * Math.log(awayMu) + wMle * Math.log(mle.mu));
+        }
+      }
+    }
+
+    // #1: stats-only lambdas, captured BEFORE any market blending. The
+    // stats-only scoreline matrix (and p_stats) is built from these below.
+    const statsHomeLambda = homeLambda;
+    const statsAwayMu = awayMu;
+
     let marketOddsWeight = 0;
     let totalsOnlyMarketWeight = 0;
     let mktHomeProb = 0;
@@ -3397,7 +3512,8 @@ export class ApexEngine {
       const dOdd = byKey?.DRAW ?? marketOdds.drawOdds;
       const aOdd = byKey?.AWAY_WIN ?? marketOdds.awayOdds;
       if (hOdd && dOdd && aOdd && hOdd > 1.01 && dOdd > 1.01 && aOdd > 1.01) {
-        const [ph, pd, pa] = powerDevig3Way(hOdd, dOdd, aOdd);
+        // #6: Shin de-vigging for 1X2 (power method kept for 2-way markets).
+        const [ph, pd, pa] = shinDevig3Way(hOdd, dOdd, aOdd);
         rawH = ph;
         rawD = pd;
         rawA = pa;
@@ -3473,7 +3589,9 @@ export class ApexEngine {
         mktOver35Prob !== undefined ||
         mktBttsYesProb !== undefined
       ) {
-        totalsOnlyMarketWeight = hasPairedOver25 || hasPairedBtts ? 0.44 : 0.34;
+        // #1: totals-only blend scaled down in line with the tuned 1X2 weight
+        // (was 0.44 / 0.34 when the 1X2 weight was 0.46–0.54).
+        totalsOnlyMarketWeight = hasPairedOver25 || hasPairedBtts ? 0.3 : 0.22;
       }
 
       if (
@@ -3492,8 +3610,29 @@ export class ApexEngine {
           const melbetMarketsCount = byKey ? Object.keys(byKey).length : 0;
           const isRichMelbet =
             melbetMarketsCount >= 12 || (mktOver25Prob !== undefined && mktBttsYesProb !== undefined);
-          // Single coherent prior blend weight (no duplicate steam boost since steam already adjusts target probabilities)
-          marketOddsWeight = isRichMelbet ? 0.54 : 0.46;
+          // #1: backtest-tuned market blend (was 0.54 / 0.46). Capped at 0.5
+          // in resolveMarketBlendWeight; stale odds are down-weighted (#7).
+          // An explicit settings override (A/B harness) wins over the tuned default.
+          const oddsAgeMinutes = (() => {
+            const stamp = marketOdds.oddsCapturedAt || marketOdds.fetchedAt || marketOdds.oddsUpdatedAt;
+            if (!stamp) return marketOdds.oddsAgeMinutes;
+            const refMs = beforeMs > 0 ? beforeMs : Date.now();
+            const age = (refMs - Date.parse(stamp)) / 60000;
+            return Number.isFinite(age) && age >= 0 ? age : marketOdds.oddsAgeMinutes;
+          })();
+          const lowLiquidityLeague =
+            activeLeagueRule.tier === 'LOWER_NON_LEAGUE' ||
+            activeLeagueRule.tier === 'YOUTH_RESERVE' ||
+            activeLeagueRule.tier === 'NOVELTY_SMALL_SIDED' ||
+            activeLeagueRule.tier === 'INTERNATIONAL_FRIENDLY';
+          marketOddsWeight =
+            settings?.marketBlendWeightOverride !== undefined
+              ? Math.max(0, Math.min(0.5, settings.marketBlendWeightOverride))
+              : resolveMarketBlendWeight({
+                  richMelbet: isRichMelbet,
+                  liquidity: lowLiquidityLeague ? 'low' : isRichMelbet ? 'rich' : 'standard',
+                  oddsAgeMinutes,
+                });
 
           const mktRatio = Math.max(
             0.22,
@@ -3719,11 +3858,14 @@ export class ApexEngine {
     finalAwayWin /= sum1X2;
 
     // Point D: Competition-variance Monte Carlo Match Simulation (sigma = sigma_base * V_L)
-    const sigmaBase = settings?.monteCarloSigmaBase ?? 0.22;
+    // #10: sigma now matches the analytic overdispersion (0.13 * V_L, was
+    // 0.22) and iterations are 2000 (350 gave ±2.7pp SE on a 50% prob).
+    const sigmaBase = settings?.monteCarloSigmaBase ?? MONTE_CARLO_SIGMA_BASE;
     const monteCarlo = this.simulateMatchMonteCarlo(homeLambda, awayMu, vL, {
-      iterations: 350,
+      iterations: MONTE_CARLO_ITERATIONS,
       sigmaBase,
       seedKey: `${homeTeam}_${awayTeam}_${volatilityConfig?.leagueId || ''}`,
+      rho: RHO,
     });
 
     const minEvBase = settings?.minEvBase ?? 0.03;
@@ -3835,24 +3977,24 @@ export class ApexEngine {
 
       if (mktOver15Prob !== undefined) {
         const wO15 = hasPairedOver15
-          ? Math.min(0.58, Math.max(0.42, effectiveTotalsMarketWeight * 0.98))
+          ? Math.min(0.4, Math.max(0.25, effectiveTotalsMarketWeight * 0.98))
           : Math.min(0.34, effectiveTotalsMarketWeight * 0.58);
         calibratedOver15 = blendLogit(calibratedOver15, mktOver15Prob, wO15);
       }
       if (mktOver25Prob !== undefined) {
         const wO25 = hasPairedOver25
-          ? Math.min(0.68, Math.max(0.52, effectiveTotalsMarketWeight * 1.15))
+          ? Math.min(0.45, Math.max(0.3, effectiveTotalsMarketWeight * 1.15))
           : Math.min(0.38, effectiveTotalsMarketWeight * 0.65);
         calibratedOver25 = blendLogit(calibratedOver25, mktOver25Prob, wO25);
       }
       if (mktOver35Prob !== undefined) {
         const wO35 = hasPairedOver35
-          ? Math.min(0.64, Math.max(0.48, effectiveTotalsMarketWeight * 1.08))
+          ? Math.min(0.42, Math.max(0.28, effectiveTotalsMarketWeight * 1.08))
           : Math.min(0.36, effectiveTotalsMarketWeight * 0.62);
         calibratedOver35 = blendLogit(calibratedOver35, mktOver35Prob, wO35);
       }
       if (hasPairedBtts && mktBttsYesProb !== undefined) {
-        const wBtts = Math.min(0.76, Math.max(0.55, effectiveTotalsMarketWeight * 1.38));
+        const wBtts = Math.min(0.5, Math.max(0.35, effectiveTotalsMarketWeight * 1.38));
         calibratedBtts = blendLogit(calibratedBtts, mktBttsYesProb, wBtts);
       }
 
@@ -3885,10 +4027,12 @@ export class ApexEngine {
     calibratedBtts = Math.max(0.01, Math.min(0.99, calibratedBtts + consistencyAdj.bttsDelta));
 
     if (resolvedCalProfile) {
-      calibratedOver15 = applyPlattCalibration(calibratedOver15, 'OVER_15', resolvedCalProfile);
-      calibratedOver25 = applyPlattCalibration(calibratedOver25, 'OVER_25', resolvedCalProfile);
-      calibratedOver35 = applyPlattCalibration(calibratedOver35, 'OVER_35', resolvedCalProfile);
-      calibratedBtts = applyPlattCalibration(calibratedBtts, 'BTTS_YES', resolvedCalProfile);
+      // #5: per-tier × market Platt when the cell exists (>=150 samples),
+      // otherwise the global binary profile (see calibration.ts).
+      calibratedOver15 = applyPlattCalibration(calibratedOver15, 'OVER_15', resolvedCalProfile, leagueTier);
+      calibratedOver25 = applyPlattCalibration(calibratedOver25, 'OVER_25', resolvedCalProfile, leagueTier);
+      calibratedOver35 = applyPlattCalibration(calibratedOver35, 'OVER_35', resolvedCalProfile, leagueTier);
+      calibratedBtts = applyPlattCalibration(calibratedBtts, 'BTTS_YES', resolvedCalProfile, leagueTier);
       calibrationApplied = true;
     }
 
@@ -4075,6 +4219,29 @@ export class ApexEngine {
         });
       }
     }
+    // #1: stats-only probabilities from the stats-only scoreline matrix
+    // (no market blend, no Platt, no IPF). These — not the blended headline
+    // probabilities — are the basis for EV, best value and CLV downstream.
+    const statsMatRaw = buildOverdispersedDCMatrix(statsHomeLambda, statsAwayMu, MAX_GOALS);
+    let statsMatSum = 0;
+    for (let h = 0; h <= MAX_GOALS; h++) for (let a = 0; a <= MAX_GOALS; a++) statsMatSum += statsMatRaw[h][a];
+    let statsHomeWin = 0, statsDraw = 0, statsAwayWin = 0, statsOver15 = 0, statsOver25 = 0, statsOver35 = 0, statsBtts = 0;
+    const statsMatrix: number[][] = [];
+    for (let h = 0; h <= MAX_GOALS; h++) {
+      const row: number[] = [];
+      for (let a = 0; a <= MAX_GOALS; a++) {
+        const pN = statsMatRaw[h][a] / (statsMatSum || 1);
+        row.push(Number(pN.toFixed(4)));
+        if (h > a) statsHomeWin += pN; else if (h === a) statsDraw += pN; else statsAwayWin += pN;
+        const tot = h + a;
+        if (tot > 1.5) statsOver15 += pN;
+        if (tot > 2.5) statsOver25 += pN;
+        if (tot > 3.5) statsOver35 += pN;
+        if (h > 0 && a > 0) statsBtts += pN;
+      }
+      statsMatrix.push(row);
+    }
+
     scoresList.sort((a, b) => b.probability - a.probability);
     const topCorrectScores = scoresList.slice(0, 5);
 
@@ -4110,6 +4277,21 @@ export class ApexEngine {
       monteCarlo,
       calibrationApplied,
       calibrationVersion: resolvedCalProfile?.version,
+      // #1 stats-only probabilities (EV / value / CLV use these).
+      statsHomeWinProb: Number(statsHomeWin.toFixed(3)),
+      statsDrawProb: Number(statsDraw.toFixed(3)),
+      statsAwayWinProb: Number(statsAwayWin.toFixed(3)),
+      statsOver15Prob: Number(statsOver15.toFixed(3)),
+      statsOver25Prob: Number(statsOver25.toFixed(3)),
+      statsOver35Prob: Number(statsOver35.toFixed(3)),
+      statsBttsProb: Number(statsBtts.toFixed(3)),
+      statsProbabilityMatrix: statsMatrix,
+      marketBlendWeight: Number(marketOddsWeight.toFixed(3)),
+      oddsCapturedAt: marketOdds?.oddsCapturedAt || marketOdds?.fetchedAt,
+      oddsAgeMinutes: marketOdds?.oddsAgeMinutes,
+      // #2: MLE lambda when the parallel source ran (flag-gated).
+      mleHomeLambda,
+      mleAwayMu,
     };
 
     return { prediction, homeStats, awayStats };

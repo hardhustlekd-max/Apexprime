@@ -11,6 +11,8 @@ import {
 } from './types.js';
 import { normalizeDateStr } from './dateUtils.js';
 import { getHistoryMarketCategory, isCoinFlipMarketKey, normalizeMarketKey } from './marketEvaluator.js';
+import { deriveMarketProbabilitiesFromMatrix } from './poissonMarkets.js';
+import type { MarketKey, PoissonPrediction } from './types.js';
 
 // Only the >= 1.20 Melbet odds rule is enforced; all data-completeness and probability thresholds are removed.
 export const TOTAL_ODDS_MIN_COMPLETENESS_SCORE = 0;
@@ -60,6 +62,119 @@ export interface TotalOddsCategorySpec {
   targetMinOdds: number;
   targetMaxOdds?: number;
   minOddsExclusive?: boolean;
+  /** #8 regime: combined-probability floor for the band (lottery slips need a floor, not just odds). */
+  targetMinCombinedProb?: number;
+}
+
+/**
+ * #8 — same-fixture leg correlation. A scoreline cell (h, a) satisfies a
+ * market leg iff the leg's outcome holds for that scoreline. Returns
+ * `undefined` for legs whose joint probability cannot be read off the
+ * scoreline matrix (DNB — stake returned on a draw — and any key this
+ * function does not know); callers fall back to the product for those.
+ */
+export function legCellSatisfies(marketKey: string, h: number, a: number): boolean | undefined {
+  const key = String(marketKey || '').trim().toUpperCase();
+  const tot = h + a;
+  const btts = h > 0 && a > 0;
+  switch (key) {
+    case 'HOME_WIN': return h > a;
+    case 'DRAW': return h === a;
+    case 'AWAY_WIN': return a > h;
+    case 'DOUBLE_CHANCE_1X': return h >= a;
+    case 'DOUBLE_CHANCE_X2': return a >= h;
+    case 'DOUBLE_CHANCE_12': return h !== a;
+    case 'OVER_15': return tot >= 2;
+    case 'UNDER_15': return tot <= 1;
+    case 'OVER_25': return tot >= 3;
+    case 'UNDER_25': return tot <= 2;
+    case 'OVER_35': return tot >= 4;
+    case 'UNDER_35': return tot <= 3;
+    case 'OVER_45': return tot >= 5;
+    case 'UNDER_45': return tot <= 4;
+    case 'BTTS_YES': return btts;
+    case 'BTTS_NO': return !btts;
+    case 'HOME_OVER_15': return h >= 2;
+    case 'HOME_UNDER_15': return h <= 1;
+    case 'HOME_OVER_25': return h >= 3;
+    case 'HOME_UNDER_25': return h <= 2;
+    case 'AWAY_OVER_15': return a >= 2;
+    case 'AWAY_UNDER_15': return a <= 1;
+    case 'AWAY_OVER_25': return a >= 3;
+    case 'AWAY_UNDER_25': return a <= 2;
+    case 'HOME_CLEAN_SHEET': return a === 0;
+    case 'AWAY_CLEAN_SHEET': return h === 0;
+    case 'HOME_WIN_TO_NIL': return h > a && a === 0;
+    case 'AWAY_WIN_TO_NIL': return a > h && h === 0;
+    case 'HANDICAP_HOME_MINUS_1': return h - a >= 2;
+    case 'HANDICAP_AWAY_MINUS_1': return a - h >= 2;
+    case 'MULTIGOALS_1_3': return tot >= 1 && tot <= 3;
+    case 'MULTIGOALS_2_4': return tot >= 2 && tot <= 4;
+    case 'MULTIGOALS_2_5': return tot >= 2 && tot <= 5;
+    default: break;
+  }
+  // COMBO_* : result part + totals/BTTS part, e.g. COMBO_1X_OVER_25,
+  // COMBO_BTTS_OVER_35, COMBO_12_BTTS.
+  if (key.startsWith('COMBO_')) {
+    const rest = key.slice('COMBO_'.length);
+    const resultPart =
+      rest.startsWith('1X_') ? '1X' : rest.startsWith('X2_') ? 'X2' : rest.startsWith('12_') ? '12' :
+      rest.startsWith('1_') ? '1' : rest.startsWith('2_') ? '2' : rest.startsWith('X_') ? 'X' :
+      rest === 'BTTS' ? null : null;
+    const tail = resultPart ? rest.slice(resultPart.length + 1) : rest;
+    const resultOk =
+      resultPart === null ? true :
+      resultPart === '1' ? h > a : resultPart === '2' ? a > h : resultPart === 'X' ? h === a :
+      resultPart === '1X' ? h >= a : resultPart === 'X2' ? a >= h : h !== a;
+    if (!resultOk) return false;
+    if (tail === '' || tail === 'BTTS') return tail === 'BTTS' ? btts : true;
+    return legCellSatisfies(tail, h, a);
+  }
+  return undefined;
+}
+
+/**
+ * Exact joint probability of several legs from the SAME fixture, summed
+ * over the scoreline matrix (#8). Cross-fixture legs stay independent
+ * (product). Returns undefined when any leg is not matrix-readable.
+ */
+export function jointProbabilityFromMatrix(
+  matrix: number[][] | undefined | null,
+  marketKeys: string[]
+): number | undefined {
+  if (!matrix || !Array.isArray(matrix) || matrix.length === 0) return undefined;
+  let sum = 0;
+  for (let h = 0; h < matrix.length; h++) {
+    if (!Array.isArray(matrix[h])) continue;
+    for (let a = 0; a < matrix[h].length; a++) {
+      const p = matrix[h][a] || 0;
+      if (p <= 0) continue;
+      let ok = true;
+      for (const k of marketKeys) {
+        const s = legCellSatisfies(k, h, a);
+        if (s === undefined) return undefined;
+        if (!s) { ok = false; break; }
+      }
+      if (ok) sum += p;
+    }
+  }
+  return Number(Math.max(0, Math.min(1, sum)).toFixed(6));
+}
+
+/** Stats-only view of a fixture's prediction (#1) for acca probabilities. */
+function statsViewOf(pred: PoissonPrediction | undefined): PoissonPrediction | null {
+  if (!pred || pred.statsHomeWinProb === undefined) return null;
+  return {
+    ...pred,
+    homeWinProb: pred.statsHomeWinProb,
+    drawProb: pred.statsDrawProb ?? pred.drawProb,
+    awayWinProb: pred.statsAwayWinProb ?? pred.awayWinProb,
+    over15Prob: pred.statsOver15Prob ?? pred.over15Prob,
+    over25Prob: pred.statsOver25Prob ?? pred.over25Prob,
+    over35Prob: pred.statsOver35Prob ?? pred.over35Prob,
+    bttsProb: pred.statsBttsProb ?? pred.bttsProb,
+    probabilityMatrix: pred.statsProbabilityMatrix ?? pred.probabilityMatrix,
+  };
 }
 
 export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
@@ -70,6 +185,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '4–8x',
     targetMinOdds: 4,
     targetMaxOdds: 8,
+    targetMinCombinedProb: 0.05,
   },
   {
     tier: 'ODDS_8_20',
@@ -78,6 +194,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '8–20x',
     targetMinOdds: 8,
     targetMaxOdds: 20,
+    targetMinCombinedProb: 0.02,
   },
   {
     tier: 'ODDS_20_50',
@@ -86,6 +203,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '20–50x',
     targetMinOdds: 20,
     targetMaxOdds: 50,
+    targetMinCombinedProb: 0.008,
   },
   {
     tier: 'ODDS_50_100',
@@ -94,6 +212,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '50–100x',
     targetMinOdds: 50,
     targetMaxOdds: 100,
+    targetMinCombinedProb: 0.003,
   },
   {
     tier: 'ODDS_100_300',
@@ -102,6 +221,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '100–300x',
     targetMinOdds: 100,
     targetMaxOdds: 300,
+    targetMinCombinedProb: 0.001,
   },
   {
     tier: 'ODDS_300_600',
@@ -110,6 +230,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '300–600x',
     targetMinOdds: 300,
     targetMaxOdds: 600,
+    targetMinCombinedProb: 0.0005,
   },
   {
     tier: 'ODDS_600_1200',
@@ -118,6 +239,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '600–1200x',
     targetMinOdds: 600,
     targetMaxOdds: 1200,
+    targetMinCombinedProb: 0.0002,
   },
   {
     tier: 'ODDS_1200_PLUS',
@@ -126,6 +248,7 @@ export const TOTAL_ODDS_CATEGORY_SPECS: TotalOddsCategorySpec[] = [
     shortLabel: '1200x+',
     targetMinOdds: 1200,
     minOddsExclusive: true,
+    targetMinCombinedProb: 0.0001,
   },
 ];
 
@@ -644,6 +767,7 @@ export function buildTotalOddsAccumulators(params: {
         label: spec.label,
         targetMinOdds: spec.targetMinOdds,
         targetMaxOdds: spec.targetMaxOdds,
+        targetMinCombinedProb: spec.targetMinCombinedProb,
         available: false,
         unavailableReason,
         legCount: 0,
@@ -727,7 +851,40 @@ export function buildTotalOddsAccumulators(params: {
 
     const totalOddsRaw = orderedSolved.reduce((acc, s) => acc * s.pick.melbetOdds, 1.0);
     const totalOdds = Number(totalOddsRaw.toFixed(2));
-    const combinedProbRaw = orderedSolved.reduce((acc, s) => acc * s.pick.modelProb, 1.0);
+    // #8: same-fixture legs are priced jointly from the scoreline matrix,
+    // not multiplied as if independent. #1: leg probabilities for EV use
+    // the stats-only view when the fixture has one (else the headline prob).
+    const statsDerivedByFixture = new Map<string, Partial<Record<MarketKey, number>>>();
+    const statsMatrixByFixture = new Map<string, number[][]>();
+    for (const s of orderedSolved) {
+      const pred = s.candidate.fixture.prediction;
+      const sv = statsViewOf(pred);
+      if (sv && !statsDerivedByFixture.has(s.cid)) {
+        statsDerivedByFixture.set(s.cid, deriveMarketProbabilitiesFromMatrix(sv));
+        statsMatrixByFixture.set(s.cid, sv.probabilityMatrix);
+      }
+    }
+    const legStatsProb = (s: CandidateSlot): number =>
+      statsDerivedByFixture.get(s.cid)?.[s.pick.marketKey as MarketKey] ?? s.pick.modelProb;
+    const legsByFixture = new Map<string, CandidateSlot[]>();
+    for (const s of orderedSolved) {
+      const g = legsByFixture.get(s.cid) || [];
+      g.push(s);
+      legsByFixture.set(s.cid, g);
+    }
+    let combinedProbRaw = 1;
+    for (const [cid, group] of legsByFixture) {
+      if (group.length === 1) {
+        combinedProbRaw *= legStatsProb(group[0]);
+        continue;
+      }
+      const keys = group.map((g) => g.pick.marketKey);
+      const mat =
+        statsMatrixByFixture.get(cid) ??
+        group[0].candidate.fixture.prediction?.probabilityMatrix;
+      const joint = jointProbabilityFromMatrix(mat, keys);
+      combinedProbRaw *= joint ?? group.reduce((acc, g) => acc * legStatsProb(g), 1);
+    }
     const combinedProb = Number(combinedProbRaw.toFixed(6));
     const avgLegProb = Number(
       (orderedSolved.reduce((acc, s) => acc + s.pick.modelProb, 0) / orderedSolved.length).toFixed(4)
@@ -736,6 +893,24 @@ export function buildTotalOddsAccumulators(params: {
     const avgEvEdge = Number(
       (orderedSolved.reduce((acc, s) => acc + s.pick.evEdge, 0) / orderedSolved.length).toFixed(4)
     );
+    // #8 regime: a slip is only published when it is positive-EV and clears
+    // the band's combined-probability floor. High-odds bands are lottery
+    // tickets; a negative-EV slip is not published as a featured pick.
+    const belowProbFloor =
+      spec.targetMinCombinedProb !== undefined && combinedProbRaw < spec.targetMinCombinedProb;
+    const slipAvailable = slipEv > 0 && !belowProbFloor;
+    const slipUnavailableReason = !slipAvailable
+      ? belowProbFloor
+        ? `Combined probability ${(combinedProbRaw * 100).toFixed(3)}% below ${spec.label} floor ${(spec.targetMinCombinedProb! * 100).toFixed(3)}%.`
+        : `Negative slip EV (${slipEv}) — not published as a value slip.`
+      : undefined;
+    // Fractional Kelly on the slip (quarter-Kelly, capped at 5% of bankroll:
+    // slips are high-variance). Was 0 with no stake guidance.
+    const slipB = totalOddsRaw - 1;
+    const slipFullKelly = slipB > 0 ? Math.max(0, (combinedProbRaw * slipB - (1 - combinedProbRaw)) / slipB) : 0;
+    const recommendedStakeFraction = slipAvailable
+      ? Number(Math.min(0.05, 0.25 * slipFullKelly).toFixed(4))
+      : 0;
 
     return {
       id: `${batchDate}_${spec.tier}`,
@@ -745,7 +920,9 @@ export function buildTotalOddsAccumulators(params: {
       label: spec.label,
       targetMinOdds: spec.targetMinOdds,
       targetMaxOdds: spec.targetMaxOdds,
-      available: true,
+      targetMinCombinedProb: spec.targetMinCombinedProb,
+      available: slipAvailable,
+      unavailableReason: slipUnavailableReason,
       legCount: legs.length,
       totalOdds,
       combinedProb,
@@ -755,7 +932,7 @@ export function buildTotalOddsAccumulators(params: {
       leagueCount: leagueSet.size,
       marketFamilyCount: categorySet.size,
       marketMix,
-      recommendedStakeFraction: 0,
+      recommendedStakeFraction,
       legs,
       status: 'PENDING',
       wonLegs: 0,
