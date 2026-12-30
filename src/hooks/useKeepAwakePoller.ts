@@ -10,7 +10,7 @@ import { useVisibilityPausedInterval } from '../core/workspacePersistence.js';
  *
  * Deliberately light: one in-flight request at a time, 8 s timeout, no
  * state updates per ping (failures are only counted in a ref), no fixture
- * refetch, no cache invalidation, no wake-gate trigger. The interval is
+ * refetch and no cache invalidation. The interval is
  * paused while the tab is hidden/frozen via useVisibilityPausedInterval.
  */
 export const KEEP_AWAKE_INTERVAL_MS = 4 * 60 * 1000;

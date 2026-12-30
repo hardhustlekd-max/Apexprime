@@ -34,7 +34,6 @@ let currentSnapshot: SyncStatusSnapshot = {
 };
 
 let initialized = false;
-let serverReadyFlag = true;
 let isSyncing = false;
 let inFlightSync: Promise<void> | null = null;
 let pendingFlushAfterCurrent = false;
@@ -86,14 +85,6 @@ export function useSyncStatus(): SyncStatusSnapshot {
   const [snapshot, setSnapshot] = useState<SyncStatusSnapshot>(() => currentSnapshot);
   useEffect(() => subscribeSyncStatus(setSnapshot), []);
   return snapshot;
-}
-
-export function setSyncServerReady(ready: boolean): void {
-  const wasReady = serverReadyFlag;
-  serverReadyFlag = ready;
-  if (ready && !wasReady && isBrowserOnline()) {
-    void flushAndSync({ force: true });
-  }
 }
 
 function isBrowserOnline(): boolean {
@@ -270,7 +261,7 @@ async function runPushOutboxInternal(signal?: AbortSignal): Promise<boolean> {
     emitStatus({ status: 'offline' });
     return false;
   }
-  if (!serverReadyFlag || signal?.aborted) return false;
+  if (signal?.aborted) return false;
 
   const queued = await localDb.sync_outbox.orderBy('id').toArray();
   emitStatus({ pendingCount: queued.length });
@@ -377,7 +368,7 @@ async function runPullSyncInternal(options?: { force?: boolean; signal?: AbortSi
     emitStatus({ status: 'offline' });
     return false;
   }
-  if (!serverReadyFlag || options?.signal?.aborted) return false;
+  if (options?.signal?.aborted) return false;
   if (!options?.force && Date.now() - lastPullCompletedAt < 800) {
     return true;
   }
@@ -461,7 +452,6 @@ export async function pushOutbox(signal?: AbortSignal): Promise<boolean> {
     emitStatus({ status: 'offline' });
     return false;
   }
-  if (!serverReadyFlag) return false;
   if (inFlightSync) {
     await inFlightSync;
     return true;
@@ -489,7 +479,6 @@ export async function pullSync(options?: { force?: boolean; signal?: AbortSignal
     emitStatus({ status: 'offline' });
     return false;
   }
-  if (!serverReadyFlag) return false;
 
   if (inFlightSync) {
     await inFlightSync;
@@ -518,7 +507,6 @@ export async function flushAndSync(options?: { force?: boolean; signal?: AbortSi
     emitStatus({ status: 'offline' });
     return;
   }
-  if (!serverReadyFlag) return;
 
   if (inFlightSync) {
     if (options?.force) {
@@ -535,7 +523,7 @@ export async function flushAndSync(options?: { force?: boolean; signal?: AbortSi
         await runPushOutboxInternal(options?.signal);
         if (options?.signal?.aborted) break;
         await runPullSyncInternal(options);
-      } while (pendingFlushAfterCurrent && isBrowserOnline() && serverReadyFlag && !options?.signal?.aborted);
+      } while (pendingFlushAfterCurrent && isBrowserOnline() && !options?.signal?.aborted);
     } finally {
       pendingFlushAfterCurrent = false;
       isSyncing = false;
@@ -602,7 +590,7 @@ export async function queueMutation(
 
   await refreshPendingCount();
 
-  if (isBrowserOnline() && serverReadyFlag) {
+  if (isBrowserOnline()) {
     schedulePushFlush();
   } else if (!isBrowserOnline()) {
     emitStatus({ status: 'offline' });
@@ -745,7 +733,7 @@ export function initSyncEngine(): () => void {
         pendingCount: count,
         lastSyncedAt: Number.isFinite(wallTs) && wallTs > 0 ? wallTs : null,
       });
-      if (isBrowserOnline() && serverReadyFlag) {
+      if (isBrowserOnline()) {
         await flushAndSync({ force: true });
       }
     } catch {}
@@ -753,16 +741,14 @@ export function initSyncEngine(): () => void {
 
   onlineHandler = () => {
     emitStatus({ status: 'syncing' });
-    if (serverReadyFlag) {
-      void flushAndSync({ force: true });
-    }
+    void flushAndSync({ force: true });
   };
   offlineHandler = () => {
     activeSyncController?.abort();
     emitStatus({ status: 'offline' });
   };
   visibilityHandler = () => {
-    if (document.visibilityState === 'visible' && isBrowserOnline() && serverReadyFlag) {
+    if (document.visibilityState === 'visible' && isBrowserOnline()) {
       void flushAndSync();
     }
   };

@@ -11,8 +11,8 @@ import { EngineService } from '../services/engineService.js';
  * EngineService fetchers answered a transient sqliteBlocked gate with an
  * EMPTY payload (empty tips / empty bets / null standings), and the views
  * painted that empty payload over the data they already had. The gate
- * flips transiently (e.g. while it is still resolving after a reopen, or
- * while the server is waking), so the user came back to an empty tab and
+ * flips transiently (e.g. while it is still resolving after a reopen),
+ * so the user came back to an empty tab and
  * had to refresh. Blocked responses must now return the cached data for
  * paint-first instead of an empty payload.
  */

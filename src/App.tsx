@@ -43,9 +43,8 @@ function LazyViewFallback() {
 import { TeamProfileProvider } from './core/teamProfileContext.js';
 import { clearInMemoryAuthToken, useAuthSession } from './lib/authClient.js';
 import { ACCOUNT_MANAGEMENT_ENABLED, PUBLIC_ACCESS_MODE } from './core/accessConfig.js';
-import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, ServerWakeOverlay, Toast } from './components/ui/index.js';
-import { useRailwayWakeGate } from './hooks/useRailwayWakeGate.js';
-import { flushAndSync, getLocalEngineSettings, initSyncEngine, setSyncServerReady } from './services/syncEngine.js';
+import { LoadDataOverlayCard, PullToRefresh, SavedOverlayToast, Toast } from './components/ui/index.js';
+import { flushAndSync, getLocalEngineSettings, initSyncEngine } from './services/syncEngine.js';
 import {
   Fixture,
   LeagueGroupDTO,
@@ -106,36 +105,6 @@ export default function App() {
   const authUser = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.user || null : null;
   const currentSessionId = ACCOUNT_MANAGEMENT_ENABLED ? sessionData?.session?.id || null : null;
   const isAuthenticated = PUBLIC_ACCESS_MODE || Boolean(authUser);
-  const isAuthenticatedRef = useRef<boolean>(isAuthenticated);
-  isAuthenticatedRef.current = isAuthenticated;
-  const reloadAllUiDataAfterWakeRef = useRef<(() => Promise<void>) | null>(null);
-  const isWakeReloadInProgressRef = useRef<boolean>(false);
-  const {
-    isRailwayWakeOverlayOpen,
-    wakeStage,
-    elapsedSeconds,
-    isServerReady,
-    retryWakeCheck,
-  } = useRailwayWakeGate({
-    onServerWoke: async () => {
-      if (isWakeReloadInProgressRef.current) return;
-      isWakeReloadInProgressRef.current = true;
-      try {
-        if (ACCOUNT_MANAGEMENT_ENABLED) {
-          await refetchSession().catch(() => {});
-        }
-        if (isAuthenticatedRef.current && reloadAllUiDataAfterWakeRef.current) {
-          await reloadAllUiDataAfterWakeRef.current();
-        }
-        setSyncServerReady(true);
-      } finally {
-        isWakeReloadInProgressRef.current = false;
-      }
-    },
-  });
-  useEffect(() => {
-    setSyncServerReady(isServerReady);
-  }, [isServerReady]);
   const isAdmin =
     PUBLIC_ACCESS_MODE ||
     String((authUser as { role?: string | null } | null)?.role || 'user').toLowerCase() === 'admin';
@@ -453,7 +422,7 @@ export default function App() {
     isCalculatingPredictions ||
     (activeSyncJob && (activeSyncJob.status === 'RUNNING' || activeSyncJob.status === 'PENDING'))
   );
-  const isDataInteractive = isServerReady && isLoadDataEnabled && !isProcessingActive;
+  const isDataInteractive = isLoadDataEnabled && !isProcessingActive;
 
   useEffect(() => {
     EngineService.setClientLoadDataEnabled(isLoadDataEnabled, hasResolvedLoadDataGate);
@@ -1357,8 +1326,6 @@ export default function App() {
     // EngineService returns fresh cached data with no request at all.
   }, [activeScope, fetchSettingsAndProviders]);
 
-  reloadAllUiDataAfterWakeRef.current = reloadAllUiDataAfterProcess;
-
   // Phase 2 (§2.6): prefetch the next most likely tab (Accas) once, when
   // idle and only after the current view is fresh. One tab only, one time.
   const hasPrefetchedNextTabRef = useRef<boolean>(false);
@@ -1432,9 +1399,6 @@ export default function App() {
       }
       return;
     }
-    if (!isServerReady) {
-      return;
-    }
     if (!hasResolvedLoadDataGate) {
       // Gate still resolving on boot: keep loading indicator (or cached fixtures) without flashing empty
       return;
@@ -1459,7 +1423,6 @@ export default function App() {
   }, [
     isAuthPending,
     isAuthenticated,
-    isServerReady,
     isLoadDataEnabled,
     isProcessingActive,
     hasResolvedLoadDataGate,
@@ -1832,7 +1795,7 @@ export default function App() {
 
     const runStartup = async () => {
       applyColorTheme(getActiveColorThemeId());
-      if (!isAuthenticated || !isServerReady) return;
+      if (!isAuthenticated) return;
 
       await fetchSettingsAndProviders();
       if (isCancelled) return;
@@ -1891,7 +1854,7 @@ export default function App() {
       window.removeEventListener('error', handleWindowError);
       window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
-  }, [isAuthenticated, isAdmin, isServerReady, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError]);
+  }, [isAuthenticated, isAdmin, fetchSettingsAndProviders, checkForNewErrorLogs, isIgnoredHmrWebSocketError]);
 
   useVisibilityPausedInterval(
     () => {
@@ -1903,7 +1866,7 @@ export default function App() {
   );
 
   const checkAndResumeBackgroundJob = useCallback(async () => {
-    if (!isAuthenticated || !isAdmin || !isServerReady || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
+    if (!isAuthenticated || !isAdmin || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
     if (syncAbortControllerRef.current) return;
 
     const resumeController = new AbortController();
@@ -1995,7 +1958,7 @@ export default function App() {
 
   // Attach to any in-flight or offline-completed background job on startup, reconnect, or tab focus
   useEffect(() => {
-    if (!isAuthenticated || !isAdmin || !isServerReady || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
+    if (!isAuthenticated || !isAdmin || !hasResolvedLoadDataGate || !isLoadDataEnabled) return;
 
     if (!hasCheckedResumeJobRef.current) {
       hasCheckedResumeJobRef.current = true;
@@ -2021,7 +1984,6 @@ export default function App() {
   }, [
     isAuthenticated,
     isAdmin,
-    isServerReady,
     hasResolvedLoadDataGate,
     isLoadDataEnabled,
     checkAndResumeBackgroundJob,
@@ -2363,12 +2325,6 @@ export default function App() {
   if (ACCOUNT_MANAGEMENT_ENABLED && isAuthPending) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex items-center justify-center font-sans">
-        <ServerWakeOverlay
-          isOpen={isRailwayWakeOverlayOpen}
-          stage={wakeStage}
-          elapsedSeconds={elapsedSeconds}
-          onRetry={retryWakeCheck}
-        />
         <div className="flex items-center gap-2.5 text-sm text-theme-sub">
           <div className="w-4 h-4 rounded-full border-2 border-theme-primary border-t-transparent animate-spin" />
           <span>Verifying session...</span>
@@ -2380,12 +2336,6 @@ export default function App() {
   if (ACCOUNT_MANAGEMENT_ENABLED && (!isAuthenticated || !authUser)) {
     return (
       <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
-        <ServerWakeOverlay
-          isOpen={isRailwayWakeOverlayOpen}
-          stage={wakeStage}
-          elapsedSeconds={elapsedSeconds}
-          onRetry={retryWakeCheck}
-        />
         <Toast
           message={notification?.message ?? null}
           type={notification?.type ?? 'info'}
@@ -2414,12 +2364,6 @@ export default function App() {
       onClose={() => setOverlayTopLayer('MATCH')}
     >
       <div className="min-h-screen bg-transparent text-theme-main flex flex-col font-sans transition-colors">
-      <ServerWakeOverlay
-        isOpen={isRailwayWakeOverlayOpen}
-        stage={wakeStage}
-        elapsedSeconds={elapsedSeconds}
-        onRetry={retryWakeCheck}
-      />
       {/* Toast Notification */}
       <Toast
         message={notification?.message ?? null}
@@ -2523,8 +2467,6 @@ export default function App() {
               {/* Central Animated Load Data Gate Card when switched off or loading */}
               <LoadDataOverlayCard
                 isOpen={
-                  isServerReady &&
-                  !isRailwayWakeOverlayOpen &&
                   (isLoadDataBlocked || isTogglingLoadData) &&
                   !isSettingsOpen &&
                   !isErrorLogModalOpen &&
@@ -2561,8 +2503,8 @@ export default function App() {
                       onLiveCountChange={setReportedLiveCount}
                       activeScope={activeScope}
                       onSelectScope={handleSelectScope}
-                      isLoading={isServerReady && isLoadingFixtures}
-                      isLoadingLive={isServerReady && isLoadingLivePredictions}
+                      isLoading={isLoadingFixtures}
+                      isLoadingLive={isLoadingLivePredictions}
                       onSelectDetail={handleSelectFixture}
                       selectedLeague={selectedLeague}
                       onSelectLeague={handleSelectLeague}
