@@ -160,7 +160,11 @@ export default function App() {
   const [isSlipOpen, setIsSlipOpen] = useState<boolean>(true);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
-  const [historyOpenEpoch] = useState<number>(1);
+  // Bumped every time the History tab is opened, so the history view
+  // revalidates in the background on open even though it stays mounted
+  // between visits in some flows. (It used to be a constant 1, so the
+  // view's open-effect could never fire twice.)
+  const [historyOpenEpoch, setHistoryOpenEpoch] = useState<number>(1);
 
   const [activeScope, setActiveScope] = useState<'UPCOMING' | 'LIVE' | 'HISTORY'>(() =>
     getRootWorkspaceState('activeScope', 'UPCOMING')
@@ -182,6 +186,9 @@ export default function App() {
         activeTab: activeTabRef.current,
         activeScope: activeScopeRef.current,
       });
+      if (tab === 'HISTORY') {
+        setHistoryOpenEpoch((v) => v + 1);
+      }
       activeTabRef.current = tab;
       try {
         const label = tab === 'FIXTURES' ? 'today' : tab.toLowerCase();
@@ -1595,16 +1602,26 @@ export default function App() {
     fetchLivePredictions,
   ]);
 
+  // ONE live loop for the whole app. This used to be two separate
+  // intervals (live predictions every 15s + live scores every 15/45s) plus
+  // BetsView's own 10s full-bets poll — three overlapping full refetches
+  // hitting the server at once, including while the Bets tab was merely
+  // mounted-but-hidden. Now a single tick drives both fetches (live
+  // predictions only on the LIVE scope), and the betslip is updated from
+  // the same live-scores delta instead of polling on its own (BetsView).
   useVisibilityPausedInterval(
     () => {
-      void fetchLivePredictions();
+      void fetchLiveScores();
+      if (activeScope === 'LIVE') {
+        void fetchLivePredictions();
+      }
     },
-    15000,
-    isAuthenticated && activeScope === 'LIVE' && isDataInteractive,
+    activeScope === 'LIVE' ? 15000 : 45000,
+    isAuthenticated && isDataInteractive,
     { runOnVisible: false }
   );
 
-  // Poll live scores only while authenticated, Load Data is ON, idle, and tab is visible
+  // Fetch live scores once on auth/gate change (the interval above handles repeats)
   useEffect(() => {
     if ((!isAuthenticated && !isAuthPending) || isLoadDataBlocked) {
       lastLiveScoresSigRef.current = '';
@@ -1616,15 +1633,6 @@ export default function App() {
     }
     void fetchLiveScores();
   }, [isAuthPending, isAuthenticated, isLoadDataBlocked, isDataInteractive, fetchLiveScores]);
-
-  useVisibilityPausedInterval(
-    () => {
-      void fetchLiveScores();
-    },
-    activeScope === 'LIVE' ? 15000 : 45000,
-    isAuthenticated && isDataInteractive,
-    { runOnVisible: false }
-  );
 
   // Refresh leagues catalog only while authenticated, Load Data is ON and idle
   useEffect(() => {
@@ -2578,6 +2586,8 @@ export default function App() {
                       onShowToast={showNotification}
                       isLoadDataEnabled={isDataInteractive}
                       isLoadDataBlocked={isLoadDataBlocked}
+                      isLoadDataGateEnabled={isLoadDataEnabled}
+                      onEnableLoadData={handleToggleLoadData}
                       onLeaguePerformanceUpdated={handleLeaguePerformanceUpdated}
                     />
                   </Suspense>
@@ -2592,6 +2602,7 @@ export default function App() {
                       refreshKey={betsRefreshVersion}
                       isLoadDataEnabled={isDataInteractive}
                       isLoadDataBlocked={isLoadDataBlocked}
+                      liveScores={liveScores}
                     />
                   </Suspense>
                 </div>

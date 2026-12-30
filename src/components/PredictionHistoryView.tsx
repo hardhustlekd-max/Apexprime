@@ -123,6 +123,13 @@ interface PredictionHistoryViewProps {
   onShowToast?: (message: string, type?: 'success' | 'info' | 'danger') => void;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
+  /** Real Load Data gate (sqlite + scraping on), unlike isLoadDataEnabled
+   * which App passes as isDataInteractive (also false while a sync job is
+   * running or the server is not ready yet). */
+  isLoadDataGateEnabled?: boolean;
+  /** Turn Load Data on (App's handleToggleLoadData). The sync button uses
+   * this instead of dead-ending with a toast when the gate is off. */
+  onEnableLoadData?: (enabled: boolean) => Promise<void> | void;
   onLeaguePerformanceUpdated?: () => void;
 }
 
@@ -138,8 +145,13 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   onShowToast,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
+  isLoadDataGateEnabled,
+  onEnableLoadData,
   onLeaguePerformanceUpdated,
 }) => {
+  // Fall back to the interactive flag when the caller does not pass the
+  // real gate — the sync handler then behaves exactly as before.
+  const loadDataGateOn = isLoadDataGateEnabled ?? isLoadDataEnabled;
   const initialHistorySnapRef = useRef<ReturnType<typeof EngineService.getCachedHistoricalEvaluationSnapshotSync> | undefined>(
     undefined
   );
@@ -332,8 +344,8 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   const fetchHistory = async (showRefreshing = false, notifyPerfUpdated = false) => {
     const reqSeq = ++historyFetchSeqRef.current;
     if (isLoadDataBlocked) {
-      setHistory([]);
-      setSummary(null);
+      // Keep the cached history visible under the Load Data overlay instead
+      // of blanking the page; the background refresh simply does not run.
       setLoadError(null);
       setIsLoading(false);
       setIsRefreshing(false);
@@ -360,8 +372,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       );
       if (reqSeq !== historyFetchSeqRef.current) return;
       if (sqliteBlocked) {
-        setHistory([]);
-        setSummary(null);
+        // Server says the DB is off: keep the cached history on screen.
         setLoadError(null);
         return;
       }
@@ -413,8 +424,6 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
     if (isLoadDataBlocked) {
       historyFetchSeqRef.current += 1;
       lastHistorySyncKeyRef.current = '';
-      setHistory([]);
-      setSummary(null);
       setLoadError(null);
       setIsLoading(false);
       setIsRefreshing(false);
@@ -668,14 +677,51 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   ]);
 
   const handleSyncHistoryScraper = async () => {
-    if (!isLoadDataEnabled) {
-      onShowToast?.('Turn on Load Data to sync historical league feeds.', 'info');
+    if (isSyncingHistory) return;
+    // Gate off: turn Load Data on first, then sync — the button must not
+    // dead-end with a toast when the gate is the only thing in the way.
+    // (The old code checked isDataInteractive here, so it also refused
+    // while any sync job was running, with the same misleading toast.)
+    if (!loadDataGateOn) {
+      if (!onEnableLoadData) {
+        onShowToast?.('Turn on Load Data to sync historical league feeds.', 'info');
+        return;
+      }
+      setIsSyncingHistory(true);
+      try {
+        await onEnableLoadData(true);
+      } catch {
+        onShowToast?.('Load Data could not be switched on.', 'danger');
+        return;
+      } finally {
+        setIsSyncingHistory(false);
+      }
+      if (EngineService.isClientLoadDataBlocked()) {
+        onShowToast?.('Load Data could not be switched on.', 'danger');
+        return;
+      }
+    }
+    if (isProcessingActive) {
+      onShowToast?.('Sync already running.', 'info');
       return;
     }
     setIsSyncingHistory(true);
     onShowToast?.('Historical archive scraper running: fetching multi-year league feeds...', 'info');
     try {
-      const res = await EngineService.syncHistoryOnly();
+      let res = await EngineService.syncHistoryOnly();
+      if (
+        !res.success &&
+        onEnableLoadData &&
+        /load data|sqlite|scraping/i.test(res.message || '')
+      ) {
+        // Server still blocked (gate race): enable once and retry.
+        try {
+          await onEnableLoadData(true);
+        } catch {}
+        if (!EngineService.isClientLoadDataBlocked()) {
+          res = await EngineService.syncHistoryOnly();
+        }
+      }
       if (res.success) {
         onShowToast?.(res.message || 'Historical database populated with fresh archive data.', 'success');
         await fetchHistory(true, true);

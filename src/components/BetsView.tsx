@@ -4,7 +4,9 @@ import { Fixture, SlipBet } from '../core/types.js';
 import { hasIndexedDbSupport, localDb } from '../core/localDb.js';
 import { EngineService } from '../services/engineService.js';
 import { formatBirr } from '../core/formatters.js';
-import { usePersistedState, useVisibilityPausedInterval } from '../core/workspacePersistence.js';
+import { usePersistedState } from '../core/workspacePersistence.js';
+import { patchBetsWithLiveScores } from '../core/liveBetPatch.js';
+import type { LiveScore } from '../providers/types.js';
 import { Card, SectionHeader, EmptyState, LoadingState, Badge, Button, ConfirmModal } from './ui/index.js';
 import { PlacedBetSlipDrawer } from './PlacedBetSlipDrawer.js';
 import {
@@ -22,6 +24,9 @@ interface BetsViewProps {
   refreshKey?: number;
   isLoadDataEnabled?: boolean;
   isLoadDataBlocked?: boolean;
+  /** Live scores from the app's single live loop (App.tsx). The betslip
+   * patches its legs from this delta — it no longer polls on its own. */
+  liveScores?: LiveScore[];
 }
 
 export const BetsView: React.FC<BetsViewProps> = React.memo(({
@@ -29,6 +34,7 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
   refreshKey = 0,
   isLoadDataEnabled = true,
   isLoadDataBlocked = false,
+  liveScores,
 }) => {
   const initialBetsRef = useRef<SlipBet[] | null | undefined>(undefined);
   if (initialBetsRef.current === undefined) {
@@ -193,14 +199,33 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
     void loadBets(hasLoadedOnceRef.current);
   }, [isLoadDataEnabled, isLoadDataBlocked, loadBets, refreshKey]);
 
-  useVisibilityPausedInterval(
-    () => {
+  // No polling here anymore. The app's single live loop (App.tsx) fetches
+  // live scores once per tick; this view patches its legs from that delta.
+  // A full getBets() runs only on mount / refresh / manual Refresh, or
+  // once when a live leg finishes (so the server can settle the bet).
+  // The old 10 s full refetch ran even while this tab was mounted-but-
+  // hidden, on top of the app's two live intervals.
+  const prevLiveScoreIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!liveScores || !isLoadDataEnabled) return;
+    const currentIds = new Set(liveScores.map((s) => s.fixtureId));
+    const prevIds = prevLiveScoreIdsRef.current;
+    const disappearedLive = bets.some((bet) =>
+      bet.selections.some(
+        (sel) =>
+          sel.matchStatus === 'LIVE' && prevIds.has(sel.fixtureId) && !currentIds.has(sel.fixtureId)
+      )
+    );
+    prevLiveScoreIdsRef.current = currentIds;
+    const { bets: patched, finishedChanged } = patchBetsWithLiveScores(bets, liveScores);
+    if (patched !== bets) {
+      setBets(patched);
+    }
+    if (finishedChanged || disappearedLive) {
       void loadBets(true);
-    },
-    10000,
-    isLoadDataEnabled,
-    { runOnVisible: false }
-  );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveScores]);
 
   return (
     <div className="max-w-4xl mx-auto w-full space-y-3 font-sans">
@@ -214,12 +239,12 @@ export const BetsView: React.FC<BetsViewProps> = React.memo(({
           {isLoadDataEnabled ? (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs font-semibold bg-emerald-500/12 text-theme-success">
               <span className={`w-1.5 h-1.5 rounded-full bg-theme-success ${isLiveSyncing ? 'animate-ping' : 'animate-pulse'}`} />
-              <span>Live Polling</span>
+              <span>Live</span>
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs font-semibold bg-theme-subtle text-theme-sub border border-theme-subdued">
               <span className="w-1.5 h-1.5 rounded-full bg-theme-sub" />
-              <span>Polling Paused</span>
+              <span>Paused</span>
             </span>
           )}
         </div>

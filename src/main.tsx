@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { ClientCache } from './core/clientCache.js';
 import './index.css';
 
 // Register Service Worker in production only; unregister any legacy dev-sw.js in dev
@@ -32,10 +33,23 @@ if (import.meta.env.PROD) {
     .catch(() => {});
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
-  </StrictMode>,
-);
+// Restore the cross-close (Dexie) cache into the RAM maps BEFORE the first
+// paint, so a reopened app shows the last cached fixtures/history/bets
+// immediately instead of an empty screen. sessionStorage alone cannot do
+// this — it is discarded when the tab/app is closed. Capped at 800 ms so a
+// slow IndexedDB can never stall boot; on failure the app just fetches.
+void (async () => {
+  try {
+    await Promise.race([
+      ClientCache.restoreFromDexie(),
+      new Promise((resolve) => setTimeout(resolve, 800)),
+    ]);
+  } catch {}
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    </StrictMode>,
+  );
+})();

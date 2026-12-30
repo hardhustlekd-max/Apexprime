@@ -117,6 +117,55 @@ function clearAllSessionSlots(): void {
   } catch {}
 }
 
+/**
+ * Cross-close persistence (IndexedDB via Dexie).
+ *
+ * sessionStorage is per-tab and is discarded when the app/tab is closed, so
+ * it cannot be the reopen cache. These payloads are also written to the
+ * `cached_payloads` Dexie table, which survives close/reopen, and are
+ * restored into the RAM maps by `ClientCache.restoreFromDexie()` before the
+ * first paint (see main.tsx). Writes are fire-and-forget, size-capped and
+ * never throw — a failed persist must never break a paint or a fetch.
+ * Live scores are deliberately NOT persisted: they are minutes-old by
+ * definition and are re-polled by the single live loop.
+ */
+const DEXIE_PAYLOAD_MAX_CHARS = 600_000;
+const DEXIE_PAYLOAD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DEXIE_PAYLOAD_MAX_ROWS = 16;
+
+function persistPayloadToDexie(key: string, payload: unknown): void {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  void (async () => {
+    try {
+      const serialized = JSON.stringify(payload);
+      if (serialized.length > DEXIE_PAYLOAD_MAX_CHARS) return;
+      const { localDb } = await import('./localDb.js');
+      await localDb.cached_payloads.put({ key, payload, updated_at: Date.now() });
+      const count = await localDb.cached_payloads.count();
+      if (count > DEXIE_PAYLOAD_MAX_ROWS) {
+        const oldest = await localDb.cached_payloads.orderBy('updated_at').limit(count - DEXIE_PAYLOAD_MAX_ROWS).keys();
+        await localDb.cached_payloads.bulkDelete(oldest as string[]);
+      }
+    } catch {}
+  })();
+}
+
+async function deleteDexiePayloads(prefixes: string[]): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  try {
+    const { localDb } = await import('./localDb.js');
+    if (prefixes.length === 0) {
+      await localDb.cached_payloads.clear();
+      return;
+    }
+    await Promise.all(
+      prefixes.map((prefix) =>
+        localDb.cached_payloads.where('key').startsWith(prefix).delete()
+      )
+    );
+  } catch {}
+}
+
 function compactFixtureForSession(f: Fixture): Fixture {
   if (!f.prediction) return f;
   const p = f.prediction;
@@ -307,6 +356,53 @@ export class ClientCache {
     this.fullUpcomingSnapshot = null;
   }
 
+  /**
+   * Restore the cross-close cache from Dexie into the RAM maps. Call once
+   * before the first paint (main.tsx). Returns how many payloads were
+   * restored. Never throws — on any IndexedDB failure it returns 0 and the
+   * app falls back to a server fetch.
+   */
+  public static async restoreFromDexie(): Promise<number> {
+    if (typeof window === 'undefined' || !window.indexedDB) return 0;
+    try {
+      const { localDb } = await import('./localDb.js');
+      const rows = await localDb.cached_payloads.toArray();
+      const now = Date.now();
+      let restored = 0;
+      for (const row of rows) {
+        const entry = row.payload as CacheEntry<any> | null;
+        if (!entry?.data || now - (row.updated_at || 0) > DEXIE_PAYLOAD_MAX_AGE_MS) {
+          void localDb.cached_payloads.delete(row.key).catch(() => {});
+          continue;
+        }
+        const key = row.key;
+        if (key.startsWith('fixtures:')) {
+          lruSet(this.queryCache, key.slice('fixtures:'.length), entry, MAX_QUERY_CACHE_ENTRIES);
+        } else if (key.startsWith('history:')) {
+          lruSet(this.genericCache, key.slice('history:'.length), entry, MAX_GENERIC_CACHE_ENTRIES);
+        } else if (key === 'featured') {
+          this.featuredTipsCache = entry;
+        } else if (key === 'leagues') {
+          this.leaguesCache = entry;
+        } else if (key.startsWith('standings:')) {
+          lruSet(this.standingsTableCache, key.slice('standings:'.length), entry, MAX_STANDINGS_CACHE_ENTRIES);
+        } else if (key === 'standingsCatalog') {
+          this.standingsCatalogCache = entry;
+        } else if (key === 'rankings') {
+          this.leagueRankingsCache = entry;
+        } else if (key === 'bets') {
+          this.betsCache = entry;
+        } else {
+          continue;
+        }
+        restored += 1;
+      }
+      return restored;
+    } catch {
+      return 0;
+    }
+  }
+
   public static getEntrySync<T>(key: string): CacheEntry<T> | null {
     const hit = lruGet(this.genericCache, key) as CacheEntry<T> | null;
     if (hit) return hit;
@@ -345,6 +441,7 @@ export class ClientCache {
         };
         scheduleSessionSlotWrite(SESSION_SLOT_KEYS.history, { key, entry: histEntry }, 600_000);
         writeMultiSlot(SESSION_SLOT_KEYS.history, key, histEntry, 600_000);
+        persistPayloadToDexie(`history:${key}`, histEntry);
       }
     }
   }
@@ -392,6 +489,7 @@ export class ClientCache {
       };
       scheduleSessionSlotWrite(SESSION_SLOT_KEYS.fixtures, { key, entry: compactEntry }, 650_000);
       writeMultiSlot(SESSION_SLOT_KEYS.fixtures, key, compactEntry);
+      persistPayloadToDexie(`fixtures:${key}`, compactEntry);
     }
   }
 
@@ -428,20 +526,18 @@ export class ClientCache {
     const entry: CacheEntry<FeaturedTipsResponse> = { data, etag, timestamp: Date.now() };
     this.featuredTipsCache = entry;
     if (data.success && Array.isArray(data.tips)) {
-      scheduleSessionSlotWrite(
-        SESSION_SLOT_KEYS.featuredTips,
-        {
-          ...entry,
-          data: {
-            ...data,
-            tips: data.tips.map((t) => ({
-              ...t,
-              fixture: compactFixtureForSession(t.fixture),
-            })),
-          },
+      const compacted = {
+        ...entry,
+        data: {
+          ...data,
+          tips: data.tips.map((t) => ({
+            ...t,
+            fixture: compactFixtureForSession(t.fixture),
+          })),
         },
-        550_000
-      );
+      };
+      scheduleSessionSlotWrite(SESSION_SLOT_KEYS.featuredTips, compacted, 550_000);
+      persistPayloadToDexie('featured', compacted);
     }
   }
 
@@ -496,6 +592,7 @@ export class ClientCache {
     const entry: CacheEntry<LeagueOptionDTO[]> = { data, etag, timestamp: Date.now() };
     this.leaguesCache = entry;
     scheduleSessionSlotWrite(SESSION_SLOT_KEYS.leagues, entry, 250_000);
+    persistPayloadToDexie('leagues', entry);
   }
 
   public static getCachedLeaguePerformanceRankingsSync(): CacheEntry<LeaguePerformanceRankingsResponse> | null {
@@ -519,6 +616,7 @@ export class ClientCache {
     const entry: CacheEntry<LeaguePerformanceRankingsResponse> = { data, etag, timestamp: Date.now() };
     this.leagueRankingsCache = entry;
     scheduleSessionSlotWrite(SESSION_SLOT_KEYS.leagueRankings, entry, 250_000);
+    persistPayloadToDexie('rankings', entry);
   }
 
   public static getCachedStandingsCatalogSync(): CacheEntry<{ syncedCount: number; leagues: StandingsCatalogItem[] }> | null {
@@ -540,6 +638,7 @@ export class ClientCache {
     const entry = { data, etag, timestamp: Date.now() };
     this.standingsCatalogCache = entry;
     scheduleSessionSlotWrite(SESSION_SLOT_KEYS.standingsCatalog, entry, 250_000);
+    persistPayloadToDexie('standingsCatalog', entry);
   }
 
   public static getCachedLeagueStandingsSync(key: string): CacheEntry<LeagueStandingTable> | null {
@@ -567,6 +666,7 @@ export class ClientCache {
     lruSet(this.standingsTableCache, key, entry, MAX_STANDINGS_CACHE_ENTRIES);
     scheduleSessionSlotWrite(SESSION_SLOT_KEYS.standingsTable, { key, entry }, 300_000);
     writeMultiSlot(SESSION_SLOT_KEYS.standingsTable, key, entry, 300_000);
+    persistPayloadToDexie(`standings:${key}`, entry);
   }
 
   public static getCachedBetsSync(): CacheEntry<SlipBet[]> | null {
@@ -583,6 +683,7 @@ export class ClientCache {
     const entry: CacheEntry<SlipBet[]> = { data, etag, timestamp: Date.now() };
     this.betsCache = entry;
     scheduleSessionSlotWrite(SESSION_SLOT_KEYS.bets, entry, 250_000);
+    persistPayloadToDexie('bets', entry);
   }
 
   public static clearCachedBets(): void {
@@ -758,6 +859,7 @@ export class ClientCache {
       this.featuredTipsEvalCache = null;
       this.valueEdgeEvalCache = null;
       clearMultiSlot(SESSION_SLOT_KEYS.fixtures);
+      void deleteDexiePayloads(['fixtures:', 'featured']);
     } else if (scope === 'live') {
       this.liveFixturesCache.clear();
       this.liveScoresCache = null;
@@ -765,20 +867,25 @@ export class ClientCache {
       this.featuredTipsCache = null;
       this.featuredTipsEvalCache = null;
       this.valueEdgeEvalCache = null;
+      void deleteDexiePayloads(['featured']);
     } else if (scope === 'standings') {
       this.standingsTableCache.clear();
       this.standingsCatalogCache = null;
       clearMultiSlot(SESSION_SLOT_KEYS.standingsTable);
+      void deleteDexiePayloads(['standings:', 'standingsCatalog']);
     } else if (scope === 'history') {
       for (const k of Array.from(this.genericCache.keys())) {
         if (k.startsWith('history_v2_ALL_')) this.genericCache.delete(k);
       }
       clearMultiSlot(SESSION_SLOT_KEYS.history);
+      void deleteDexiePayloads(['history:']);
     } else if (scope === 'bets') {
       this.clearCachedBets();
+      void deleteDexiePayloads(['bets']);
     } else if (scope === 'leagues' || scope === 'rankings') {
       this.leaguesCache = null;
       this.leagueRankingsCache = null;
+      void deleteDexiePayloads(['leagues', 'rankings']);
     } else if (scope === 'settings') {
       this.settingsCache = null;
     }
@@ -800,6 +907,9 @@ export class ClientCache {
     this.betsCache = null;
     this.calibrationStatsCache = null;
     clearAllSessionSlots();
+    // The Dexie cross-close copy goes too — otherwise a "clear" would
+    // silently resurrect the data on the next reopen.
+    void deleteDexiePayloads([]);
   }
 
   public static async clearAll(): Promise<void> {

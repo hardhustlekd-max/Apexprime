@@ -544,7 +544,11 @@ export class EngineService {
         if (res.ok) {
           const data = (await res.json()) as FeaturedTipsResponse;
           if (data?.sqliteBlocked) {
-            void ClientCache.clearDynamicData();
+            // Blocked does not mean the cached data is wrong — keep it for
+            // paint-first and revalidate later. Wiping here emptied the UI
+            // on every transient blocked response (e.g. gate not yet
+            // resolved after a reopen).
+            ClientCache.markStale('featured');
             return data;
           }
           if (data && data.success && Array.isArray(data.tips)) {
@@ -614,7 +618,7 @@ export class EngineService {
         if (res.ok) {
           const data = await res.json();
           if (data?.sqliteBlocked) {
-            void ClientCache.clearDynamicData();
+            ClientCache.markStale('featured');
             return { ...this.buildBlockedFeaturedTipsEvaluation(), ...data, success: true, sqliteBlocked: true };
           }
           if (data && data.success && data.summary) {
@@ -783,7 +787,7 @@ export class EngineService {
         if (res.ok) {
           const data = await res.json();
           if (data?.sqliteBlocked) {
-            void ClientCache.clearDynamicData();
+            ClientCache.markStale('featured');
             return { ...this.buildBlockedValueEdgeEvaluation(), ...data, success: true, sqliteBlocked: true };
           }
           if (data && data.success && data.summary) {
@@ -869,7 +873,7 @@ export class EngineService {
         if (res.ok) {
           const data = await res.json();
           if (data?.sqliteBlocked) {
-            void ClientCache.clearDynamicData();
+            ClientCache.markStale('leagues');
             return [];
           }
           if (data && data.success && Array.isArray(data.leagues)) {
@@ -1123,7 +1127,10 @@ export class EngineService {
       );
       this.setClientLoadDataEnabled(enabled, true);
       if (!enabled) {
-        void ClientCache.clearDynamicData();
+        // Gate off (e.g. on boot before the user turns Load Data on): keep
+        // the cached payloads for paint-first; only the volatile live
+        // scores are dropped. Wiping here emptied the UI on every reopen.
+        ClientCache.markStale('all');
         void ClientCache.setCachedLiveScores([]);
       }
       return serverData as any;
@@ -1148,10 +1155,15 @@ export class EngineService {
     if (serverData && serverData.success) {
       const resolvedEnabled = Boolean(serverData.loadDataEnabled ?? enabled);
       this.setClientLoadDataEnabled(resolvedEnabled, true);
-      await Promise.all([
-        ClientCache.clearDynamicData(),
-        ClientCache.setCachedLiveScores([]),
-      ]);
+      // Only wipe the browser cache when Load Data is switched OFF (the
+      // App's off-path clears it too). Toggling it ON used to wipe the
+      // just-restored reopen cache, leaving an empty UI.
+      if (!resolvedEnabled) {
+        await Promise.all([
+          ClientCache.clearDynamicData(),
+          ClientCache.setCachedLiveScores([]),
+        ]);
+      }
       return serverData;
     }
     return {
@@ -1760,7 +1772,7 @@ export class EngineService {
         if (res.ok) {
           const data = (await res.json()) as LiveFixturesResponse;
           if (data?.sqliteBlocked) {
-            void ClientCache.clearDynamicData();
+            ClientCache.markStale('live');
             return data;
           }
           if (data && data.success && Array.isArray(data.fixtures)) {
@@ -1995,7 +2007,7 @@ export class EngineService {
         if (res.ok) {
           const serverData = await res.json();
           if (serverData?.sqliteBlocked) {
-            void ClientCache.clearDynamicData();
+            ClientCache.markStale('history');
             return {
               matches: [],
               groups: [],

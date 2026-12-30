@@ -103,6 +103,18 @@ export interface SyncMetaRecord {
   value: number | string | null;
 }
 
+/**
+ * One row per cached server payload (fixtures query, history, standings,
+ * featured tips, leagues, bets). This is the cross-close cache: unlike
+ * sessionStorage it survives closing and reopening the app, so the UI can
+ * paint from it before the first server fetch completes.
+ */
+export interface CachedPayloadRecord {
+  key: string;
+  payload: unknown;
+  updated_at: number;
+}
+
 export class ApexLocalDB extends Dexie {
   bets!: Table<LocalBetRecord, string>;
   app_settings!: Table<LocalAppSettingRecord, string>;
@@ -113,6 +125,7 @@ export class ApexLocalDB extends Dexie {
   league_performance_rankings!: Table<LocalLeagueRankingRecord, string>;
   sync_outbox!: Table<SyncOutboxItem, number>;
   sync_meta!: Table<SyncMetaRecord, string>;
+  cached_payloads!: Table<CachedPayloadRecord, string>;
 
   constructor() {
     super(LOCAL_DB_NAME);
@@ -126,6 +139,19 @@ export class ApexLocalDB extends Dexie {
       league_performance_rankings: 'leagueKey, leagueCode, isTopWinning, isMostLosing, updated_at, deleted_at',
       sync_outbox: '++id, table, action, payload, timestamp, recordId',
       sync_meta: 'key',
+    });
+    // v2 adds only the cross-close payload cache; every v1 store is unchanged.
+    this.version(2).stores({
+      bets: 'id, userId, status, placedAt, updated_at, deleted_at',
+      app_settings: 'key, updated_at, deleted_at',
+      user_preferences: 'userId, updated_at, deleted_at',
+      featured_tip_legs: 'id, batch_date, fixture_id, status, updated_at, deleted_at',
+      featured_accumulators: 'id, batch_date, tier, status, updated_at, deleted_at',
+      league_standings: 'leagueCode, leagueName, updated_at, deleted_at',
+      league_performance_rankings: 'leagueKey, leagueCode, isTopWinning, isMostLosing, updated_at, deleted_at',
+      sync_outbox: '++id, table, action, payload, timestamp, recordId',
+      sync_meta: 'key',
+      cached_payloads: 'key, updated_at',
     });
   }
 }
