@@ -321,35 +321,6 @@ export class EngineService {
     ].join('_');
   }
 
-  public static getCachedQueryFixturesUpdatedAtSync(params?: {
-    league?: string;
-    favLeagues?: string[];
-    dateFilter?: string;
-    startDate?: string;
-    endDate?: string;
-    search?: string;
-    sortBy?: string;
-    marketFilter?: string;
-    popularMarkets?: string[];
-  }): number | null {
-    if (this.isClientLoadDataBlocked()) return null;
-    const resolvedFavLeagues =
-      params?.league === 'FAVORITES'
-        ? (params.favLeagues ?? buildFavoriteFilterTokens())
-        : undefined;
-    const cacheKey = this.buildQueryFixturesCacheKey({ ...params, favLeagues: resolvedFavLeagues });
-    return ClientCache.getCachedQueryResponseSync(cacheKey)?.timestamp ?? null;
-  }
-
-  public static getCachedLeagueStandingsEntryUpdatedAtSync(
-    leagueCode: string,
-    context?: { leagueUrl?: string; leagueName?: string; homeTeam?: string; awayTeam?: string }
-  ): number | null {
-    if (this.isClientLoadDataBlocked()) return null;
-    const key = this.buildLeagueStandingsCacheKey(leagueCode, context);
-    return ClientCache.getCachedLeagueStandingsSync(key)?.timestamp ?? null;
-  }
-
   public static getCachedQueryFixturesSnapshotSync(params?: {
     league?: string;
     favLeagues?: string[];

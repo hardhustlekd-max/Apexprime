@@ -1120,6 +1120,11 @@ export interface EngineSettings {
   formDecayRate: number; // 0.85
   autoSyncDaily: boolean;
   colorTheme?: 'opta-emerald' | 'champions-crimson' | 'ballon-gold' | 'volt-lime';
+  /** Fixture list layout. Persisted in app_settings (engine_settings) so it
+   * survives redeploys; set from Settings, not from the fixtures view. */
+  viewMode?: 'WIREFRAME' | 'CARDS';
+  /** Keep the Railway server awake with a light client-side poll. */
+  keepAwake?: boolean;
   volatilityTemperatureAlpha?: number; // T = V_L ^ alpha (default 1.0, [0.5, 1.5])
   minEvBase?: number; // Baseline EV threshold before V_L scaling (default 0.03)
   kellyBaseFraction?: number; // Baseline fractional Kelly before 1/V_L scaling (default 0.25)
@@ -1133,6 +1138,8 @@ export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
   homeAdvantageFactor: 1.12,
   formDecayRate: 0.85,
   autoSyncDaily: true,
+  viewMode: 'WIREFRAME',
+  keepAwake: true,
   volatilityTemperatureAlpha: 1.0,
   minEvBase: 0.03,
   kellyBaseFraction: 0.25,

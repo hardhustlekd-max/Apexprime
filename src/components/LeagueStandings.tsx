@@ -5,7 +5,6 @@ import { teamMatchScore } from '../core/feedParser.js';
 import { EngineService } from '../services/engineService.js';
 import { ClientCache } from '../core/clientCache.js';
 import { useCachedQuery } from '../core/useCachedQuery.js';
-import { DataFreshnessBadge } from './DataFreshness.js';
 import { usePersistedState } from '../core/workspacePersistence.js';
 import {
   isLeagueFavorited,
@@ -149,7 +148,6 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
   const [isFetchingStandings, setIsFetchingStandings] = useState<boolean>(
     () => preloadedStandings === undefined && isLoadDataEnabled && !initialStandingsSnap
   );
-  const [standingsUpdatedAt, setStandingsUpdatedAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const isMountedRef = useRef<boolean>(true);
   const standingsAbortRef = useRef<AbortController | null>(null);
@@ -234,9 +232,6 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
 
     if (hasRows(cachedSnap)) {
       if (isMountedRef.current) {
-        setStandingsUpdatedAt(
-          EngineService.getCachedLeagueStandingsEntryUpdatedAtSync(cleanCode, queryContext)
-        );
         setFetchedStandingsData(cachedSnap);
         setError(null);
         setIsFetchingStandings(false);
@@ -252,7 +247,6 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
       });
       if (controller.signal.aborted || !isMountedRef.current) return;
       if (hasRows(data)) {
-        setStandingsUpdatedAt(Date.now());
         setFetchedStandingsData(data);
         setError(null);
         return;
@@ -688,18 +682,11 @@ export const LeagueStandings: React.FC<LeagueStandingsProps> = React.memo(({
           title="Standings"
           icon={<Trophy className="w-4 h-4" />}
           action={
-            <span className="flex items-center gap-2">
-              <DataFreshnessBadge
-                updatedAt={standingsUpdatedAt}
-                stale={standingsUpdatedAt != null && Date.now() - standingsUpdatedAt > 15 * 60_000}
-                onRefresh={() => void fetchStandings(currentLeague)}
-              />
-              {catalog.length > 0 ? (
-                <span className="text-xs font-normal tabular-nums text-theme-sub whitespace-nowrap">
-                  {syncedCount} synced tables · {catalog.length} catalog leagues
-                </span>
-              ) : null}
-            </span>
+            catalog.length > 0 ? (
+              <span className="text-xs font-normal tabular-nums text-theme-sub whitespace-nowrap">
+                {syncedCount} synced tables · {catalog.length} catalog leagues
+              </span>
+            ) : undefined
           }
           size="md"
           className="w-full"

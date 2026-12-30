@@ -75,7 +75,7 @@ import type { SyncJobState } from './services/syncJobService.js';
 import { applyColorTheme, getActiveColorThemeId, setThemeMode, getSavedThemeMode } from './core/themeEngine.js';
 import { ClientCache } from './core/clientCache.js';
 import { logTabSwitch } from './core/dataCache.js';
-import { DataFreshnessBadge } from './components/DataFreshness.js';
+import { useKeepAwakePoller } from './hooks/useKeepAwakePoller.js';
 import {
   getRootWorkspaceState,
   saveRootWorkspaceState,
@@ -292,6 +292,9 @@ export default function App() {
   const [viewMode, setViewMode] = useState<'WIREFRAME' | 'CARDS'>(() =>
     getRootWorkspaceState('viewMode', 'WIREFRAME')
   );
+  // Keep-awake poller switch. Default ON; the server value (engine_settings
+  // in the DB) wins on first settings load — see the effect below.
+  const [keepAwake, setKeepAwake] = useState<boolean>(true);
   const [isLeagueModalOpen, setIsLeagueModalOpen] = useState<boolean>(() =>
     getRootWorkspaceState('isLeagueModalOpen', false)
   );
@@ -397,7 +400,6 @@ export default function App() {
   // Phase 2 (§2.2): tabs visited this session — Fixtures + Bets stay
   // mounted-but-hidden once visited, so their state survives switching.
   const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set(['FIXTURES']));
-  const [fixturesUpdatedAt, setFixturesUpdatedAt] = useState<number | null>(null);
   const [sqliteGate, setSqliteGate] = useState<SqliteGateState | null>(null);
   const [scrapingGate, setScrapingGate] = useState<ScrapingGateState | null>(null);
   const [hasResolvedLoadDataGate, setHasResolvedLoadDataGate] = useState<boolean>(false);
@@ -927,6 +929,26 @@ export default function App() {
     setThemeMode(theme);
   }, [theme]);
 
+  // Apply server-persisted UI prefs (fixture view + keep-awake) once, on
+  // first settings load. Local changes after that are authoritative and are
+  // saved back via updateSettings; a reload re-applies the server value.
+  const hasAppliedUiPrefsRef = useRef(false);
+  useEffect(() => {
+    if (hasAppliedUiPrefsRef.current || !settings) return;
+    hasAppliedUiPrefsRef.current = true;
+    if (settings.viewMode === 'WIREFRAME' || settings.viewMode === 'CARDS') {
+      setViewMode(settings.viewMode);
+    }
+    if (typeof settings.keepAwake === 'boolean') {
+      setKeepAwake(settings.keepAwake);
+    }
+  }, [settings]);
+
+  // Light keep-alive: GET /api/health every 4 min while this tab is open
+  // and visible, so the Railway server never sleeps. No state updates, no
+  // refetches — see src/hooks/useKeepAwakePoller.ts.
+  useKeepAwakePoller(keepAwake);
+
   // Synchronize theme changes across open tabs without OS/browser media queries
   useEffect(() => {
     const handleStorageChange = (e: StorageEvent) => {
@@ -986,7 +1008,6 @@ export default function App() {
         const cachedSnap = EngineService.getCachedQueryFixturesSnapshotSync(queryInput);
         if (cachedSnap && cachedSnap.success && Array.isArray(cachedSnap.fixtures)) {
           hasInstantMatch = true;
-          setFixturesUpdatedAt(EngineService.getCachedQueryFixturesUpdatedAtSync(queryInput));
           setFixtures(cachedSnap.fixtures);
           setFixtureGroups(cachedSnap.groups || []);
           setTotalDatabaseCount(cachedSnap.totalDatabaseCount ?? cachedSnap.fixtures.length);
@@ -1019,7 +1040,6 @@ export default function App() {
       }
 
       if (res?.success && Array.isArray(res.fixtures)) {
-        setFixturesUpdatedAt(Date.now());
         setFixtures(res.fixtures);
         setFixtureGroups(res.groups || []);
         setTotalDatabaseCount(res.totalDatabaseCount ?? res.fixtures.length);
@@ -1954,6 +1974,20 @@ export default function App() {
     };
   }, []);
 
+  // UI prefs (fixture view + keep-awake): saved straight to engine_settings
+  // in the server DB via the sync outbox — no admin gate, no fixture refetch.
+  const handleViewModeChange = useCallback((mode: 'WIREFRAME' | 'CARDS') => {
+    setViewMode(mode);
+    setSettings((prev) => (prev ? { ...prev, viewMode: mode } : prev));
+    void EngineService.updateSettings({ viewMode: mode }).catch(() => {});
+  }, []);
+
+  const handleKeepAwakeChange = useCallback((enabled: boolean) => {
+    setKeepAwake(enabled);
+    setSettings((prev) => (prev ? { ...prev, keepAwake: enabled } : prev));
+    void EngineService.updateSettings({ keepAwake: enabled }).catch(() => {});
+  }, []);
+
   const handleSaveSettings = async (
     newSettings: Partial<EngineSettings>,
     options?: { skipOverlay?: boolean }
@@ -2445,18 +2479,6 @@ export default function App() {
                 }}
               />
 
-              {activeTab === 'FIXTURES' && (
-                <div className="mb-2 flex items-center justify-end">
-                  <DataFreshnessBadge
-                    updatedAt={fixturesUpdatedAt}
-                    stale={
-                      fixturesUpdatedAt != null &&
-                      Date.now() - fixturesUpdatedAt > 5 * 60_000
-                    }
-                    onRefresh={() => void fetchFixtures({ forceRefresh: true })}
-                  />
-                </div>
-              )}
               {(activeTab === 'FIXTURES' || visitedTabs.has('FIXTURES')) && (
                 <div className={`w-full grid grid-cols-12 gap-3 lg:gap-3.5 items-start ${activeTab !== 'FIXTURES' ? 'hidden' : ''}`}>
                   {/* Master Feed Column */}
@@ -2485,7 +2507,6 @@ export default function App() {
                       searchQuery={searchQuery}
                       setSearchQuery={setSearchQuery}
                       viewMode={viewMode}
-                      setViewMode={setViewMode}
                       isLeagueModalOpen={isLeagueModalOpen}
                       setIsLeagueModalOpen={setIsLeagueModalOpen}
                       sortBy={sortBy}
@@ -2660,6 +2681,10 @@ export default function App() {
             isOpen={isSettingsOpen}
             onClose={handleCloseSettings}
           settings={settings}
+          viewMode={viewMode}
+          keepAwake={keepAwake}
+          onViewModeChange={handleViewModeChange}
+          onKeepAwakeChange={handleKeepAwakeChange}
           providers={providers}
           stats={stats}
           onSaveSettings={handleSaveSettings}

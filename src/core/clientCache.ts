@@ -229,18 +229,6 @@ export function isCacheFresh(entry: CacheEntry<any> | null | undefined, policyKe
   return getCacheStatus(entry, policyKey) === 'fresh';
 }
 
-export function formatUpdatedAgo(timestamp: number | null | undefined): string {
-  if (!timestamp) return 'never';
-  const secs = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  if (secs < 10) return 'just now';
-  if (secs < 60) return `${secs}s ago`;
-  const mins = Math.floor(secs / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return `${Math.floor(hrs / 24)}d ago`;
-}
-
 const MAX_QUERY_CACHE_ENTRIES = 16;
 const MAX_LIVE_CACHE_ENTRIES = 8;
 const MAX_GENERIC_CACHE_ENTRIES = 16;

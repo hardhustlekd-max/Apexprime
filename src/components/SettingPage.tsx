@@ -35,7 +35,7 @@ import {
   LeagueRankingsSection,
 } from './settings/LeagueRankingsSection.js';
 import { AppearanceSection } from './settings/AppearanceSection.js';
-import { SettingsRow, SettingsSection } from './settings/SettingsPrimitives.js';
+import { SettingsRow, SettingsSection, SettingsToggle } from './settings/SettingsPrimitives.js';
 
 type StoredSettingsTab =
   | 'DATA'
@@ -85,6 +85,10 @@ interface SettingPageProps {
   isOpen: boolean;
   onClose: () => void;
   settings: EngineSettings | null;
+  viewMode: 'WIREFRAME' | 'CARDS';
+  keepAwake: boolean;
+  onViewModeChange: (mode: 'WIREFRAME' | 'CARDS') => void;
+  onKeepAwakeChange: (enabled: boolean) => void;
   providers: ProviderStatus[];
   onSaveSettings: (
     newSettings: Partial<EngineSettings>,
@@ -126,6 +130,10 @@ export const SettingPage: React.FC<SettingPageProps> = ({
   isOpen,
   onClose,
   settings,
+  viewMode,
+  keepAwake,
+  onViewModeChange,
+  onKeepAwakeChange,
   onSaveSettings,
   onResetAndSync,
   isResettingAndSyncing,
@@ -785,6 +793,37 @@ export const SettingPage: React.FC<SettingPageProps> = ({
                       activeThemeId={activeThemeId}
                       onSelectColorTheme={handleSelectColorTheme}
                     />
+
+                    <SettingsSection title="Display">
+                      <SettingsRow
+                        label="Fixture view"
+                        control={
+                          <SegmentedTabs<'WIREFRAME' | 'CARDS'>
+                            items={[
+                              { id: 'WIREFRAME', label: 'Compact list' },
+                              { id: 'CARDS', label: 'Cards' },
+                            ]}
+                            value={viewMode}
+                            onChange={onViewModeChange}
+                            variant="subtle"
+                            size="xs"
+                            ariaLabel="Fixture view"
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        label="Keep server awake"
+                        control={
+                          <SettingsToggle
+                            id="settings-keep-awake-toggle"
+                            checked={keepAwake}
+                            onChange={onKeepAwakeChange}
+                            label="Keep server awake"
+                            stateLabel={keepAwake ? 'On' : 'Off'}
+                          />
+                        }
+                      />
+                    </SettingsSection>
 
                     <SettingsSection title="Notifications">
                       <SettingsRow label="In-app alerts" />

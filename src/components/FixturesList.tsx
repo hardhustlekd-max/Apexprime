@@ -91,7 +91,6 @@ interface FixturesListProps {
   searchQuery: string;
   setSearchQuery: (s: string) => void;
   viewMode: string;
-  setViewMode: (v: any) => void;
   isLeagueModalOpen: boolean;
   setIsLeagueModalOpen: (b: boolean) => void;
   sortBy?: 'DEFAULT' | 'PROB_DESC' | 'PROB_ASC' | 'HOME_DESC' | 'DRAW_DESC' | 'AWAY_DESC';
@@ -131,7 +130,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
   searchQuery,
   setSearchQuery,
   viewMode,
-  setViewMode,
   isLeagueModalOpen,
   setIsLeagueModalOpen,
   sortBy = 'DEFAULT',
@@ -1038,7 +1036,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           setMarketChoiceFilter={setMarketChoiceFilter}
           probabilityRange={probabilityRange}
           setProbabilityRange={setProbabilityRange}
-          viewMode={viewMode}
           sortBy={sortBy}
           onSelectSortBy={onSelectSortBy}
           setIsLeagueModalOpen={setIsLeagueModalOpen}
@@ -1052,40 +1049,6 @@ export const FixturesList: React.FC<FixturesListProps> = React.memo(({
           topWinningCount={canonicalRankings.topWinningCount}
           mostLosingCount={canonicalRankings.mostLosingCount}
         />
-      </div>
-
-      {/* View Switcher — Cards (default) / Compact list */}
-      <div className="flex items-center justify-end">
-        <div
-          role="tablist"
-          aria-label="Fixture view"
-          className="flex items-center gap-0.5 p-[0.1875rem] rounded-xl bg-theme-card border border-theme-subdued"
-        >
-          {(
-            [
-              { id: 'CARDS', label: 'Cards' },
-              { id: 'WIREFRAME', label: 'Compact list' },
-            ] as const
-          ).map((opt) => {
-            const isActive = viewMode === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => setViewMode(opt.id)}
-                className={`min-h-9 px-3 rounded-lg text-sm whitespace-nowrap cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
-                  isActive
-                    ? 'bg-theme-subtle text-theme-main font-semibold shadow-theme-sm'
-                    : 'text-theme-dim hover:text-theme-main font-medium'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
       </div>
 
       {/* Match List Display */}

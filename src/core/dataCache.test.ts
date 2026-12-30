@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getCacheStatus, formatUpdatedAgo, CACHE_POLICIES } from './clientCache.js';
+import { getCacheStatus, CACHE_POLICIES } from './clientCache.js';
 import { statusOf } from './dataCache.js';
 
 test('getCacheStatus: fresh within freshMs, stale within staleMs, expired after', () => {
@@ -20,13 +20,4 @@ test('statusOf: reports data, status and age', () => {
   assert.deepEqual(result.data, { a: 1 });
   assert.ok(result.ageMs >= 30_000 && result.ageMs < 60_000);
   assert.equal(result.updatedAt, now - 30_000);
-});
-
-test('formatUpdatedAgo: human relative time', () => {
-  const now = Date.now();
-  assert.equal(formatUpdatedAgo(null), 'never');
-  assert.equal(formatUpdatedAgo(now - 5_000), 'just now');
-  assert.equal(formatUpdatedAgo(now - 45_000), '45s ago');
-  assert.equal(formatUpdatedAgo(now - 3 * 60_000), '3m ago');
-  assert.equal(formatUpdatedAgo(now - 2 * 60 * 60_000), '2h ago');
 });

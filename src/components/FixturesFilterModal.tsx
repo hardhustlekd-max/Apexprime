@@ -31,7 +31,6 @@ interface FixturesFilterModalProps {
   setMarketChoiceFilter: (m: string) => void;
   probabilityRange: string;
   setProbabilityRange: (r: string) => void;
-  viewMode?: string;
   sortBy?: string;
   onSelectSortBy?: (s: string) => void;
   setIsLeagueModalOpen: (b: boolean) => void;
