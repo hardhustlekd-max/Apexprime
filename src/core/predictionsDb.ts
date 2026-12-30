@@ -4,7 +4,7 @@ import { cleanStr, isSimulationLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getUtcDateStr, isMatchStarted, normalizeDateStr, normalizeTimeStr, resolveDateFilter } from './dateUtils.js';
 import { sqliteDb, notifyDbMutation, isSqliteEnabled, registerSqliteCloseHook } from './sqliteClient.js';
 import { isScrapingEnabled } from './scrapingGate.js';
-import { getIdleMs, getRuntimeMemoryStats, runtimeConstraints } from './runtimeProfile.js';
+import { getRuntimeMemoryStats, runtimeConstraints } from './runtimeProfile.js';
 import { loggerService } from '../services/loggerService.js';
 import { evaluateFixtureForMarketFilter, evaluateMarketOutcome, extractMelbetOddFromScraped, hasMinOddsFloorViolation, normalizeMarketKey } from './marketEvaluator.js';
 import { foldLatinAccents, resolveFixtureAlignment, teamMatchScore } from './feedParser.js';
@@ -43,6 +43,33 @@ export interface PredictionEvaluationSummary {
   livePredictions: number;
   completedWithScore: number;
   completedAwaitingScore: number;
+}
+
+/**
+ * Pure gate for one scheduled reconciliation tick, extracted so it can be
+ * unit-tested (src/core/reconcilePolling.test.ts). The old inline tick
+ * required scraping ON, skipped after 4 min idle in low-memory mode, and
+ * skipped at the soft 56% memory-trim threshold — on a quiet Railway Free
+ * server all three were true at once, so the tick effectively never ran.
+ * The new rules: SQLite must be on and there must be candidates; scraping
+ * is NOT required (local reconciliation needs no scraping — the remote
+ * step no-ops itself when scraping is off); only critical memory pressure
+ * skips a tick; idleness never skips it, because matches finish while
+ * nobody is watching.
+ */
+export function shouldRunScheduledReconciliation(opts: {
+  sqliteEnabled: boolean;
+  rssMB: number;
+  ramBudgetMB: number;
+  criticalRssRatio: number;
+  hasCandidates: boolean;
+}): { run: boolean; reason: 'ok' | 'sqlite-off' | 'no-candidates' | 'memory-critical' } {
+  if (!opts.sqliteEnabled) return { run: false, reason: 'sqlite-off' };
+  if (!opts.hasCandidates) return { run: false, reason: 'no-candidates' };
+  if (opts.rssMB >= opts.ramBudgetMB * opts.criticalRssRatio) {
+    return { run: false, reason: 'memory-critical' };
+  }
+  return { run: true, reason: 'ok' };
 }
 
 export class PredictionsDB {
@@ -446,6 +473,10 @@ export class PredictionsDB {
     if (!isSqliteEnabled()) return false;
     try {
       const todayStr = getRelativeDateStr(0);
+      // ORDER BY oldest first: without it the LIMIT 50 window is arbitrary
+      // rows and can hide the oldest unsettled matches behind 50 not-yet-ready
+      // rows (e.g. today's upcoming fixtures), so the scheduler concludes
+      // there is nothing to reconcile when there is.
       const rows = sqliteDb
         .prepare(`
           SELECT fixture_id, match_date, kick_off_time, status, match_state, home_score, away_score
@@ -453,6 +484,7 @@ export class PredictionsDB {
           WHERE (home_score IS NULL OR away_score IS NULL OR UPPER(status) != 'FINISHED' OR match_state != 'completed')
             AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED')
             AND (match_date <= ? OR UPPER(status) = 'LIVE' OR UPPER(kick_off_time) = 'FT')
+          ORDER BY match_date ASC, kick_off_time ASC
           LIMIT 50
         `)
         .all(todayStr) as any[];
@@ -474,18 +506,108 @@ export class PredictionsDB {
 
     const safeInterval = Math.max(30_000, intervalMs);
     this.autoReconcileTimer = setInterval(() => {
-      if (!isSqliteEnabled() || !isScrapingEnabled()) return;
-      if (runtimeConstraints.isLowMemoryMode && getIdleMs() >= runtimeConstraints.idlePauseBackgroundMs) return;
+      // fix/match-reconciling: the old tick almost never fired on the
+      // Railway Free tier, so finished matches were never reconciled and
+      // placed bets never settled. Three gates starved it:
+      //  - it required scraping ON, but local reconciliation (against the
+      //    already-scraped tables) needs no scraping — the remote part
+      //    already no-ops itself when scraping is off;
+      //  - it skipped whenever the server had been idle for 4 min in
+      //    low-memory mode, yet matches finish precisely while nobody is
+      //    watching, and /api/health keep-alive pings deliberately do NOT
+      //    reset the idle clock (app.ts) — so on a quiet server the tick
+      //    always skipped. Reconciling is the job that must run while idle;
+      //    the idle pause belongs to heavy hydration/scraping jobs, not to
+      //    this cheap delta check (candidates first, remote work deduped);
+      //  - it skipped at the soft memory-trim threshold (56% of budget),
+      //    which the memory governor hovers around. Only critical
+      //    pressure (78% low-memory) now skips the tick.
       const mem = getRuntimeMemoryStats();
-      if (mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.softTrimRssRatio) return;
-      if (!this.hasPendingReconciliationCandidates()) return;
-      void this.syncPendingPredictionResultsFromRemote(false).catch((err: any) => {
+      const gate = shouldRunScheduledReconciliation({
+        sqliteEnabled: isSqliteEnabled(),
+        rssMB: mem.rssMB,
+        ramBudgetMB: mem.ramBudgetMB,
+        criticalRssRatio: runtimeConstraints.criticalRssRatio,
+        hasCandidates: this.hasPendingReconciliationCandidates(),
+      });
+      if (!gate.run) {
+        if (gate.reason === 'memory-critical') {
+          console.warn('[PredictionsDB] Skipping scheduled reconciliation: memory at critical pressure.');
+        }
+        return;
+      }
+      void this.runScheduledReconciliation().catch((err: any) => {
         console.warn('[PredictionsDB] Scheduled background FT reconciliation notice:', err?.message);
       });
     }, safeInterval);
 
     if (typeof this.autoReconcileTimer.unref === 'function') {
       this.autoReconcileTimer.unref();
+    }
+  }
+
+  /**
+   * One scheduled reconciliation pass: local + remote result sync, then
+   * settle any placed bets whose matches just finished. Returns counts so
+   * the scheduler can log what the pass actually did (previously the tick
+   * was silent, so nobody could tell it never ran).
+   */
+  public async runScheduledReconciliation(): Promise<{
+    reconciled: number;
+    settledBets: number;
+    ms: number;
+  }> {
+    const startedAt = Date.now();
+    const completedBefore = this.countCompletedPredictions();
+    const settledBefore = this.countSettledBets();
+    await this.syncPendingPredictionResultsFromRemote(false);
+    const reconciled = Math.max(0, this.countCompletedPredictions() - completedBefore);
+    const settledBets = Math.max(0, this.countSettledBets() - settledBefore);
+    const ms = Date.now() - startedAt;
+    if (reconciled > 0 || settledBets > 0) {
+      console.log(
+        `[PredictionsDB] Scheduled reconciliation: reconciled ${reconciled} prediction(s), settled ${settledBets} bet(s) in ${ms}ms.`
+      );
+    }
+    return { reconciled, settledBets, ms };
+  }
+
+  private countCompletedPredictions(): number {
+    try {
+      const row = sqliteDb.prepare(`SELECT COUNT(*) as c FROM predictions WHERE match_state = 'completed'`).get() as any;
+      return Number(row?.c ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  private countSettledBets(): number {
+    try {
+      const row = sqliteDb.prepare(`SELECT COUNT(*) as c FROM bets WHERE status != 'PENDING'`).get() as any;
+      return Number(row?.c ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Settle placed bets against the scores reconciliation just wrote.
+   * Reconciliation used to update predictions/upcoming_fixtures but never
+   * call db.evaluateBets(), so a finished match left its bets PENDING until
+   * a user happened to open Bets or a live-scores poll ran. evaluateBets()
+   * is idempotent (settled bets are skipped) and cheap when nothing is
+   * pending, so it is safe to call after every reconciling pass that
+   * changed something.
+   */
+  private settlePendingBets(): number {
+    if (!isSqliteEnabled()) return 0;
+    try {
+      const before = this.countSettledBets();
+      db.evaluateBets();
+      return Math.max(0, this.countSettledBets() - before);
+    } catch (err: any) {
+      console.warn('[PredictionsDB] Notice settling bets after reconciliation:', err?.message || err);
+      return 0;
     }
   }
 
@@ -2471,6 +2593,15 @@ export class PredictionsDB {
         this.cachedLeagueAccuracies = null;
         this.recomputeAndPersistLeagueRankings();
         notifyDbMutation('predictions');
+        // fix/match-reconciling: reconciling used to update predictions but
+        // never settle placed bets — bets stayed PENDING until a user opened
+        // Bets or a live-scores poll happened to run. Settle here so every
+        // reconciling caller (scheduler, history, sync jobs, evaluation
+        // pages) settles bets for the matches it just completed.
+        const settledBets = this.settlePendingBets();
+        if (settledBets > 0) {
+          console.log(`[PredictionsDB] Reconciliation settled ${settledBets} bet(s).`);
+        }
       } else if (leaguePerformanceDb.getPersistedRankings(false).length === 0 && this.countHistoricalPredictions() > 0) {
         this.recomputeAndPersistLeagueRankings();
       }
@@ -2513,7 +2644,8 @@ export class PredictionsDB {
     const runSync = async () => {
       this.lastRemoteSyncAt = Date.now();
 
-      // 1. Always attempt local SQLite reconciliation first
+      // 1. Always attempt local SQLite reconciliation first. It also settles
+      // bets for the matches it completes (see reconcileStaleMatches).
       await this.reconcileStaleMatches(force);
 
       // Do not hit remote Flashscore feeds/headers when data scraping is switched off
@@ -2627,6 +2759,11 @@ export class PredictionsDB {
       }
 
       const totalResolved = feedMatchedCount + dcUpdatedCount;
+      // fix/match-reconciling: the direct dc_1_ fetches below apply outcomes
+      // straight to the DB, bypassing reconcileStaleMatches, so settle the
+      // bets for those matches here — otherwise they stay PENDING even
+      // though their results are now known.
+      let settledBets = 0;
       if (dcUpdatedCount > 0) {
         this.cachedLeagueAccuracies = null;
         this.recomputeAndPersistLeagueRankings();
@@ -2635,13 +2772,14 @@ export class PredictionsDB {
           valueEdgeDb.reconcileValueEdgeOutcomes();
         } catch {}
         notifyDbMutation('predictions');
+        settledBets = this.settlePendingBets();
       }
       if (totalResolved > 0) {
         loggerService.addLog({
           level: 'SUCCESS',
           category: 'DATABASE',
           source: 'PredictionsDB',
-          message: `Reconciled ${totalResolved} completed prediction result(s) from Flashscore`,
+          message: `Reconciled ${totalResolved} completed prediction result(s) from Flashscore${settledBets > 0 ? `, settled ${settledBets} bet(s)` : ''}`,
         });
       }
     };
