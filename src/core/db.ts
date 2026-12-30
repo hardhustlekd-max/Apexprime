@@ -1,5 +1,5 @@
 import { HistoricalMatch, Fixture, EngineSettings, HeadToHeadMeasurement, TeamFormMatch, ScrapedMarketOdds, LeagueStandingTable, LeagueVolatilityRecord, LeagueRuleProfile, DEFAULT_ENGINE_SETTINGS, cleanFixtureId, SlipBet, BetSelection, LeagueRegistryEntry, HydrationTask, HydrationTaskType, HydrationTaskStatus } from './types.js';
-import { getCurrentSeason, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr, resolveDateFilter } from './dateUtils.js';
+import { getCurrentSeason, getFixtureKickoffMs, getUtcDateStr, normalizeDateStr, resolveDateFilter, isMatchStarted } from './dateUtils.js';
 import { loggerService } from '../services/loggerService.js';
 import { sortFixturesByPopularityInPlace } from './leaguePriority.js';
 import {
@@ -13,7 +13,7 @@ import {
   alignH2HMeasurementToFixture,
   projectSingleH2HMeasurementToHistorical,
 } from './feedParser.js';
-import { isHardExcludedMatch, isSimulationLeague, getLeagueAliases, resolveDisplayCompetitionName } from './leagueMapper.js';
+import { isHardExcludedMatch, isSimulationLeague, getLeagueAliases, resolveDisplayCompetitionName, isUnpredictableLeague, cleanStr } from './leagueMapper.js';
 import {
   sqliteDb,
   initSqliteSchema,
@@ -42,6 +42,35 @@ import {
 import { evaluateBetSlips, LiveScoreOverride } from './betEvaluator.js';
 
 export type DbClearOrigin = 'fullsync' | 'update_predictions';
+
+/**
+ * Fix 1 + Fix 5 (coverage 745/1495) — count of *real* unique unstarted
+ * matches, not raw upcoming_fixtures rows. Excludes started / LIVE /
+ * postponed / cancelled / simulation rows, hard-excluded matches, and
+ * un-predictable leagues (friendlies, youth, 3rd divisions), and dedupes
+ * `fs_` vs `mb_` rows for the same match by normalised team names + UTC
+ * kickoff date (same keying as the UI merged index). Pure function so the
+ * counting rule is unit-testable without opening SQLite.
+ */
+export function countUniqueUnstartedFixtures(fixtures: Fixture[]): number {
+  const seen = new Set<string>();
+  let count = 0;
+  for (const f of fixtures) {
+    if (!f?.id) continue;
+    if (isMatchStarted(f)) continue;
+    if (isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) continue;
+    if (isUnpredictableLeague(f.league, f.leagueName, f.stage)) continue;
+    const home = cleanStr(f.homeTeam || '');
+    const away = cleanStr(f.awayTeam || '');
+    const date = normalizeDateStr(String(f.matchDate || '').trim());
+    if (!home || !away || !date) continue;
+    const key = `${date}::${home}::${away}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    count++;
+  }
+  return count;
+}
 
 export class FootballDB {
   private isInitialized = false;
@@ -803,8 +832,29 @@ export class FootballDB {
   getUpcomingFixturesCount(): number {
     if (!isSqliteEnabled()) return 0;
     try {
-      const row = sqliteDb.prepare("SELECT COUNT(*) as count FROM upcoming_fixtures WHERE status != 'FINISHED'").get() as any;
-      return row ? Number(row.count) : 0;
+      // Fix 1 (coverage 745/1495): the old `SELECT COUNT(*) ... WHERE status
+      // != 'FINISHED'` counted dead rows (started/LIVE/postponed/cancelled/
+      // simulation) and `fs_`/`mb_` duplicates for the same match. Count
+      // unique unstarted matches instead (see countUniqueUnstartedFixtures).
+      const rows = sqliteDb
+        .prepare(
+          'SELECT id, home_team, away_team, match_date, kick_off_time, timestamp, status, league, league_name, league_url, stage FROM upcoming_fixtures'
+        )
+        .all() as any[];
+      const fixtures = rows.map((r) => ({
+        id: String(r.id),
+        homeTeam: r.home_team,
+        awayTeam: r.away_team,
+        matchDate: r.match_date,
+        kickOffTime: r.kick_off_time,
+        timestamp: r.timestamp,
+        status: r.status,
+        league: r.league,
+        leagueName: r.league_name,
+        leagueUrl: r.league_url,
+        stage: r.stage,
+      })) as Fixture[];
+      return countUniqueUnstartedFixtures(fixtures);
     } catch (err: any) {
       console.error('[FootballDB] Error getting upcoming fixtures count:', err?.message);
       return 0;
@@ -4552,6 +4602,46 @@ export class FootballDB {
     } catch (err: any) {
       console.warn('[FootballDB] Error enqueuing hydration tasks:', err?.message);
       return 0;
+    }
+  }
+
+  /**
+   * Fix 6 (coverage 745/1495) — which of the given fixture ids still have
+   * PENDING hydration tasks (ODDS/H2H/SHOTS/...). A prediction must not be
+   * deleted while its data is still queued: the fixture failed the gate
+   * because the data hasn't arrived yet, not because it doesn't exist.
+   * Matches both the raw id and the clean id (tasks are stored under
+   * either). Returns the set of ids (as passed in) that have pending work.
+   */
+  getFixturesWithPendingHydration(fixtureIds: string[]): Set<string> {
+    const found = new Set<string>();
+    if (!isSqliteEnabled() || !fixtureIds || fixtureIds.length === 0) return found;
+    try {
+      const wanted = new Set<string>();
+      for (const id of fixtureIds) {
+        if (!id) continue;
+        wanted.add(id);
+        const clean = cleanFixtureId(id);
+        if (clean) wanted.add(clean);
+      }
+      if (wanted.size === 0) return found;
+      const placeholders = Array.from(wanted, () => '?').join(', ');
+      const rows = sqliteDb
+        .prepare(
+          `SELECT DISTINCT fixture_id FROM hydration_queue WHERE status = 'PENDING' AND fixture_id IN (${placeholders})`
+        )
+        .all(...Array.from(wanted)) as any[];
+      const pending = new Set(rows.map((r) => String(r.fixture_id)));
+      for (const id of fixtureIds) {
+        if (!id) continue;
+        if (pending.has(id) || (cleanFixtureId(id) && pending.has(cleanFixtureId(id)))) {
+          found.add(id);
+        }
+      }
+      return found;
+    } catch (err: any) {
+      console.warn('[FootballDB] Error checking pending hydration tasks:', err?.message);
+      return found;
     }
   }
 

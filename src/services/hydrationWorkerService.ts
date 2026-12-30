@@ -38,6 +38,10 @@ export interface HydrationWorkerStatus {
 
 const TWELVE_HOURS_MS = 12 * 3600_000;
 const SEVENTY_TWO_HOURS_MS = 72 * 3600_000;
+/** Fix 2 (coverage 745/1495) — how often the previously-skipped rescue
+ * sweep runs while the queue is still draining (it used to run only when
+ * the queue was empty, which never happens with 1,000+ tasks pending). */
+const RESCUE_SWEEP_INTERVAL_MS = 10 * 60_000;
 
 function isUnstartedActiveFixture(f?: Fixture | null): boolean {
   if (!f?.id) return false;
@@ -70,6 +74,8 @@ export class HydrationWorkerService {
   private repredictedInSession = 0;
   private ticksSinceCompletenessSync = 0;
   private lastVolatilityRefreshAt = 0;
+  private tickCount = 0;
+  private lastRescueSweepAt = 0;
 
   public setPauseCheck(fn: () => boolean): void {
     this.pauseCheck = fn;
@@ -510,7 +516,19 @@ export class HydrationWorkerService {
 
     try {
       const batchLimit = runtimeConstraints.hydrationBatchLimit;
-      const tasks = db.claimNextHydrationTasks(batchLimit);
+      this.tickCount++;
+      // Fix 2 (coverage 745/1495) — ODDS is the bottleneck (620 pending at
+      // the 745/1495 snapshot) and odds gates eligibility, so on alternate
+      // ticks claim ODDS tasks first. Falls back to the normal priority
+      // order when no ODDS tasks are pending, and odd ticks use the normal
+      // order, so other task types are never starved.
+      let tasks: HydrationTask[];
+      if (this.tickCount % 2 === 0) {
+        tasks = db.claimNextHydrationTasks(batchLimit, ['ODDS']);
+        if (tasks.length === 0) tasks = db.claimNextHydrationTasks(batchLimit);
+      } else {
+        tasks = db.claimNextHydrationTasks(batchLimit);
+      }
       this.lastRunAt = new Date().toISOString();
 
       if (tasks.length === 0) {
@@ -595,6 +613,19 @@ export class HydrationWorkerService {
 
       if (touchedFixtureIds.size > 0 || touchedLeagueCodes.size > 0) {
         await this.repredictUpgradedFixtures(touchedFixtureIds, touchedLeagueCodes);
+      }
+
+      // Fix 2 (coverage 745/1495) — the previously-skipped rescue sweep
+      // used to run only when the queue was empty, which never happens
+      // while 1,000+ tasks are pending (~4–5 h drain at the observed rate).
+      // Run it at most once per 10 minutes regardless of queue size, so
+      // eligible-but-unpredicted fixtures are rescued while the queue is
+      // still draining instead of waiting for a full drain.
+      if (Date.now() - this.lastRescueSweepAt >= RESCUE_SWEEP_INTERVAL_MS) {
+        this.lastRescueSweepAt = Date.now();
+        await this.repredictUpgradedFixtures(new Set(), new Set(), {
+          includePreviouslySkipped: true,
+        });
       }
 
       this.ticksSinceCompletenessSync++;
@@ -793,7 +824,11 @@ export class HydrationWorkerService {
         return false;
       })
       .sort((a, b) => getFixtureSortableDateTime(a) - getFixtureSortableDateTime(b))
-      .slice(0, runtimeConstraints.isLowMemoryMode ? 25 : 80);
+      // Fix 2 (coverage 745/1495) — the low-memory repredict cap was 25,
+      // so each tick could rescue at most 25 fixtures while 190–250
+      // eligible matches waited. Raised to 100 (low-memory) / 120; still
+      // bounded per tick so the Free tier is not overloaded.
+      .slice(0, runtimeConstraints.isLowMemoryMode ? 100 : 120);
 
     if (candidateFixtures.length === 0) return;
 

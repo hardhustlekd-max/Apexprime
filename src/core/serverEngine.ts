@@ -1449,6 +1449,19 @@ export class ServerEngine {
     /** Fix 6 — predictions emitted for thin-data fixtures (depth 2–5)
      * with extra shrinkage, capped at LOW conviction. */
     thinDataPredictedCount: number;
+    /** Fix 3 (coverage 745/1495) — per-run skip-reason breakdown, so the
+     * sync log can say *why* fixtures were skipped instead of just how
+     * many. Buckets overlap (a fixture can fail on 2+ causes); see
+     * `multiCause`. */
+    skipReasons: {
+      missingTeamHistory: number;
+      below70Score: number;
+      missingMetadata: number;
+      errors: number;
+      multiCause: number;
+      matchingMissCohort: number;
+      matchingMissNameVariant: number;
+    };
     fixtures: Fixture[];
   }> {
     const skipRemoteH2H = options?.skipRemoteH2H ?? false;
@@ -1504,6 +1517,15 @@ export class ServerEngine {
         simplexNormalizedCount: 0,
         staleKeptCount: 0,
         thinDataPredictedCount: 0,
+        skipReasons: {
+          missingTeamHistory: 0,
+          below70Score: 0,
+          missingMetadata: 0,
+          errors: 0,
+          multiCause: 0,
+          matchingMissCohort: 0,
+          matchingMissNameVariant: 0,
+        },
         fixtures: [],
       };
     }
@@ -1650,6 +1672,11 @@ export class ServerEngine {
 
         const chunk = validFixtures.slice(i, i + effectiveChunkSize);
         const chunkIds = chunk.map((f) => f.id);
+        // Fix 6 (coverage 745/1495) — fixtures whose hydration tasks are
+        // still queued must not lose their prediction on a gate failure or
+        // a per-fixture error: the data hasn't arrived yet, it doesn't not
+        // exist.
+        const pendingHydrationIds = db.getFixturesWithPendingHydration(chunkIds);
         let chunkH2HMap = db.getBatchPredictionMeasurements(chunkIds);
         let chunkOddsMap = db.getBatchMatchOddsCache(chunkIds);
         let chunkScrapedMap = db.getBatchFlashscoreScrapedMatches(chunk, { includeJsonBlobs: false });
@@ -1856,9 +1883,19 @@ export class ServerEngine {
                 }
                 const existing = existingPredMap.get(f.id) ?? existingPredMap.get(cleanId);
                 const prevStreak = existing?.prediction?.gateFailStreak ?? 0;
-                if (!agedOut && prevStreak < 1 && existing?.prediction) {
+                // Fix 6 (coverage 745/1495) — a fixture whose hydration
+                // tasks are still pending keeps its prediction even on a
+                // 2nd consecutive gate failure: it failed because its
+                // data hasn't arrived yet. It does not burn its one
+                // first-strike keep either — the streak only advances on
+                // a real gate failure with no hydration pending.
+                const hydrationPending =
+                  pendingHydrationIds.has(f.id) || (cleanId ? pendingHydrationIds.has(cleanId) : false);
+                if (!agedOut && existing?.prediction && (prevStreak < 1 || hydrationPending)) {
                   existing.prediction.stalePrediction = true;
-                  existing.prediction.gateFailStreak = prevStreak + 1;
+                  if (prevStreak < 1) {
+                    existing.prediction.gateFailStreak = prevStreak + 1;
+                  }
                   staleKeptFixtures.push(existing);
                   keptStaleFixture = existing;
                   staleKeptCount++;
@@ -1912,7 +1949,14 @@ export class ServerEngine {
               message: `Skipped fixture ${f.id} (${f.homeTeam} vs ${f.awayTeam}) during prediction calculation: ${fixtureErr?.message || fixtureErr}`,
             });
             if (hasExistingPred) {
-              clearUpcomingPredictionIds.push(f.id);
+              // Fix 6 (coverage 745/1495) — never delete a prediction on a
+              // per-fixture error while its hydration tasks are still
+              // pending; leave it in place for the next run.
+              const hydrationPending =
+                pendingHydrationIds.has(f.id) || (cleanId ? pendingHydrationIds.has(cleanId) : false);
+              if (!hydrationPending) {
+                clearUpcomingPredictionIds.push(f.id);
+              }
             }
             if (collectFixtures) {
               allEnriched.push({ ...f, prediction: undefined });
@@ -2102,6 +2146,7 @@ export class ServerEngine {
       simplexNormalizedCount,
       staleKeptCount,
       thinDataPredictedCount,
+      skipReasons,
       fixtures: allEnriched,
     };
   }

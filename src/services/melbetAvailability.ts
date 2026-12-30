@@ -22,6 +22,16 @@ export const MELBET_AVAILABILITY_SETTING_KEY = 'melbet_availability_v1';
 /** A persisted availability snapshot older than this is treated as unknown. */
 export const MELBET_AVAILABILITY_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Why a Flashscore fixture had no Melbet match — recorded per fixture so
+ * the matcher's false-negative rate can be measured instead of guessed:
+ * - `date_mismatch`: same teams listed, different kickoff date.
+ * - `name_variant`: a match on the same date shares one team (the other
+ *   side is named differently in the two feeds).
+ * - `not_listed`: no Melbet fixture plausibly matches at all.
+ */
+export type MelbetMissReason = 'name_variant' | 'date_mismatch' | 'not_listed';
+
 export interface MelbetAvailabilitySnapshot {
   checkedAt: string;
   melbetHealthy: boolean;
@@ -37,6 +47,8 @@ export interface MelbetAvailabilitySnapshot {
   /** Team+date keys of the not-available fixtures, so a stale `mb_*` row for
    * the same match (a match that dropped off Melbet) is recognised too. */
   notAvailableKeys: string[];
+  /** Miss reason per not-available fixture id (see MelbetMissReason). */
+  missReasons?: Record<string, MelbetMissReason>;
 }
 
 export interface MelbetAvailabilityResult {
@@ -46,6 +58,8 @@ export interface MelbetAvailabilityResult {
   availableFlashscore: Fixture[];
   /** Flashscore fixtures with no Melbet match — listed, not scraped. */
   notAvailable: Fixture[];
+  /** Miss reason per not-available Flashscore fixture id. */
+  missReasons: Record<string, MelbetMissReason>;
   melbetHealthy: boolean;
   fallbackUsed: boolean;
 }
@@ -68,12 +82,76 @@ export function buildMelbetTeamDateKey(
   return `${date}::${home}::${away}`;
 }
 
+const CLUB_SUFFIX_TOKENS = new Set([
+  'fc', 'cf', 'ac', 'sc', 'afc', 'as', 'ssc', 'fk', 'sk', 'nk', 'cs', 'rc', 'bc', 'ifk', 'bk', 'sv', 'fv', 'tsv',
+]);
+
+/** Unambiguous abbreviations mapped to their canonical club. Kept small on
+ * purpose: a wrong alias would match the wrong match. */
+const TEAM_ALIASES: Record<string, string> = {
+  man_utd: 'manchester_united',
+  man_united: 'manchester_united',
+  man_city: 'manchester_city',
+  spurs: 'tottenham_hotspur',
+  tottenham: 'tottenham_hotspur',
+  psg: 'paris_saint_germain',
+  paris_sg: 'paris_saint_germain',
+};
+
+/**
+ * Fix 4 (coverage 745/1495) — alias-normalised team key: cleanStr, then
+ * strip leading/trailing club tokens ("Real Madrid CF" -> "real_madrid")
+ * and map well-known abbreviations to their canonical club. This is the
+ * second-pass key: the exact `cleanStr` key stays the core matcher, and
+ * this key only rescues fixtures the exact key missed.
+ */
+export function normalizeTeamAliasKey(name?: string): string {
+  const base = cleanStr(name || '');
+  if (!base) return '';
+  let tokens = base.split('_').filter(Boolean);
+  while (tokens.length > 1 && CLUB_SUFFIX_TOKENS.has(tokens[0])) tokens = tokens.slice(1);
+  while (tokens.length > 1 && CLUB_SUFFIX_TOKENS.has(tokens[tokens.length - 1])) tokens = tokens.slice(0, -1);
+  const joined = tokens.join('_');
+  return TEAM_ALIASES[joined] || joined;
+}
+
+/** Second-pass team+date key using alias-normalised team names. */
+export function buildMelbetCoreTeamDateKey(
+  homeTeam?: string,
+  awayTeam?: string,
+  matchDate?: string
+): string | null {
+  const home = normalizeTeamAliasKey(homeTeam);
+  const away = normalizeTeamAliasKey(awayTeam);
+  const rawDate = String(matchDate || '').trim();
+  if (!home || !away || !rawDate) return null;
+  return `${normalizeDateStr(rawDate)}::${home}::${away}`;
+}
+
+function shiftUtcDate(dateStr: string, days: number): string | null {
+  const d = new Date(`${dateStr}T00:00:00.000Z`);
+  if (Number.isNaN(d.getTime())) return null;
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 /**
  * Join Flashscore upcoming fixtures against the Melbet upcoming slate.
  * When Melbet itself is unhealthy (`melbetHealthy === false`) the check
  * cannot be trusted, so every fixture is treated as available (fallback to
  * the previous behaviour: scrape all) and `fallbackUsed` is set — a Melbet
  * outage must never silently empty the app.
+ *
+ * Matching passes, in order (first match wins):
+ *  1. Exact normalised team names + same UTC kickoff date (the core).
+ *  2. Alias-normalised team names (club suffixes stripped, well-known
+ *     abbreviations mapped) + same UTC kickoff date.
+ *  3. Exact team names + kickoff date ±1 day (UTC-date boundary: a match
+ *     at 00:30 local time can sit on different UTC dates in the two feeds).
+ *  4. Alias-normalised team names + kickoff date ±1 day.
+ * Passes 2–4 only rescue fixtures pass 1 missed; they never override an
+ * exact match, and a fixture still unmatched after all four passes gets a
+ * recorded miss reason (`missReasons`) so false negatives can be measured.
  */
 export function matchFixturesToMelbet(
   flashscoreFixtures: Fixture[],
@@ -86,12 +164,16 @@ export function matchFixturesToMelbet(
       availableMelbet: melbetFixtures,
       availableFlashscore: flashscoreFixtures,
       notAvailable: [],
+      missReasons: {},
       melbetHealthy: false,
       fallbackUsed: true,
     };
   }
 
   const melbetByTeamDate = new Map<string, Fixture>();
+  const melbetByCoreTeamDate = new Map<string, Fixture>();
+  const melbetByTeams = new Map<string, Fixture>();
+  const melbetTeamsByDate = new Map<string, Set<string>>();
   const melbetIds = new Set<string>();
   for (const m of melbetFixtures) {
     if (!m) continue;
@@ -100,12 +182,45 @@ export function matchFixturesToMelbet(
     if (key && !melbetByTeamDate.has(key)) {
       melbetByTeamDate.set(key, m);
     }
+    const coreKey = buildMelbetCoreTeamDateKey(m.homeTeam, m.awayTeam, m.matchDate);
+    if (coreKey && !melbetByCoreTeamDate.has(coreKey)) {
+      melbetByCoreTeamDate.set(coreKey, m);
+    }
+    const home = cleanStr(m.homeTeam || '');
+    const away = cleanStr(m.awayTeam || '');
+    const date = normalizeDateStr(String(m.matchDate || '').trim());
+    if (home && away) {
+      const teamsKey = `${home}::${away}`;
+      if (!melbetByTeams.has(teamsKey)) melbetByTeams.set(teamsKey, m);
+    }
+    if (date) {
+      let set = melbetTeamsByDate.get(date);
+      if (!set) {
+        set = new Set<string>();
+        melbetTeamsByDate.set(date, set);
+      }
+      if (home) set.add(home);
+      if (away) set.add(away);
+      const coreHome = normalizeTeamAliasKey(m.homeTeam);
+      const coreAway = normalizeTeamAliasKey(m.awayTeam);
+      if (coreHome) set.add(coreHome);
+      if (coreAway) set.add(coreAway);
+    }
   }
 
   const availableMelbet: Fixture[] = [];
   const availableFlashscore: Fixture[] = [];
   const notAvailable: Fixture[] = [];
+  const missReasons: Record<string, MelbetMissReason> = {};
   const seenMelbetIds = new Set<string>();
+
+  const claimMatch = (f: Fixture, matched: Fixture): void => {
+    if (matched.id && !seenMelbetIds.has(matched.id)) {
+      seenMelbetIds.add(matched.id);
+      availableMelbet.push(matched);
+    }
+    availableFlashscore.push(f);
+  };
 
   for (const f of flashscoreFixtures) {
     if (!f) continue;
@@ -118,16 +233,55 @@ export function matchFixturesToMelbet(
       availableFlashscore.push(f);
       continue;
     }
-    const key = buildMelbetTeamDateKey(f.homeTeam, f.awayTeam, f.matchDate);
-    const matched = key ? melbetByTeamDate.get(key) : undefined;
-    if (matched) {
-      if (!seenMelbetIds.has(matched.id)) {
-        seenMelbetIds.add(matched.id);
-        availableMelbet.push(matched);
+    const date = normalizeDateStr(String(f.matchDate || '').trim());
+    const home = cleanStr(f.homeTeam || '');
+    const away = cleanStr(f.awayTeam || '');
+    const coreHome = normalizeTeamAliasKey(f.homeTeam);
+    const coreAway = normalizeTeamAliasKey(f.awayTeam);
+
+    // Pass 1: exact teams + same UTC date.
+    let matched = buildMelbetTeamDateKey(f.homeTeam, f.awayTeam, f.matchDate)
+      ? melbetByTeamDate.get(buildMelbetTeamDateKey(f.homeTeam, f.awayTeam, f.matchDate)!)
+      : undefined;
+    // Pass 2: alias-normalised teams + same UTC date.
+    if (!matched) {
+      const coreKey = buildMelbetCoreTeamDateKey(f.homeTeam, f.awayTeam, f.matchDate);
+      matched = coreKey ? melbetByCoreTeamDate.get(coreKey) : undefined;
+    }
+    // Pass 3/4: same teams, kickoff date ±1 day (UTC-date boundary).
+    if (!matched && date && home && away) {
+      for (const shift of [-1, 1]) {
+        const shifted = shiftUtcDate(date, shift);
+        if (!shifted) continue;
+        const byDate =
+          melbetByTeamDate.get(`${shifted}::${home}::${away}`) ||
+          melbetByCoreTeamDate.get(`${shifted}::${coreHome}::${coreAway}`);
+        if (byDate) {
+          matched = byDate;
+          break;
+        }
       }
-      availableFlashscore.push(f);
-    } else {
-      notAvailable.push(f);
+    }
+    if (matched) {
+      claimMatch(f, matched);
+      continue;
+    }
+
+    notAvailable.push(f);
+    // Miss reason: same teams listed on another date -> date_mismatch;
+    // a match on the same date sharing one team -> name_variant;
+    // otherwise the match is genuinely not listed.
+    if (f.id) {
+      let reason: MelbetMissReason = 'not_listed';
+      if (home && away && melbetByTeams.has(`${home}::${away}`)) {
+        reason = 'date_mismatch';
+      } else if (date && (coreHome || coreAway)) {
+        const teamsOnDate = melbetTeamsByDate.get(date);
+        if (teamsOnDate && (teamsOnDate.has(coreHome) || teamsOnDate.has(coreAway))) {
+          reason = 'name_variant';
+        }
+      }
+      missReasons[f.id] = reason;
     }
   }
 
@@ -135,6 +289,7 @@ export function matchFixturesToMelbet(
     availableMelbet,
     availableFlashscore,
     notAvailable,
+    missReasons,
     melbetHealthy: true,
     fallbackUsed: false,
   };
@@ -156,6 +311,7 @@ export function buildMelbetAvailabilitySnapshot(
     notAvailableKeys: result.notAvailable
       .map((f) => buildMelbetTeamDateKey(f.homeTeam, f.awayTeam, f.matchDate))
       .filter((k): k is string => Boolean(k)),
+    missReasons: result.missReasons,
   };
 }
 

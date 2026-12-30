@@ -2199,9 +2199,17 @@ export class SyncJobService {
                     melbetStaleKeptCount = toKeepStale.length;
                   }
                   if (toDelete.length > 0) {
-                    predictionsDb.removePredictionsSync(toDelete);
-                    db.clearPredictionsOnUpcomingFixtures(toDelete);
-                    melbetStaleRemovedCount = toDelete.length;
+                    // Fix 6 (coverage 745/1495) — a match that dropped off
+                    // Melbet keeps its prediction while its hydration tasks
+                    // are still pending; only delete once the data has
+                    // actually arrived and the gate still fails.
+                    const pendingHydration = db.getFixturesWithPendingHydration(toDelete);
+                    const deletable = toDelete.filter((id) => !pendingHydration.has(id));
+                    if (deletable.length > 0) {
+                      predictionsDb.removePredictionsSync(deletable);
+                      db.clearPredictionsOnUpcomingFixtures(deletable);
+                      melbetStaleRemovedCount = deletable.length;
+                    }
                   }
                 } catch (staleErr: any) {
                   logSyncError('WARN', 'PREDICTION', 'Stage 4 Melbet Stale Marking', staleErr, {
@@ -2252,7 +2260,15 @@ export class SyncJobService {
               const predResult = await this.runStepWithTimeout(
                 jobId,
                 'Prediction calculation',
-                Math.max(120_000, unpredictedUpcoming.length * 400),
+                // Fix 6 (coverage 745/1495) — the old budget (120 s floor,
+                // 400 ms/fixture ≈ 7.5 min for 1,122 fixtures) could time
+                // out and silently drop the tail of the batch (latest
+                // dates, last leagues alphabetically) on 1 vCPU in
+                // low-memory mode; runStepWithTimeout REJECTS on timeout,
+                // so the whole step was lost. 300 s floor, 600 ms/fixture
+                // (≈ 11 min for 1,122) stays inside the 90-min job
+                // watchdog while covering the batch.
+                Math.max(300_000, unpredictedUpcoming.length * 600),
                 () =>
                   ServerEngine.recalculateUpcomingFromDbInChunks(
                     unpredictedUpcoming,
@@ -2293,6 +2309,23 @@ export class SyncJobService {
               );
               calculatedPredictionsCount = predResult.predictedCount;
               unpredictedUpcoming.length = 0;
+              // Fix 3 (coverage 745/1495) — surface the Stage 4 skip-reason
+              // breakdown per run, so the sync log says *why* fixtures were
+              // skipped (below 70%, missing history, errors, Melbet-gated
+              // out) instead of just how many.
+              loggerService.addLog({
+                level: 'INFO',
+                category: 'PREDICTION',
+                source: 'SyncJob',
+                message: `Stage 4 skip reasons: ${predResult.skippedCount} skipped of ${predResult.predictedCount + predResult.skippedCount} — ${predResult.skipReasons.below70Score} <70% data, ${predResult.skipReasons.missingTeamHistory} missing team history/standings, ${predResult.skipReasons.missingMetadata} missing metadata, ${predResult.skipReasons.errors} errors, ${predResult.skipReasons.multiCause} multi-cause, ${melbetGatedOutCount} not on Melbet`,
+                details: {
+                  jobId,
+                  predictedCount: predResult.predictedCount,
+                  skippedCount: predResult.skippedCount,
+                  skipReasons: predResult.skipReasons,
+                  melbetGatedOutCount,
+                },
+              });
               this.recordStepAction(
                 jobId,
                 4,

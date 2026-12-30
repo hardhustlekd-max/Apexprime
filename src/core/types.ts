@@ -1751,6 +1751,18 @@ export interface DataCompletenessReport {
   melbetNotAvailableCount?: number;
   /** True when the snapshot was recorded with the Melbet-outage fallback. */
   melbetAvailabilityFallback?: boolean;
+  /** Fix 3 (coverage 745/1495) — fixtures that are BOTH eligible (>=70%)
+   * AND on Melbet: the true funnel denominator for "should have a
+   * prediction". Unset when no fresh Melbet snapshot exists. */
+  eligibleAndMelbetAvailableCount?: number;
+  eligibleAndMelbetAvailablePct?: number;
+  /** Fix 3 — aggregated Melbet miss reasons for the evaluated set
+   * (name_variant / date_mismatch / not_listed), from the snapshot. */
+  melbetMissReasons?: Record<string, number>;
+  /** Fix 5 (coverage 745/1495): unstarted rows excluded from the
+   * prediction denominator as un-predictable leagues (friendlies, youth,
+   * 3rd divisions). They stay listed; they just don't count here. */
+  unpredictableExcludedCount?: number;
   pillars: {
     metadataPct: number;
     homeDepth6PlusPct: number;

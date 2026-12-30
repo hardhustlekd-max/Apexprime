@@ -2,7 +2,7 @@ import { db } from './db.js';
 import { isSqliteEnabled } from './sqliteClient.js';
 import { isMatchStarted } from './dateUtils.js';
 import { getTeamHistoricalMatches, isPopulatedH2HMeasurement } from './feedParser.js';
-import { isHardExcludedMatch } from './leagueMapper.js';
+import { isHardExcludedMatch, isUnpredictableLeague } from './leagueMapper.js';
 import { getLeaguePopularityScore } from './leaguePriority.js';
 import { ServerEngine } from './serverEngine.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
@@ -95,6 +95,12 @@ export class CompletenessService {
       limit: 12000,
     });
 
+    // Fix 5 (coverage 745/1495): un-predictable leagues (friendlies,
+    // youth, 3rd divisions) are excluded from the prediction denominator
+    // — they stay listed in the fixtures list, they just don't count as
+    // "upcoming matches to predict". Counted separately so the report can
+    // show how many rows were excluded and why.
+    let unpredictableExcludedCount = 0;
     const unstarted = rawUpcoming.filter((f) => {
       if (!f?.id) return false;
       const statusUp = String(f.status || 'SCHEDULED').toUpperCase();
@@ -103,6 +109,10 @@ export class CompletenessService {
       }
       if (isMatchStarted(f)) return false;
       if (isHardExcludedMatch(f.league, f.leagueName, undefined, f.leagueUrl, f.stage, f.homeTeam, f.awayTeam)) {
+        return false;
+      }
+      if (isUnpredictableLeague(f.league, f.leagueName, f.stage)) {
+        unpredictableExcludedCount++;
         return false;
       }
       return true;
@@ -145,6 +155,22 @@ export class CompletenessService {
 
     const leagueCountCache = new Map<string, number>();
     const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
+
+    // Fix 3 (coverage 745/1495) — the true funnel: eligible AND on Melbet.
+    // A fixture is Melbet-available when a fresh snapshot does not gate it
+    // out; without a fresh snapshot the intersection is unknown (unset).
+    const snapshotFreshForFunnel =
+      Boolean(availabilitySnapshot) && isMelbetAvailabilitySnapshotFresh(availabilitySnapshot);
+    let eligibleAndMelbetAvailableCount = 0;
+    const melbetMissReasons: Record<string, number> = {};
+    if (snapshotFreshForFunnel && availabilitySnapshot?.missReasons) {
+      const unstartedIds = new Set(unstarted.map((f) => f.id));
+      for (const [fid, reason] of Object.entries(availabilitySnapshot.missReasons)) {
+        if (unstartedIds.has(fid)) {
+          melbetMissReasons[reason] = (melbetMissReasons[reason] || 0) + 1;
+        }
+      }
+    }
 
     let eligible70PlusCount = 0;
     let highData90PlusCount = 0;
@@ -301,6 +327,14 @@ export class CompletenessService {
       scoreSum += availability.score;
       if (availability.isEligible) eligible70PlusCount++;
       if (availability.score >= 0.9) highData90PlusCount++;
+      // Fix 3 — eligible AND on Melbet (the true "should be predicted" set).
+      if (
+        snapshotFreshForFunnel &&
+        availability.isEligible &&
+        !isFixtureGatedOutBySnapshot(f, availabilitySnapshot)
+      ) {
+        eligibleAndMelbetAvailableCount++;
+      }
 
       const missingList = Array.from(missing);
       if (options?.persist !== false) {
@@ -359,6 +393,14 @@ export class CompletenessService {
       ...(melbetAvailableCount !== undefined
         ? { melbetAvailableCount, melbetNotAvailableCount, melbetAvailabilityFallback }
         : {}),
+      ...(snapshotFreshForFunnel
+        ? {
+            eligibleAndMelbetAvailableCount,
+            eligibleAndMelbetAvailablePct: pct(eligibleAndMelbetAvailableCount),
+            melbetMissReasons,
+          }
+        : {}),
+      unpredictableExcludedCount,
       pillars: {
         metadataPct: pct(metadataCount),
         homeDepth6PlusPct: pct(homeDepth6PlusCount),

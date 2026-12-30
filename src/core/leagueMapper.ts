@@ -898,6 +898,42 @@ export function classifyLeagueTier(
 }
 
 const FRIENDLY_COMP_PATTERN = /\b(?:friendly|friendlies|club\s+friendly)\b/i;
+
+/**
+ * Third-division / 4th-tier amateur leagues: 3rd divisions, "3. Liga",
+ * Italy Serie D. These almost never have an archive or standings, so they
+ * dominate the below-70% tail in the completeness report.
+ */
+const LOW_DIVISION_PATTERN =
+  /\b(?:division\s*3|3rd\s+division|third\s+division|div\s*3|liga\s*3|3\s*\.?\s*liga|serie\s*d)\b/i;
+
+/**
+ * Fix 5 (coverage 745/1495) — leagues that are not predictable in practice:
+ * friendlies, youth/reserve competitions (U19/U20 and below), and 3rd
+ * divisions / Serie D. They stay listed in the fixtures list; they are
+ * only excluded from the *prediction denominator* (the upcoming-match
+ * count and the completeness report's totalUpcoming), so the coverage
+ * ratio measures matches that could ever be predicted. This is a counting
+ * change only — it never gates ingestion, scraping, or display.
+ */
+export function isUnpredictableLeague(
+  league?: string | null,
+  leagueName?: string | null,
+  stage?: string | null
+): boolean {
+  const text = [league, leagueName, stage]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return false;
+  if (FRIENDLY_COMP_PATTERN.test(text)) return true;
+  if (YOUTH_ACADEMY_PATTERN.test(text)) return true;
+  if (LOW_DIVISION_PATTERN.test(text)) return true;
+  return false;
+}
 const NEUTRAL_OR_CUP_COMP_PATTERN =
   /\b(?:nations\s+league|qualification|qualifiers|world\s+cup|euro\s+u|afcon|africa\s+cup|asian\s+cup|concacaf|copa\s+america|play\s*offs?|play-?in|preliminary|trophy|fa\s+cup|copa|pokal|coupe|coppa)\b/i;
 const COMP_HA_SCALE_CACHE = new Map<string, number>();

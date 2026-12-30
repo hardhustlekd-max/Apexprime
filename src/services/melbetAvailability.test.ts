@@ -78,6 +78,46 @@ describe('melbetAvailability matcher', () => {
     assert.equal(res.notAvailable.length, 0);
   });
 
+  it('second pass: club suffixes and well-known abbreviations still match', () => {
+    const fs = fsFixture({ id: 'fs_1', homeTeam: 'Real Madrid CF', awayTeam: 'Man Utd' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Real Madrid', awayTeam: 'Manchester United' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.availableFlashscore.length, 1);
+    assert.equal(res.notAvailable.length, 0);
+  });
+
+  it('second pass: a match listed one UTC day later still matches (date boundary)', () => {
+    const fs = fsFixture({ id: 'fs_1', matchDate: '2026-12-31', kickOffTime: '00:30' });
+    const mb = mbFixture({ id: 'mb_101', matchDate: '2027-01-01', kickOffTime: '00:30' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.availableFlashscore.length, 1);
+    assert.equal(res.notAvailable.length, 0);
+  });
+
+  it('records a miss reason: date_mismatch when the same teams are listed on another date', () => {
+    const fs = fsFixture({ id: 'fs_1', matchDate: '2026-12-31' });
+    const mb = mbFixture({ id: 'mb_101', matchDate: '2027-01-05' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, 1);
+    assert.equal(res.missReasons['fs_1'], 'date_mismatch');
+  });
+
+  it('records a miss reason: name_variant when one team differs on the same date', () => {
+    const fs = fsFixture({ id: 'fs_1', homeTeam: 'Arsenal', awayTeam: 'Chelsea FC' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Arsenal', awayTeam: 'Chelsea Town' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, 1);
+    assert.equal(res.missReasons['fs_1'], 'name_variant');
+  });
+
+  it('records a miss reason: not_listed when nothing plausibly matches', () => {
+    const fs = fsFixture({ id: 'fs_1' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Liverpool', awayTeam: 'Man City' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, 1);
+    assert.equal(res.missReasons['fs_1'], 'not_listed');
+  });
+
   it('treats an mb_* fixture as available by id', () => {
     const mb = mbFixture({ id: 'mb_101' });
     const res = matchFixturesToMelbet([mb], [mb], { melbetHealthy: true });
