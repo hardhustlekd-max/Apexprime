@@ -194,6 +194,65 @@ function getPredictionStepTitles(resetData: boolean): string[] {
 export const FULL_SYNC_MAX_DURATION_MS = 90 * 60 * 1000; // 90 min safety watchdog for parallel 4-stage global sync + predictions
 export const PREDICTION_JOB_MAX_DURATION_MS = 90 * 60 * 1000; // 90 min safety watchdog for huge fixture lists
 export const JOB_INACTIVITY_TIMEOUT_MS = 120 * 1000; // 120s without progress/heartbeat = stalled
+
+// Odds-cap-347 fix (2026-12-31): the Full Sync odds lane and Stage 4
+// budgeted time as N x a small per-fixture allowance (400 ms / 600 ms)
+// while the real per-fixture cost is ~1.7-2.3 s — a per-fixture
+// GetGameZip fallback once the today-only Melbet top listing is
+// exhausted (~2.3 s), and a sequential inline remote H2H fetch per
+// fixture without cached H2H in Stage 4 (~1.7 s). Both steps therefore
+// timed out at ~1/3 of a ~1,000-fixture set (~347 of 1,116 live) while
+// the standalone job (89-min budget) completed it. The allowances
+// below are calibrated to the measured costs, and both steps also take
+// the remaining 90-min job watchdog (minus a reserve for the later
+// stages) when that is larger — the same remaining-budget pattern the
+// second odds pass already used. The 90-min watchdog, the memory
+// governor and chunking stay the safety net; nothing here removes a
+// bound, it only stops the per-fixture allowances from being the
+// binding constraint.
+export const FULL_SYNC_ODDS_LANE_PER_FIXTURE_MS = 2000;
+export const FULL_SYNC_STAGE4_PER_FIXTURE_MS = 2000;
+export const FULL_SYNC_STAGE4_RESERVE_MIN_MS = 105_000;
+export const FULL_SYNC_COMPLETION_RESERVE_MS = 300_000;
+
+/** Wall-clock reserve Stage 4 needs: ~2 s/fixture with inline H2H
+ * fetches (the old flat 105 s reserve assumed Stage 4 was CPU-only). */
+export function fullSyncStage4ReserveMs(fixtureCount: number): number {
+  return Math.max(FULL_SYNC_STAGE4_RESERVE_MIN_MS, fixtureCount * FULL_SYNC_STAGE4_PER_FIXTURE_MS);
+}
+
+/** Full Sync odds-lane budget: up to N x 2 s of wall clock (at the
+ * low-memory concurrency of 2 that covers ~1.7x the set at ~2.3 s per
+ * GetGameZip), never past the watchdog minus the Stage 4 reserve. */
+export function computeFullSyncOddsLaneTimeoutMs(
+  fixtureCount: number,
+  jobStartMs: number,
+  nowMs = Date.now()
+): number {
+  const remainingBudgetMs = Math.max(
+    45_000,
+    jobStartMs + FULL_SYNC_MAX_DURATION_MS - nowMs - fullSyncStage4ReserveMs(fixtureCount)
+  );
+  return Math.min(
+    Math.max(90_000, fixtureCount * FULL_SYNC_ODDS_LANE_PER_FIXTURE_MS),
+    remainingBudgetMs
+  );
+}
+
+/** Full Sync Stage 4 budget: the largest of the floor, the old
+ * per-fixture term, and the remaining watchdog minus the completion
+ * reserve — so a ~1,000-fixture set gets ~40 min instead of ~10. */
+export function computeFullSyncStage4TimeoutMs(
+  fixtureCount: number,
+  jobStartMs: number,
+  nowMs = Date.now()
+): number {
+  return Math.max(
+    300_000,
+    fixtureCount * 600,
+    jobStartMs + FULL_SYNC_MAX_DURATION_MS - nowMs - FULL_SYNC_COMPLETION_RESERVE_MS
+  );
+}
 const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 5000;
 const DB_PERSIST_HEARTBEAT_THROTTLE_MS = 2500;
@@ -1610,19 +1669,18 @@ export class SyncJobService {
         };
 
         // Lane A: Melbet Odds — budget is the remaining 90-min job watchdog
-        // minus a Stage 4 reserve. The old 3.5-min (low-memory) / 5.5-min
-        // cap truncated odds for the tail of the fixture list; there is no
-        // per-fixture or per-lane minute cap any more. Per-league batching
-        // already happens inside prefetchOddsForUpcomingFixtures via the
-        // top-listing games preload (one GetChampZip-style fetch covering
-        // the top 1000 games) before per-fixture GetGameZip fallbacks.
-        const maxJobEndAt = job.startTime + FULL_SYNC_MAX_DURATION_MS;
-        const reserveForStage4Ms = 105_000;
-        const remainingBudgetMs = Math.max(45_000, maxJobEndAt - Date.now() - reserveForStage4Ms);
-        const melbetTimeoutMs = Math.min(
-          Math.max(90_000, upcoming.length * 400),
-          remainingBudgetMs
-        );
+        // minus a Stage 4 reserve (see computeFullSyncOddsLaneTimeoutMs).
+        // Odds-cap-347 fix: the old N x 400 ms cap truncated odds at
+        // ~1/3 of the set — a per-fixture GetGameZip costs ~2.3 s once
+        // the top-listing preload is exhausted, and that preload only
+        // covers today's games (verified live: the Get1x2_VZip top
+        // listing returned ~50 games, all kicking off within hours;
+        // GetChampZip carries no odds at all). The lane now gets up to
+        // N x 2 s, still bounded by the watchdog minus a realistic
+        // Stage 4 reserve. The second odds pass below already used the
+        // remaining-budget pattern and now inherits the new reserve.
+        const reserveForStage4Ms = fullSyncStage4ReserveMs(upcoming.length);
+        const melbetTimeoutMs = computeFullSyncOddsLaneTimeoutMs(upcoming.length, job.startTime);
         const melbetScope = createScopedController(
           Math.max(40_000, melbetTimeoutMs - 5_000),
           'Stage 3 Melbet odds budget reached'
@@ -2327,7 +2385,14 @@ export class SyncJobService {
                 // so the whole step was lost. 300 s floor, 600 ms/fixture
                 // (≈ 11 min for 1,122) stays inside the 90-min job
                 // watchdog while covering the batch.
-                Math.max(300_000, unpredictedUpcoming.length * 600),
+                // Odds-cap-347 fix: 600 ms/fixture still did not cover
+                // the batch — every fixture without cached H2H costs one
+                // sequential inline remote fetch (~1.7 s), so Stage 4
+                // timed out at ~347 of 1,116 live. The budget is now
+                // also the remaining watchdog minus a completion reserve
+                // (see computeFullSyncStage4TimeoutMs), ~40 min for a
+                // ~1,000-fixture set; the old terms stay as floors.
+                computeFullSyncStage4TimeoutMs(unpredictedUpcoming.length, job.startTime),
                 () =>
                   ServerEngine.recalculateUpcomingFromDbInChunks(
                     unpredictedUpcoming,
