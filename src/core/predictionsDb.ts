@@ -848,6 +848,12 @@ export class PredictionsDB {
       const ids = this.listReadyReconciliationCandidateIds();
       run.total = ids.length;
       if (ids.length === 0) {
+        // betslip-reconcile: zero candidates does NOT mean zero bets to
+        // settle. PENDING bets on already-FINISHED+scored matches, or on
+        // matches with no predictions row, are invisible to the candidate
+        // list — settle them here instead of reporting "Nothing to
+        // reconcile" with 0 settled.
+        this.settlePendingBets();
         run.status = 'completed';
         run.message = 'Nothing to reconcile.';
       } else {
@@ -883,6 +889,11 @@ export class PredictionsDB {
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
         if (run.status === 'running') {
+          // betslip-reconcile: final settle sweep. Bets whose matches
+          // finished without a predictions row, or whose predictions were
+          // already reconciled in an earlier pass, settle here even though
+          // no chunk updated a prediction row in this run.
+          this.settlePendingBets();
           run.status = 'completed';
         }
       }
@@ -2702,6 +2713,14 @@ export class PredictionsDB {
           try {
             valueEdgeDb.reconcileValueEdgeOutcomes();
           } catch {}
+          // betslip-reconcile: the repair step above may have updated rows,
+          // but even with nothing left pending, PENDING bets on finished
+          // matches must still settle — settle here instead of returning
+          // without it (previously this early return skipped settlement).
+          const repairedSettled = this.settlePendingBets();
+          if (repairedSettled > 0) {
+            console.log(`[PredictionsDB] Reconciliation settled ${repairedSettled} bet(s).`);
+          }
           this.lastLocalReconcileAt = Date.now();
           return updatedCount;
         }
@@ -2883,17 +2902,18 @@ export class PredictionsDB {
         this.cachedLeagueAccuracies = null;
         this.recomputeAndPersistLeagueRankings();
         notifyDbMutation('predictions');
-        // fix/match-reconciling: reconciling used to update predictions but
-        // never settle placed bets — bets stayed PENDING until a user opened
-        // Bets or a live-scores poll happened to run. Settle here so every
-        // reconciling caller (scheduler, history, sync jobs, evaluation
-        // pages) settles bets for the matches it just completed.
-        const settledBets = this.settlePendingBets();
-        if (settledBets > 0) {
-          console.log(`[PredictionsDB] Reconciliation settled ${settledBets} bet(s).`);
-        }
       } else if (leaguePerformanceDb.getPersistedRankings(false).length === 0 && this.countHistoricalPredictions() > 0) {
         this.recomputeAndPersistLeagueRankings();
+      }
+      // betslip-reconcile: settle on EVERY completed pass, not only when
+      // this pass updated a prediction row. A bet whose match is already
+      // FINISHED+scored in the tables (or has no predictions row at all)
+      // never makes reconcile update anything, so coupling settlement to
+      // updatedCount > 0 left it PENDING forever. evaluateBets() is
+      // idempotent and cheap when nothing is pending.
+      const settledBets = this.settlePendingBets();
+      if (settledBets > 0) {
+        console.log(`[PredictionsDB] Reconciliation settled ${settledBets} bet(s).`);
       }
 
         featuredTipsDb.reconcileFeaturedTipsOutcomes();
@@ -3062,8 +3082,11 @@ export class PredictionsDB {
           valueEdgeDb.reconcileValueEdgeOutcomes();
         } catch {}
         notifyDbMutation('predictions');
-        settledBets = this.settlePendingBets();
       }
+      // betslip-reconcile: settle on every remote-sync pass, not only when
+      // the dc_1_ lookups resolved something — bets on already-finished
+      // matches settle here even when no prediction row changed.
+      settledBets = this.settlePendingBets();
       if (totalResolved > 0) {
         loggerService.addLog({
           level: 'SUCCESS',
