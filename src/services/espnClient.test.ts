@@ -6,6 +6,7 @@ import {
   EspnFetchError,
   calendarYearsForSeason,
   currentSeasonEndYear,
+  currentSeasonStartYear,
   espnScoreboardUrl,
   espnStandingsUrl,
   fetchEspnJson,
@@ -171,7 +172,7 @@ const SCOREBOARD_2026 = {
   ],
 };
 
-test('espn: standings URL uses /apis/v2/ and the season-ending year', () => {
+test('espn: standings URL uses /apis/v2/ and the season year', () => {
   assert.equal(espnStandingsUrl('eng.1', 2026), 'https://site.web.api.espn.com/apis/v2/sports/soccer/eng.1/standings?season=2026');
 });
 
@@ -187,6 +188,19 @@ test('espn: season helpers', () => {
   assert.deepEqual(calendarYearsForSeason('2026'), [currentSeasonEndYear()]);
   const endYear = Number.parseInt(getCurrentSeason().split('/')[1], 10);
   assert.equal(currentSeasonEndYear(), endYear);
+});
+
+test('espn: season start-year helper — the year the standings endpoint takes', () => {
+  // ESPN numbers soccer seasons by the year they START (2026 = 2026-27);
+  // the sync used to send the END year, which asked for a not-started
+  // season and got every table rejected as 'no_played' (0 standings).
+  // The July boundary (June -> previous season, July -> new season)
+  // lives in getCurrentSeason(); the helper takes its first part, so
+  // start + 1 is always the end year.
+  const [startYear, endYear] = getCurrentSeason().split('/').map((y) => Number.parseInt(y, 10));
+  assert.equal(currentSeasonStartYear(), startYear);
+  assert.equal(currentSeasonStartYear(), endYear - 1);
+  assert.equal(currentSeasonStartYear(), currentSeasonEndYear() - 1);
 });
 
 test('espn: parse grouped standings into LeagueStandingTable', () => {

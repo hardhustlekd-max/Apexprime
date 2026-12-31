@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  CANONICAL_LEAGUES,
-  getCanonicalLeagues,
-  getMarqueeCanonicalLeagues,
-} from './canonicalLeagues.js';
+import { CANONICAL_LEAGUES, getCanonicalLeagues } from './canonicalLeagues.js';
 import {
   findRegisteredMelbetLeague,
   getRegisteredMelbetLeagues,
@@ -18,39 +14,6 @@ import { flashscoreScraperService } from '../services/flashscoreScraperService.j
 // (git show 48c7bee:src/services/flashscoreScraperService.ts) before they
 // were replaced by derivations from the canonical list. They pin the
 // behaviour the derivations must preserve.
-
-// Old getMarqueeLeagues() — 29 entries.
-const OLD_MARQUEE: Array<{ code: string; name: string; country: string; url: string }> = [
-  { code: 'england_premier_league', name: 'Premier League', country: 'England', url: '/football/england/premier-league/' },
-  { code: 'spain_la_liga', name: 'La Liga', country: 'Spain', url: '/football/spain/laliga/' },
-  { code: 'germany_bundesliga', name: 'Bundesliga', country: 'Germany', url: '/football/germany/bundesliga/' },
-  { code: 'italy_serie_a', name: 'Serie A', country: 'Italy', url: '/football/italy/serie-a/' },
-  { code: 'france_ligue_1', name: 'Ligue 1', country: 'France', url: '/football/france/ligue-1/' },
-  { code: 'europe_champions_league_league_phase', name: 'UEFA Champions League', country: 'Europe', url: '/football/europe/champions-league/' },
-  { code: 'europe_europa_league_league_phase', name: 'UEFA Europa League', country: 'Europe', url: '/football/europe/europa-league/' },
-  { code: 'europe_uefa_conference_league', name: 'UEFA Conference League', country: 'Europe', url: '/football/europe/conference-league/' },
-  { code: 'england_championship', name: 'EFL Championship', country: 'England', url: '/football/england/championship/' },
-  { code: 'netherlands_eredivisie', name: 'Eredivisie', country: 'Netherlands', url: '/football/netherlands/eredivisie/' },
-  { code: 'portugal_primeira_liga', name: 'Liga Portugal', country: 'Portugal', url: '/football/portugal/liga-portugal/' },
-  { code: 'germany_2_bundesliga', name: '2. Bundesliga', country: 'Germany', url: '/football/germany/2-bundesliga/' },
-  { code: 'france_ligue_2', name: 'Ligue 2', country: 'France', url: '/football/france/ligue-2/' },
-  { code: 'italy_serie_b', name: 'Serie B', country: 'Italy', url: '/football/italy/serie-b/' },
-  { code: 'spain_la_liga_2', name: 'LaLiga2', country: 'Spain', url: '/football/spain/laliga2/' },
-  { code: 'turkey_super_lig', name: 'Süper Lig', country: 'Turkey', url: '/football/turkey/super-lig/' },
-  { code: 'belgium_jupiler_pro_league', name: 'Jupiler Pro League', country: 'Belgium', url: '/football/belgium/jupiler-pro-league/' },
-  { code: 'scotland_premiership', name: 'Premiership', country: 'Scotland', url: '/football/scotland/premiership/' },
-  { code: 'austria_bundesliga', name: 'Bundesliga', country: 'Austria', url: '/football/austria/bundesliga/' },
-  { code: 'switzerland_super_league', name: 'Super League', country: 'Switzerland', url: '/football/switzerland/super-league/' },
-  { code: 'denmark_superliga', name: 'Superliga', country: 'Denmark', url: '/football/denmark/superliga/' },
-  { code: 'norway_eliteserien', name: 'Eliteserien', country: 'Norway', url: '/football/norway/eliteserien/' },
-  { code: 'sweden_allsvenskan', name: 'Allsvenskan', country: 'Sweden', url: '/football/sweden/allsvenskan/' },
-  { code: 'greece_super_league', name: 'Super League', country: 'Greece', url: '/football/greece/super-league/' },
-  { code: 'poland_ekstraklasa', name: 'Ekstraklasa', country: 'Poland', url: '/football/poland/ekstraklasa/' },
-  { code: 'mexico_liga_mx', name: 'Liga MX', country: 'Mexico', url: '/football/mexico/liga-mx/' },
-  { code: 'argentina_liga_profesional', name: 'Torneo Betano', country: 'Argentina', url: '/football/argentina/torneo-betano/' },
-  { code: 'japan_j1_league', name: 'J1 League', country: 'Japan', url: '/football/japan/j1-league/' },
-  { code: 'south_korea_k_league_1', name: 'K League 1', country: 'South Korea', url: '/football/south-korea/k-league-1/' },
-];
 
 // Old getKnownStandingsUrlMap() — 69 keys (key -> path; names/countries
 // intentionally not pinned: canonical names differ for a few leagues,
@@ -127,29 +90,12 @@ const OLD_URL_MAP: Array<[string, string]> = [
   ['india_super_league', '/football/india/isl/'],
 ];
 
-// Codes/names that changed when the marquee list was canonicalised:
-// same 29 anchor pages, canonical code/name instead of the legacy slug.
-const MARQUEE_CODE_CANONICALISATIONS: Array<[string, string]> = [
-  ['england_premier_league', 'E0'],
-  ['spain_la_liga', 'SP1'],
-  ['germany_bundesliga', 'D1'],
-  ['italy_serie_a', 'I1'],
-  ['france_ligue_1', 'F1'],
-  ['europe_champions_league_league_phase', 'UCL'],
-  ['europe_europa_league_league_phase', 'UEL'],
-  ['europe_uefa_conference_league', 'UCOL'],
-  ['netherlands_eredivisie', 'NL1'],
-  ['portugal_primeira_liga', 'PO1'],
-  ['belgium_jupiler_pro_league', 'belgium_jupiler_league'],
-];
-
-test('canonical list invariants: 175 entries, 158 Melbet, 17 Flashscore-only, 29 marquee', () => {
+test('canonical list invariants: 175 entries, 158 Melbet, 17 Flashscore-only', () => {
   assert.equal(CANONICAL_LEAGUES.length, 175);
   assert.equal(getCanonicalLeagues().length, 175);
   assert.equal(CANONICAL_LEAGUES.filter((l) => l.melbetChampId != null).length, 158);
   assert.equal(CANONICAL_LEAGUES.filter((l) => l.melbetChampId == null).length, 17);
   assert.equal(CANONICAL_LEAGUES.filter((l) => l.source === 'FLASHSCORE').length, 17);
-  assert.equal(getMarqueeCanonicalLeagues().length, 29);
 
   const codes = new Set<string>();
   for (const l of CANONICAL_LEAGUES) {
@@ -157,7 +103,6 @@ test('canonical list invariants: 175 entries, 158 Melbet, 17 Flashscore-only, 29
     const upper = l.code.toUpperCase();
     assert.ok(!codes.has(upper), `duplicate canonical code: ${l.code}`);
     codes.add(upper);
-    if (l.marquee) assert.ok(l.flashscoreUrl, `marquee entry ${l.code} has no flashscoreUrl`);
   }
 
   const champIds = new Set<number>();
@@ -179,33 +124,6 @@ test('derived URL map returns the same path for every key of the old hard-coded 
     assert.ok(derived[key], `derived URL map lost old key: ${key}`);
     assert.equal(derived[key].path, path, `old key ${key} changed path`);
   }
-});
-
-test('derived marquee list covers the same 29 anchor pages as the old hard-coded list', () => {
-  const derived = (flashscoreScraperService as any).getMarqueeLeagues() as Array<{
-    code: string;
-    name: string;
-    country: string;
-    url: string;
-  }>;
-  assert.equal(derived.length, 29);
-  assert.deepEqual(
-    derived.map((m) => m.url).sort(),
-    OLD_MARQUEE.map((m) => m.url).sort(),
-    'marquee URLs changed'
-  );
-  for (const old of OLD_MARQUEE) {
-    const match = derived.find((m) => m.url === old.url);
-    assert.ok(match, `marquee page lost: ${old.url}`);
-    assert.equal(match.country, old.country, `marquee ${old.url} changed country`);
-  }
-  // Canonicalised codes: same page, canonical code instead of the legacy slug.
-  for (const [oldCode, canonicalCode] of MARQUEE_CODE_CANONICALISATIONS) {
-    const oldEntry = OLD_MARQUEE.find((m) => m.code === oldCode)!;
-    const match = derived.find((m) => m.url === oldEntry.url)!;
-    assert.equal(match.code, canonicalCode, `marquee ${oldEntry.url} code`);
-  }
-  for (const m of derived) assert.ok(m.url, `marquee ${m.code} has no url`);
 });
 
 test('isUnpredictableLeague agrees with the canonical unpredictable flag for every entry', () => {

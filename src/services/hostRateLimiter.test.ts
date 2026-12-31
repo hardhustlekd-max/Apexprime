@@ -440,8 +440,7 @@ test('abort signal: a waiting acquire rejects instead of hanging', async () => {
 
 // SYNC STALL 120s (2026-12-31) — the first Full Sync after the 263158c
 // push died at 137 s elapsed / 120 s inactive in Stage 2, lane-fs-sched,
-// inside syncHistoricalData's archive crawl: 29 marquee leagues x (1
-// archive page + up to 3 season pages) = ~116 paced requests to
+// inside syncHistoricalData's archive crawl: ~116 paced requests to
 // www.flashscore.com at ~1 req/s (plus 8 day feeds on the same host) =
 // ~140 s of fetching with ZERO job progress/heartbeat updates, so the
 // 120 s inactivity watchdog fired. The pacer must report activity — on

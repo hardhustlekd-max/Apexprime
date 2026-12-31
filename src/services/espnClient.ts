@@ -107,6 +107,21 @@ export function currentSeasonEndYear(now = new Date()): number {
   return now.getUTCFullYear();
 }
 
+/**
+ * Season start-year for the current season ("2026/2027" -> 2026).
+ * ESPN numbers soccer seasons by the year they START (2026 = 2026-27),
+ * so this — not currentSeasonEndYear() — is the year the standings
+ * endpoint takes. The July boundary (June -> previous season, July ->
+ * new season) lives in getCurrentSeason(); this just takes its first
+ * part.
+ */
+export function currentSeasonStartYear(now = new Date()): number {
+  const parts = getCurrentSeason().split('/');
+  const start = Number.parseInt(parts[0] ?? '', 10);
+  if (Number.isFinite(start)) return start;
+  return now.getUTCFullYear();
+}
+
 /** Calendar years a season spans ("2025/2026" -> [2025, 2026]). */
 export function calendarYearsForSeason(season: string): number[] {
   const m = String(season || '').match(/^(\d{4})\/(\d{4})$/);

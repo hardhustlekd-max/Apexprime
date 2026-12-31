@@ -62,7 +62,7 @@ import { isMemoryPressured, runtimeConstraints } from '../core/runtimeProfile.js
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import {
   calendarYearsForSeason,
-  currentSeasonEndYear,
+  currentSeasonStartYear,
   EspnFetchError,
   fetchEspnScoreboardRaw,
   fetchEspnStandingsRaw,
@@ -231,7 +231,13 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
       ? 6
       : 10;
   const season = getCurrentSeason();
-  const seasonEndYear = currentSeasonEndYear();
+  // Standings take the season START year: ESPN numbers soccer seasons
+  // by the year they start (2026 = 2026-27). The old code sent the END
+  // year (2027), which asks for the not-yet-started 2027-28 table —
+  // every team played 0, so parseEspnStandings rejected it with
+  // 'no_played' and 0 standings were ever saved. The scoreboard/history
+  // path is unaffected (calendar years via calendarYearsForSeason).
+  const seasonStartYear = currentSeasonStartYear();
 
   if (!isScrapingEnabled()) return result;
   if (shouldStop() || Date.now() >= deadlineAtMs) return result;
@@ -336,7 +342,7 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
       result.standingsSkippedFresh++;
     } else {
       try {
-        const raw = await fetchEspnStandingsRaw(target.espnSlug, seasonEndYear, options.fetchImpl);
+        const raw = await fetchEspnStandingsRaw(target.espnSlug, seasonStartYear, options.fetchImpl);
         const parsed = parseEspnStandings(raw, {
           leagueCode: target.code,
           leagueName: target.name,

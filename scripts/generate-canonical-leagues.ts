@@ -6,10 +6,6 @@
  * Inputs (all committed, all traceable — nothing invented):
  * - scripts/melbet-championships-2026-12-31.json — the live Melbet football
  *   championship list (GetSportsShortZip, sports=1, 2026-12-31, 206 entries).
- * - MARQUEE_SEED below — transcribed once from
- *   flashscoreScraperService.getMarqueeLeagues() (29 leagues). After this
- *   generation the service derives its marquee list from the canonical file;
- *   this constant is the one-time bridge, do not extend it.
  * - URL_MAP_SEED below — transcribed once from
  *   flashscoreScraperService.getKnownStandingsUrlMap() (69 keys). After this
  *   generation the service derives its standings URL map from the canonical
@@ -198,38 +194,6 @@ function isUnpredictableMirrored(code?: string | null, name?: string | null): bo
 // canonical file. They exist only so the generator can merge them once.
 // ---------------------------------------------------------------------------
 
-const MARQUEE_SEED: Array<{ code: string; name: string; country: string; url: string }> = [
-  { code: 'england_premier_league', name: 'Premier League', country: 'England', url: '/football/england/premier-league/' },
-  { code: 'spain_la_liga', name: 'La Liga', country: 'Spain', url: '/football/spain/laliga/' },
-  { code: 'germany_bundesliga', name: 'Bundesliga', country: 'Germany', url: '/football/germany/bundesliga/' },
-  { code: 'italy_serie_a', name: 'Serie A', country: 'Italy', url: '/football/italy/serie-a/' },
-  { code: 'france_ligue_1', name: 'Ligue 1', country: 'France', url: '/football/france/ligue-1/' },
-  { code: 'europe_champions_league_league_phase', name: 'UEFA Champions League', country: 'Europe', url: '/football/europe/champions-league/' },
-  { code: 'europe_europa_league_league_phase', name: 'UEFA Europa League', country: 'Europe', url: '/football/europe/europa-league/' },
-  { code: 'europe_uefa_conference_league', name: 'UEFA Conference League', country: 'Europe', url: '/football/europe/conference-league/' },
-  { code: 'england_championship', name: 'EFL Championship', country: 'England', url: '/football/england/championship/' },
-  { code: 'netherlands_eredivisie', name: 'Eredivisie', country: 'Netherlands', url: '/football/netherlands/eredivisie/' },
-  { code: 'portugal_primeira_liga', name: 'Liga Portugal', country: 'Portugal', url: '/football/portugal/liga-portugal/' },
-  { code: 'germany_2_bundesliga', name: '2. Bundesliga', country: 'Germany', url: '/football/germany/2-bundesliga/' },
-  { code: 'france_ligue_2', name: 'Ligue 2', country: 'France', url: '/football/france/ligue-2/' },
-  { code: 'italy_serie_b', name: 'Serie B', country: 'Italy', url: '/football/italy/serie-b/' },
-  { code: 'spain_la_liga_2', name: 'LaLiga2', country: 'Spain', url: '/football/spain/laliga2/' },
-  { code: 'turkey_super_lig', name: 'Süper Lig', country: 'Turkey', url: '/football/turkey/super-lig/' },
-  { code: 'belgium_jupiler_pro_league', name: 'Jupiler Pro League', country: 'Belgium', url: '/football/belgium/jupiler-pro-league/' },
-  { code: 'scotland_premiership', name: 'Premiership', country: 'Scotland', url: '/football/scotland/premiership/' },
-  { code: 'austria_bundesliga', name: 'Bundesliga', country: 'Austria', url: '/football/austria/bundesliga/' },
-  { code: 'switzerland_super_league', name: 'Super League', country: 'Switzerland', url: '/football/switzerland/super-league/' },
-  { code: 'denmark_superliga', name: 'Superliga', country: 'Denmark', url: '/football/denmark/superliga/' },
-  { code: 'norway_eliteserien', name: 'Eliteserien', country: 'Norway', url: '/football/norway/eliteserien/' },
-  { code: 'sweden_allsvenskan', name: 'Allsvenskan', country: 'Sweden', url: '/football/sweden/allsvenskan/' },
-  { code: 'greece_super_league', name: 'Super League', country: 'Greece', url: '/football/greece/super-league/' },
-  { code: 'poland_ekstraklasa', name: 'Ekstraklasa', country: 'Poland', url: '/football/poland/ekstraklasa/' },
-  { code: 'mexico_liga_mx', name: 'Liga MX', country: 'Mexico', url: '/football/mexico/liga-mx/' },
-  { code: 'argentina_liga_profesional', name: 'Torneo Betano', country: 'Argentina', url: '/football/argentina/torneo-betano/' },
-  { code: 'japan_j1_league', name: 'J1 League', country: 'Japan', url: '/football/japan/j1-league/' },
-  { code: 'south_korea_k_league_1', name: 'K League 1', country: 'South Korea', url: '/football/south-korea/k-league-1/' },
-];
-
 const URL_MAP_SEED: Array<{ key: string; path: string; name: string; country: string }> = [
   { key: 'europe_champions_league', path: '/football/europe/champions-league/', name: 'UEFA Champions League', country: 'Europe' },
   { key: 'europe_champions_league_league_phase', path: '/football/europe/champions-league/', name: 'UEFA Champions League', country: 'Europe' },
@@ -314,7 +278,6 @@ interface CanonicalLeagueInput {
   melbetRawTitle: string | null;
   flashscoreUrl: string | null;
   source: 'MELBET' | 'FLASHSCORE' | 'BOTH';
-  marquee: boolean;
   unpredictable: boolean;
 }
 
@@ -372,7 +335,6 @@ function main(): void {
       melbetRawTitle: rawTitle,
       flashscoreUrl: null,
       source: 'MELBET',
-      marquee: false,
       unpredictable: isUnpredictableMirrored(mapped.code, mapped.name),
     };
     byCode.set(key, entry);
@@ -384,8 +346,8 @@ function main(): void {
 
   // 2. Carry over Flashscore-only entries from the previous canonical list
   // (they are not on Melbet, so step 1 cannot recreate them). URLs are
-  // carried as null on purpose: the URL-map and marquee passes below
-  // re-attach them from the seeds, and a pre-attached URL would make pass 3
+  // carried as null on purpose: the URL-map pass below
+  // re-attaches them from the seeds, and a pre-attached URL would make pass 3
   // mistake alias keys for new leagues (it keys on unattached paths).
   const carriedOver: string[] = [];
   for (const prev of CANONICAL_LEAGUES) {
@@ -400,7 +362,6 @@ function main(): void {
       melbetRawTitle: null,
       flashscoreUrl: null,
       source: 'FLASHSCORE',
-      marquee: prev.marquee,
       unpredictable: isUnpredictableMirrored(prev.code, prev.name),
     };
     byCode.set(key, entry);
@@ -460,7 +421,6 @@ function main(): void {
       melbetRawTitle: null,
       flashscoreUrl: u.path,
       source: 'FLASHSCORE',
-      marquee: false,
       unpredictable: isUnpredictableMirrored(u.key, u.name),
     };
     byCode.set(key, entry);
@@ -469,41 +429,7 @@ function main(): void {
   }
   console.log(`URL-map-only added: ${urlOnlyAdded.join(', ') || 'none'}; alias keys skipped: ${urlAliasesSkipped}`);
 
-  // 4. Marquee list: match by Flashscore URL first, then by code; else create.
-  const marqueeCreated: string[] = [];
-  const marqueeMatched: string[] = [];
-  for (const m of MARQUEE_SEED) {
-    let hit: CanonicalLeagueInput | undefined;
-    for (const e of byCode.values()) {
-      if (e.flashscoreUrl && e.flashscoreUrl === m.url) {
-        hit = e;
-        break;
-      }
-    }
-    if (!hit) hit = byCode.get(cleanStr(m.code));
-    if (hit) {
-      hit.marquee = true;
-      if (!hit.flashscoreUrl) hit.flashscoreUrl = m.url;
-      marqueeMatched.push(m.code);
-    } else {
-      const entry: CanonicalLeagueInput = {
-        code: m.code,
-        name: m.name,
-        country: m.country,
-        melbetChampId: null,
-        melbetRawTitle: null,
-        flashscoreUrl: m.url,
-        source: 'FLASHSCORE',
-        marquee: true,
-        unpredictable: isUnpredictableMirrored(m.code, m.name),
-      };
-      byCode.set(cleanStr(m.code), entry);
-      marqueeCreated.push(m.code);
-    }
-  }
-  console.log(`Marquee matched: ${marqueeMatched.length}; marquee created: ${marqueeCreated.join(', ') || 'none'}`);
-
-  // 5. Finalize source flags, sort, validate.
+  // 4. Finalize source flags, sort, validate.
   const list = Array.from(byCode.values());
   for (const e of list) {
     e.source = e.melbetChampId != null && e.flashscoreUrl != null ? 'BOTH' : e.melbetChampId != null ? 'MELBET' : 'FLASHSCORE';
@@ -528,11 +454,10 @@ function main(): void {
   const melbetCount = list.filter((e) => e.melbetChampId != null).length;
   const flashscoreOnly = list.filter((e) => e.melbetChampId == null).length;
   const withUrl = list.filter((e) => e.flashscoreUrl != null).length;
-  const marqueeCount = list.filter((e) => e.marquee).length;
   const unpredictableCount = list.filter((e) => e.unpredictable).length;
   console.log(
     `TOTAL ${list.length} (Melbet-supported ${melbetCount}, Flashscore-only ${flashscoreOnly}, ` +
-      `with Flashscore URL ${withUrl}, marquee ${marqueeCount}, unpredictable ${unpredictableCount})`
+      `with Flashscore URL ${withUrl}, unpredictable ${unpredictableCount})`
   );
   console.log('Flashscore-only leagues (melbet: null):');
   for (const e of list.filter((e) => e.melbetChampId == null)) {
@@ -550,7 +475,7 @@ function main(): void {
   lines.push(' *');
   lines.push(' * Generated by scripts/generate-canonical-leagues.ts from the live Melbet');
   lines.push(' * football championship list (2026-12-31, 206 championships) merged with the');
-  lines.push(' * leagues the app already covers from Flashscore (marquee list, standings URL');
+  lines.push(' * leagues the app already covers from Flashscore (standings URL');
   lines.push(' * map, legacy global dataset). Do NOT hand-edit entries: re-run the generator');
   lines.push(' * with a fresh Melbet feed snapshot instead, so codes stay exactly what the');
   lines.push(' * app\'s own mapTournamentToLeagueCode produces (stored fixtures, predictions');
@@ -586,8 +511,6 @@ function main(): void {
   lines.push('  flashscoreUrl: string | null;');
   lines.push("  /** Provenance: 'MELBET' | 'FLASHSCORE' | 'BOTH'. */");
   lines.push("  source: 'MELBET' | 'FLASHSCORE' | 'BOTH';");
-  lines.push('  /** One of the 29 marquee anchor leagues (top-tier archives/backfill). */');
-  lines.push('  marquee: boolean;');
   lines.push('  /** Un-predictable in practice (friendlies, youth/reserve, 3rd divisions). */');
   lines.push('  unpredictable: boolean;');
   lines.push('}');
@@ -600,7 +523,7 @@ function main(): void {
       `  { code: ${esc(e.code)}, name: ${esc(e.name)}, country: ${esc(e.country)}, ` +
         `melbetChampId: ${e.melbetChampId == null ? 'null' : String(e.melbetChampId)}, ` +
         `melbetRawTitle: ${esc(e.melbetRawTitle)}, flashscoreUrl: ${esc(e.flashscoreUrl)}, ` +
-        `source: ${esc(e.source)}, marquee: ${e.marquee}, unpredictable: ${e.unpredictable} },`
+        `source: ${esc(e.source)}, unpredictable: ${e.unpredictable} },`
     );
   }
   lines.push('];');
@@ -621,11 +544,6 @@ function main(): void {
   lines.push('/** All canonical leagues (the array itself — do not mutate). */');
   lines.push('export function getCanonicalLeagues(): CanonicalLeague[] {');
   lines.push('  return CANONICAL_LEAGUES;');
-  lines.push('}');
-  lines.push('');
-  lines.push('/** The marquee anchor leagues. */');
-  lines.push('export function getMarqueeCanonicalLeagues(): CanonicalLeague[] {');
-  lines.push('  return CANONICAL_LEAGUES.filter((l) => l.marquee);');
   lines.push('}');
   lines.push('');
   lines.push('/** Canonical entry for a Melbet championship id, or undefined. */');

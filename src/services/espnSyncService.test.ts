@@ -288,3 +288,78 @@ test('espn sync: 404 marks the league unavailable for 30 days and rotation skips
   assert.equal(res2.leaguesAttempted, 0);
   assert.ok(res2.skippedUnavailable >= 1);
 });
+
+// --- Season-year reproduction (2026-12-31) ---
+//
+// LIVE SYMPTOM: after the host fix (aea51eb) ESPN saved 9000+ history
+// rows but still 0 standings. Root cause: the sync asks ESPN for the
+// standings of the season END year (2027 for 2026/2027), but ESPN
+// numbers soccer seasons by the year they START (2026 = 2026-27 —
+// CleanedWeb ESPN League Standings API doc; ESPN MCP schema; ReefAPI
+// ESPN docs). The 2027-28 table has not started, so every team has
+// played 0 and parseEspnStandings rejects it with 'no_played'.
+// This stub mimics ESPN: the START-year season returns the real table,
+// any other season year returns a not-yet-started table (played 0).
+const STANDINGS_E0_NOT_STARTED = {
+  children: [
+    {
+      name: 'Premier League',
+      standings: {
+        entries: [
+          {
+            team: espnTeam('359', 'Arsenal', 'Arsenal', 'ARS'),
+            stats: stats([['rank', 1], ['gamesPlayed', 0], ['wins', 0], ['losses', 0], ['ties', 0], ['pointsFor', 0], ['pointsAgainst', 0], ['pointDifferential', 0], ['points', 0]]),
+          },
+          {
+            team: espnTeam('363', 'Manchester United', 'Man Utd', 'MUN'),
+            stats: stats([['rank', 2], ['gamesPlayed', 0], ['wins', 0], ['losses', 0], ['ties', 0], ['pointsFor', 0], ['pointsAgainst', 0], ['pointDifferential', 0], ['points', 0]]),
+          },
+          {
+            team: espnTeam('364', 'Liverpool', 'Liverpool', 'LIV'),
+            stats: stats([['rank', 3], ['gamesPlayed', 0], ['wins', 0], ['losses', 0], ['ties', 0], ['pointsFor', 0], ['pointsAgainst', 0], ['pointDifferential', 0], ['points', 0]]),
+          },
+        ],
+      },
+    },
+  ],
+};
+
+test('espn sync: standings request uses the season START year (ESPN numbers soccer seasons by start year)', async () => {
+  const { db, svc } = await loadApp();
+  const requestedStandingsUrls: string[] = [];
+  const fetchImpl = async (url: string, _init?: RequestInit) => {
+    const ok = (body: unknown) =>
+      ({ status: 200, ok: true, text: async () => JSON.stringify(body) }) as unknown as Response;
+    if (url.includes('/eng.1/standings')) {
+      requestedStandingsUrls.push(url);
+      // ESPN serves the table for the season year it numbers the season
+      // by (the START year); any other year answers a not-started table.
+      if (url.includes(`season=${SEASON_YEAR_1}`)) return ok(STANDINGS_E0);
+      return ok(STANDINGS_E0_NOT_STARTED);
+    }
+    if (url.includes('/eng.1/scoreboard') && url.includes(`dates=${SEASON_YEAR_1}`)) return ok(SCOREBOARD_E0_2025);
+    if (url.includes('/eng.1/scoreboard') && url.includes(`dates=${SEASON_YEAR_2}`)) return ok(SCOREBOARD_E0_2026);
+    return { status: 404, ok: false, text: async () => '{}' } as unknown as Response;
+  };
+  const res = await svc.syncEspnLeagues({
+    upcoming: UPCOMING_E0,
+    onlyLeagueCodes: new Set(['e0']),
+    maxLeaguesPerSync: 1,
+    // Ungated, as Full Sync calls it — and because this file's earlier
+    // tests already persisted fresh TTL state for e0 in the shared
+    // temp DB, a gated run would skip the league as fresh.
+    ungated: true,
+    fetchImpl,
+  });
+  assert.equal(requestedStandingsUrls.length, 1);
+  assert.ok(
+    requestedStandingsUrls[0].includes(`season=${SEASON_YEAR_1}`),
+    `standings must be requested for the season START year ${SEASON_YEAR_1}, got ${requestedStandingsUrls[0]}`
+  );
+  assert.equal(res.leaguesAttempted, 1);
+  assert.equal(res.standingsSaved, 1);
+  const standings = db.getLeagueStandings('E0');
+  assert.ok(standings, 'standings table should exist after the sync');
+  assert.equal(standings.source, 'ESPN');
+  assert.equal(standings.table.length, 3);
+});

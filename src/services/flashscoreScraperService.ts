@@ -4,7 +4,7 @@ import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { cleanStr, findRegisteredMelbetLeague, getLeagueAliases, isExcludedLeague, isHardExcludedMatch, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
-import { getCanonicalLeagues, getMarqueeCanonicalLeagues } from '../core/canonicalLeagues.js';
+import { getCanonicalLeagues } from '../core/canonicalLeagues.js';
 import { getLeaguePopularityScore, sortFixturesForHydration } from '../core/leaguePriority.js';
 import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
@@ -886,18 +886,6 @@ export class FlashscoreScraperService {
     return historicalMatches;
   }
 
-  private getMarqueeLeagues(): Array<{ code: string; name: string; country: string; url: string }> {
-    // Derived from the canonical list: same 29 anchor leagues, canonical codes/names.
-    // Every marquee entry must carry a Flashscore URL; fail loudly if one is missing
-    // rather than silently dropping an anchor league.
-    return getMarqueeCanonicalLeagues().map((l) => {
-      if (!l.flashscoreUrl) {
-        throw new Error(`[FlashscoreScraper] canonical marquee league ${l.code} has no Flashscore URL`);
-      }
-      return { code: l.code, name: l.name, country: l.country, url: l.flashscoreUrl };
-    });
-  }
-
   private static readonly FLASHSCORE_COUNTRY_ALIASES: Record<string, string> = {
     'united-states': 'usa',
     'us': 'usa',
@@ -1027,7 +1015,7 @@ export class FlashscoreScraperService {
   }
 
   /**
-   * Seeds and synchronizes `league_registry` from marquee leagues, global dataset,
+   * Seeds and synchronizes `league_registry` from the canonical list,
    * discovered Flashscore feeds, upcoming fixtures, and historical match counts.
    */
   /**
@@ -1145,22 +1133,7 @@ export class FlashscoreScraperService {
         }
       }
 
-      // Enrich Flashscore URLs/IDs from marquee URL map, discovered feeds & upcoming fixtures
-      if (melbetLoaded) {
-        for (const m of this.getMarqueeLeagues()) {
-          mergeEntry(
-            {
-              leagueCode: m.code,
-              leagueName: m.name,
-              country: m.country,
-              flashscoreUrl: m.url,
-              source: 'MARQUEE',
-            },
-            true
-          );
-        }
-      }
-
+      // Enrich Flashscore URLs/IDs from discovered feeds & upcoming fixtures
       const discovered = db.getDiscoveredTournamentsFromDb();
       for (const d of discovered) {
         const mapped = this.mapToLeagueCode(d.tournament, d.country);
@@ -1796,19 +1769,11 @@ export class FlashscoreScraperService {
 
     this.seedAndSyncLeagueRegistry();
 
-    // Expanded multi-year completed season results for marquee leagues (mapped to canonical codes) + top active under-covered leagues
-    const archiveTargets: Array<{ path: string; code: string; name: string; country: string; seasons: number }> =
-      this.getMarqueeLeagues().map((m) => {
-        const mapped = this.mapToLeagueCode(m.name, m.country);
-        return {
-          path: `${m.url}results/`,
-          code: mapped.code && mapped.code !== 'all' ? mapped.code : m.code,
-          name: mapped.name || m.name,
-          country: m.country,
-          seasons: 3,
-        };
-      });
-    const seenArchiveCodes = new Set(archiveTargets.map((t) => t.code.toLowerCase()));
+    // Archive crawl: ONLY the dynamically-added active under-covered leagues
+    // below (fewer than 60 historical matches, thinnest first). There is no
+    // fixed anchor list any more — the anchor list was removed 2026-12-31.
+    const archiveTargets: Array<{ path: string; code: string; name: string; country: string; seasons: number }> = [];
+    const seenArchiveCodes = new Set<string>();
 
     // Dynamically add up to 60 active upcoming leagues that currently have <60 historical matches
     try {
@@ -3705,7 +3670,7 @@ export class FlashscoreScraperService {
       leagueUrl?: string;
       tournamentId?: string;
       tournamentStageId?: string;
-      priority: number; // higher = scraped first (3=upcoming, 2=marquee, 1=catalog/discovered)
+      priority: number; // higher = scraped first (3=upcoming, 1=catalog/discovered)
     };
 
     const dedupMap = new Map<string, CatalogTarget>();
@@ -3831,19 +3796,7 @@ export class FlashscoreScraperService {
       }
     } catch {}
 
-    // 2. Seed marquee anchor leagues (priority: 2)
-    for (const m of this.getMarqueeLeagues()) {
-      const mapped = this.mapToLeagueCode(m.name, m.country);
-      mergeTarget({
-        leagueCode: mapped.code && mapped.code !== 'all' ? mapped.code : m.code,
-        leagueName: mapped.name || m.name,
-        country: m.country,
-        leagueUrl: m.url,
-        priority: 2,
-      });
-    }
-
-    // 3. Seed canonical Melbet league list or cold-start catalog (priority: 1)
+    // 2. Seed canonical Melbet league list or cold-start catalog (priority: 1)
     if (melbetLoaded) {
       for (const ml of melbetOddsService.getCachedMelbetLeagues()) {
         const codeLower = cleanStr(ml.code).toLowerCase();
@@ -3871,7 +3824,7 @@ export class FlashscoreScraperService {
       }
     }
 
-    // 4. Attach Flashscore ZE+ZC IDs & URLs discovered from raw feeds / league_registry
+    // 3. Attach Flashscore ZE+ZC IDs & URLs discovered from raw feeds / league_registry
     const discovered = db.getDiscoveredTournamentsFromDb();
     for (const item of discovered) {
       const mapped = this.mapToLeagueCode(item.tournament, item.country);
