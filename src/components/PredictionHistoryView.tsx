@@ -168,6 +168,10 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
   );
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isSyncingHistory, setIsSyncingHistory] = useState<boolean>(false);
+  // Bulk "Reconcile now": current/last server run. Polled while running so
+  // the button shows live progress and the result when it finishes.
+  const [bulkReconcileRun, setBulkReconcileRun] = useState<any | null>(null);
+  const isReconciling = bulkReconcileRun?.status === 'running';
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Redesigned Top Filter States (All Markets + Combos + League + Search + Date + Prob + Outcome + Sort)
@@ -766,6 +770,73 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
       setIsSyncingHistory(false);
     }
   };
+
+  // Bulk "Reconcile now": reconcile every kicked-off match at once in a
+  // background server run. The 15-min scheduler barely runs on Railway
+  // Free (server sleeps, gates block it); this is the manual override.
+  // No Load Data gate: the run reconciles from local tables when
+  // scraping is off (remote fetch just skips).
+  const handleReconcileNow = async () => {
+    if (isReconciling) return;
+    if (isProcessingActive) {
+      onShowToast?.('Sync already running.', 'info');
+      return;
+    }
+    try {
+      const res = await EngineService.startBulkReconcile();
+      if (!res.success) {
+        onShowToast?.(res.error || 'Could not start reconciliation.', 'danger');
+        return;
+      }
+      setBulkReconcileRun(res.run ?? null);
+    } catch (err) {
+      console.error('Error starting bulk reconciliation:', err);
+      onShowToast?.('Could not start reconciliation.', 'danger');
+    }
+  };
+
+  // Pick up a run already in progress when the view opens mid-run.
+  useEffect(() => {
+    let cancelled = false;
+    void EngineService.getBulkReconcileStatus()
+      .then((run) => {
+        if (!cancelled && run?.status === 'running') setBulkReconcileRun(run);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Poll the run status while it is in progress; toast the result and
+  // refresh history + bets when it finishes.
+  useEffect(() => {
+    if (!isReconciling) return;
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          const run = await EngineService.getBulkReconcileStatus();
+          if (!run) return;
+          setBulkReconcileRun(run);
+          if (run.status === 'running') return;
+          if (run.status === 'completed') {
+            onShowToast?.(
+              `Reconciled ${run.reconciled} matches, settled ${run.settledBets} bets.`,
+              'success'
+            );
+          } else if (run.status === 'stopped') {
+            onShowToast?.(`Reconcile stopped — ${run.processed} of ${run.total} done.`, 'info');
+          } else if (run.status === 'failed') {
+            onShowToast?.(run.error || 'Reconcile failed.', 'danger');
+          }
+          ClientCache.markStale('history');
+          ClientCache.markStale('bets');
+          await fetchHistory(true);
+        } catch {}
+      })();
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [isReconciling]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1774,6 +1845,20 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = React
                 title="Run historical archive scraper to populate database with multi-year results"
               >
                 <span>{isSyncingHistory ? 'Syncing...' : 'Sync History'}</span>
+              </Button>
+
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleReconcileNow}
+                disabled={isReconciling || isSyncingHistory || isRefreshing || isProcessingActive}
+                title="Reconcile all kicked-off matches at once and settle their bets"
+              >
+                <span>
+                  {isReconciling
+                    ? `Reconciling ${bulkReconcileRun?.processed ?? 0}/${bulkReconcileRun?.total ?? 0}…`
+                    : 'Reconcile now'}
+                </span>
               </Button>
 
               <Button

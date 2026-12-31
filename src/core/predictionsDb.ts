@@ -72,6 +72,115 @@ export function shouldRunScheduledReconciliation(opts: {
   return { run: true, reason: 'ok' };
 }
 
+/** Bulk "Reconcile now": how many kicked-off matches one chunk reconciles. */
+export const BULK_RECONCILE_CHUNK_SIZE = 100;
+
+export type BulkReconcileRow = {
+  fixture_id?: string;
+  status?: string;
+  match_state?: string;
+  match_date?: string;
+  kick_off_time?: string;
+  home_score?: number | null;
+  away_score?: number | null;
+};
+
+export type BulkReconcileRunStatus = 'running' | 'completed' | 'failed' | 'stopped';
+
+export interface BulkReconcileRunState {
+  runId: string;
+  status: BulkReconcileRunStatus;
+  /** Kicked-off, unreconciled matches counted when the run started. */
+  total: number;
+  /** Candidates resolved so far (total - still pending). */
+  processed: number;
+  reconciled: number;
+  settledBets: number;
+  startedAt: number;
+  endedAt?: number;
+  ms?: number;
+  /** True when scraping is off, so the run only reconciled from local tables. */
+  remoteSkipped: boolean;
+  message?: string;
+  error?: string;
+}
+
+/**
+ * Pure predicate for the bulk "Reconcile now" run: is this prediction row a
+ * match that has kicked off and is not yet reconciled? This is the same
+ * rule the scheduler's isRowReadyForResultCheck uses (LIVE / FINISHED /
+ * completed / FT, past date, or kicked off >= 95 min ago), extracted so the
+ * bulk run's candidate selection can be unit-tested without a database.
+ */
+export function isKickedOffUnreconciledRow(
+  row: BulkReconcileRow,
+  nowMs: number = Date.now(),
+  fixture?: Fixture
+): boolean {
+  const statusUpper = String(row.status || '').toUpperCase();
+  if (statusUpper === 'POSTPONED' || statusUpper === 'CANCELLED') return false;
+  if (
+    statusUpper === 'FINISHED' &&
+    row.home_score !== null &&
+    row.home_score !== undefined &&
+    row.away_score !== null &&
+    row.away_score !== undefined
+  ) {
+    return false;
+  }
+
+  if (statusUpper === 'LIVE' || statusUpper === 'FINISHED' || row.match_state === 'completed') {
+    return true;
+  }
+
+  const todayStr = getRelativeDateStr(0);
+  const normDate = normalizeDateStr(row.match_date);
+  if (normDate < todayStr) return true;
+  if (normDate > todayStr) return false;
+
+  if (String(row.kick_off_time || '').toUpperCase() === 'FT') return true;
+
+  const kickoffMs = parseMatchTimestampMs(normDate, row.kick_off_time, fixture);
+  if (kickoffMs !== null) {
+    // Check matches that kicked off at least 95 minutes ago
+    return nowMs - kickoffMs >= 95 * 60 * 1000;
+  }
+
+  return false;
+}
+
+/** Pure filter: keep only the kicked-off, unreconciled rows (oldest first). */
+export function selectBulkReconcileCandidates(
+  rows: BulkReconcileRow[],
+  nowMs: number = Date.now()
+): BulkReconcileRow[] {
+  return rows.filter((row) => isKickedOffUnreconciledRow(row, nowMs));
+}
+
+/** Pure chunking for the bulk run: bounded slices, last one may be short. */
+export function splitIntoChunks<T>(items: T[], size: number): T[][] {
+  const safeSize = Math.max(1, Math.floor(size) || 1);
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
+}
+
+/**
+ * Pure start guard for a bulk reconcile run, so the "don't run twice"
+ * rule is unit-testable: a run already in progress wins, and a Full Sync
+ * job in progress blocks a new bulk run (its own steps reconcile too).
+ */
+export function shouldStartBulkReconcileRun(opts: {
+  existingRunStatus: BulkReconcileRunStatus | null;
+  syncJobActive: boolean;
+}): { start: boolean; reason: 'ok' | 'already-running' | 'sync-job-running' } {
+  if (opts.existingRunStatus === 'running') return { start: false, reason: 'already-running' };
+  if (opts.syncJobActive) return { start: false, reason: 'sync-job-running' };
+  return { start: true, reason: 'ok' };
+}
+
 export class PredictionsDB {
   private isInitialized = false;
   private remoteSyncInFlight: Promise<void> | null = null;
@@ -81,6 +190,9 @@ export class PredictionsDB {
   private lastLocalReconcileAt = 0;
   private readonly LOCAL_RECONCILE_TTL_MS = 10_000;
   private autoReconcileTimer: ReturnType<typeof setInterval> | null = null;
+  // Bulk "Reconcile now": one in-memory run at a time; the last run's state
+  // is kept so GET /api/reconcile-now/status can report it after it ends.
+  private bulkReconcileRun: BulkReconcileRunState | null = null;
   private unregisterCloseHook: (() => void) | null = null;
   private cachedLeagueAccuracies: Map<string, LeagueModelAccuracyRecord> | null = null;
 
@@ -640,6 +752,155 @@ export class PredictionsDB {
     }
     this.cachedLeagueAccuracies = null;
     this.isInitialized = false;
+  }
+
+  /**
+   * Bulk "Reconcile now" — candidate ids, oldest first: predictions that
+   * have kicked off and are not yet reconciled. Same SQL predicate the
+   * remote sync uses, filtered by the shared isKickedOffUnreconciledRow
+   * rule (no full_fixture_json loaded — rows stay small).
+   */
+  public listReadyReconciliationCandidateIds(): string[] {
+    if (!isSqliteEnabled()) return [];
+    try {
+      const rows = sqliteDb
+        .prepare(`
+          SELECT fixture_id, match_date, kick_off_time, status, match_state, home_score, away_score
+          FROM predictions
+          WHERE (home_score IS NULL OR away_score IS NULL OR UPPER(status) != 'FINISHED' OR match_state != 'completed')
+            AND UPPER(status) NOT IN ('POSTPONED', 'CANCELLED')
+            AND (
+              match_date <= ?
+              OR UPPER(status) IN ('LIVE', 'FINISHED')
+              OR match_state = 'completed'
+              OR UPPER(kick_off_time) = 'FT'
+            )
+          ORDER BY match_date ASC, kick_off_time ASC
+        `)
+        .all(getRelativeDateStr(1)) as BulkReconcileRow[];
+      return selectBulkReconcileCandidates(rows).map((r) => String(r.fixture_id));
+    } catch {
+      return [];
+    }
+  }
+
+  public countReadyReconciliationCandidates(): number {
+    return this.listReadyReconciliationCandidateIds().length;
+  }
+
+  /** Current (or last finished) bulk reconcile run, or null if none started. */
+  public getBulkReconcileStatus(): BulkReconcileRunState | null {
+    return this.bulkReconcileRun ? { ...this.bulkReconcileRun } : null;
+  }
+
+  /**
+   * Start one bulk "Reconcile now" run. If a run is already in progress
+   * the existing run is returned instead of starting a second one. The
+   * run itself executes in the background — this returns immediately.
+   * The Full Sync guard lives in the router (syncJobService), which this
+   * module must not import (syncJobService already imports predictionsDb).
+   */
+  public startBulkReconciliation(): BulkReconcileRunState {
+    if (this.bulkReconcileRun?.status === 'running') {
+      return { ...this.bulkReconcileRun };
+    }
+    const run: BulkReconcileRunState = {
+      runId: `bulk-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`,
+      status: 'running',
+      total: 0,
+      processed: 0,
+      reconciled: 0,
+      settledBets: 0,
+      startedAt: Date.now(),
+      remoteSkipped: !isScrapingEnabled(),
+    };
+    this.bulkReconcileRun = run;
+    if (!isSqliteEnabled()) {
+      run.status = 'failed';
+      run.error = 'SQLite database is switched off.';
+      run.endedAt = Date.now();
+      run.ms = 0;
+      return { ...run };
+    }
+    void this.runBulkReconciliationAsync(run).catch((err: any) => {
+      run.status = 'failed';
+      run.error = err?.message || 'Bulk reconciliation failed.';
+      run.endedAt = Date.now();
+      run.ms = run.endedAt - run.startedAt;
+      console.warn('[PredictionsDB] Bulk reconciliation failed:', run.error);
+    });
+    return { ...run };
+  }
+
+  /**
+   * One bulk run: remote result fetch first (when scraping is on), then a
+   * chunked local reconcile over whatever is still unreconciled, so a
+   * Free-tier server never holds the whole fleet in memory at once.
+   * Reuses syncPendingPredictionResultsFromRemote (remote feeds + dc_1_
+   * lookups) and reconcileStaleMatches (local tables + bet settlement) —
+   * no new outcome or settlement logic. Stops cleanly at critical memory
+   * pressure with partial progress kept.
+   */
+  private async runBulkReconciliationAsync(run: BulkReconcileRunState): Promise<void> {
+    const completedBefore = this.countCompletedPredictions();
+    const settledBefore = this.countSettledBets();
+    try {
+      const ids = this.listReadyReconciliationCandidateIds();
+      run.total = ids.length;
+      if (ids.length === 0) {
+        run.status = 'completed';
+        run.message = 'Nothing to reconcile.';
+      } else {
+        // 1. Remote phase: refresh the daily feeds so results that are not
+        // in local tables yet can be reconciled. This also runs a local
+        // reconcile + bet settlement pass of its own.
+        if (!run.remoteSkipped) {
+          try {
+            await this.syncPendingPredictionResultsFromRemote(true);
+          } catch (err: any) {
+            console.warn('[PredictionsDB] Bulk reconciliation remote phase notice:', err?.message);
+          }
+        }
+        run.processed = run.total - this.listReadyReconciliationCandidateIds().length;
+
+        // 2. Chunked local pass over what is still unreconciled.
+        let remaining = this.listReadyReconciliationCandidateIds();
+        while (remaining.length > 0) {
+          const mem = getRuntimeMemoryStats();
+          if (mem.rssMB >= mem.ramBudgetMB * runtimeConstraints.criticalRssRatio) {
+            run.status = 'stopped';
+            run.message = 'Stopped at critical memory pressure — partial progress kept.';
+            console.warn(
+              `[PredictionsDB] Bulk reconciliation stopped at critical memory pressure (${mem.rssMB}MB / ${mem.ramBudgetMB}MB).`
+            );
+            break;
+          }
+          const chunk = remaining.slice(0, BULK_RECONCILE_CHUNK_SIZE);
+          await this.reconcileStaleMatches(true, { fixtureIds: chunk });
+          remaining = this.listReadyReconciliationCandidateIds();
+          run.processed = run.total - remaining.length;
+          // Yield so the event loop (and the status endpoint) stays responsive.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        if (run.status === 'running') {
+          run.status = 'completed';
+        }
+      }
+    } catch (err: any) {
+      run.status = 'failed';
+      run.error = err?.message || 'Bulk reconciliation failed.';
+      console.warn('[PredictionsDB] Bulk reconciliation failed:', run.error);
+    } finally {
+      run.reconciled = Math.max(0, this.countCompletedPredictions() - completedBefore);
+      run.settledBets = Math.max(0, this.countSettledBets() - settledBefore);
+      run.endedAt = Date.now();
+      run.ms = run.endedAt - run.startedAt;
+      if (run.status === 'completed' || run.status === 'stopped') {
+        console.log(
+          `[PredictionsDB] Bulk reconciliation: reconciled ${run.reconciled} match(es), settled ${run.settledBets} bet(s) in ${run.ms}ms (${run.processed}/${run.total} candidates).`
+        );
+      }
+    }
   }
 
   private sanitizeFixtureForStorage(f: Fixture): string {
@@ -2372,39 +2633,15 @@ export class PredictionsDB {
   }
 
   private isRowReadyForResultCheck(row: any, fixture?: Fixture): boolean {
-    const statusUpper = String(row.status || '').toUpperCase();
-    if (statusUpper === 'POSTPONED' || statusUpper === 'CANCELLED') return false;
-    if (
-      statusUpper === 'FINISHED' &&
-      row.home_score !== null &&
-      row.home_score !== undefined &&
-      row.away_score !== null &&
-      row.away_score !== undefined
-    ) {
-      return false;
-    }
-
-    if (statusUpper === 'LIVE' || statusUpper === 'FINISHED' || row.match_state === 'completed') {
-      return true;
-    }
-
-    const todayStr = getRelativeDateStr(0);
-    const normDate = normalizeDateStr(row.match_date);
-    if (normDate < todayStr) return true;
-    if (normDate > todayStr) return false;
-
-    if (String(row.kick_off_time || '').toUpperCase() === 'FT') return true;
-
-    const kickoffMs = parseMatchTimestampMs(normDate, row.kick_off_time, fixture);
-    if (kickoffMs !== null) {
-      // Check matches that kicked off at least 95 minutes ago
-      return Date.now() - kickoffMs >= 95 * 60 * 1000;
-    }
-
-    return false;
+    // Single implementation lives in isKickedOffUnreconciledRow (shared
+    // with the bulk "Reconcile now" candidate selection).
+    return isKickedOffUnreconciledRow(row, Date.now(), fixture);
   }
 
-  async reconcileStaleMatches(force = false): Promise<number> {
+  async reconcileStaleMatches(
+    force = false,
+    options?: { fixtureIds?: string[] }
+  ): Promise<number> {
     if (!isSqliteEnabled()) return 0;
     if (this.localReconcileInFlight) {
       return this.localReconcileInFlight;
@@ -2413,6 +2650,11 @@ export class PredictionsDB {
     if (!force && this.lastLocalReconcileAt > 0 && now - this.lastLocalReconcileAt < this.LOCAL_RECONCILE_TTL_MS) {
       return 0;
     }
+    // Bulk "Reconcile now" passes one bounded chunk at a time; without it
+    // the whole pending set is reconciled, as before.
+    const chunkIds = options?.fixtureIds && options.fixtureIds.length > 0 ? [...new Set(options.fixtureIds)] : null;
+    const chunkFilter = chunkIds ? `AND fixture_id IN (${chunkIds.map(() => '?').join(',')})` : '';
+    const chunkParams: string[] = chunkIds ?? [];
 
     const runReconcile = async (): Promise<number> => {
       if (!isSqliteEnabled()) return 0;
@@ -2426,7 +2668,8 @@ export class PredictionsDB {
           WHERE home_score IS NOT NULL AND away_score IS NOT NULL
             AND UPPER(status) = 'FINISHED'
             AND (match_state != 'completed' OR kick_off_time != 'FT')
-        `).all() as any[];
+            ${chunkFilter}
+        `).all(...chunkParams) as any[];
 
         if (repairRows.length > 0) {
           const repairTx = sqliteDb.transaction((rows: any[]) => {
@@ -2451,7 +2694,8 @@ export class PredictionsDB {
               OR match_state = 'completed'
               OR UPPER(kick_off_time) = 'FT'
             )
-        `).all(tomorrowStr) as any[];
+            ${chunkFilter}
+        `).all(tomorrowStr, ...chunkParams) as any[];
 
         if (pendingRows.length === 0) {
           featuredTipsDb.reconcileFeaturedTipsOutcomes();

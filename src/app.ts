@@ -9,6 +9,7 @@ import { providersRouter } from './routes/providersRouter.js';
 import { statsRouter } from './routes/statsRouter.js';
 import { errorsRouter } from './routes/errorsRouter.js';
 import { betsRouter } from './routes/betsRouter.js';
+import { reconcileRouter } from './routes/reconcileRouter.js';
 import { publicRouter } from './routes/publicRouter.js';
 import { accountRouter } from './routes/accountRouter.js';
 import { syncRouter } from './routes/syncRouter.js';
@@ -174,6 +175,7 @@ function createApp(): Express {
   app.use('/api/stats', statsRouter);
   app.use('/api/errors', errorsRouter);
   app.use('/api/bets', betsRouter);
+  app.use('/api/reconcile-now', reconcileRouter);
   app.use('/api/sync', syncRouter);
 
   // Express global error handler

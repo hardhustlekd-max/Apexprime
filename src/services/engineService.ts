@@ -942,6 +942,34 @@ export class EngineService {
     return this.getValueEdgeEvaluation(true);
   }
 
+  /**
+   * Bulk "Reconcile now": reconcile every kicked-off match at once in a
+   * background server run. Returns immediately with the run state (or the
+   * in-progress run when one is already running). No Load Data gate here:
+   * the run reconciles from local tables when scraping is off.
+   */
+  public static async startBulkReconcile(): Promise<{
+    success: boolean;
+    run?: any;
+    alreadyRunning?: boolean;
+    syncJobRunning?: boolean;
+    error?: string;
+  }> {
+    const res = await this.safeJsonFetch('/api/reconcile-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (!res) return { success: false, error: 'Could not reach the server.' };
+    return res;
+  }
+
+  /** Current (or last finished) bulk reconcile run, or null. */
+  public static async getBulkReconcileStatus(): Promise<any | null> {
+    const res = await this.safeJsonFetch('/api/reconcile-now/status', { cache: 'no-store' });
+    if (!res || !res.success) return null;
+    return res.run ?? null;
+  }
+
   public static getCachedLeaguesCatalogSnapshotSync(): LeagueOptionDTO[] | null {
     if (this.isClientLoadDataBlocked()) return null;
     return ClientCache.getCachedLeaguesSync()?.data || null;
