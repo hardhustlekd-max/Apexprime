@@ -3,7 +3,8 @@ import { LiveScore } from '../providers/types.js';
 import { db } from '../core/db.js';
 import { isSqliteEnabled } from '../core/sqliteClient.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
-import { cleanStr, findRegisteredMelbetLeague, isExcludedLeague, isHardExcludedMatch, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
+import { cleanStr, findRegisteredMelbetLeague, getLeagueAliases, isExcludedLeague, isHardExcludedMatch, isSimulationLeague, mapTournamentToLeagueCode } from '../core/leagueMapper.js';
+import { getCanonicalLeagues, getMarqueeCanonicalLeagues } from '../core/canonicalLeagues.js';
 import { getLeaguePopularityScore, sortFixturesForHydration } from '../core/leaguePriority.js';
 import { isKnownVolatileLeague } from '../core/volatileLeagues.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
@@ -34,7 +35,6 @@ export type { CircuitState };
 
 
 
-import { GLOBAL_LEAGUES_DATASET } from '../core/globalLeaguesDataset.js';
 import {
   getCurrentSeason,
   getSeasonForDateStr,
@@ -869,39 +869,15 @@ export class FlashscoreScraperService {
   }
 
   private getMarqueeLeagues(): Array<{ code: string; name: string; country: string; url: string }> {
-    const all: Array<{ code: string; name: string; country: string; url: string }> = [
-      { code: 'england_premier_league', name: 'Premier League', country: 'England', url: '/football/england/premier-league/' },
-      { code: 'spain_la_liga', name: 'La Liga', country: 'Spain', url: '/football/spain/laliga/' },
-      { code: 'germany_bundesliga', name: 'Bundesliga', country: 'Germany', url: '/football/germany/bundesliga/' },
-      { code: 'italy_serie_a', name: 'Serie A', country: 'Italy', url: '/football/italy/serie-a/' },
-      { code: 'france_ligue_1', name: 'Ligue 1', country: 'France', url: '/football/france/ligue-1/' },
-      { code: 'europe_champions_league_league_phase', name: 'UEFA Champions League', country: 'Europe', url: '/football/europe/champions-league/' },
-      { code: 'europe_europa_league_league_phase', name: 'UEFA Europa League', country: 'Europe', url: '/football/europe/europa-league/' },
-      { code: 'europe_uefa_conference_league', name: 'UEFA Conference League', country: 'Europe', url: '/football/europe/conference-league/' },
-      { code: 'england_championship', name: 'EFL Championship', country: 'England', url: '/football/england/championship/' },
-      { code: 'netherlands_eredivisie', name: 'Eredivisie', country: 'Netherlands', url: '/football/netherlands/eredivisie/' },
-      { code: 'portugal_primeira_liga', name: 'Liga Portugal', country: 'Portugal', url: '/football/portugal/liga-portugal/' },
-      { code: 'germany_2_bundesliga', name: '2. Bundesliga', country: 'Germany', url: '/football/germany/2-bundesliga/' },
-      { code: 'france_ligue_2', name: 'Ligue 2', country: 'France', url: '/football/france/ligue-2/' },
-      { code: 'italy_serie_b', name: 'Serie B', country: 'Italy', url: '/football/italy/serie-b/' },
-      { code: 'spain_la_liga_2', name: 'LaLiga2', country: 'Spain', url: '/football/spain/laliga2/' },
-      { code: 'turkey_super_lig', name: 'Süper Lig', country: 'Turkey', url: '/football/turkey/super-lig/' },
-      { code: 'belgium_jupiler_pro_league', name: 'Jupiler Pro League', country: 'Belgium', url: '/football/belgium/jupiler-pro-league/' },
-      { code: 'scotland_premiership', name: 'Premiership', country: 'Scotland', url: '/football/scotland/premiership/' },
-      { code: 'austria_bundesliga', name: 'Bundesliga', country: 'Austria', url: '/football/austria/bundesliga/' },
-      { code: 'switzerland_super_league', name: 'Super League', country: 'Switzerland', url: '/football/switzerland/super-league/' },
-      { code: 'denmark_superliga', name: 'Superliga', country: 'Denmark', url: '/football/denmark/superliga/' },
-      { code: 'norway_eliteserien', name: 'Eliteserien', country: 'Norway', url: '/football/norway/eliteserien/' },
-      { code: 'sweden_allsvenskan', name: 'Allsvenskan', country: 'Sweden', url: '/football/sweden/allsvenskan/' },
-      { code: 'greece_super_league', name: 'Super League', country: 'Greece', url: '/football/greece/super-league/' },
-      { code: 'poland_ekstraklasa', name: 'Ekstraklasa', country: 'Poland', url: '/football/poland/ekstraklasa/' },
-      { code: 'mexico_liga_mx', name: 'Liga MX', country: 'Mexico', url: '/football/mexico/liga-mx/' },
-      { code: 'argentina_liga_profesional', name: 'Torneo Betano', country: 'Argentina', url: '/football/argentina/torneo-betano/' },
-      { code: 'japan_j1_league', name: 'J1 League', country: 'Japan', url: '/football/japan/j1-league/' },
-      { code: 'south_korea_k_league_1', name: 'K League 1', country: 'South Korea', url: '/football/south-korea/k-league-1/' },
-    ];
-    // Always keep marquee anchor leagues so top-tier football archives are never dropped by alias mismatches
-    return all;
+    // Derived from the canonical list: same 29 anchor leagues, canonical codes/names.
+    // Every marquee entry must carry a Flashscore URL; fail loudly if one is missing
+    // rather than silently dropping an anchor league.
+    return getMarqueeCanonicalLeagues().map((l) => {
+      if (!l.flashscoreUrl) {
+        throw new Error(`[FlashscoreScraper] canonical marquee league ${l.code} has no Flashscore URL`);
+      }
+      return { code: l.code, name: l.name, country: l.country, url: l.flashscoreUrl };
+    });
   }
 
   private static readonly FLASHSCORE_COUNTRY_ALIASES: Record<string, string> = {
@@ -1124,23 +1100,15 @@ export class FlashscoreScraperService {
           });
         }
       } else {
-        for (const m of this.getMarqueeLeagues()) {
+        // Cold-start seed: every canonical league (Flashscore-only entries
+        // carry their URL; Melbet-only entries seed without one, as before).
+        for (const l of getCanonicalLeagues()) {
           mergeEntry({
-            leagueCode: m.code,
-            leagueName: m.name,
-            country: m.country,
-            flashscoreUrl: m.url,
-            source: 'MARQUEE',
-          });
-        }
-        for (const g of GLOBAL_LEAGUES_DATASET) {
-          const c = g.code.toLowerCase();
-          mergeEntry({
-            leagueCode: c,
-            leagueName: g.name,
-            country: g.country || 'International',
-            flashscoreUrl: urlMap[c]?.path,
-            source: 'GLOBAL_DATASET',
+            leagueCode: l.code.toLowerCase(),
+            leagueName: l.name,
+            country: l.country || 'International',
+            flashscoreUrl: l.flashscoreUrl || urlMap[l.code.toLowerCase()]?.path,
+            source: 'CANONICAL',
           });
         }
       }
@@ -3037,77 +3005,24 @@ export class FlashscoreScraperService {
   }
 
   private getKnownStandingsUrlMap(): Record<string, { path: string; name: string; country: string }> {
-    return {
-      'europe_champions_league': { path: '/football/europe/champions-league/', name: 'UEFA Champions League', country: 'Europe' },
-      'europe_champions_league_league_phase': { path: '/football/europe/champions-league/', name: 'UEFA Champions League', country: 'Europe' },
-      'europe_uefa_champions_league': { path: '/football/europe/champions-league/', name: 'UEFA Champions League', country: 'Europe' },
-      'ucl': { path: '/football/europe/champions-league/', name: 'UEFA Champions League', country: 'Europe' },
-      'europe_europa_league': { path: '/football/europe/europa-league/', name: 'UEFA Europa League', country: 'Europe' },
-      'europe_uefa_europa_league': { path: '/football/europe/europa-league/', name: 'UEFA Europa League', country: 'Europe' },
-      'europe_europa_league_league_phase': { path: '/football/europe/europa-league/', name: 'UEFA Europa League', country: 'Europe' },
-      'uel': { path: '/football/europe/europa-league/', name: 'UEFA Europa League', country: 'Europe' },
-      'europe_uefa_conference_league': { path: '/football/europe/conference-league/', name: 'UEFA Conference League', country: 'Europe' },
-      'europe_conference_league_league_phase': { path: '/football/europe/conference-league/', name: 'UEFA Conference League', country: 'Europe' },
-      'ucol': { path: '/football/europe/conference-league/', name: 'UEFA Conference League', country: 'Europe' },
-      'uecl': { path: '/football/europe/conference-league/', name: 'UEFA Conference League', country: 'Europe' },
-      'england_premier_league': { path: '/football/england/premier-league/', name: 'Premier League', country: 'England' },
-      'e0': { path: '/football/england/premier-league/', name: 'Premier League', country: 'England' },
-      'england_championship': { path: '/football/england/championship/', name: 'EFL Championship', country: 'England' },
-      'e1': { path: '/football/england/championship/', name: 'EFL Championship', country: 'England' },
-      'spain_la_liga': { path: '/football/spain/laliga/', name: 'La Liga', country: 'Spain' },
-      'spain_laliga': { path: '/football/spain/laliga/', name: 'La Liga', country: 'Spain' },
-      'sp1': { path: '/football/spain/laliga/', name: 'La Liga', country: 'Spain' },
-      'spain_la_liga_2': { path: '/football/spain/laliga2/', name: 'LaLiga2', country: 'Spain' },
-      'spain_laliga2': { path: '/football/spain/laliga2/', name: 'LaLiga2', country: 'Spain' },
-      'germany_bundesliga': { path: '/football/germany/bundesliga/', name: 'Bundesliga', country: 'Germany' },
-      'd1': { path: '/football/germany/bundesliga/', name: 'Bundesliga', country: 'Germany' },
-      'germany_2_bundesliga': { path: '/football/germany/2-bundesliga/', name: '2. Bundesliga', country: 'Germany' },
-      'd2': { path: '/football/germany/2-bundesliga/', name: '2. Bundesliga', country: 'Germany' },
-      'italy_serie_a': { path: '/football/italy/serie-a/', name: 'Serie A', country: 'Italy' },
-      'i1': { path: '/football/italy/serie-a/', name: 'Serie A', country: 'Italy' },
-      'italy_serie_b': { path: '/football/italy/serie-b/', name: 'Serie B', country: 'Italy' },
-      'france_ligue_1': { path: '/football/france/ligue-1/', name: 'Ligue 1', country: 'France' },
-      'f1': { path: '/football/france/ligue-1/', name: 'Ligue 1', country: 'France' },
-      'france_ligue_2': { path: '/football/france/ligue-2/', name: 'Ligue 2', country: 'France' },
-      'netherlands_eredivisie': { path: '/football/netherlands/eredivisie/', name: 'Eredivisie', country: 'Netherlands' },
-      'n1': { path: '/football/netherlands/eredivisie/', name: 'Eredivisie', country: 'Netherlands' },
-      'nl1': { path: '/football/netherlands/eredivisie/', name: 'Eredivisie', country: 'Netherlands' },
-      'portugal_primeira_liga': { path: '/football/portugal/liga-portugal/', name: 'Liga Portugal', country: 'Portugal' },
-      'portugal_liga_portugal': { path: '/football/portugal/liga-portugal/', name: 'Liga Portugal', country: 'Portugal' },
-      'p1': { path: '/football/portugal/liga-portugal/', name: 'Liga Portugal', country: 'Portugal' },
-      'po1': { path: '/football/portugal/liga-portugal/', name: 'Liga Portugal', country: 'Portugal' },
-      'turkey_super_lig': { path: '/football/turkey/super-lig/', name: 'Süper Lig', country: 'Turkey' },
-      'belgium_jupiler_pro_league': { path: '/football/belgium/jupiler-pro-league/', name: 'Jupiler Pro League', country: 'Belgium' },
-      'belgium_jupiler_league': { path: '/football/belgium/jupiler-pro-league/', name: 'Jupiler Pro League', country: 'Belgium' },
-      'scotland_premiership': { path: '/football/scotland/premiership/', name: 'Premiership', country: 'Scotland' },
-      'austria_bundesliga': { path: '/football/austria/bundesliga/', name: 'Bundesliga', country: 'Austria' },
-      'switzerland_super_league': { path: '/football/switzerland/super-league/', name: 'Super League', country: 'Switzerland' },
-      'denmark_superliga': { path: '/football/denmark/superliga/', name: 'Superliga', country: 'Denmark' },
-      'norway_eliteserien': { path: '/football/norway/eliteserien/', name: 'Eliteserien', country: 'Norway' },
-      'sweden_allsvenskan': { path: '/football/sweden/allsvenskan/', name: 'Allsvenskan', country: 'Sweden' },
-      'greece_super_league': { path: '/football/greece/super-league/', name: 'Super League', country: 'Greece' },
-      'greece_superleague_2': { path: '/football/greece/super-league-2/', name: 'Super League 2', country: 'Greece' },
-      'poland_ekstraklasa': { path: '/football/poland/ekstraklasa/', name: 'Ekstraklasa', country: 'Poland' },
-      'mexico_liga_mx': { path: '/football/mexico/liga-mx/', name: 'Liga MX', country: 'Mexico' },
-      'argentina_liga_profesional': { path: '/football/argentina/torneo-betano/', name: 'Torneo Betano', country: 'Argentina' },
-      'japan_j1_league': { path: '/football/japan/j1-league/', name: 'J1 League', country: 'Japan' },
-      'south_korea_k_league_1': { path: '/football/south-korea/k-league-1/', name: 'K League 1', country: 'South Korea' },
-      'england_football_league_trophy': { path: '/football/england/efl-trophy/', name: 'EFL Trophy', country: 'England' },
-      'england_league_cup': { path: '/football/england/efl-cup/', name: 'EFL Cup', country: 'England' },
-      'albania_division_1': { path: '/football/albania/kategoria-e-pare/', name: 'First Division', country: 'Albania' },
-      'international_oman_professional_league': { path: '/football/oman/professional-league/', name: 'Professional League', country: 'Oman' },
-      'nigeria_premier_league': { path: '/football/nigeria/npfl/', name: 'NPFL', country: 'Nigeria' },
-      'south_africa_premier_soccer_league': { path: '/football/south-africa/betway-premiership/', name: 'Betway Premiership', country: 'South Africa' },
-      'united_arab_emirates_uae_pro_league': { path: '/football/united-arab-emirates/uae-league/', name: 'UAE Pro League', country: 'United Arab Emirates' },
-      'united_arab_emirates_division_1': { path: '/football/united-arab-emirates/division-1/', name: 'Division 1', country: 'United Arab Emirates' },
-      'saudi_arabia_saudi_professional_league': { path: '/football/saudi-arabia/saudi-professional-league/', name: 'Saudi Professional League', country: 'Saudi Arabia' },
-      'saudi_arabia_division_1': { path: '/football/saudi-arabia/division-1/', name: 'Division 1', country: 'Saudi Arabia' },
-      'saudi_arabia_division_2': { path: '/football/saudi-arabia/division-2/', name: 'Division 2', country: 'Saudi Arabia' },
-      'israel_premier_league': { path: '/football/israel/ligat-ha-al/', name: 'Ligat ha\'Al', country: 'Israel' },
-      'turkey_turkish_super_cup': { path: '/football/turkey/super-cup/', name: 'Super Cup', country: 'Turkey' },
-      'russia_russian_championship_league_1': { path: '/football/russia/fnl/', name: 'FNL', country: 'Russia' },
-      'india_super_league': { path: '/football/india/isl/', name: 'ISL', country: 'India' },
-    };
+    // Derived from the canonical list: one key per canonical code with a
+    // Flashscore URL, plus every alias of that code (cleaned, lowercased).
+    // Code keys are added first so they always win over alias collisions
+    // (e.g. bare "super_league" is an alias of two different leagues).
+    const map: Record<string, { path: string; name: string; country: string }> = {};
+    const withUrl = getCanonicalLeagues().filter((l) => l.flashscoreUrl);
+    for (const l of withUrl) {
+      map[cleanStr(l.code)] = { path: l.flashscoreUrl as string, name: l.name, country: l.country };
+    }
+    for (const l of withUrl) {
+      for (const alias of getLeagueAliases(l.code)) {
+        const key = cleanStr(alias);
+        if (key && !(key in map)) {
+          map[key] = { path: l.flashscoreUrl as string, name: l.name, country: l.country };
+        }
+      }
+    }
+    return map;
   }
 
   private createLinkedAbortController(timeoutMs: number, externalSignal?: AbortSignal): {
@@ -3848,14 +3763,16 @@ export class FlashscoreScraperService {
         });
       }
     } else {
-      for (const g of GLOBAL_LEAGUES_DATASET) {
-        const codeLower = g.code.toLowerCase();
-        const mapped = urlMap[codeLower];
+      // Cold-start catalog: canonical leagues with a known standings page
+      // (the old 10 dataset leagues are all in this set, same URLs/priority).
+      for (const l of getCanonicalLeagues()) {
+        if (!l.flashscoreUrl) continue;
+        const codeLower = l.code.toLowerCase();
         mergeTarget({
           leagueCode: codeLower,
-          leagueName: g.name,
-          country: g.country || 'International',
-          leagueUrl: mapped?.path,
+          leagueName: l.name,
+          country: l.country || 'International',
+          leagueUrl: l.flashscoreUrl,
           priority: activeUpcomingCodes.has(codeLower) ? 3 : 1,
         });
       }

@@ -17,6 +17,7 @@ const MAPPING: Record<string, string> = {
   'P1': 'portugal_primeira_liga',
 
   'UCL': 'europe_champions_league_league_phase',
+  'UCOL': 'europe_conference_league_league_phase',
   'EUR-CL': 'europe_champions_league_league_phase',
   'UEL': 'europe_europa_league_league_phase',
   'EUR-EL': 'europe_europa_league_league_phase',
@@ -295,7 +296,8 @@ export function getCodeForSlug(slug: string): string {
   return REVERSE_MAPPING[norm] || slug.toUpperCase();
 }
 
-import { GLOBAL_LEAGUES_DATASET } from './globalLeaguesDataset.js';
+import { getCanonicalLeague, getCanonicalLeagues } from './canonicalLeagues.js';
+import type { CanonicalLeague } from './canonicalLeagues.js';
 import { isSimulationLeague } from './simulationLeagues.js';
 
 export { isSimulationLeague };
@@ -411,13 +413,38 @@ export function compactLeagueName(raw?: string): string {
     .replace(/[^a-z0-9]+/g, '');
 }
 
-// Pre-index global leagues as fallback for cold-start before Melbet list loads
-const DATASET_BY_CODE = new Map<string, typeof GLOBAL_LEAGUES_DATASET[0]>();
-const DATASET_BY_CLEAN_NAME = new Map<string, typeof GLOBAL_LEAGUES_DATASET[0]>();
+// Canonical name indexes (cold-start lookups; codes go through getCanonicalLeague).
+// A name can map to several entries (e.g. stripped "Premier League"); callers
+// must handle ambiguity instead of assuming a single hit.
+const CANON_BY_CLEAN_NAME = new Map<string, CanonicalLeague[]>();
+const CANON_BY_CLEAN_STRIPPED_NAME = new Map<string, CanonicalLeague[]>();
 
-for (const l of GLOBAL_LEAGUES_DATASET) {
-  if (l.code) DATASET_BY_CODE.set(l.code.toUpperCase(), l);
-  if (l.name) DATASET_BY_CLEAN_NAME.set(cleanStr(l.name), l);
+/** Display name without a leading "Country: " prefix, e.g. "England: Championship" -> "Championship". */
+function canonicalDisplayName(l: CanonicalLeague): string {
+  const idx = l.name.indexOf(': ');
+  return idx > 0 ? l.name.slice(idx + 2).trim() : l.name;
+}
+
+for (const l of getCanonicalLeagues()) {
+  const full = cleanStr(l.name);
+  if (full) {
+    const arr = CANON_BY_CLEAN_NAME.get(full) || [];
+    arr.push(l);
+    CANON_BY_CLEAN_NAME.set(full, arr);
+  }
+  const stripped = cleanStr(canonicalDisplayName(l));
+  if (stripped && stripped !== full) {
+    const arr = CANON_BY_CLEAN_STRIPPED_NAME.get(stripped) || [];
+    arr.push(l);
+    CANON_BY_CLEAN_STRIPPED_NAME.set(stripped, arr);
+  }
+}
+
+/** Canonical entries whose full or stripped display name matches query (exact, cleaned). */
+function findCanonicalByName(query: string): CanonicalLeague[] {
+  const cleaned = cleanStr(query);
+  if (!cleaned) return [];
+  return CANON_BY_CLEAN_NAME.get(cleaned) || CANON_BY_CLEAN_STRIPPED_NAME.get(cleaned) || [];
 }
 
 // Dynamic Melbet canonical league registry (primary source of truth once populated)
@@ -543,23 +570,25 @@ export function getLeagueAliases(query: string): string[] {
     }
   }
 
-  // Check in Global Leagues Dataset (fallback / legacy code aliases)
-  const fromCode = DATASET_BY_CODE.get(rawUp);
+  // Canonical list (fallback / legacy code aliases)
+  const fromCode = getCanonicalLeague(rawUp);
   if (fromCode) {
     found.add(fromCode.code.toUpperCase());
     found.add(cleanStr(fromCode.name).toUpperCase());
+    found.add(cleanStr(canonicalDisplayName(fromCode)).toUpperCase());
     if (fromCode.country) {
       found.add(cleanStr(`${fromCode.country}_${fromCode.name}`).toUpperCase());
+      found.add(cleanStr(`${fromCode.country}_${canonicalDisplayName(fromCode)}`).toUpperCase());
     }
-    if (fromCode.reep_id) found.add(fromCode.reep_id.toUpperCase());
   }
 
-  const fromName = DATASET_BY_CLEAN_NAME.get(cleanStr(query));
-  if (fromName) {
+  for (const fromName of findCanonicalByName(query)) {
     found.add(fromName.code.toUpperCase());
     found.add(cleanStr(fromName.name).toUpperCase());
+    found.add(cleanStr(canonicalDisplayName(fromName)).toUpperCase());
     if (fromName.country) {
       found.add(cleanStr(`${fromName.country}_${fromName.name}`).toUpperCase());
+      found.add(cleanStr(`${fromName.country}_${canonicalDisplayName(fromName)}`).toUpperCase());
     }
   }
 
@@ -638,15 +667,23 @@ export function matchesLeague(
     }
 
     if (!result) {
-      // Check if target matches global dataset reference
-      const ref = DATASET_BY_CODE.get(targetQuery.toUpperCase().trim()) || DATASET_BY_CLEAN_NAME.get(cleanTarget);
-      if (ref) {
+      // Check if target matches a canonical league reference
+      const refs = getCanonicalLeague(targetQuery.trim())
+        ? [getCanonicalLeague(targetQuery.trim()) as CanonicalLeague]
+        : findCanonicalByName(targetQuery);
+      for (const ref of refs) {
         const refName = cleanStr(ref.name);
+        const refDisplay = cleanStr(canonicalDisplayName(ref));
         const refCountryName = ref.country ? cleanStr(`${ref.country}_${ref.name}`) : '';
-        if (refCountryName && ((cleanItem && cleanItem === refCountryName) || (cleanName && cleanName === refCountryName))) {
+        const refCountryDisplay = ref.country ? cleanStr(`${ref.country}_${canonicalDisplayName(ref)}`) : '';
+        if (
+          (refCountryName && ((cleanItem && cleanItem === refCountryName) || (cleanName && cleanName === refCountryName))) ||
+          (refCountryDisplay && ((cleanItem && cleanItem === refCountryDisplay) || (cleanName && cleanName === refCountryDisplay))) ||
+          (refName && ((cleanItem && cleanItem === refName) || (cleanName && cleanName === refName))) ||
+          (refDisplay && ((cleanItem && cleanItem === refDisplay) || (cleanName && cleanName === refDisplay)))
+        ) {
           result = true;
-        } else if (!ref.country && refName && ((cleanItem && cleanItem === refName) || (cleanName && cleanName === refName))) {
-          result = true;
+          break;
         }
       }
     }
@@ -921,6 +958,16 @@ export function isUnpredictableLeague(
   leagueName?: string | null,
   stage?: string | null
 ): boolean {
+  // Canonical flag first when the league is known (by code, then by name).
+  // Name matches only count when every candidate agrees; ambiguous names
+  // fall through to the regex patterns below.
+  const byCode = getCanonicalLeague(league) || getCanonicalLeague(leagueName);
+  if (byCode) return byCode.unpredictable;
+  const byName = findCanonicalByName(league || '').concat(findCanonicalByName(leagueName || ''));
+  if (byName.length > 0) {
+    const flags = new Set(byName.map((l) => l.unpredictable));
+    if (flags.size === 1) return byName[0].unpredictable;
+  }
   const text = [league, leagueName, stage]
     .filter(Boolean)
     .join(' ')
@@ -1013,24 +1060,33 @@ export function mapTournamentToLeagueCode(
   const cleanedCompact = cleanedLower.replace(/\s+/g, '');
   const countryLower = trimmedCountry.toLowerCase();
 
-  const matchesCountry = (l: (typeof GLOBAL_LEAGUES_DATASET)[number]) =>
+  const matchesCountry = (l: CanonicalLeague) =>
     l.country?.toLowerCase() === countryLower ||
     countryLower === 'international' ||
     (countryLower === '' && l.country?.toLowerCase() === 'europe');
 
+  // Canonical display name: full ("England: Championship") and stripped ("Championship").
+  const canonNames = (l: CanonicalLeague): string[] => {
+    const full = l.name.toLowerCase();
+    const stripped = canonicalDisplayName(l).toLowerCase();
+    return stripped === full ? [full] : [full, stripped];
+  };
+
   // 1. Exact / space-normalized league name match (fallback / canonical short codes like E0, SP1, D1, I1, F1, UCL)
-  const exactMatch = GLOBAL_LEAGUES_DATASET.find((l) => {
-    const ln = l.name.toLowerCase();
-    return (ln === cleanedLower || ln.replace(/\s+/g, '') === cleanedCompact) && matchesCountry(l);
+  const exactMatch = getCanonicalLeagues().find((l) => {
+    if (!matchesCountry(l)) return false;
+    return canonNames(l).some(
+      (ln) => ln === cleanedLower || ln.replace(/\s+/g, '') === cleanedCompact
+    );
   });
   if (exactMatch) {
     return { code: exactMatch.code, name: exactMatch.name };
   }
 
-  // 2. Fallback to substring match in Global Leagues Dataset
+  // 2. Fallback to substring match in the canonical list
   if (cleanedLower.length > 0) {
-    const subMatch = GLOBAL_LEAGUES_DATASET.find(
-      (l) => l.name.toLowerCase().includes(cleanedLower) && matchesCountry(l)
+    const subMatch = getCanonicalLeagues().find(
+      (l) => matchesCountry(l) && canonNames(l).some((ln) => ln.includes(cleanedLower))
     );
     if (subMatch) {
       return { code: subMatch.code, name: subMatch.name };
@@ -1072,13 +1128,13 @@ export function resolveDisplayCompetitionName(
   if (!isGeneric(rawName)) {
     const melbetByName = MELBET_BY_CODE.get(cleanStr(rawName));
     if (melbetByName) return melbetByName.name;
-    const dsByNameCode = DATASET_BY_CODE.get(rawName.toUpperCase());
+    const dsByNameCode = getCanonicalLeague(rawName.toUpperCase());
     if (dsByNameCode) return dsByNameCode.name;
     // If rawName looks like a snake_case slug (e.g. "england_premier_league"), convert nicely
     if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(rawName)) {
       const mapped = REVERSE_MAPPING[rawName.toLowerCase()];
-      if (mapped && DATASET_BY_CODE.has(mapped)) {
-        return DATASET_BY_CODE.get(mapped)!.name;
+      if (mapped && getCanonicalLeague(mapped)) {
+        return getCanonicalLeague(mapped)!.name;
       }
       return rawName
         .split('_')
@@ -1094,13 +1150,13 @@ export function resolveDisplayCompetitionName(
     if (melbetAlias) return melbetAlias.name;
 
     const up = rawCode.toUpperCase();
-    const ds = DATASET_BY_CODE.get(up);
+    const ds = getCanonicalLeague(up);
     if (ds) return ds.name;
 
     const slug = MAPPING[up] || cleanStr(rawCode);
     const revCode = REVERSE_MAPPING[slug];
-    if (revCode && DATASET_BY_CODE.has(revCode)) {
-      return DATASET_BY_CODE.get(revCode)!.name;
+    if (revCode && getCanonicalLeague(revCode)) {
+      return getCanonicalLeague(revCode)!.name;
     }
 
     if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(rawCode)) {
@@ -1242,5 +1298,19 @@ export function hasAnyMatchesForLeague<T extends { div?: string; leagueName?: st
   return false;
 }
 
-
-
+// Cold-start seed: canonical Melbet entries, so mapping works before the first
+// live Melbet fetch. registerMelbetLeagues() still replaces this wholesale
+// when the live fetch runs (live wins). Placed at the end of the module so
+// the alias/match caches it clears are already initialised.
+registerMelbetLeagues(
+  getCanonicalLeagues()
+    .filter((l) => l.melbetChampId != null && l.melbetRawTitle)
+    .map((l) => ({
+      champId: l.melbetChampId as number,
+      code: l.code,
+      name: l.name,
+      rawTitle: l.melbetRawTitle as string,
+      country: l.country,
+      aliases: [l.code],
+    }))
+);

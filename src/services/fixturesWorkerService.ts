@@ -57,7 +57,7 @@ import {
   TopWinningLeagueRef,
   TopWinningLeagueStat,
 } from '../core/topWinningLeagues.js';
-import { GLOBAL_LEAGUES_DATASET } from '../core/globalLeaguesDataset.js';
+import { getCanonicalLeagues } from '../core/canonicalLeagues.js';
 import {
   getFixtureSortableDateTime,
   getLeaguePopularityScore,
@@ -2828,12 +2828,13 @@ class FixturesWorkerService {
       }
     } else {
       // Cold-start fallback before first Melbet league list load
-      for (const l of GLOBAL_LEAGUES_DATASET) {
+      for (const l of getCanonicalLeagues()) {
         if (isAllowedOnLeagueList(l.code, l.name, l.country)) {
+          const parsed = parseCountryAndName(l.name, l.country);
           map.set(l.code.toLowerCase(), {
             code: l.code,
-            name: l.name,
-            country: l.country,
+            name: parsed.name,
+            country: l.country && l.country !== 'International' ? l.country : parsed.country,
           });
         }
       }
@@ -3297,25 +3298,26 @@ class FixturesWorkerService {
 
     // 3. Cold-start fallback only when Melbet league list is not yet loaded
     if (!melbetLoaded) {
-      for (const g of GLOBAL_LEAGUES_DATASET) {
-        const country = (g.country || 'International').trim();
+      for (const l of getCanonicalLeagues()) {
+        const country = (l.country || 'International').trim();
+        const name = cleanDisplayName(l.name, country);
         if (
-          isSimulationLeague(g.code, g.name, country) ||
-          isHardExcludedMatch(g.code, g.name, country)
+          isSimulationLeague(l.code, name, country) ||
+          isHardExcludedMatch(l.code, name, country)
         ) {
           continue;
         }
-        const existing = findExisting(g.code, g.name, country);
+        const existing = findExisting(l.code, name, country);
         if (existing) continue;
 
         registerItem({
-          code: g.code.toLowerCase(),
-          name: g.name,
+          code: l.code.toLowerCase(),
+          name,
           country,
           hasStandings: false,
           teamCount: 0,
           groupCount: 0,
-          popularityScore: getLeaguePopularityScore(g.code, g.name, `${country}: ${g.name}`),
+          popularityScore: getLeaguePopularityScore(l.code, name, `${country}: ${name}`),
         });
       }
     }
