@@ -1523,9 +1523,6 @@ export const TeamProfileDrawer: React.FC<TeamProfileDrawerProps> = ({
                               <span className="font-bold text-theme-primary">
                                 @{edge.melbetOdds.toFixed(2)}
                               </span>
-                              <span className="text-2xs text-theme-dim">
-                                (Fair @{edge.fairOdds.toFixed(2)})
-                              </span>
                             </div>
                           </div>
                         ))}

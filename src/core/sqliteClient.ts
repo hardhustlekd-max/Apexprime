@@ -1120,7 +1120,6 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       market_name TEXT NOT NULL,
       model_prob REAL NOT NULL,
       melbet_odds REAL NOT NULL,
-      fair_odds REAL NOT NULL,
       ev_edge REAL NOT NULL,
       kelly_fraction REAL NOT NULL DEFAULT 0,
       composite_score REAL NOT NULL DEFAULT 0,
@@ -1308,7 +1307,6 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       model_prob REAL NOT NULL,
       melbet_odds REAL NOT NULL,
       implied_prob REAL NOT NULL,
-      fair_odds REAL NOT NULL,
       ev_edge REAL NOT NULL,
       min_ev_threshold REAL NOT NULL DEFAULT 0.03,
       kelly_fraction REAL NOT NULL DEFAULT 0,
@@ -2065,6 +2063,37 @@ function runSqliteSchemaMigrations(db: Database.Database): void {
   } catch (migErr: any) {
     if (isSqliteMalformedError(migErr)) throw migErr;
     console.warn('[SQLite] Best-pick v6 migration note:', migErr?.message);
+  }
+
+  // Fair-odds removal (v7, 2026-12-31): drop the fair_odds columns from
+  // featured_tip_legs and melbet_value_edge_recommendations. The feature
+  // is gone from the app entirely — no code computes, stores, or displays
+  // synthesised 1 / probability odds anymore — so the columns are dead
+  // weight. Guarded and idempotent, best effort: a leftover column is
+  // harmless, nothing reads it.
+  const REMOVE_FAIR_ODDS_VERSION = 'v7_20261231_remove_fair_odds';
+  try {
+    const v7Row = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
+      .get() as { value?: string } | undefined;
+    if (v7Row?.value !== REMOVE_FAIR_ODDS_VERSION) {
+      for (const table of ['featured_tip_legs', 'melbet_value_edge_recommendations']) {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+        if (cols.some((c) => c.name === 'fair_odds')) {
+          try {
+            db.exec(`ALTER TABLE ${table} DROP COLUMN fair_odds;`);
+            console.log(`[SQLite] Fair-odds v7 migration: dropped fair_odds from ${table}`);
+          } catch (dropErr: any) {
+            console.warn(`[SQLite] Fair-odds v7 migration note: ${table} column left in place:`, dropErr?.message);
+          }
+        }
+      }
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schema_hygiene_version', ?)")
+        .run(REMOVE_FAIR_ODDS_VERSION);
+    }
+  } catch (migErr: any) {
+    if (isSqliteMalformedError(migErr)) throw migErr;
+    console.warn('[SQLite] Fair-odds v7 migration note:', migErr?.message);
   }
 
   // Recurring feed prune (no VACUUM): at most once per 24h, at boot.

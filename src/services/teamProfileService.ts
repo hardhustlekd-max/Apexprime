@@ -1613,7 +1613,7 @@ export async function getTeamFullProfile(params: GetTeamProfileParams): Promise<
     const edgeRows = sqliteDb
       .prepare(
         `SELECT id, fixture_id, home_team, away_team, match_date, kick_off_time,
-                market_name, melbet_odds, fair_odds, ev_edge, model_prob, tier, status,
+                market_name, melbet_odds, ev_edge, model_prob, tier, status,
                 league, league_name
          FROM melbet_value_edge_recommendations
          WHERE status = 'PENDING'
@@ -1638,7 +1638,6 @@ export async function getTeamFullProfile(params: GetTeamProfileParams): Promise<
         kickOffTime: String(er.kick_off_time || 'TBD'),
         marketName: String(er.market_name || ''),
         melbetOdds: Number(er.melbet_odds || 0),
-        fairOdds: Number(er.fair_odds || 0),
         evEdge: Number(er.ev_edge || 0),
         modelProb: Number(er.model_prob || 0),
         tier: (String(er.tier || 'SLIGHT') as ValueEdgeTier),

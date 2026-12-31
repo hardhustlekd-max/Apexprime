@@ -4,7 +4,7 @@ import { BetSelection, Fixture } from '../core/types.js';
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import {
   extractMelbetOddFromScraped,
-  resolveDisplayMarketOdds,
+  resolveMelbetOddsForDisplay,
   resolvePickMarketKey,
 } from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
@@ -46,18 +46,23 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
   const passesCardMinOdds = (marketKey: string, probability: number): boolean =>
     isAboveMinRecommendationOdds(probability, extractMelbetOddFromScraped(marketKey, fixture.marketOdds));
 
-  const getOddsForMarket = (marketKey: string, probability: number) =>
-    resolveDisplayMarketOdds(marketKey, probability, fixture.marketOdds);
+  // Melbet odds only — no fair-odds fallback exists anymore: a market
+  // with no Melbet price has no display odd and cannot enter the slip.
+  const getOddsForMarket = (marketKey: string) =>
+    resolveMelbetOddsForDisplay(marketKey, fixture.marketOdds);
 
   const hasMelbetOddsFor = (marketKey: string): boolean => {
     const odd = extractMelbetOddFromScraped(marketKey, fixture.marketOdds);
     return odd !== undefined && odd > 1.01;
   };
 
-  const handleAddBet = (e: React.MouseEvent, marketKey: string, marketName: string, prob: number) => {
+  const handleAddBet = (e: React.MouseEvent, marketKey: string, marketName: string) => {
     e.stopPropagation();
     if (!canBet || !onAddSelection) return;
-    const { odds, isMelbet } = getOddsForMarket(marketKey, prob);
+    const { odds, isMelbet } = getOddsForMarket(marketKey);
+    // Fail closed: without a real Melbet odd nothing enters the slip.
+    // (Buttons are disabled in that case too; this is the backstop.)
+    if (!isMelbet || odds === undefined) return;
     onAddSelection({
       fixtureId: fixture.id,
       homeTeam: fixture.homeTeam,
@@ -180,8 +185,6 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
   // for it; otherwise the row stays visible but disabled (see below).
   const pickHasMelbetOdds = Boolean(pick && hasMelbetOddsFor(pickKey));
 
-  const fairOdds =
-    pick && pick.probabilityPercent > 0 ? (100 / pick.probabilityPercent).toFixed(2) : null;
   const cardAriaLabel = pick
     ? `${fixture.homeTeam} vs ${fixture.awayTeam}, pick ${pick.label}, ${pick.probabilityFormatted}`
     : `${fixture.homeTeam} vs ${fixture.awayTeam}`;
@@ -209,7 +212,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
       );
     }
     // Best-pick fix 1: visibly disabled (not removed) when Melbet has no
-    // price for this market — fair odds must never enter the slip.
+    // price for this market — a market with no Melbet price has no odds.
     const hasMelbetOdds = hasMelbetOddsFor(marketKey);
     return (
       <button
@@ -217,7 +220,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
         type="button"
         aria-pressed={selected}
         disabled={!hasMelbetOdds}
-        onClick={(e) => handleAddBet(e, marketKey, fullLabel, pct / 100)}
+        onClick={(e) => handleAddBet(e, marketKey, fullLabel)}
         title={hasMelbetOdds ? `Tap to add ${fullLabel} to Bet Builder` : `No Melbet odds for ${fullLabel}`}
         className={`flex-1 min-h-[2.25rem] px-2 flex items-center justify-center gap-1.5 text-sm cursor-pointer touch-manipulation transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent disabled:opacity-50 disabled:cursor-not-allowed ${
           selected
@@ -346,7 +349,7 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
           <button
             type="button"
             aria-pressed={isPickSelected}
-            onClick={(e) => handleAddBet(e, pickKey, pick.label, pick.probabilityPercent / 100)}
+            onClick={(e) => handleAddBet(e, pickKey, pick.label)}
             title={`Tap to add ${pick.label} to Bet Builder`}
             className={`w-full min-h-[2.25rem] px-3 rounded-lg flex items-center justify-between gap-2 cursor-pointer touch-manipulation transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent disabled:opacity-50 disabled:cursor-not-allowed ${
               isPickSelected
@@ -377,7 +380,6 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
             </span>
             <span className={`text-sm font-semibold shrink-0 tabular-nums ${isPickSelected ? 'text-theme-primary-text' : 'text-theme-main'}`}>
               {pick.probabilityFormatted}
-              {fairOdds ? ` · @${fairOdds}` : ''}
             </span>
           </button>
           ) : (
@@ -423,7 +425,6 @@ export const FixtureCard: React.FC<FixtureCardProps> = React.memo(({
             </span>
             <span className="text-sm font-semibold shrink-0 tabular-nums text-theme-main">
               {pick.probabilityFormatted}
-              {fairOdds ? ` · @${fairOdds}` : ''}
             </span>
           </div>
         )

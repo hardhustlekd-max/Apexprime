@@ -46,7 +46,7 @@ const basePrediction = () => {
 // --- Fix 1: the 1.20 odds floor fails closed without real Melbet odds ---
 
 test('best-pick fix 1: isAboveMinRecommendationOdds fails closed without real odds', () => {
-  // No odds at all: the old fair-odds fallback (1 / prob) passed this.
+  // No odds at all: no fallback exists anymore, so the floor fails.
   assert.equal(isAboveMinRecommendationOdds(0.7), false);
   assert.equal(isAboveMinRecommendationOdds(0.7, undefined), false);
   assert.equal(isAboveMinRecommendationOdds(0.7, null), false);
@@ -304,7 +304,10 @@ test('best-pick fix 3: v6 migration renames best_value_market_json and preserves
       const version = db
         .prepare("SELECT value FROM app_settings WHERE key = 'schema_hygiene_version' LIMIT 1")
         .get() as { value: string };
-      assert.equal(version.value, 'v6_20261230_most_likely_outcome_json');
+      // Boot runs every migration in order, so the version ends at the
+      // latest one (v7, which drops the fair_odds columns); the v6 rename
+      // assertions above are what prove this migration ran.
+      assert.equal(version.value, 'v7_20261231_remove_fair_odds');
     } finally {
       db.close();
     }

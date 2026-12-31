@@ -29,7 +29,6 @@ const cachedTips = {
       odds: 2.5,
       hasScrapedOdds: true,
       evEdge: 0.1,
-      fairOdds: 2.2,
       impliedProb: 0.4,
       kellyStakeFraction: 0.05,
     },

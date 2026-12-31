@@ -190,19 +190,6 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                 >
                   (Melbet @{row.melbetOdds.toFixed(2)})
                 </span>
-              ) : row.topProb > 0 ? (
-                (() => {
-                  const normProb = row.topProb > 1 ? row.topProb / 100 : row.topProb;
-                  const fairOdd = Math.max(1.02, Math.min(50, 1 / normProb));
-                  return (
-                    <span
-                      className="text-theme-dim font-medium ml-1"
-                      title={`Model fair odd for ${row.predictedLabel}: ${fairOdd.toFixed(2)} (Melbet odd unavailable for this market)`}
-                    >
-                      (Fair @{fairOdd.toFixed(2)})
-                    </span>
-                  );
-                })()
               ) : null}
             </span>
             {row.homeXG !== null &&
@@ -324,19 +311,6 @@ export const HistoryMatchRow: React.FC<HistoryMatchRowProps> = React.memo(({
                       >
                         (Melbet @{m.marketOdds.toFixed(2)})
                       </span>
-                    ) : m.probability > 0 ? (
-                      (() => {
-                        const normProb = m.probability > 1 ? m.probability / 100 : m.probability;
-                        const fairOdd = Math.max(1.02, Math.min(50, 1 / normProb));
-                        return (
-                          <span
-                            className="text-2xs font-medium text-theme-dim"
-                            title={`Model fair odd: ${fairOdd.toFixed(2)} (Melbet odd unavailable)`}
-                          >
-                            (Fair @{fairOdd.toFixed(2)})
-                          </span>
-                        );
-                      })()
                     ) : null}
                     <span
                       className={`text-2xs font-semibold ${

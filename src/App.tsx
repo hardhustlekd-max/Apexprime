@@ -233,10 +233,10 @@ export default function App() {
       (s) => s.fixtureId === selection.fixtureId && s.marketKey === selection.marketKey
     );
     // Best-pick fix 1 — central backstop: never add a selection whose odds
-    // are not real Melbet odds. Fair odds (1 / prob) have EV = 0 by
-    // construction and no bookmaker offers them; settlement would pay out
-    // at a fictional price. Removal (toggle-off) is always allowed, so
-    // legacy selections stored before this flag existed can still be removed.
+    // are not real Melbet odds. A market with no Melbet price has no odds
+    // at all (there is no fair-odds fallback anymore); settlement would
+    // pay out at a fictional price. Removal (toggle-off) is always allowed,
+    // so legacy selections stored before this flag existed can still be removed.
     if (!alreadyExists && selection.isMelbet !== true) {
       return;
     }

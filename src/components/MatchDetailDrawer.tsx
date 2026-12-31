@@ -17,7 +17,7 @@ import {
   toggleFavoriteLeague,
   useFavoriteLeagues,
 } from '../core/favoriteLeagues.js';
-import { isDisallowedMarketKey, resolveDisplayMarketOdds } from '../core/marketEvaluator.js';
+import { isDisallowedMarketKey, resolveMelbetOddsForDisplay } from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
 import {
   Badge,
@@ -212,10 +212,10 @@ const MatchDetailDrawerContent: React.FC<{
 }) => {
   const handleAddBet = (marketKey: string, marketName: string, odds?: number, isMelbetOdds = false) => {
     if (!odds || odds <= 1.0) return;
-    // Best-pick fix 1: only real Melbet odds may enter the slip. Fair odds
-    // (1 / prob) are display-only; App.handleToggleSelection refuses any
-    // add where isMelbet is not true, and the buttons below are disabled
-    // for them — this flag is the record of which price the user tapped.
+    // Only real Melbet odds may enter the slip (App.handleToggleSelection
+    // refuses any add where isMelbet is not true, and the buttons below
+    // are disabled without a Melbet price — this flag is the record of
+    // which price the user tapped). There is no fair-odds fallback anymore.
     onAddSelection?.({
       fixtureId: fixture.id,
       homeTeam: fixture.homeTeam,
@@ -279,9 +279,11 @@ const MatchDetailDrawerContent: React.FC<{
   const [enrichedFixture, setEnrichedFixture] = useState<Fixture>(initialMergedFixture);
   const [, setIsParsing] = useState<boolean>(false);
 
+  // Melbet odds only — no fair-odds fallback exists anymore: a market
+  // with no Melbet price has no display odd and cannot enter the slip.
   const getOddsForMarket = useCallback(
-    (marketKey: string, probability: number): { odds: number; isMelbet: boolean } =>
-      resolveDisplayMarketOdds(marketKey, probability, enrichedFixture.marketOdds),
+    (marketKey: string): { odds?: number; isMelbet: boolean } =>
+      resolveMelbetOddsForDisplay(marketKey, enrichedFixture.marketOdds),
     [enrichedFixture.marketOdds]
   );
 
@@ -766,7 +768,7 @@ const MatchDetailDrawerContent: React.FC<{
 
   const recommendedPick = useMemo(() => {
     const passesDetailMinOdds = (key: string, probability: number, marketOdds?: number) => {
-      const { odds, isMelbet } = getOddsForMarket(key, probability);
+      const { odds, isMelbet } = getOddsForMarket(key);
       return isAboveMinRecommendationOdds(probability, isMelbet ? odds : marketOdds);
     };
 
@@ -1160,10 +1162,10 @@ const MatchDetailDrawerContent: React.FC<{
           </div>
         </div>
 
-        {/* Pick-first hero: the pick, its probability and fair odds — above the tabs */}
+        {/* Pick-first hero: the pick and its probability — above the tabs */}
         {recommendedPick && (() => {
           const pickKey = recommendedPick.key;
-          const { odds: pickOdds, isMelbet: pickIsMelbet } = getOddsForMarket(pickKey, recommendedPick.probability);
+          const { odds: pickOdds, isMelbet: pickIsMelbet } = getOddsForMarket(pickKey);
           const isPickSelected = isSel(pickKey);
           const isSkipSpot = recommendedPick.convictionTier === 'SKIP' || recommendedPick.probability < 0.55;
           const modelPct = recommendedPick.probabilityPercent ?? getProbValue(recommendedPick.probability, 1);
@@ -1187,9 +1189,11 @@ const MatchDetailDrawerContent: React.FC<{
                       </div>
                       <div className="text-sm tabular-nums text-theme-main mt-0.5">
                         {modelPct.toFixed(1)}%
-                        <span className="text-theme-sub font-sans text-xs">
-                          {' '}· Fair @{pickOdds.toFixed(2)}
-                        </span>
+                        {pickIsMelbet && pickOdds !== undefined && (
+                          <span className="text-theme-sub font-sans text-xs">
+                            {' '}· Melbet @{pickOdds.toFixed(2)}
+                          </span>
+                        )}
                       </div>
                     </>
                   )}
@@ -1200,7 +1204,7 @@ const MatchDetailDrawerContent: React.FC<{
                     size="md"
                     onClick={() => handleAddBet(pickKey, recommendedPick.label, pickOdds, true)}
                     aria-pressed={isPickSelected}
-                    aria-label={`${isPickSelected ? 'Remove' : 'Add'} ${recommendedPick.label} to slip — ${modelPct.toFixed(1)}%, odds ${pickOdds.toFixed(2)}`}
+                    aria-label={`${isPickSelected ? 'Remove' : 'Add'} ${recommendedPick.label} to slip — ${modelPct.toFixed(1)}%${pickOdds !== undefined ? `, odds ${pickOdds.toFixed(2)}` : ''}`}
                     className="shrink-0"
                   >
                     {isPickSelected && <Check className="w-4 h-4" />}
@@ -1397,7 +1401,7 @@ const MatchDetailDrawerContent: React.FC<{
                           <div className={`grid ${topScoresGridCls} divide-x divide-[var(--border-subdued)] border-t border-[var(--border-subdued)]`}>
                             {topScores.map((cs) => {
                               const csKey = `CORRECT_SCORE_${cs.homeGoals}_${cs.awayGoals}`;
-                              const { odds: csOdds, isMelbet: isCsMelbet } = getOddsForMarket(csKey, cs.probability);
+                              const { odds: csOdds, isMelbet: isCsMelbet } = getOddsForMarket(csKey);
                               const selected = isSel(csKey);
                               return (
                                 <button
@@ -1406,9 +1410,9 @@ const MatchDetailDrawerContent: React.FC<{
                                   disabled={!isCsMelbet}
                                   onClick={() => handleAddBet(csKey, `Correct Score ${cs.score}`, csOdds, isCsMelbet)}
                                   title={
-                                    isCsMelbet
+                                    isCsMelbet && csOdds !== undefined
                                       ? `Melbet odd for ${cs.score}: ${csOdds.toFixed(2)}`
-                                      : `Model fair odd for ${cs.score}: ${csOdds.toFixed(2)} (Melbet odd unavailable)`
+                                      : `No Melbet odd for ${cs.score}`
                                   }
                                   className={`px-2 py-2 flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer tabular-nums disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-theme-accent ${
                                     selected
@@ -1418,7 +1422,7 @@ const MatchDetailDrawerContent: React.FC<{
                                 >
                                   <span className="text-sm font-bold leading-tight">{cs.score}</span>
                                   <span className="text-xs text-theme-dim leading-tight">
-                                    {getProbValue(cs.probability, 1)}% · {isCsMelbet ? 'Melbet' : 'Fair'} @{csOdds.toFixed(2)}
+                                    {getProbValue(cs.probability, 1)}%{isCsMelbet && csOdds !== undefined ? ` · Melbet @${csOdds.toFixed(2)}` : ''}
                                   </span>
                                 </button>
                               );
@@ -2529,7 +2533,8 @@ const MatchDetailDrawerContent: React.FC<{
             shortLabel: string;
             fullName: string;
             probability: number;
-            odds: number;
+            // Real Melbet odd only — undefined when Melbet has no price.
+            odds?: number;
             isMelbetOdds: boolean;
             isSelected: boolean;
           };
@@ -2549,7 +2554,7 @@ const MatchDetailDrawerContent: React.FC<{
             if (marketCategoryFilter !== 'ALL' && market.category !== marketCategoryFilter) {
               continue;
             }
-            const { odds: betOdds, isMelbet } = getOddsForMarket(market.key, market.probability);
+            const { odds: betOdds, isMelbet } = getOddsForMarket(market.key);
             const tile: MarketTileItem = {
               key: market.key,
               shortLabel: formatSportsbookMarketLabel(market.key, market.name),
@@ -2587,7 +2592,7 @@ const MatchDetailDrawerContent: React.FC<{
               category: 'SPECIALS',
               items: pred.topCorrectScores.slice(0, 6).map((cs) => {
                 const csKey = `CORRECT_SCORE_${cs.homeGoals}_${cs.awayGoals}`;
-                const { odds: csOdds, isMelbet } = getOddsForMarket(csKey, cs.probability);
+                const { odds: csOdds, isMelbet } = getOddsForMarket(csKey);
                 return {
                   key: csKey,
                   shortLabel: cs.score,
@@ -2826,11 +2831,11 @@ const MatchDetailDrawerContent: React.FC<{
                                       onClick={() => handleAddBet(item.key, item.fullName, item.odds, item.isMelbetOdds)}
                                       aria-pressed={item.isSelected}
                                       title={
-                                        item.isMelbetOdds
+                                        item.isMelbetOdds && item.odds !== undefined
                                           ? `${item.fullName} — Melbet odd: ${item.odds.toFixed(2)}`
-                                          : `${item.fullName} — Model fair odd: ${item.odds.toFixed(2)} (Melbet unavailable)`
+                                          : `${item.fullName} — No Melbet odd`
                                       }
-                                      aria-label={`${item.fullName} — ${probPct}% probability, ${item.isMelbetOdds ? 'Melbet' : 'Fair'} odds ${item.odds.toFixed(2)}${item.isSelected ? ' (Selected)' : ''}`}
+                                      aria-label={`${item.fullName} — ${probPct}% probability${item.isMelbetOdds && item.odds !== undefined ? `, Melbet odds ${item.odds.toFixed(2)}` : ', no Melbet odds'}${item.isSelected ? ' (Selected)' : ''}`}
                                       className={`min-h-[2.375rem] px-2.5 py-1.5 rounded-xl transition-[background-color,border-color,color,transform] duration-150 cursor-pointer flex items-center justify-between gap-2 text-left active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                                         item.isSelected
                                           ? 'bg-theme-primary text-theme-primary-text'
@@ -2849,12 +2854,12 @@ const MatchDetailDrawerContent: React.FC<{
                                             item.isSelected ? 'text-theme-primary-text' : 'text-theme-primary'
                                           }`}
                                         >
-                                          {item.odds.toFixed(2)}
+                                          {item.odds !== undefined ? item.odds.toFixed(2) : '—'}
                                         </span>
                                         <span
                                           className={`block text-2xs font-semibold mt-0.5 ${getProbTextClass(item.probability, item.isSelected)}`}
                                         >
-                                          <span className="opacity-80 font-medium">{item.isMelbetOdds ? 'Melbet' : 'Fair'}</span> · {probPct}%
+                                          {item.isMelbetOdds && <span className="opacity-80 font-medium">Melbet · </span>}{probPct}%
                                         </span>
                                       </div>
                                     </button>

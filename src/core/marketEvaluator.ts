@@ -900,18 +900,24 @@ export function evaluateFixtureForMarketFilter(
   };
 }
 
-export function resolveDisplayMarketOdds(
+/**
+ * The ONLY odds this function can return are real Melbet odds. There is no
+ * fair-odds fallback: when Melbet has no price for a market this returns no
+ * odds at all, and callers must show no pick / no odds for that market
+ * (upcoming matches especially — a market with no Melbet price is not a
+ * prediction). Synthesising odds as 1 / probability was removed from the
+ * app entirely; the slip gate in App.handleToggleSelection (real Melbet
+ * odds only) remains as defence in depth.
+ */
+export function resolveMelbetOddsForDisplay(
   marketKey: string,
-  probability: number,
   marketOdds?: ScrapedMarketOdds | null
-): { odds: number; isMelbet: boolean } {
+): { odds?: number; isMelbet: boolean } {
   const melbetOdd = extractMelbetOddFromScraped(marketKey, marketOdds);
   if (melbetOdd !== undefined && melbetOdd > 1.01) {
     return { odds: melbetOdd, isMelbet: true };
   }
-  const rawFair = probability > 0 ? 1 / probability : 1.5;
-  const clampedFair = Math.max(1.02, Math.min(50, rawFair));
-  return { odds: Number(clampedFair.toFixed(2)), isMelbet: false };
+  return { isMelbet: false };
 }
 
 const OU_COMPLEMENT_MAP: Record<string, string> = {

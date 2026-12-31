@@ -612,8 +612,7 @@ export const ValueBetsEvaluationSection: React.FC<ValueBetsEvaluationSectionProp
                     <div className="flex items-center gap-1.5 mt-0.5 text-xs tabular-nums flex-wrap">
                       <span className="font-semibold text-theme-model-pick">{rec.marketName}</span>
                       <span className="text-theme-sub">
-                        ({(rec.modelProb * 100).toFixed(1)}% · Melbet @{rec.melbetOdds.toFixed(2)} · Fair @
-                        {rec.fairOdds.toFixed(2)})
+                        ({(rec.modelProb * 100).toFixed(1)}% · Melbet @{rec.melbetOdds.toFixed(2)})
                       </span>
                     </div>
                   </div>

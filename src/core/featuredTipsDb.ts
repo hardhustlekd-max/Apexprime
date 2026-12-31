@@ -151,7 +151,6 @@ class FeaturedTipsDatabase {
       marketName: String(row.market_name),
       modelProb: Number(row.model_prob ?? 0),
       melbetOdds: Number(row.melbet_odds ?? 1),
-      fairOdds: Number(row.fair_odds ?? 1),
       evEdge: Number(row.ev_edge ?? 0),
       kellyFraction: Number(row.kelly_fraction ?? 0),
       compositeScore: Number(row.composite_score ?? 0),
@@ -422,21 +421,21 @@ class FeaturedTipsDatabase {
         INSERT INTO featured_tip_legs (
           id, batch_date, fixture_id, league, league_name, home_team, away_team,
           match_date, kick_off_time, timestamp, market_key, market_name,
-          model_prob, melbet_odds, fair_odds, ev_edge, kelly_fraction,
+          model_prob, melbet_odds, ev_edge, kelly_fraction,
           composite_score, conviction_tier, conviction_score, league_accuracy,
           steam_delta, tiers_json, effective_prob, consensus_gap, completeness_score, market_tier,
           raw_model_prob, calibrated_prob, devigged_market_prob, overround, regime,
           status, home_score, away_score,
           snapshot_locked, created_at, settled_at
         ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `);
       const updatePendingLegStmt = sqliteDb.prepare(`
         UPDATE featured_tip_legs
         SET league = ?, league_name = ?, kick_off_time = ?, timestamp = ?,
             market_key = ?, market_name = ?, model_prob = ?, melbet_odds = ?,
-            fair_odds = ?, ev_edge = ?, kelly_fraction = ?, composite_score = ?,
+            ev_edge = ?, kelly_fraction = ?, composite_score = ?,
             conviction_tier = ?, conviction_score = ?, league_accuracy = ?,
             steam_delta = ?, tiers_json = ?,
             effective_prob = ?, consensus_gap = ?, completeness_score = ?, market_tier = ?,
@@ -498,7 +497,6 @@ class FeaturedTipsDatabase {
               leg.marketName,
               leg.modelProb,
               leg.melbetOdds,
-              leg.fairOdds,
               leg.evEdge,
               leg.kellyFraction,
               leg.compositeScore,
@@ -541,7 +539,6 @@ class FeaturedTipsDatabase {
                 leg.marketName,
                 leg.modelProb,
                 leg.melbetOdds,
-                leg.fairOdds,
                 leg.evEdge,
                 leg.kellyFraction,
                 leg.compositeScore,

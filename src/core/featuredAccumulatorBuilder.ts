@@ -258,7 +258,6 @@ export interface QualifiedPredictionPick {
   marketCategory: string;
   modelProb: number;
   melbetOdds: number;
-  fairOdds: number;
   impliedProb: number;
   evEdge: number;
 }
@@ -834,7 +833,6 @@ export function buildTotalOddsAccumulators(params: {
         marketName: pick.market.name,
         modelProb: Number(pick.modelProb.toFixed(4)),
         melbetOdds: Number(pick.melbetOdds.toFixed(2)),
-        fairOdds: Number(pick.fairOdds.toFixed(2)),
         evEdge: Number(pick.evEdge.toFixed(4)),
         kellyFraction: 0,
         compositeScore: Number((pick.modelProb * 100).toFixed(2)),

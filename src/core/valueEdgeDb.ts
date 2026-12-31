@@ -113,7 +113,6 @@ interface ExtractedCandidatePick {
   modelProb: number;
   melbetOdds: number;
   impliedProb: number;
-  fairOdds: number;
   evEdge: number;
   minEvThreshold: number;
   kellyFraction: number;
@@ -146,7 +145,6 @@ class ValueEdgeDatabase {
       modelProb: Number(row.model_prob ?? 0),
       melbetOdds: Number(row.melbet_odds ?? 1),
       impliedProb: Number(row.implied_prob ?? 0),
-      fairOdds: Number(row.fair_odds ?? 1),
       evEdge: Number(row.ev_edge ?? 0),
       minEvThreshold: Number(row.min_ev_threshold ?? DEFAULT_MIN_EV_THRESHOLD),
       kellyFraction: Number(row.kelly_fraction ?? 0),
@@ -271,7 +269,6 @@ class ValueEdgeDatabase {
       if (!isPositiveEv || evEdge < minThreshold) continue;
 
       const impliedProb = Number((1 / melbetOdd).toFixed(4));
-      const fairOdds = Number(Math.max(1.01, Math.min(100, 1 / modelProb)).toFixed(2));
       const b = melbetOdd - 1;
       const fullKelly = b > 0 ? Math.max(0, (modelProb * b - (1 - modelProb)) / b) : 0;
       const kellyFraction = Number(
@@ -294,7 +291,6 @@ class ValueEdgeDatabase {
         modelProb: Number(modelProb.toFixed(4)),
         melbetOdds: Number(melbetOdd.toFixed(2)),
         impliedProb,
-        fairOdds,
         evEdge,
         minEvThreshold: Number(minThreshold.toFixed(4)),
         kellyFraction,
@@ -325,14 +321,14 @@ class ValueEdgeDatabase {
         INSERT INTO melbet_value_edge_recommendations (
           id, fixture_id, league, league_name, home_team, away_team,
           match_date, kick_off_time, timestamp, market_key, market_name, category,
-          model_prob, melbet_odds, implied_prob, fair_odds, ev_edge,
+          model_prob, melbet_odds, implied_prob, ev_edge,
           min_ev_threshold, kelly_fraction, tier, conviction_tier,
           status, home_score, away_score, snapshot_locked,
           created_at, updated_at, settled_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?,
           'PENDING', NULL, NULL, 0,
           ?, ?, NULL
@@ -347,7 +343,6 @@ class ValueEdgeDatabase {
           model_prob = excluded.model_prob,
           melbet_odds = excluded.melbet_odds,
           implied_prob = excluded.implied_prob,
-          fair_odds = excluded.fair_odds,
           ev_edge = excluded.ev_edge,
           min_ev_threshold = excluded.min_ev_threshold,
           kelly_fraction = excluded.kelly_fraction,
@@ -406,7 +401,6 @@ class ValueEdgeDatabase {
               p.modelProb,
               p.melbetOdds,
               p.impliedProb,
-              p.fairOdds,
               p.evEdge,
               p.minEvThreshold,
               p.kellyFraction,

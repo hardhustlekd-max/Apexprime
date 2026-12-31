@@ -4,7 +4,7 @@ import { BetSelection, Fixture, LeagueGroupDTO, LeagueOptionDTO } from '../core/
 import { formatMatchDateTime } from '../core/dateUtils.js';
 import {
   extractMelbetOddFromScraped,
-  resolveDisplayMarketOdds,
+  resolveMelbetOddsForDisplay,
   resolvePickMarketKey,
 } from '../core/marketEvaluator.js';
 import { isAboveMinRecommendationOdds } from '../core/oddsMath.js';
@@ -95,22 +95,25 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
   const passesRowMinOdds = (marketKey: string, probability: number): boolean =>
     isAboveMinRecommendationOdds(probability, extractMelbetOddFromScraped(marketKey, fixture.marketOdds));
 
-  const getOddsForMarket = (marketKey: string, probability: number) =>
-    resolveDisplayMarketOdds(marketKey, probability, fixture.marketOdds);
+  // Melbet odds only — no fair-odds fallback exists anymore: a market
+  // with no Melbet price has no display odd and cannot enter the slip.
+  const getOddsForMarket = (marketKey: string) =>
+    resolveMelbetOddsForDisplay(marketKey, fixture.marketOdds);
 
   const hasMelbetOddsFor = (marketKey: string): boolean => {
     const odd = extractMelbetOddFromScraped(marketKey, fixture.marketOdds);
     return odd !== undefined && odd > 1.01;
   };
 
-  const handleAddBet = (e: React.MouseEvent, marketKey: string, marketName: string, prob: number) => {
+  const handleAddBet = (e: React.MouseEvent, marketKey: string, marketName: string) => {
     e.stopPropagation();
     if (!canBet || !onAddSelection) return;
-    const { odds, isMelbet } = getOddsForMarket(marketKey, prob);
-    // Best-pick fix 1: the isMelbet flag travels with the selection and
-    // App.handleToggleSelection refuses new fair-odds adds (removal of an
+    const { odds, isMelbet } = getOddsForMarket(marketKey);
+    // Fail closed: without a real Melbet odd nothing enters the slip.
+    // App.handleToggleSelection refuses non-Melbet adds (removal of an
     // already-added selection is still allowed). The buttons below are
-    // disabled for fair odds as well — this is the backstop, not the UI.
+    // disabled without Melbet odds as well — this is the backstop, not the UI.
+    if (!isMelbet || odds === undefined) return;
     onAddSelection({
       fixtureId: fixture.id,
       homeTeam: fixture.homeTeam,
@@ -421,7 +424,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                 type="button"
                 aria-pressed={isPickSelected}
                 disabled={!pickHasMelbetOdds}
-                onClick={(e) => handleAddBet(e, pickKey, pick.label, pick.probabilityPercent / 100)}
+                onClick={(e) => handleAddBet(e, pickKey, pick.label)}
                 title={pickHasMelbetOdds ? `Tap to ${isPickSelected ? 'remove' : 'add'} ${pick.label} to Bet Builder` : `No Melbet odds for ${pick.label}`}
                 className={`w-full h-[2.125rem] px-1.5 sm:px-2 flex items-center justify-center gap-1 tabular-nums rounded-lg border text-xs whitespace-nowrap cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                   isPickSelected
@@ -469,7 +472,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     type="button"
                     aria-pressed={isSel('OVER_25')}
                     disabled={!hasMelbetOddsFor('OVER_25')}
-                    onClick={(e) => handleAddBet(e, 'OVER_25', 'Over 2.5 Goals', over25 / 100)}
+                    onClick={(e) => handleAddBet(e, 'OVER_25', 'Over 2.5 Goals')}
                     title={hasMelbetOddsFor('OVER_25') ? 'Tap to add Over 2.5 Goals to Bet Builder' : 'No Melbet odds for Over 2.5 Goals'}
                     className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('OVER_25')
@@ -499,7 +502,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     type="button"
                     aria-pressed={isSel('UNDER_25')}
                     disabled={!hasMelbetOddsFor('UNDER_25')}
-                    onClick={(e) => handleAddBet(e, 'UNDER_25', 'Under 2.5 Goals', under25 / 100)}
+                    onClick={(e) => handleAddBet(e, 'UNDER_25', 'Under 2.5 Goals')}
                     title={hasMelbetOddsFor('UNDER_25') ? 'Tap to add Under 2.5 Goals to Bet Builder' : 'No Melbet odds for Under 2.5 Goals'}
                     className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('UNDER_25')
@@ -532,7 +535,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     type="button"
                     aria-pressed={isSel('BTTS_YES')}
                     disabled={!hasMelbetOddsFor('BTTS_YES')}
-                    onClick={(e) => handleAddBet(e, 'BTTS_YES', 'Both Teams To Score (Yes)', bttsYes / 100)}
+                    onClick={(e) => handleAddBet(e, 'BTTS_YES', 'Both Teams To Score (Yes)')}
                     title={hasMelbetOddsFor('BTTS_YES') ? 'Tap to add BTTS Yes to Bet Builder' : 'No Melbet odds for BTTS Yes'}
                     className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('BTTS_YES')
@@ -562,7 +565,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     type="button"
                     aria-pressed={isSel('BTTS_NO')}
                     disabled={!hasMelbetOddsFor('BTTS_NO')}
-                    onClick={(e) => handleAddBet(e, 'BTTS_NO', 'Both Teams To Score (No)', bttsNo / 100)}
+                    onClick={(e) => handleAddBet(e, 'BTTS_NO', 'Both Teams To Score (No)')}
                     title={hasMelbetOddsFor('BTTS_NO') ? 'Tap to add BTTS No to Bet Builder' : 'No Melbet odds for BTTS No'}
                     className={`flex-1 sm:flex-none sm:w-[2.75rem] h-[2rem] px-1.5 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('BTTS_NO')
@@ -595,7 +598,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     type="button"
                     aria-pressed={isSel('HOME_WIN')}
                     disabled={!hasMelbetOddsFor('HOME_WIN')}
-                    onClick={(e) => handleAddBet(e, 'HOME_WIN', `${fixture.homeTeam} Win`, homeProb / 100)}
+                    onClick={(e) => handleAddBet(e, 'HOME_WIN', `${fixture.homeTeam} Win`)}
                     title={hasMelbetOddsFor('HOME_WIN') ? 'Tap to add Home Win (1) to Bet Builder' : 'No Melbet odds for Home Win (1)'}
                     className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('HOME_WIN')
@@ -629,7 +632,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     type="button"
                     aria-pressed={isSel('DRAW')}
                     disabled={!hasMelbetOddsFor('DRAW')}
-                    onClick={(e) => handleAddBet(e, 'DRAW', 'Draw', drawProb / 100)}
+                    onClick={(e) => handleAddBet(e, 'DRAW', 'Draw')}
                     title={hasMelbetOddsFor('DRAW') ? 'Tap to add Draw (X) to Bet Builder' : 'No Melbet odds for Draw (X)'}
                     className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('DRAW')
@@ -659,7 +662,7 @@ const FixtureRow: React.FC<FixtureRowProps> = React.memo(({
                     type="button"
                     aria-pressed={isSel('AWAY_WIN')}
                     disabled={!hasMelbetOddsFor('AWAY_WIN')}
-                    onClick={(e) => handleAddBet(e, 'AWAY_WIN', `${fixture.awayTeam} Win`, awayProb / 100)}
+                    onClick={(e) => handleAddBet(e, 'AWAY_WIN', `${fixture.awayTeam} Win`)}
                     title={hasMelbetOddsFor('AWAY_WIN') ? 'Tap to add Away Win (2) to Bet Builder' : 'No Melbet odds for Away Win (2)'}
                     className={`flex-1 sm:flex-none sm:w-[2.5rem] h-[2rem] px-1 sm:px-0 flex items-center justify-center gap-1 rounded-lg whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-not-allowed transition-[background-color,color,transform] duration-150 tabular-nums active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent ${
                       isSel('AWAY_WIN')

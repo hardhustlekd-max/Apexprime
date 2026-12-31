@@ -2057,7 +2057,6 @@ class FixturesWorkerService {
 
         const marketCategory = getHistoryMarketCategory(normKey);
         const evEdge = Number((modelProb * melbetOdd - 1).toFixed(4));
-        const fairOdds = Number(Math.max(1.01, 1 / modelProb).toFixed(2));
         const impliedProb = Number((1 / melbetOdd).toFixed(4));
         const isMostLikely = Boolean(market.isMostLikely || (mostLikelyMarketKey && normKey === mostLikelyMarketKey));
 
@@ -2074,7 +2073,6 @@ class FixturesWorkerService {
           marketCategory,
           modelProb: Number(modelProb.toFixed(4)),
           melbetOdds: Number(melbetOdd.toFixed(2)),
-          fairOdds,
           impliedProb,
           evEdge,
         };
@@ -2158,7 +2156,6 @@ class FixturesWorkerService {
         odds: best.melbetOdds,
         hasScrapedOdds: true,
         evEdge: best.evEdge,
-        fairOdds: best.fairOdds,
         impliedProb: best.impliedProb,
         kellyStakeFraction: 0,
         leagueAccuracy: cand.leagueAccuracy,
@@ -2181,7 +2178,6 @@ class FixturesWorkerService {
           odds: p.melbetOdds,
           hasScrapedOdds: true,
           evEdge: p.evEdge,
-          fairOdds: p.fairOdds,
           isPositiveEV: p.evEdge > 0,
           kellyStakeFraction: 0,
         }));
@@ -2257,7 +2253,6 @@ class FixturesWorkerService {
       modelProb: Number((tip.market.probability ?? 0).toFixed(4)),
       regime: 'TOTAL_ODDS',
       melbetOdds: Number(tip.odds.toFixed(2)),
-      fairOdds: Number(tip.fairOdds.toFixed(2)),
       evEdge: Number(tip.evEdge.toFixed(4)),
       kellyFraction: 0,
       compositeScore: Number((tip.compositeScore ?? 70).toFixed(2)),

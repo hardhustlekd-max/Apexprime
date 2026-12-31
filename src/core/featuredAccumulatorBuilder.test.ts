@@ -22,7 +22,6 @@ function makePick(
   modelProb: number,
   melbetOdds: number
 ): QualifiedPredictionPick {
-  const fairOdds = Number((1 / Math.max(0.01, modelProb)).toFixed(2));
   const impliedProb = Number((1 / Math.max(1.01, melbetOdds)).toFixed(4));
   const evEdge = Number((modelProb * melbetOdds - 1).toFixed(4));
   return {
@@ -39,7 +38,6 @@ function makePick(
     marketCategory: getHistoryMarketCategory(marketKey),
     modelProb,
     melbetOdds,
-    fairOdds,
     impliedProb,
     evEdge,
   };

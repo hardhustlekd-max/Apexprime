@@ -801,7 +801,6 @@ export interface FeaturedTipComboOptionDTO {
   odds: number;
   hasScrapedOdds: boolean;
   evEdge?: number;
-  fairOdds?: number;
   isPositiveEV?: boolean;
   kellyStakeFraction?: number;
 }
@@ -897,7 +896,6 @@ export interface FeaturedTipDTO {
   odds: number;
   hasScrapedOdds: boolean;
   evEdge: number;
-  fairOdds: number;
   impliedProb: number;
   deviggedMarketProb?: number;
   rawModelProb?: number;
@@ -946,7 +944,6 @@ export interface FeaturedAccumulatorLegItem {
   deviggedMarketProb?: number;
   overround?: number;
   melbetOdds: number;
-  fairOdds: number;
   evEdge: number;
   kellyFraction: number;
   compositeScore: number;
@@ -1030,7 +1027,6 @@ export interface FeaturedTipLegRecord {
   deviggedMarketProb?: number;
   overround?: number;
   melbetOdds: number;
-  fairOdds: number;
   evEdge: number;
   kellyFraction: number;
   compositeScore: number;
@@ -1286,12 +1282,12 @@ export interface BetSelection {
   odds: number;
   /**
    * Best-pick fix 1 — true only when `odds` are real Melbet odds for this
-   * market. Fair odds (1 / probability) shown when Melbet has no price
-   * must never enter the slip: a bet at fair odds has EV = 0 by
-   * construction at a price no bookmaker offers, and settlement would pay
-   * out at that fictional price. Call sites set this; App.handleToggleSelection
-   * refuses any new add where it is not true. Absent (legacy stored
-   * selections) is treated as not-Melbet for new adds; removal is unaffected.
+   * market. A market with no Melbet price has no odds at all (there is no
+   * fair-odds fallback anymore) and must never enter the slip; settlement
+   * would pay out at a fictional price. Call sites set this;
+   * App.handleToggleSelection refuses any new add where it is not true.
+   * Absent (legacy stored selections) is treated as not-Melbet for new
+   * adds; removal is unaffected.
    */
   isMelbet?: boolean;
   matchDate?: string;
@@ -1523,7 +1519,6 @@ export interface TeamProfileModelRecord {
     kickOffTime: string;
     marketName: string;
     melbetOdds: number;
-    fairOdds: number;
     evEdge: number;
     modelProb: number;
     tier: ValueEdgeTier;
@@ -1632,7 +1627,6 @@ export interface ValueEdgeRecommendationRecord {
   modelProb: number;
   melbetOdds: number;
   impliedProb: number;
-  fairOdds: number;
   evEdge: number;
   minEvThreshold: number;
   kellyFraction: number;

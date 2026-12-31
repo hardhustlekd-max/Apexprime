@@ -1018,8 +1018,7 @@ export const FeaturedTipsEvaluationSection: React.FC<FeaturedTipsEvaluationSecti
                     <div className="flex items-center gap-1.5 mt-0.5 text-xs tabular-nums flex-wrap">
                       <span className="font-semibold text-theme-model-pick">{leg.marketName}</span>
                       <span className="text-theme-sub">
-                        ({(leg.modelProb * 100).toFixed(1)}% · Melbet @{leg.melbetOdds.toFixed(2)} · Fair @
-                        {leg.fairOdds.toFixed(2)})
+                        ({(leg.modelProb * 100).toFixed(1)}% · Melbet @{leg.melbetOdds.toFixed(2)})
                       </span>
                     </div>
                   </div>
