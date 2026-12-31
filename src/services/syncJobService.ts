@@ -229,6 +229,74 @@ export function computeFullSyncStage4TimeoutMs(
     jobStartMs + FULL_SYNC_MAX_DURATION_MS - nowMs - FULL_SYNC_COMPLETION_RESERVE_MS
   );
 }
+
+/**
+ * Map a persisted interrupted job's step onto the 1..4 stage to resume
+ * from. Legacy 8-step jobs map cleanly (rawStep 7-8 -> 4, 5-6 -> 3,
+ * 3-4 -> 2, 1-2 -> 1); new 4-stage jobs map 1:1.
+ *
+ * Resume AT the interrupted stage. A job interrupted in Stage 3
+ * (enrichment) must re-run Stage 3: that is where the odds lane and the
+ * second odds pass live, and the old code advanced it straight to
+ * Stage 4, so the resumed job never re-ran the odds lane and odds froze
+ * at the pre-interruption count (~346-351) for that sync cycle. The
+ * re-run is cheap: the odds prefetch skips fixtures with fresh cached
+ * odds, standings has a fresh-skip, and backfill rotates via its
+ * persisted cursor — only the missing work is redone.
+ */
+export function resolveResumeStep(rawStepIndex: number, totalSteps: number): number {
+  const normalizedStep =
+    totalSteps > 4
+      ? rawStepIndex >= 7
+        ? 4
+        : Math.min(4, Math.max(1, Math.ceil(rawStepIndex / 2)))
+      : Math.min(4, Math.max(1, rawStepIndex));
+  return normalizedStep;
+}
+
+/**
+ * Build the resumed state for an interrupted job (called by
+ * resumeInterruptedJobsOnBoot after the expiry / superseded /
+ * repeated-interruption guards have passed).
+ *
+ * The resumed run gets a FRESH startTime (the resume time). The 90-min
+ * watchdog, the Stage 4 budget and the inactivity reap are all measured
+ * from startTime, and keeping the ORIGINAL (pre-restart) start made a
+ * resumed Stage 4's budget collapse to the N x 600 ms floor (~601 s for
+ * N = 1,005 -> ~351 predictions at ~1.7 s/fixture) once the job was
+ * >= ~75 min old, and got the resumed job reaped outright past 90 min.
+ * The interruption was not the job's fault (a deploy restart), so the
+ * resumed run gets a fresh 90-min clock; the original start is kept in
+ * the resume log details for diagnosis. The priorResumes >= 1 guard
+ * (a twice-interrupted job fails instead of looping) is unchanged.
+ */
+export function buildResumedJobState(
+  saved: SyncJobState & { options?: Record<string, any> },
+  now: number,
+  priorResumes: number
+): { job: SyncJobState; step: number; options: Record<string, any> } {
+  const savedOptions =
+    saved.options && typeof saved.options === 'object' ? saved.options : {};
+  const nextOptions = {
+    ...savedOptions,
+    _resumedAt: now,
+    _resumeCount: priorResumes + 1,
+  };
+  const job: SyncJobState = {
+    ...saved,
+    status: 'RUNNING',
+    startTime: now,
+    resumedAt: now,
+    resumeCount: priorResumes + 1,
+    lastUpdatedAt: now,
+    currentStep:
+      saved.jobType === 'PREDICTIONS'
+        ? 'Server reconnected — resuming Calculate Predictions...'
+        : 'Server reconnected — resuming Full Data Sync...',
+  };
+  const step = resolveResumeStep(saved.stepIndex || 1, saved.totalSteps || 4);
+  return { job, step, options: nextOptions };
+}
 const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 5000;
 const DB_PERSIST_HEARTBEAT_THROTTLE_MS = 2500;
@@ -354,22 +422,8 @@ export class SyncJobService {
           continue;
         }
 
-        const nextOptions = {
-          ...savedOptions,
-          _resumedAt: now,
-          _resumeCount: priorResumes + 1,
-        };
-        const resumedJob: SyncJobState = {
-          ...saved,
-          status: 'RUNNING',
-          resumedAt: now,
-          resumeCount: priorResumes + 1,
-          lastUpdatedAt: now,
-          currentStep:
-            saved.jobType === 'PREDICTIONS'
-              ? 'Server reconnected — resuming Calculate Predictions...'
-              : 'Server reconnected — resuming Full Data Sync...',
-        };
+        const { job: resumedJob, step: resumeStep, options: nextOptions } =
+          buildResumedJobState(saved, now, priorResumes);
 
         this.jobs.set(resumedJob.id, resumedJob);
         this.abortControllers.set(resumedJob.id, new AbortController());
@@ -382,6 +436,12 @@ export class SyncJobService {
           category: resumedJob.jobType === 'PREDICTIONS' ? 'PREDICTION' : 'DATABASE',
           source: 'SyncJobService',
           message: `Auto-resuming interrupted ${resumedJob.jobType === 'PREDICTIONS' ? 'Calculate Predictions' : 'Full Data Sync'} job ${resumedJob.id} after server reconnect`,
+          details: {
+            jobId: resumedJob.id,
+            resumeStep,
+            originalStartTime: saved.startTime,
+            resumedStartTime: now,
+          },
         });
 
         setTimeout(() => {
@@ -390,17 +450,6 @@ export class SyncJobService {
               console.error(`[SyncJobService] Uncaught error resuming prediction job ${resumedJob.id}:`, err);
             });
           } else {
-            // Map both legacy 8-step and new 4-stage persisted jobs cleanly onto 1..4.
-            // Never wipe already-persisted data; if interrupted in Stage 3 (enrichment), advance to Stage 4.
-            const legacyTotal = saved.totalSteps || 4;
-            const rawStep = saved.stepIndex || 1;
-            const normalizedStep =
-              legacyTotal > 4
-                ? rawStep >= 7
-                  ? 4
-                  : Math.min(4, Math.max(1, Math.ceil(rawStep / 2)))
-                : Math.min(4, Math.max(1, rawStep));
-            const resumeStep = normalizedStep === 3 ? 4 : normalizedStep;
             this.executeJob(resumedJob.id, {
               resetDatabase: false,
               resetRawFeeds: false,
