@@ -7,7 +7,9 @@ import {
   filterFixturesByMelbetAvailabilitySnapshot,
   isFixtureGatedOutBySnapshot,
   matchFixturesToMelbet,
+  MELBET_NAME_VARIANT_PAIRS_MAX,
   MelbetAvailabilitySnapshot,
+  normalizeTeamAliasKey,
 } from './melbetAvailability.js';
 
 function fsFixture(overrides: Partial<Fixture>): Fixture {
@@ -104,7 +106,7 @@ describe('melbetAvailability matcher', () => {
 
   it('records a miss reason: name_variant when one team differs on the same date', () => {
     const fs = fsFixture({ id: 'fs_1', homeTeam: 'Arsenal', awayTeam: 'Chelsea FC' });
-    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Arsenal', awayTeam: 'Chelsea Town' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Arsenal', awayTeam: 'Liverpool' });
     const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
     assert.equal(res.notAvailable.length, 1);
     assert.equal(res.missReasons['fs_1'], 'name_variant');
@@ -188,5 +190,144 @@ describe('melbetAvailability matcher', () => {
       buildMelbetTeamDateKey('Arsenal', 'Chelsea', '2026-12-31'),
       '2026-12-31::arsenal::chelsea'
     );
+  });
+});
+
+describe('melbetAvailability name-variant fixes (2026-12-31)', () => {
+  // Pass-2 widening: affixes feedParser's TEAM_AFFIX_SET already treats as
+  // noise, but the old alias key did not strip. Each pair is a real
+  // Flashscore-vs-Melbet naming difference in that pattern class.
+  it('pass 2: Spanish/German club prefixes are stripped (UD/SD/CD/RB/TSG/VfB)', () => {
+    const cases: Array<[string, string]> = [
+      ['UD Almeria', 'Almeria'],
+      ['SD Eibar', 'Eibar'],
+      ['CD Leganes', 'Leganes'],
+      ['RB Leipzig', 'Leipzig'],
+      ['TSG Hoffenheim', 'Hoffenheim'],
+      ['VfB Stuttgart', 'Stuttgart'],
+      ['SS Lazio', 'Lazio'],
+      ['Schalke 04', 'Schalke'],
+      ['Hannover 96', 'Hannover'],
+      ['Club Brugge', 'Brugge'],
+    ];
+    for (const [a, b] of cases) {
+      assert.equal(normalizeTeamAliasKey(a), normalizeTeamAliasKey(b), `${a} vs ${b}`);
+    }
+  });
+
+  it('pass 2: generic Utd -> United, not just Man Utd', () => {
+    for (const [a, b] of [
+      ['Newcastle Utd', 'Newcastle United'],
+      ['West Ham Utd', 'West Ham United'],
+      ['Leeds Utd', 'Leeds United'],
+      ['Man U', 'Manchester United'],
+    ] as Array<[string, string]>) {
+      assert.equal(normalizeTeamAliasKey(a), normalizeTeamAliasKey(b), `${a} vs ${b}`);
+    }
+  });
+
+  it('pass 2: trailing English club suffixes are stripped (United/City/Town/Rovers/Wanderers)', () => {
+    for (const [a, b] of [
+      ['Leeds United', 'Leeds'],
+      ['Leicester City', 'Leicester'],
+      ['Luton Town', 'Luton'],
+      ['Blackburn Rovers', 'Blackburn'],
+      ['Wolverhampton Wanderers', 'Wolverhampton'],
+      ['Wolves', 'Wolverhampton'],
+      ['West Brom', 'West Bromwich Albion'],
+      ['Plymouth Argyle', 'Plymouth'],
+      ['Preston North End', 'Preston'],
+    ] as Array<[string, string]>) {
+      assert.equal(normalizeTeamAliasKey(a), normalizeTeamAliasKey(b), `${a} vs ${b}`);
+    }
+  });
+
+  it('pass 2: token synonyms and phrase aliases (St/Sporting/Betis/Munchen/Inter)', () => {
+    for (const [a, b] of [
+      ['St Pauli', 'Saint Pauli'],
+      ['Sporting Lisbon', 'Sporting CP'],
+      ['Real Betis', 'Betis'],
+      ['Bayern Munchen', 'Bayern Munich'],
+      ['Inter', 'Internazionale'],
+      ['Sp. Braga', 'Sporting Braga'],
+      ['QPR', 'Queens Park Rangers'],
+      ['Hellas Verona', 'Verona'],
+    ] as Array<[string, string]>) {
+      assert.equal(normalizeTeamAliasKey(a), normalizeTeamAliasKey(b), `${a} vs ${b}`);
+    }
+  });
+
+  it('pass 2: the ambiguous-city guard never equates two clubs from one city', () => {
+    assert.notEqual(normalizeTeamAliasKey('Manchester United'), normalizeTeamAliasKey('Manchester City'));
+    assert.notEqual(normalizeTeamAliasKey('Sheffield United'), normalizeTeamAliasKey('Sheffield Wednesday'));
+    assert.notEqual(normalizeTeamAliasKey('Bristol City'), normalizeTeamAliasKey('Bristol Rovers'));
+    assert.notEqual(normalizeTeamAliasKey('Nottingham Forest'), normalizeTeamAliasKey('Notts County'));
+    assert.notEqual(normalizeTeamAliasKey('Dundee United'), normalizeTeamAliasKey('Dundee FC'));
+    const fs = fsFixture({ id: 'fs_1', homeTeam: 'Man Utd', awayTeam: 'Arsenal' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Man City', awayTeam: 'Arsenal' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, 1);
+    assert.equal(res.missReasons['fs_1'], 'name_variant');
+  });
+
+  it('pass 5: trailing-town variant now matches (Chelsea FC vs Chelsea Town)', () => {
+    const fs = fsFixture({ id: 'fs_1', homeTeam: 'Arsenal', awayTeam: 'Chelsea FC' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Arsenal', awayTeam: 'Chelsea Town' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.availableFlashscore.length, 1);
+    assert.equal(res.notAvailable.length, 0);
+  });
+
+  it('pass 5: youth team never matches the senior side (category guard)', () => {
+    const fs = fsFixture({ id: 'fs_1', homeTeam: 'Arsenal U21', awayTeam: 'Chelsea' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Arsenal', awayTeam: 'Chelsea' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, 1);
+    assert.equal(res.missReasons['fs_1'], 'name_variant');
+  });
+
+  it('pass 5: an ambiguous pair (two aligning Melbet fixtures) stays unmatched', () => {
+    // Both Melbet rows align with the Flashscore row only via the guarded
+    // scorer (pass 2 keys differ: 'athletic_bilbao' vs 'athletic' /
+    // 'athletic_club_de_bilbao'), so the uniqueness guard must refuse to
+    // guess between them.
+    const fs = fsFixture({ id: 'fs_1', homeTeam: 'Athletic Bilbao', awayTeam: 'Real Madrid' });
+    const mb1 = mbFixture({ id: 'mb_101', homeTeam: 'Athletic Club', awayTeam: 'Real Madrid' });
+    const mb2 = mbFixture({ id: 'mb_102', homeTeam: 'Athletic Club de Bilbao', awayTeam: 'Real Madrid' });
+    const res = matchFixturesToMelbet([fs], [mb1, mb2], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, 1);
+    assert.equal(res.missReasons['fs_1'], 'name_variant');
+  });
+
+  it('records the actual name-variant pair (Flashscore vs closest Melbet fixture)', () => {
+    const fs = fsFixture({ id: 'fs_1', homeTeam: 'Arsenal', awayTeam: 'Chelsea FC' });
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Arsenal', awayTeam: 'Liverpool' });
+    const res = matchFixturesToMelbet([fs], [mb], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, 1);
+    assert.equal(res.nameVariantPairs.length, 1);
+    assert.deepEqual(res.nameVariantPairs[0], {
+      fsId: 'fs_1',
+      matchDate: '2026-12-31',
+      fsHome: 'Arsenal',
+      fsAway: 'Chelsea FC',
+      mbHome: 'Arsenal',
+      mbAway: 'Liverpool',
+      mbId: 'mb_101',
+    });
+    const snap = buildMelbetAvailabilitySnapshot(res, 1);
+    assert.equal(snap.nameVariantPairs?.length, 1);
+    assert.equal(snap.nameVariantPairs?.[0].fsId, 'fs_1');
+  });
+
+  it('caps recorded name-variant pairs at MELBET_NAME_VARIANT_PAIRS_MAX', () => {
+    const mb = mbFixture({ id: 'mb_101', homeTeam: 'Arsenal', awayTeam: 'Liverpool' });
+    const fss = Array.from({ length: MELBET_NAME_VARIANT_PAIRS_MAX + 1 }, (_, i) =>
+      fsFixture({ id: `fs_${i + 1}`, homeTeam: 'Arsenal', awayTeam: `Team${i + 1}` })
+    );
+    const res = matchFixturesToMelbet(fss, [mb], { melbetHealthy: true });
+    assert.equal(res.notAvailable.length, MELBET_NAME_VARIANT_PAIRS_MAX + 1);
+    assert.equal(res.nameVariantPairs.length, MELBET_NAME_VARIANT_PAIRS_MAX);
+    const snap = buildMelbetAvailabilitySnapshot(res, fss.length);
+    assert.equal(snap.nameVariantPairs?.length, MELBET_NAME_VARIANT_PAIRS_MAX);
   });
 });

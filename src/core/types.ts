@@ -1747,6 +1747,20 @@ export interface HydrationTask {
   updatedAt: string;
 }
 
+/** One recorded Melbet name-variant miss: the Flashscore fixture and the
+ * closest Melbet fixture on the same date sharing one team — the pair the
+ * matcher could not join. Capped (see MELBET_NAME_VARIANT_PAIRS_MAX) so
+ * the snapshot cannot grow unbounded on the Free tier. */
+export interface MelbetNameVariantPair {
+  fsId: string;
+  matchDate: string;
+  fsHome: string;
+  fsAway: string;
+  mbHome: string;
+  mbAway: string;
+  mbId?: string;
+}
+
 export interface DataCompletenessReport {
   evaluatedAt: string;
   totalUpcoming: number;
@@ -1769,6 +1783,11 @@ export interface DataCompletenessReport {
   /** Fix 3 — aggregated Melbet miss reasons for the evaluated set
    * (name_variant / date_mismatch / not_listed), from the snapshot. */
   melbetMissReasons?: Record<string, number>;
+  /** Name-variant miss pairs recorded in the snapshot (Flashscore fixture
+   * vs the closest same-date Melbet fixture sharing one team), capped at
+   * MELBET_NAME_VARIANT_PAIRS_MAX. Lets the next matcher fix be driven by
+   * real pairs instead of a bare count. */
+  melbetNameVariantPairs?: MelbetNameVariantPair[];
   /** Fix 5 (coverage 745/1495): unstarted rows excluded from the
    * prediction denominator as un-predictable leagues (friendlies, youth,
    * 3rd divisions). They stay listed; they just don't count here. */

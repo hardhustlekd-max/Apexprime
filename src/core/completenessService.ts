@@ -12,6 +12,7 @@ import {
   Fixture,
   HeadToHeadMeasurement,
   LeagueStandingTable,
+  MelbetNameVariantPair,
 } from './types.js';
 import {
   isFixtureGatedOutBySnapshot,
@@ -163,12 +164,18 @@ export class CompletenessService {
       Boolean(availabilitySnapshot) && isMelbetAvailabilitySnapshotFresh(availabilitySnapshot);
     let eligibleAndMelbetAvailableCount = 0;
     const melbetMissReasons: Record<string, number> = {};
+    let melbetNameVariantPairs: MelbetNameVariantPair[] | undefined;
     if (snapshotFreshForFunnel && availabilitySnapshot?.missReasons) {
       const unstartedIds = new Set(unstarted.map((f) => f.id));
       for (const [fid, reason] of Object.entries(availabilitySnapshot.missReasons)) {
         if (unstartedIds.has(fid)) {
           melbetMissReasons[reason] = (melbetMissReasons[reason] || 0) + 1;
         }
+      }
+      if (availabilitySnapshot.nameVariantPairs) {
+        melbetNameVariantPairs = availabilitySnapshot.nameVariantPairs.filter((p) =>
+          unstartedIds.has(p.fsId)
+        );
       }
     }
 
@@ -398,6 +405,7 @@ export class CompletenessService {
             eligibleAndMelbetAvailableCount,
             eligibleAndMelbetAvailablePct: pct(eligibleAndMelbetAvailableCount),
             melbetMissReasons,
+            ...(melbetNameVariantPairs ? { melbetNameVariantPairs } : {}),
           }
         : {}),
       unpredictableExcludedCount,
