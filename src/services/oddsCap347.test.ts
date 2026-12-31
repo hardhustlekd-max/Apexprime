@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// ODDS CAP 347 — reproduction (2026-12-31).
+// ODDS CAP 347 — reproduction (2026-12-31), and ODDS GATE REMOVAL
+// (2026-12-31, same day).
 // User report (live): Melbet odds scraping caps at ~347 odds, and a Full
 // Sync predicts only ~347 of 1,116 upcoming matches, while standalone
 // "Calculate Predictions" predicts all 1,116. The two 347s match because
@@ -27,15 +28,47 @@ import path from 'node:path';
 // engine/prefetch code but with ~89-min (predictions) / 10-min (odds)
 // budgets and no parallel Stage 3 load, so it completes.
 //
-// FIX (syncJobService.ts): both Full Sync budgets now also take the
-// remaining 90-min job watchdog (minus a reserve for the later stages)
-// when that is larger, and the per-fixture allowances are calibrated to
-// the measured costs (odds lane 400 ms -> 2,000 ms/fixture; Stage 4
-// reserve 105 s flat -> N x 2 s). The two behavioural tests below run
-// the Full Sync regimes through the REAL budget helpers and assert the
-// full set completes; against the old formulas they stored 10/30
-// predictions and 13/24 odds (the reproduction, commit 36eef51). A fast
-// arithmetic test pins the production-scale coverage directly.
+// FIRST FIX (syncJobService.ts, commit 7d3c9b0): both Full Sync budgets
+// also took the remaining 90-min job watchdog (minus a reserve for the
+// later stages) when that was larger, and the per-fixture allowances were
+// calibrated to the measured costs (odds lane 400 ms -> 2,000 ms/fixture;
+// Stage 4 reserve 105 s flat -> N x 2 s).
+//
+// WHY IT WAS STILL ~346: the odds-lane budget was still
+// min(N x 2,000 ms, remaining watchdog - Stage 4 reserve), and the
+// reserve was max(105 s, N x 2,000 ms) = ~2,004 s for N = 1,002. Once
+// the earlier stages had eaten ~50 min of the 90-min watchdog, the
+// remaining-watchdog term bound: 5,400 - 3,000 - 2,004 = 396 s ->
+// 2 x 396 / 2.3 ~= 344 fixtures. Elapsed ~50 min at the odds lane is
+// reachable (Stage 1 up to 4 min + discovery up to 15.2 min + alignment
+// 2 min + backfill up to 25 min, and job.startTime is set at job
+// creation). The first fix only moved the binding constraint from the
+// N x 400 ms term to the remaining-watchdog term. (Separately, the live
+// 346 reading at 14:18 EAT came ~6 min after the 7d3c9b0 push at 14:12
+// EAT, before a Railway deploy + Full Sync could possibly have run the
+// new code — so that reading was the old code. But the formula could
+// produce the same number, which is why the gate was removed instead
+// of re-tuned.)
+//
+// GATE REMOVAL (syncJobService.ts): the Full Sync odds lane and the
+// second odds pass no longer have any budget of their own — no lane
+// timeout, no scope deadline. The prefetch runs until every
+// Melbet-available fixture has been attempted and stops only on job
+// termination (the 90-min watchdog abort, user cancel, scraping/SQLite
+// off) or its own rate-limit breaker / origin cooling. The 90-min
+// watchdog and the memory governor stay the safety net. The two
+// behavioural tests below run the Full Sync regimes with NO deadline
+// and assert the full set completes; the arithmetic test pins Stage 4
+// (which keeps its budget — it is not the odds gate).
+//
+// These tests run the REAL recalculateUpcomingFromDbInChunks and the REAL
+// prefetchOddsForUpcomingFixtures against a fresh temp DB (real schema via
+// initSqliteSchema), with stubbed network that reproduces the production
+// per-fixture costs (slow empty H2H fetch; today-only top listing + slow
+// per-fixture GetGameZip). At small N the binding term of each production
+// budget formula is used (the 300 s floor is irrelevant at production
+// N ~= 1,000, where N x 600 ms = ~601 s > 300 s), so the test exercises
+// the same truncation at small scale.
 //
 // These tests run the REAL recalculateUpcomingFromDbInChunks and the REAL
 // prefetchOddsForUpcomingFixtures against a fresh temp DB (real schema via
@@ -70,11 +103,10 @@ async function loadApp() {
   const { melbetOddsService }: any = await import('./melbetOddsService.js');
   const { enableScrapingManually }: any = await import('../core/scrapingGate.js');
   const {
-    computeFullSyncOddsLaneTimeoutMs,
     computeFullSyncStage4TimeoutMs,
   }: any = await import('./syncJobService.js');
   enableScrapingManually();
-  loaded = { sqliteClient, db, predictionsDb, ServerEngine, flashscoreScraperService, melbetOddsService, computeFullSyncOddsLaneTimeoutMs, computeFullSyncStage4TimeoutMs };
+  loaded = { sqliteClient, db, predictionsDb, ServerEngine, flashscoreScraperService, melbetOddsService, computeFullSyncStage4TimeoutMs };
   return loaded;
 }
 
@@ -244,8 +276,8 @@ test('cap-347: Full Sync Stage 4 budget truncates predictions, standalone budget
   }
 });
 
-test('cap-347: Full Sync odds lane budget truncates odds, standalone budget completes them', async () => {
-  const { db, melbetOddsService, computeFullSyncOddsLaneTimeoutMs } = await loadApp();
+test('cap-347: Full Sync odds lane fetches odds for ALL fixtures (no gate), like standalone', async () => {
+  const { db, melbetOddsService } = await loadApp();
   const N = 24;
   // Production per-fixture cost of the GetGameZip fallback: ~2.3 s live
   // (large countevents=2500 JSON, parsed on a loaded 1 vCPU). The stub
@@ -311,20 +343,19 @@ test('cap-347: Full Sync odds lane budget truncates odds, standalone budget comp
   try {
     const countOdds = (ids: string[]) => db.getMelbetOddsFixtureIds(ids).size;
 
-    // --- Full Sync odds lane regime ---
-    // syncJobService.ts Stage 3 odds-lane budget, via the REAL helper
-    // (computeFullSyncOddsLaneTimeoutMs): up to N x 2 s, bounded by the
-    // remaining watchdog minus the Stage 4 reserve. Before the fix this
-    // was min(max(90_000, N * 400), remaining) — at production N ~= 1,002
-    // the N * 400 term bound (~400 s) and the lane stored ~347 odds;
-    // with the fixed budget the same lane must complete. (The
-    // reproduction run against the old formula stored 13/24.)
+    // --- Full Sync odds lane regime (NO gate any more) ---
+    // syncJobService.ts Stage 3 odds lane: no lane timeout, no scope
+    // deadline — the prefetch runs until every candidate is attempted
+    // and stops only on job termination or its own rate-limit breaker.
+    // Before the gate removal this regime used the REAL budget helper
+    // (computeFullSyncOddsLaneTimeoutMs): at production N ~= 1,002 the
+    // old N x 400 ms formula stored 13/24 here, and the 7d3c9b0 formula
+    // still stored only ~344/1,002 when the lane started ~50 min into
+    // the job (remaining watchdog - Stage 4 reserve = 396 s). The
+    // requirement: odds coverage must match availability, whatever
+    // time has elapsed since the job started.
     currentFixtures = makeOddsFixtures('mb_cap347');
     const fullSyncIds = currentFixtures.map((f: any) => f.id);
-    const fullSyncBudgetMs = computeFullSyncOddsLaneTimeoutMs(N, Date.now());
-    const fullSyncDeadline = Date.now() + fullSyncBudgetMs;
-    const fullSyncController = new AbortController();
-    setTimeout(() => fullSyncController.abort(), fullSyncBudgetMs);
     const fullSyncFetched = await melbetOddsService.prefetchOddsForUpcomingFixtures(
       currentFixtures,
       0,
@@ -332,11 +363,32 @@ test('cap-347: Full Sync odds lane budget truncates odds, standalone budget comp
       undefined,
       {
         skipPredictionSync: true,
-        shouldStop: () => Date.now() >= fullSyncDeadline,
-        signal: fullSyncController.signal,
+        shouldStop: () => false,
       }
     );
     const fullSyncOddsStored = countOdds(fullSyncIds);
+
+    // --- Full Sync odds lane, late-start variant ---
+    // The job "started" 50 min ago. Before the gate removal this is
+    // exactly when the remaining-watchdog term bound the lane to ~396 s
+    // (~344/1,002 odds). With no gate there is no budget to compute, so
+    // a late start changes nothing: the lane still completes.
+    currentFixtures = makeOddsFixtures('mb_cap347_late');
+    currentFixtures.forEach((f: any, i: number) => {
+      f.id = `mb_${9200001 + i}`;
+    });
+    const lateIds = currentFixtures.map((f: any) => f.id);
+    const lateFetched = await melbetOddsService.prefetchOddsForUpcomingFixtures(
+      currentFixtures,
+      0,
+      3,
+      undefined,
+      {
+        skipPredictionSync: true,
+        shouldStop: () => false,
+      }
+    );
+    const lateOddsStored = countOdds(lateIds);
 
     // --- Standalone Calculate Predictions regime ---
     // predictionJobs.ts odds hydration: 10-min timeout, no scope
@@ -363,7 +415,17 @@ test('cap-347: Full Sync odds lane budget truncates odds, standalone budget comp
     assert.equal(
       fullSyncOddsStored,
       N,
-      `Full Sync odds lane must fetch odds for all ${N} Melbet-available fixtures like standalone, but only ${fullSyncOddsStored} were stored under its budget`
+      `Full Sync odds lane must fetch odds for all ${N} Melbet-available fixtures like standalone, but only ${fullSyncOddsStored} were stored`
+    );
+    assert.equal(
+      lateFetched,
+      N,
+      `Full Sync odds lane starting 50 min into the job must still fetch odds for all ${N} fixtures (no gate), but only ${lateFetched} were fetched`
+    );
+    assert.equal(
+      lateOddsStored,
+      N,
+      `Full Sync odds lane starting 50 min into the job must still store odds for all ${N} fixtures (no gate), but only ${lateOddsStored} were stored`
     );
   } finally {
     (melbetOddsService as any).getTopListingGames = origTopListing;
@@ -371,8 +433,8 @@ test('cap-347: Full Sync odds lane budget truncates odds, standalone budget comp
   }
 });
 
-test('cap-347: Full Sync budgets cover a production-scale set at measured per-fixture costs', async () => {
-  const { computeFullSyncOddsLaneTimeoutMs, computeFullSyncStage4TimeoutMs } = await loadApp();
+test('cap-347: Stage 4 budget covers a production-scale set at measured per-fixture costs', async () => {
+  const { computeFullSyncStage4TimeoutMs } = await loadApp();
   // Live scale on 2026-12-31: 1,002 Melbet-available of 1,116 upcoming.
   const N = 1002;
   const jobStartMs = Date.now();
@@ -385,28 +447,43 @@ test('cap-347: Full Sync budgets cover a production-scale set at measured per-fi
     `Stage 4 budget ${stage4Fresh} ms must cover ${N} fixtures at ~1.7 s each`
   );
 
-  // Odds lane: the GetGameZip fallback costs ~2.3 s per fixture at the
-  // low-memory concurrency of 2, so the lane's fixture capacity is
-  // 2 x budget / 2.3 s; it must cover the whole set.
-  const oddsFresh = computeFullSyncOddsLaneTimeoutMs(N, jobStartMs, jobStartMs);
-  assert.ok(
-    (2 * oddsFresh) / 2300 >= N,
-    `odds lane budget ${oddsFresh} ms at concurrency 2 must cover ${N} fixtures at ~2.3 s each`
-  );
-
-  // A sync whose Stage 2 took 15 min (typical) must still leave both
-  // steps enough room inside the 90-min watchdog.
+  // A sync whose Stage 2 took 15 min (typical) must still leave Stage 4
+  // enough room inside the 90-min watchdog.
   const lateNowMs = jobStartMs + 15 * 60_000;
   const stage4Late = computeFullSyncStage4TimeoutMs(N, jobStartMs, lateNowMs);
   assert.ok(stage4Late >= N * 1700, `late Stage 4 budget ${stage4Late} ms must still cover ${N} x 1.7 s`);
-  const oddsLate = computeFullSyncOddsLaneTimeoutMs(N, jobStartMs, lateNowMs);
-  assert.ok(
-    (2 * oddsLate) / 2300 >= N,
-    `late odds lane budget ${oddsLate} ms at concurrency 2 must still cover ${N} x 2.3 s`
-  );
 
-  // Regression guard: the old formulas fail these same assertions
-  // (601 s < 1,703 s; 400 s lane -> 2 x 400 / 2.3 ~= 348 < 1,002).
+  // Regression guard: the old formula fails this same assertion
+  // (601 s < 1,703 s).
   assert.ok(Math.max(300_000, N * 600) < N * 1700, 'sanity: old Stage 4 formula is the truncating one');
-  assert.ok((2 * (N * 400)) / 2300 < N, 'sanity: old odds lane formula is the truncating one');
+
+  // The odds lane has NO budget any more (gate removed 2026-12-31), so
+  // there is no odds-lane helper to pin here — the behavioural test
+  // above proves the lane completes all fixtures with no deadline, at
+  // any job age. (The old odds-lane formula, N x 400 ms, covered only
+  // 2 x 400 / 2.3 ~= 348 of 1,002; the 7d3c9b0 formula still covered
+  // only ~344 when the lane started ~50 min into the job.)
+});
+
+test('cap-347-still: no odds-lane budget exists any more (gate removed)', async () => {
+  // Regression guard for the gate removal: the odds-lane budget helper
+  // and the Stage 4 reserve it depended on must not exist — if either
+  // is reintroduced, the lane can truncate again. (The 7d3c9b0 formula
+  // still capped odds at ~344/1,002 when the lane started ~50 min into
+  // the job: 5,400 - 3,000 elapsed - 2,004 reserve = 396 s ->
+  // 2 x 396 / 2.3 ~= 344 fixtures — proven by the reproduction test
+  // that failed before the removal, commit b9d0646.) The behavioural
+  // test above proves the lane completes all fixtures with no deadline
+  // at any job age.
+  const syncJobService: any = await import('./syncJobService.js');
+  assert.equal(
+    syncJobService.computeFullSyncOddsLaneTimeoutMs,
+    undefined,
+    'computeFullSyncOddsLaneTimeoutMs must not exist — the odds lane has no budget'
+  );
+  assert.equal(
+    syncJobService.fullSyncStage4ReserveMs,
+    undefined,
+    'fullSyncStage4ReserveMs must not exist — it only fed the odds-lane budget'
+  );
 });
