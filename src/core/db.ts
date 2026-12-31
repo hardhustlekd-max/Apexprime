@@ -1790,6 +1790,38 @@ export class FootballDB {
     };
   }
 
+  /**
+   * ESPN backfill dedupe: `date|home|away` keys (lower-cased, both
+   * orientations) for a league's historical rows since a date. Uses the
+   * (div, match_date) index, so one cheap query per league — lets the ESPN
+   * sync skip matches Flashscore already archived instead of storing the
+   * same match twice under a different id (which would double-weight it
+   * in Elo / depth counts).
+   */
+  getHistoricalMatchKeysForLeague(div: string, sinceDate: string): Set<string> {
+    const keys = new Set<string>();
+    if (!isSqliteEnabled() || !div) return keys;
+    try {
+      const rows = sqliteDb
+        .prepare(
+          `SELECT match_date, home_team, away_team FROM historical_matches
+           WHERE LOWER(div) = LOWER(?) AND match_date >= ?`
+        )
+        .all(div, sinceDate) as Array<{ match_date: string; home_team: string; away_team: string }>;
+      for (const r of rows) {
+        const d = String(r.match_date || '').slice(0, 10);
+        const h = String(r.home_team || '').toLowerCase().trim();
+        const a = String(r.away_team || '').toLowerCase().trim();
+        if (!d || !h || !a) continue;
+        keys.add(`${d}|${h}|${a}`);
+        keys.add(`${d}|${a}|${h}`);
+      }
+    } catch (err: any) {
+      console.error('[FootballDB] Error getting historical match keys for league:', err?.message);
+    }
+    return keys;
+  }
+
   getSettings(): EngineSettings {
     if (!isSqliteEnabled()) {
       return { ...DEFAULT_ENGINE_SETTINGS };

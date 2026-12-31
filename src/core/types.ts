@@ -1270,7 +1270,7 @@ export interface LeagueStandingTable {
   season?: string;
   tournamentId?: string;
   updatedAt: string;
-  source: 'FLASHSCORE_SCRAPED';
+  source: 'FLASHSCORE_SCRAPED' | 'ESPN';
   table: LeagueStandingEntry[];
   groups?: LeagueStandingGroup[];
 }

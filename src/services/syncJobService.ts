@@ -9,6 +9,7 @@ import {
 import { authDb } from '../core/authDb.js';
 import { isScrapingEnabled } from '../core/scrapingGate.js';
 import { flashscoreScraperService } from './flashscoreScraperService.js';
+import { syncEspnLeagues } from './espnSyncService.js';
 import { melbetOddsService } from './melbetOddsService.js';
 import { ServerEngine } from '../core/serverEngine.js';
 import { fixturesWorkerService } from './fixturesWorkerService.js';
@@ -1787,6 +1788,64 @@ export class SyncJobService {
               standPartial ? 'warn' : 'done',
               true
             );
+            emitStage3Progress();
+          }
+
+          // B1.5. ESPN standings + history backfill — after Flashscore
+          // standings (ESPN only fills leagues Flashscore left thin) and
+          // before H2H, so the backfilled history is already in
+          // historical_matches when H2H is derived from it. Same
+          // Melbet-gated league set as standings; 10-min watchdog; never
+          // fails the sync (errors are logged, step reports warn/done).
+          if (!this.isTerminated(jobId)) {
+            this.recordStepAction(jobId, 3, 'espn', 'ESPN standings & history backfill', 'running', true);
+            const espnSoftTimeoutMs = 10 * 60 * 1000;
+            const espnScope = createScopedController(espnSoftTimeoutMs, 'ESPN sync deadline reached');
+            const espnRes = await this.runStepWithTimeout(
+              jobId,
+              'ESPN standings & history',
+              espnSoftTimeoutMs + 5_000,
+              () =>
+                syncEspnLeagues({
+                  upcoming,
+                  ...(availableLeagueCodes ? { onlyLeagueCodes: availableLeagueCodes } : {}),
+                  shouldStop: () => this.isTerminated(jobId) || Date.now() >= espnScope.deadlineMs,
+                  deadlineAtMs: espnScope.deadlineMs,
+                })
+            )
+              .catch((err: any) => {
+                if (this.isTerminated(jobId)) {
+                  return {
+                    leaguesAttempted: 0,
+                    standingsSaved: 0,
+                    standingsSkippedFresh: 0,
+                    historyInserted: 0,
+                    historySkippedFresh: 0,
+                    skippedUnavailable: 0,
+                    errors: [] as string[],
+                  };
+                }
+                logSyncError('ERROR', 'SCRAPER', 'Stage 3 ESPN Sync', err, {});
+                return {
+                  leaguesAttempted: 0,
+                  standingsSaved: 0,
+                  standingsSkippedFresh: 0,
+                  historyInserted: 0,
+                  historySkippedFresh: 0,
+                  skippedUnavailable: 0,
+                  errors: [String(err?.message || err)],
+                };
+              })
+              .finally(() => espnScope.cleanup());
+            this.recordStepAction(
+              jobId,
+              3,
+              'espn',
+              `ESPN: ${espnRes.standingsSaved} standings saved, ${espnRes.historyInserted} history matches (${espnRes.leaguesAttempted} leagues)`,
+              espnRes.errors.length > 0 ? 'warn' : 'done',
+              true
+            );
+            laneSummaries.fs = `espn ${espnRes.standingsSaved}s/${espnRes.historyInserted}h`;
             emitStage3Progress();
           }
 
