@@ -32,6 +32,7 @@ import {
   runChunkedLane,
   SYNC_CHUNK_PREDICTION_SIZE,
 } from './syncChunks.js';
+import { sharedHostRateLimiter } from './hostRateLimiter.js';
 import {
   filterFixturesByMelbetAvailabilitySnapshot,
   isFixtureGatedOutBySnapshot,
@@ -1215,6 +1216,15 @@ export class SyncJobService {
     };
 
     loggerService.setSyncVerboseMode(true);
+
+    // SYNC STALL 120s (2026-12-31): paced activity keeps the job
+    // heartbeat alive. Every paced fetch and every <=10 s slice of a
+    // long pacer wait ticks lastUpdatedAt, so a long paced lane (e.g.
+    // Stage 2's archive crawl inside syncHistoricalData) can never
+    // look stalled to the 120 s inactivity watchdog. Installed here so
+    // every entry point (fresh start, boot resume, watchdog resume)
+    // gets it; cleared in the finally below.
+    sharedHostRateLimiter.setActivityListener(() => this.touchHeartbeat(jobId));
 
     const logSyncError = (
       level: 'WARN' | 'ERROR',
@@ -2845,6 +2855,9 @@ export class SyncJobService {
       }
     } finally {
       loggerService.setSyncVerboseMode(false);
+      // Stop paced activity from ticking this job's heartbeat now that
+      // the job has ended (a later job installs its own listener).
+      sharedHostRateLimiter.setActivityListener(null);
       this.abortControllers.delete(jobId);
       const currentJob = this.jobs.get(jobId);
       if (currentJob && (currentJob.status === 'RUNNING' || currentJob.status === 'PENDING')) {
@@ -2869,6 +2882,11 @@ export class SyncJobService {
       source: 'SyncJobService',
       message: `Initiating pure database prediction update job ${jobId} (resetData=${options.resetData}, zero external scraper calls)`,
     });
+
+    // SYNC STALL 120s (2026-12-31): same paced-activity heartbeat as
+    // executeJob — the prediction job's odds/H2H hydration lanes are
+    // paced too, and must not look stalled either. Cleared in finally.
+    sharedHostRateLimiter.setActivityListener(() => this.touchHeartbeat(jobId));
 
     try {
       if (!isSqliteEnabled() || this.isTerminated(jobId)) return;
@@ -3373,6 +3391,9 @@ export class SyncJobService {
         this.persistJobState(currentJob, true);
       }
     } finally {
+      // Stop paced activity from ticking this job's heartbeat now that
+      // the job has ended (a later job installs its own listener).
+      sharedHostRateLimiter.setActivityListener(null);
       this.abortControllers.delete(jobId);
       const currentJob = this.jobs.get(jobId);
       if (currentJob && (currentJob.status === 'RUNNING' || currentJob.status === 'PENDING')) {

@@ -437,3 +437,72 @@ test('abort signal: a waiting acquire rejects instead of hanging', async () => {
   assert.equal((waiting.error() as Error)?.name, 'AbortError');
   r1();
 });
+
+// SYNC STALL 120s (2026-12-31) — the first Full Sync after the 263158c
+// push died at 137 s elapsed / 120 s inactive in Stage 2, lane-fs-sched,
+// inside syncHistoricalData's archive crawl: 29 marquee leagues x (1
+// archive page + up to 3 season pages) = ~116 paced requests to
+// www.flashscore.com at ~1 req/s (plus 8 day feeds on the same host) =
+// ~140 s of fetching with ZERO job progress/heartbeat updates, so the
+// 120 s inactivity watchdog fired. The pacer must report activity — on
+// every completed fetch AND at least every 10 s during a long wait — so
+// a paced lane can never look stalled. These tests FAIL before the fix
+// (setActivityListener does not exist yet).
+
+test('activity listener: called when a paced fetch completes', async () => {
+  const clock = createClock();
+  const limiter = new HostRateLimiter({ now: clock.now, sleep: clock.sleep, random: () => 0 });
+  const calls: number[] = [];
+  limiter.setActivityListener(() => calls.push(clock.now()));
+  const res = await runClocked(
+    limiter.pacedFetch('https://www.flashscore.com/x/feed/a', {}, { fetchImpl: async () => okResponse() }),
+    clock
+  );
+  assert.equal(res.status, 200);
+  assert.ok(calls.length >= 1, `activity listener should fire on a completed fetch, got ${calls.length} calls`);
+});
+
+test('activity listener: archive-crawl shape — 130 paced fetches take >120s of virtual time and the listener fires throughout', async () => {
+  const clock = createClock();
+  const limiter = new HostRateLimiter({ now: clock.now, sleep: clock.sleep, random: () => 0 });
+  const calls: number[] = [];
+  limiter.setActivityListener(() => calls.push(clock.now()));
+  const fetchImpl = async (): Promise<Response> => okResponse();
+  for (let i = 0; i < 130; i++) {
+    const res = await runClocked(
+      limiter.pacedFetch('https://www.flashscore.com/x/feed/a', {}, { fetchImpl }),
+      clock
+    );
+    assert.equal(res.status, 200);
+  }
+  // The crawl shape alone exceeds the 120 s inactivity window — that is
+  // the live stall, reproduced in virtual time.
+  assert.ok(clock.now() > 120_000, `130 paced fetches should take >120s virtual, took ${clock.now()}ms`);
+  assert.ok(calls.length >= 130, `listener should fire per fetch, got ${calls.length} calls`);
+  let maxGap = 0;
+  for (let i = 1; i < calls.length; i++) maxGap = Math.max(maxGap, calls[i]! - calls[i - 1]!);
+  assert.ok(maxGap <= 10_000, `activity ticks should be at most 10s apart, max gap ${maxGap}ms`);
+});
+
+test('activity listener: called at least every 10s during a long Retry-After wait', async () => {
+  const clock = createClock();
+  const limiter = new HostRateLimiter({ now: clock.now, sleep: clock.sleep, random: () => 0 });
+  const calls: number[] = [];
+  limiter.setActivityListener(() => calls.push(clock.now()));
+  let n = 0;
+  const fetchImpl = async (): Promise<Response> => {
+    n++;
+    if (n === 1) return statusResponse(429, { 'retry-after': '300' });
+    return okResponse();
+  };
+  const res = await runClocked(
+    limiter.pacedFetch('https://www.flashscore.com/x/feed/a', {}, { fetchImpl, maxAttempts: 2 }),
+    clock
+  );
+  assert.equal(res.status, 200);
+  assert.equal(n, 2, 'fetch retried once after the 300s Retry-After');
+  assert.ok(calls.length > 1, `listener should fire repeatedly during a 300s wait, got ${calls.length} calls`);
+  let maxGap = 0;
+  for (let i = 1; i < calls.length; i++) maxGap = Math.max(maxGap, calls[i]! - calls[i - 1]!);
+  assert.ok(maxGap <= 10_000, `activity ticks during a long wait must be at most 10s apart, max gap ${maxGap}ms`);
+});

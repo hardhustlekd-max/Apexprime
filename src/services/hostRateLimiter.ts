@@ -21,6 +21,11 @@
  *     calling lane stops (its remaining work is retried on the next sync).
  *   - A 429 pauses the WHOLE host (every worker for that domain), not
  *     just the failed request.
+ *   - Activity reporting: every granted slot, every released slot
+ *     (fetch finished) and every <=10 s slice of a long wait fires the
+ *     onActivity callback. The sync job registers its heartbeat there,
+ *     so a long paced lane can never look stalled to the 120 s
+ *     inactivity watchdog (SYNC STALL 120s, 2026-12-31).
  *
  * CRITICAL — pacing is a RATE, not a cap. Nothing is skipped, truncated
  * or dropped because of pacing: every fixture is still attempted, just
@@ -43,6 +48,15 @@ export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_CAP_MS = 30_000;
 export const BACKOFF_MAX_ATTEMPTS = 5; // total attempts per request
 export const RETRY_AFTER_DEFER_MS = 600_000; // >600 s → defer the job
+/**
+ * Long pacer waits are reported at least this often (10 s): a paced lane
+ * that sleeps out a Retry-After / host pause / backoff must never look
+ * stalled to the 120 s inactivity watchdog (see SYNC STALL 120s,
+ * 2026-12-31 — Stage 2's archive crawl went 120 s silent and the job
+ * was killed mid-crawl). 10 s is far inside the 120 s window and far
+ * outside any real fetch cadence, so ticks are cheap.
+ */
+export const ACTIVITY_TICK_MS = 10_000;
 
 const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
@@ -129,6 +143,14 @@ export interface HostRateLimiterOptions {
   backoffCapMs?: number;
   maxAttempts?: number;
   deferAfterMs?: number;
+  /**
+   * Fired on paced activity: every completed fetch attempt, every
+   * granted slot, and at least every ACTIVITY_TICK_MS during a long
+   * wait. The sync job registers its heartbeat here so a paced lane
+   * can never look stalled. Must be cheap; a throwing listener is
+   * swallowed and never breaks pacing.
+   */
+  onActivity?: () => void;
 }
 
 interface HostState {
@@ -168,6 +190,7 @@ export class HostRateLimiter {
   private readonly backoffCapMs: number;
   readonly maxAttempts: number;
   private readonly deferAfterMs: number;
+  private onActivity: (() => void) | null;
   private readonly hosts = new Map<string, HostState>();
 
   constructor(options: HostRateLimiterOptions = {}) {
@@ -181,6 +204,45 @@ export class HostRateLimiter {
     this.backoffCapMs = options.backoffCapMs ?? BACKOFF_CAP_MS;
     this.maxAttempts = options.maxAttempts ?? BACKOFF_MAX_ATTEMPTS;
     this.deferAfterMs = options.deferAfterMs ?? RETRY_AFTER_DEFER_MS;
+    this.onActivity = options.onActivity ?? null;
+  }
+
+  /**
+   * Register (or clear with null) the activity callback — see the
+   * onActivity option. The sync job installs its heartbeat here while
+   * a job runs and clears it when the job ends.
+   */
+  setActivityListener(fn: (() => void) | null): void {
+    this.onActivity = fn;
+  }
+
+  /** Fire the activity callback; a throwing listener never breaks pacing. */
+  private notifyActivity(): void {
+    const fn = this.onActivity;
+    if (!fn) return;
+    try {
+      fn();
+    } catch {
+      // A heartbeat must never break pacing.
+    }
+  }
+
+  /**
+   * Sleep in slices of at most ACTIVITY_TICK_MS, reporting activity
+   * after each slice — a long Retry-After / host-pause / backoff wait
+   * ticks the job heartbeat every <=10 s instead of going silent for
+   * minutes. Sleeps shorter than the tick stay a single sleep (the
+   * existing sleep-duration assertions in the tests still hold).
+   */
+  private async sleepWithActivity(ms: number, signal?: AbortSignal): Promise<void> {
+    let remaining = ms;
+    while (remaining > 0) {
+      throwIfAborted(signal);
+      const chunk = Math.min(remaining, ACTIVITY_TICK_MS);
+      await this.sleep(chunk, signal);
+      remaining -= chunk;
+      this.notifyActivity();
+    }
   }
 
   private hostState(host: string): HostState {
@@ -238,6 +300,8 @@ export class HostRateLimiter {
     const state = this.hostState(hostOf(url));
 
     // 1. Whole-host 429 pause: wait it out when short, defer when long.
+    // The wait reports activity at least every ACTIVITY_TICK_MS so a
+    // long server-demanded pause never looks like a stalled job.
     for (;;) {
       throwIfAborted(signal);
       const remaining = state.pausedUntil - this.now();
@@ -245,7 +309,7 @@ export class HostRateLimiter {
       if (remaining > this.deferAfterMs) {
         throw new HostDeferredError(hostOf(url), remaining);
       }
-      await this.sleep(remaining, signal);
+      await this.sleepWithActivity(remaining, signal);
     }
 
     // 2. Fixed-interval spacing: request STARTS are ≥ interval apart
@@ -255,7 +319,7 @@ export class HostRateLimiter {
       throwIfAborted(signal);
       const delay = state.nextAllowedAt - this.now();
       if (delay <= 0) break;
-      await this.sleep(delay, signal);
+      await this.sleepWithActivity(delay, signal);
     }
 
     // 3. Concurrency slot (max 2 in flight per host).
@@ -293,12 +357,18 @@ export class HostRateLimiter {
     state.nextAllowedAt =
       Math.max(state.nextAllowedAt, startAt) + this.intervalMs * (1 + this.randomFn() * this.jitterMax);
     state.inFlight += 1;
+    // A granted slot is paced activity (a request is about to start).
+    this.notifyActivity();
 
     let released = false;
     return () => {
       if (released) return;
       released = true;
       state.inFlight -= 1;
+      // Releasing the slot means the request finished — paced activity.
+      // (Melbet's raw fetch goes through acquire/release directly, so
+      // this is its fetch-completion tick.)
+      this.notifyActivity();
       const next = state.waiters.shift();
       if (next) next.resolve();
     };
@@ -341,14 +411,14 @@ export class HostRateLimiter {
           this.pauseHost(url, this.now() + (retryAfterMs ?? this.backoffMs(attempt)));
           if (attempt + 1 < maxAttempts) {
             const waitMs = Math.max(retryAfterMs ?? 0, this.backoffMs(attempt));
-            await this.sleep(waitMs, signal);
+            await this.sleepWithActivity(waitMs, signal);
             continue;
           }
           return res;
         }
         if (isRetryableStatus(res.status)) {
           if (attempt + 1 < maxAttempts) {
-            await this.sleep(this.backoffMs(attempt), signal);
+            await this.sleepWithActivity(this.backoffMs(attempt), signal);
             continue;
           }
           return res;
@@ -361,7 +431,7 @@ export class HostRateLimiter {
         throwIfAborted(signal);
         lastError = err;
         if (attempt + 1 < maxAttempts) {
-          await this.sleep(this.backoffMs(attempt), signal);
+          await this.sleepWithActivity(this.backoffMs(attempt), signal);
           continue;
         }
         throw err;
