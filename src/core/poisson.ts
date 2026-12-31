@@ -2234,10 +2234,10 @@ export class ApexEngine {
           const aSideScore = sideLabel ? teamMatchScore(sideLabel, awayTeam) : 0;
           const homeHit = sideLabel
             ? (hSideScore >= 65 && hSideScore >= aSideScore)
-            : valLower.includes(homeTeam.toLowerCase());
+            : valLower.includes((homeTeam || '').toLowerCase());
           const awayHit = sideLabel
             ? (aSideScore >= 65 && aSideScore > hSideScore)
-            : valLower.includes(awayTeam.toLowerCase());
+            : valLower.includes((awayTeam || '').toLowerCase());
 
           if (homeHit) {
             const { gkCount, dfCount, fwCount, mfCount, totalTokens } = parsePositionImpact(playerListVal);
@@ -2401,8 +2401,8 @@ export class ApexEngine {
       eloIsAlreadyCausal?: boolean;
       /** Fix 6 — extra shrinkage (0–0.9) pulling attack/defence strengths
        * toward the league average (1.0) for thin-data fixtures. 0 =
-       * off (default); the gate in serverEngine passes
-       * (6 − minDepth) × 0.1 for depth 2–5. */
+       * off (default); serverEngine passes (6 − minDepth) × 0.1 for
+       * depth 0–5 below the former 70% bar. */
       thinDataShrinkage?: number;
     }
   ): { prediction: PoissonPrediction; homeStats: TeamStatsSummary; awayStats: TeamStatsSummary } {

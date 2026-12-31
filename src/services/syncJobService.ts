@@ -2317,7 +2317,7 @@ export class SyncJobService {
                 level: 'INFO',
                 category: 'PREDICTION',
                 source: 'SyncJob',
-                message: `Stage 4 skip reasons: ${predResult.skippedCount} skipped of ${predResult.predictedCount + predResult.skippedCount} — ${predResult.skipReasons.below70Score} <70% data, ${predResult.skipReasons.missingTeamHistory} missing team history/standings, ${predResult.skipReasons.missingMetadata} missing metadata, ${predResult.skipReasons.errors} errors, ${predResult.skipReasons.multiCause} multi-cause, ${melbetGatedOutCount} not on Melbet`,
+                message: `Stage 4 skip reasons: ${predResult.skippedCount} skipped of ${predResult.predictedCount + predResult.skippedCount} — ${predResult.skipReasons.missingMetadata} missing metadata, ${predResult.skipReasons.errors} errors, ${melbetGatedOutCount} not on Melbet`,
                 details: {
                   jobId,
                   predictedCount: predResult.predictedCount,

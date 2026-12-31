@@ -945,9 +945,14 @@ export function calculatePredictionMarkets(
       : 0;
     const failsOuGate = selectedIsGoalTotal && p < leagueOuMinProb;
     const failsDepthGate =
-      inferredMinDepth < 2 ||
-      (!hasCorroboration && inferredMinDepth < activeRule.minTeamDepth) ||
-      (selectedIsStraight1X2 && inferredMinDepth < activeRule.minTeamDepth);
+      // 70% gate removed (2026-12-31): thin-data fixtures (depth 0–5,
+      // shrunk toward the league average) are predicted, not skipped,
+      // so the depth gate must not force them to SKIP here — the
+      // thin-data cap below demotes them to LOW instead.
+      !isThinData &&
+      (inferredMinDepth < 2 ||
+        (!hasCorroboration && inferredMinDepth < activeRule.minTeamDepth) ||
+        (selectedIsStraight1X2 && inferredMinDepth < activeRule.minTeamDepth));
 
     const selectedDeviggedProb = deviggedMarketProb(mostLikelyMarket.key);
     const marketDivergenceGap =
@@ -1040,7 +1045,17 @@ export function calculatePredictionMarkets(
     ) {
       convictionTier = 'HIGH';
       selectionReason = `Strong ${(p * 100).toFixed(1)}% calibrated edge (${activeRule.tierLabel}, depth=${inferredMinDepth})`;
-    } else if (inferredMinDepth >= 2 && p >= minMediumProb && clampedScore >= minSkipFloor) {
+    } else if (
+      (inferredMinDepth >= 2 || isThinData) &&
+      p >= minMediumProb &&
+      // 70% gate removed (2026-12-31): thin-data fixtures are predicted,
+      // not skipped, so the score floor must not keep them at SKIP — the
+      // score is low precisely because the data is thin (depth penalties
+      // already drag it down), and the thin-data safeguards are the LOW
+      // cap below plus the doubled EV bar, not this floor. The probability
+      // floor and all the other gates above still apply.
+      (clampedScore >= minSkipFloor || isThinData)
+    ) {
       convictionTier = 'MEDIUM';
       selectionReason = `Actionable ${(p * 100).toFixed(1)}% edge clearing ${activeRule.tierLabel} >=${Math.round(minMediumProb * 100)}% floor`;
     } else {
@@ -1048,8 +1063,10 @@ export function calculatePredictionMarkets(
       selectionReason = `Below ${activeRule.tierLabel} >=${Math.round(minMediumProb * 100)}% floor (${(p * 100).toFixed(1)}%, depth=${inferredMinDepth}); Skip advised`;
     }
 
-    // Fix 6: thin-data predictions never reach ELITE/HIGH (or MEDIUM) —
-    // cap at LOW. SKIP stays SKIP (no pick either way).
+    // Fix 6: thin-data predictions never stay ELITE/HIGH/MEDIUM — the
+    // MEDIUM slot above is reachable on probability/score merit even at
+    // depth 0–1, but the cap demotes it to LOW here. SKIP stays SKIP
+    // (no pick either way) when the probability or score floor fails.
     if (isThinData && convictionTier !== 'SKIP') {
       convictionTier = 'LOW';
       selectionReason = `Thin-data prediction (depth=${inferredMinDepth}, strengths shrunk to league avg); low confidence`;

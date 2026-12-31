@@ -2714,7 +2714,7 @@ test('loggerService records only ERROR entries for the error popup modal and dro
 
 
 
-test('gate flags thin-data fixtures (depth 2–5, both valid) as candidates but never the 0–1 hard floor (Fix 6)', () => {
+test('70% gate removed: thin-data fixtures (depth 0–5) are candidates for shrunk predictions, never skipped (Fix 6, gate removal)', () => {
   const thinHistory: HistoricalMatch[] = [
     { id: 'thin_1', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-01', homeTeam: 'Alpha FC', awayTeam: 'Gamma Town', fthg: 4, ftag: 0, ftr: 'H' },
     { id: 'thin_2', div: 'E0', leagueName: 'Premier League', season: '2025/2026', matchDate: '2026-06-08', homeTeam: 'Beta United', awayTeam: 'Alpha FC', fthg: 0, ftag: 4, ftr: 'A' },
@@ -2734,16 +2734,18 @@ test('gate flags thin-data fixtures (depth 2–5, both valid) as candidates but 
     kickOffTime: '15:00',
     status: 'SCHEDULED',
   };
-  // No odds / H2H / tactical: 0.15 + 0.20 + 0.20 + 0.12 = 0.67 — below
-  // the 0.70 gate, but both teams are valid at depth 3–4.
+  // The score is still measured (0.67 < 0.70, so isEligible stays false
+  // as a reporting band) but nothing is gated on it anymore: the fixture
+  // is a thin-data candidate and gets predicted shrunk, not skipped.
   const thin = ServerEngine.calculateDataAvailability(baseFixture, thinHistory, null, { quiet: true });
   assert.equal(thin.score, 0.67);
   assert.equal(thin.isEligible, false);
   assert.equal(thin.thinDataCandidate, true);
   assert.equal(thin.effectiveMinDepth, 3);
 
-  // Hard floor: a team with 0 matches and no standings rescue is never
-  // a thin-data candidate, whatever the score.
+  // 70% gate removed: the old 0–1 hard floor is gone too — a team with
+  // 0 matches and no standings rescue is now a thin-data candidate with
+  // the strongest shrinkage (depth 0 → 0.6), not a never-predict.
   const floored = ServerEngine.calculateDataAvailability(
     { ...baseFixture, id: 'thin_gate_2', awayTeam: 'Nowhere Rovers' },
     thinHistory,
@@ -2751,8 +2753,14 @@ test('gate flags thin-data fixtures (depth 2–5, both valid) as candidates but 
     { quiet: true }
   );
   assert.equal(floored.isEligible, false);
-  assert.equal(floored.thinDataCandidate, false);
+  assert.equal(floored.thinDataCandidate, true);
   assert.equal(floored.effectiveMinDepth, 0);
+  assert.equal(ServerEngine.thinDataShrinkageForDepth(floored.effectiveMinDepth), 0.6);
+  assert.equal(ServerEngine.thinDataShrinkageForDepth(1), 0.5);
+  assert.equal(ServerEngine.thinDataShrinkageForDepth(3), 0.3);
+  assert.equal(ServerEngine.thinDataShrinkageForDepth(5), 0.1);
+  assert.equal(ServerEngine.thinDataShrinkageForDepth(6), 0);
+  assert.equal(ServerEngine.thinDataShrinkageForDepth(undefined), 0);
 
   // Deep history stays a normal eligible fixture, not a candidate.
   const deepHistory = createSampleHistory('E0', 'Premier League', 60);

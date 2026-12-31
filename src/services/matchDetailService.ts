@@ -418,7 +418,8 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
   }
 
   // Re-run or initialize the unified Poisson engine strictly on unstarted fixtures when:
-  // 1) No prediction existed yet and on-demand hydration brings data availability >= 70%, OR
+  // 1) No prediction existed yet (70% gate removed 2026-12-31: an
+  //    initial prediction is now always computed, shrunk when thin), OR
   // 2) Newly fetched Melbet odds upgrade a match without Melbet anchoring, OR
   // 3) Live Melbet line steam updated since the stored prediction's odds snapshot, OR
   // 4) On-demand H2H hydration materially improved recent/H2H sample depth over the stored snapshot.
@@ -457,9 +458,15 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
         stored.measurements?.h2h || null,
         { quiet: true }
       );
-      const shouldPredict = !needsInitialPredict || availability.isEligible;
+      // 70% gate removed (2026-12-31): an initial prediction is always
+      // computed now. Below the former 0.70 bar it gets the thin-data
+      // shrinkage toward the league average (flag-gated), like Stage 4.
+      const thinDataShrinkage =
+        !availability.isEligible && settings.predictThinDataWithShrinkage !== false
+          ? ServerEngine.thinDataShrinkageForDepth(availability.effectiveMinDepth)
+          : undefined;
 
-      if (shouldPredict) {
+      {
         const repredicted = ServerEngine.predictFixtureUnified(
           stored,
           allMatches,
@@ -468,6 +475,16 @@ export async function getMatchDetailById(fixtureId: string): Promise<Fixture | n
           {
             information: stored.information,
             stage: stored.stage,
+          },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            effectiveMinDepth: availability.effectiveMinDepth,
+            thinDataShrinkage,
           }
         );
         if (repredicted.prediction) {

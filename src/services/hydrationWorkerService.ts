@@ -547,7 +547,7 @@ export class HydrationWorkerService {
             level: 'INFO',
             category: 'PREDICTION',
             source: 'HydrationWorker',
-            message: `Post-hydration skip-rate snapshot: ${summary.report.eligible70PlusPct}% eligible (>=70%), ${summary.report.highData90PlusPct}% >=90%, avg ${summary.report.avgCompletenessPct}% across ${summary.report.totalUpcoming} upcoming; pillars odds ${summary.report.pillars.melbetOddsPct}% / H2H ${summary.report.pillars.h2hPct}% / standings ${summary.report.pillars.standingsPct}% / context ${summary.report.pillars.contextPct}%`,
+            message: `Post-hydration skip-rate snapshot: ${summary.report.eligible70PlusPct}% scoring >=70%, ${summary.report.highData90PlusPct}% >=90%, avg ${summary.report.avgCompletenessPct}% across ${summary.report.totalUpcoming} upcoming; pillars odds ${summary.report.pillars.melbetOddsPct}% / H2H ${summary.report.pillars.h2hPct}% / standings ${summary.report.pillars.standingsPct}% / context ${summary.report.pillars.contextPct}%`,
             details: {
               report: summary.report,
               topMissingLeagues: summary.topMissingLeagues.slice(0, 10),
@@ -791,12 +791,13 @@ export class HydrationWorkerService {
 
   /**
    * Re-evaluates touched unstarted matches and automatically calculates/upgrades predictions
-   * whenever completeness crosses >=70% eligibility, reaches >=90%, or jumps by >=10%.
+   * whenever a match has no prediction yet, completeness reaches >=90%, or jumps by >=10%.
    * Never touches LIVE, started, or FINISHED matches.
-   * Fix 9 — with `includePreviouslySkipped`, also re-gates fixtures that
-   * were skipped in earlier runs (no prediction yet, completeness < 0.70)
-   * so hydration landing late still rescues them instead of waiting for
-   * the next full sync.
+   * Fix 9 — with `includePreviouslySkipped`, also re-predicts fixtures
+   * that were skipped in earlier runs (no prediction yet) so hydration
+   * landing late still rescues them instead of waiting for the next
+   * full sync. (The 70% gate is gone, so "previously skipped" just
+   * means "no prediction yet" — there is no score threshold to cross.)
    */
   private async repredictUpgradedFixtures(
     touchedFixtureIds: Set<string>,
@@ -818,8 +819,7 @@ export class HydrationWorkerService {
         if (lCode && touchedLeagueCodes.has(lCode)) return true;
         if (options?.includePreviouslySkipped) {
           const hasPred = Boolean((f as any)._hasExistingPrediction) || Boolean(f.prediction);
-          const score = typeof f.completenessScore === 'number' ? f.completenessScore : 0;
-          if (!hasPred && score < 0.7) return true;
+          if (!hasPred) return true;
         }
         return false;
       })
@@ -888,15 +888,15 @@ export class HydrationWorkerService {
         completenessScore: availability.score,
       });
 
-      const crossedEligibility = availability.isEligible && !hasExistingPred;
-      const crossed90 = availability.isEligible && prevScore < 0.9 && availability.score >= 0.9;
-      const jumped10 = availability.isEligible && availability.score - prevScore >= 0.1;
+      const needsPrediction = !hasExistingPred;
+      const crossed90 = prevScore < 0.9 && availability.score >= 0.9;
+      const jumped10 = availability.score - prevScore >= 0.1;
 
-      if (crossedEligibility || crossed90 || jumped10) {
+      if (needsPrediction || crossed90 || jumped10) {
         targetsToRepredict.push(f);
         // Fix 9 — how many of these were previously skipped (no
-        // prediction, below the gate) and are now rescued by hydration.
-        if (!hasExistingPred && prevScore < 0.7) previouslySkippedTargets++;
+        // prediction) and are now rescued by hydration.
+        if (!hasExistingPred) previouslySkippedTargets++;
       }
     }
 

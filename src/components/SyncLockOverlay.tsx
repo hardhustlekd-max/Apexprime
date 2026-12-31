@@ -182,7 +182,7 @@ export const SyncLockOverlay: React.FC<SyncLockOverlayProps> = ({
       return [
         { label: 'Upcoming', value: job?.upcomingCount ?? 0, accent: false },
         { label: 'Predicted', value: job?.matchesCount ?? 0, accent: true },
-        { label: 'Skipped (<70%)', value: job?.skippedCount ?? 0, accent: false },
+        { label: 'Skipped', value: job?.skippedCount ?? 0, accent: false },
         { label: 'Stored Total', value: job?.predictionsCount ?? 0, accent: false },
       ];
     }

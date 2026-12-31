@@ -1066,7 +1066,7 @@ export class ServerEngine {
     const sm = scrapedMap
       ? (scrapedMap.get(f.id) ||
          scrapedMap.get(f.id.replace('fs_', '')) ||
-         scrapedMap.get(`${f.homeTeam.toLowerCase()}__${f.awayTeam.toLowerCase()}`))
+         scrapedMap.get(`${(f.homeTeam || '').toLowerCase()}__${(f.awayTeam || '').toLowerCase()}`))
       : undefined;
 
     const stage = sm?.stage || f.stage;
@@ -1202,9 +1202,15 @@ export class ServerEngine {
   }
 
   /**
-   * Deterministic 5-Pillar Data Availability Gatekeeper.
-   * Only matches with >= 70% data availability across required analytical dimensions
-   * and valid home/away historical depth are eligible for Poisson model predictions.
+   * Deterministic 5-Pillar Data Availability measurement.
+   * The score is REPORTING ONLY: since the 70% gate removal (2026-12-31)
+   * nothing is blocked on it — every upcoming match gets a prediction and
+   * thin ones are shrunk toward the league average instead. `isEligible`
+   * records whether the fixture meets the former 70% bar (score >= 0.70
+   * plus valid home/away history); it is a score-band label for the
+   * completeness report, not a prediction gate. The only fixtures that
+   * still cannot be predicted are ones with no usable team names at all
+   * (the early return below) — there is no match to predict.
    */
   public static calculateDataAvailability(
     fixture: Fixture,
@@ -1389,6 +1395,9 @@ export class ServerEngine {
     const effectiveMinDepth = Math.min(effectiveHomeDepth, effectiveAwayDepth);
     const clampedScore = Number.isFinite(score) ? Math.max(0, Math.min(1, score)) : 0;
     const roundedScore = Number(clampedScore.toFixed(2));
+    // Former 70% gate, kept as a reporting measure only: meets the old bar
+    // (score >= 0.70 plus valid home/away history). Nothing in the app
+    // blocks on this anymore (gate removed 2026-12-31).
     const isEligible =
       roundedScore >= 0.70 &&
       hasValidHomeHistory &&
@@ -1397,21 +1406,14 @@ export class ServerEngine {
       hasHome &&
       hasAway;
 
-    if (!isEligible && fixture.id && !precomputed?.quiet) {
-      console.warn(`[ServerEngine] Match ${fixture.id} (${fixture.homeTeam} vs ${fixture.awayTeam}) ineligible for prediction: score ${roundedScore}, minDepth=${effectiveMinDepth}, missing: ${missingFields.join(', ')}`);
-    }
-
-    // Fix 6 — thin-data candidate: both teams have valid history
-    // (depth ≥ 2 or standings played ≥ 2) but the shallowest is only
-    // 2–5 deep, so the score cannot reach 0.70 on depth alone. The hard
-    // floor (0–1 matches, no standings rescue) stays in place: such
-    // fixtures are never candidates.
+    // Thin-data candidate: the shallowest team is under 6 deep (0–5),
+    // so the fixture gets extra shrinkage toward the league average and
+    // a LOW conviction cap instead of being skipped. The old 2–5 band
+    // plus the old 0–1 hard floor are both in here now — depth 0–1 can
+    // never reach 0.70 on score alone, so it always lands in this path.
     const thinDataCandidate =
-      hasValidHomeHistory &&
-      hasValidAwayHistory &&
       hasHome &&
       hasAway &&
-      effectiveMinDepth >= 2 &&
       effectiveMinDepth <= 5;
 
     return {
@@ -1421,6 +1423,20 @@ export class ServerEngine {
       effectiveMinDepth,
       thinDataCandidate,
     };
+  }
+
+  /**
+   * Thin-data shrinkage for a fixture, from the shallowest team's
+   * effective depth: (6 − depth) × 10% toward the league average
+   * (depth 0 → 0.6, 1 → 0.5, …, 5 → 0.1; depth ≥ 6 → 0, no shrinkage).
+   * Applied to every fixture below the former 70% bar — the old 2–5
+   * thin band and the old 0–1 hard floor alike — so newly admitted
+   * thin matches are predicted shrunk, capped at LOW conviction, with
+   * a doubled EV bar (see calculateMarkets), never skipped.
+   */
+  public static thinDataShrinkageForDepth(effectiveMinDepth?: number): number {
+    if (effectiveMinDepth === undefined || effectiveMinDepth >= 6) return 0;
+    return Number(((6 - Math.max(0, Math.min(5, effectiveMinDepth))) * 0.1).toFixed(2));
   }
 
   public static async recalculateUpcomingFromDbInChunks(
@@ -1444,21 +1460,20 @@ export class ServerEngine {
     highData90Count: number;
     simplexNormalizedCount: number;
     /** Fix 7 — fixtures whose previous prediction was kept stale on a
-     * first consecutive gate failure instead of being deleted. */
+     * first consecutive metadata failure instead of being deleted. */
     staleKeptCount: number;
-    /** Fix 6 — predictions emitted for thin-data fixtures (depth 2–5)
-     * with extra shrinkage, capped at LOW conviction. */
+    /** Fix 6 — predictions emitted for thin-data fixtures (below the
+     * former 70% bar, depth 0–5) with extra shrinkage, capped at LOW
+     * conviction. */
     thinDataPredictedCount: number;
     /** Fix 3 (coverage 745/1495) — per-run skip-reason breakdown, so the
      * sync log can say *why* fixtures were skipped instead of just how
-     * many. Buckets overlap (a fixture can fail on 2+ causes); see
-     * `multiCause`. */
+     * many. The 70% gate is gone (2026-12-31): the only fixtures still
+     * skipped are ones with no usable team names (missingMetadata) and
+     * per-fixture errors. */
     skipReasons: {
-      missingTeamHistory: number;
-      below70Score: number;
       missingMetadata: number;
       errors: number;
-      multiCause: number;
       matchingMissCohort: number;
       matchingMissNameVariant: number;
     };
@@ -1467,8 +1482,11 @@ export class ServerEngine {
     const skipRemoteH2H = options?.skipRemoteH2H ?? false;
     const collectFixtures = options?.collectFixtures ?? true;
     const settings: EngineSettings = db.getSettings() || { ...DEFAULT_ENGINE_SETTINGS };
-    // Fix 6 — thin-data predictions are flag-gated, default ON (opt-out:
-    // set predictThinDataWithShrinkage: false to go back to skipping).
+    // Thin-data shrinkage is flag-gated, default ON. The flag no longer
+    // means "go back to skipping" — the 70% gate is gone (2026-12-31) and
+    // nothing is skipped for thin data anymore. Opt-out (set
+    // predictThinDataWithShrinkage: false) now means "predict thin
+    // fixtures without the extra shrinkage toward the league average".
     // The synthetic A/B harness (scripts/engine-ab.ts `runThinDataAB`)
     // shows extra shrinkage is a wash vs no shrinkage and thin
     // predictions sit close to full-history defaults, so the flag ships on.
@@ -1518,11 +1536,8 @@ export class ServerEngine {
         staleKeptCount: 0,
         thinDataPredictedCount: 0,
         skipReasons: {
-          missingTeamHistory: 0,
-          below70Score: 0,
           missingMetadata: 0,
           errors: 0,
-          multiCause: 0,
           matchingMissCohort: 0,
           matchingMissNameVariant: 0,
         },
@@ -1635,14 +1650,8 @@ export class ServerEngine {
     let thinDataPredictedCount = 0;
     let processed = 0;
     const skipReasons = {
-      missingTeamHistory: 0,
-      below70Score: 0,
       missingMetadata: 0,
       errors: 0,
-      /** Lossy-bucket fix (§8): fixtures failing on 2+ causes at once.
-       * The buckets above now overlap, so their sum can exceed
-       * skippedCount; multiCause counts the overlap. */
-      multiCause: 0,
       /** Fix 8 — 0-depth teams whose history exists under another cohort
        * (cohort) or a variant name (nameVariant), per the diagnostics. */
       matchingMissCohort: 0,
@@ -1779,17 +1788,24 @@ export class ServerEngine {
               matchMissDiagnostics,
             });
 
-            // Fix 6 — thin-data path: both teams valid at depth 2–5 but
-            // below 0.70. Predict with extra shrinkage toward the league
-            // average (flag-gated) instead of skipping; the prediction is
-            // capped at LOW conviction in calculateMarkets.
-            const isThinDataCandidate =
-              !availability.isEligible && availability.thinDataCandidate === true && thinDataEnabled;
-            const thinDataShrinkage = isThinDataCandidate
-              ? (6 - Math.min(5, Math.max(2, availability.effectiveMinDepth ?? 2))) * 0.1
+            // 70% gate removed (2026-12-31): every fixture with usable
+            // team names is predicted. Fixtures below the former 0.70 bar
+            // (including the old 0–1 hard floor) get extra shrinkage
+            // toward the league average (flag-gated) and are capped at
+            // LOW conviction in calculateMarkets. The only fixtures still
+            // skipped are ones with no usable team names at all — there
+            // is no match to predict (missingMetadata below).
+            const missingMetaFields = new Set(availability.missingFields);
+            const missingUsableTeams =
+              missingMetaFields.has('homeTeam_info_unavailable') ||
+              missingMetaFields.has('awayTeam_info_unavailable');
+            const isThinDataPrediction =
+              !missingUsableTeams && !availability.isEligible && thinDataEnabled;
+            const thinDataShrinkage = isThinDataPrediction
+              ? ServerEngine.thinDataShrinkageForDepth(availability.effectiveMinDepth)
               : 0;
 
-            if (availability.isEligible || isThinDataCandidate) {
+            if (!missingUsableTeams) {
               const causalEloMap = await getCausalEloForDate(f.matchDate);
               if (options?.shouldCancel?.()) break;
               const enriched = this.predictFixtureUnified(
@@ -1852,17 +1868,18 @@ export class ServerEngine {
               predictedChunk.push(enriched);
               if (collectFixtures) allEnriched.push(enriched);
               predictedCount++;
-              if (isThinDataCandidate) thinDataPredictedCount++;
+              if (isThinDataPrediction) thinDataPredictedCount++;
             } else {
-              // Fix 7 — stop deleting predictions on a transient skip.
-              // A fixture that fails the gate keeps its existing
-              // prediction (marked stale, fail streak +1) on the first
-              // consecutive failure; it is deleted only on the second
-              // consecutive failure, or immediately once the fixture is
-              // finished/cancelled or its match date is > 7 days old.
-              // The streak lives on the stored prediction record itself
-              // (prediction.gateFailStreak) and resets whenever a fresh
-              // prediction is computed.
+              // 70% gate removed (2026-12-31): this branch now runs only
+              // for fixtures with no usable team names — there is no
+              // match to predict. Fix 7 still applies: such a fixture
+              // keeps its existing prediction (marked stale, fail streak
+              // +1) on the first consecutive failure; it is deleted only
+              // on the second consecutive failure, or immediately once
+              // the fixture is finished/cancelled or its match date is
+              // > 7 days old. The streak lives on the stored prediction
+              // record itself (prediction.gateFailStreak) and resets
+              // whenever a fresh prediction is computed.
               let keptStaleFixture: Fixture | null = null;
               if (hasExistingPred) {
                 const statusUp = String(f.status || 'SCHEDULED').toUpperCase();
@@ -1885,10 +1902,10 @@ export class ServerEngine {
                 const prevStreak = existing?.prediction?.gateFailStreak ?? 0;
                 // Fix 6 (coverage 745/1495) — a fixture whose hydration
                 // tasks are still pending keeps its prediction even on a
-                // 2nd consecutive gate failure: it failed because its
+                // 2nd consecutive metadata failure: it failed because its
                 // data hasn't arrived yet. It does not burn its one
                 // first-strike keep either — the streak only advances on
-                // a real gate failure with no hydration pending.
+                // a real failure with no hydration pending.
                 const hydrationPending =
                   pendingHydrationIds.has(f.id) || (cleanId ? pendingHydrationIds.has(cleanId) : false);
                 if (!agedOut && existing?.prediction && (prevStreak < 1 || hydrationPending)) {
@@ -1910,32 +1927,11 @@ export class ServerEngine {
                   keptStaleFixture ? { ...keptStaleFixture } : { ...fWithOdds, prediction: undefined }
                 );
               }
-              // Lossy-bucket fix (§8): record every cause that applies
-              // instead of counting each fixture once under
-              // missingTeamHistory. The buckets now overlap (their sum
-              // can exceed skippedCount); multiCause counts fixtures
-              // failing on 2+ causes. This changes accounting only —
-              // never the gate outcome.
-              const missingSet = new Set(availability.missingFields);
-              let causeCount = 0;
-              if (missingSet.has('home_historical_depth') || missingSet.has('away_historical_depth') || missingSet.has('team_info_or_league_standing_missing')) {
-                skipReasons.missingTeamHistory++;
-                causeCount++;
-              }
-              if (availability.score < 0.70) {
-                skipReasons.below70Score++;
-                causeCount++;
-              }
-              if (
-                missingSet.has('homeTeam_info_unavailable') ||
-                missingSet.has('awayTeam_info_unavailable') ||
-                missingSet.has('matchDate') ||
-                missingSet.has('league')
-              ) {
-                skipReasons.missingMetadata++;
-                causeCount++;
-              }
-              if (causeCount >= 2) skipReasons.multiCause++;
+              // The only skip cause left is missing metadata (no usable
+              // team names). Below-70% scores and missing team history
+              // no longer skip anything — those fixtures are predicted
+              // shrunk (see the thin-data path above).
+              skipReasons.missingMetadata++;
               if (!keptStaleFixture) {
                 skippedIds.push(f.id);
                 skippedCount++;
@@ -2106,13 +2102,10 @@ export class ServerEngine {
     }
 
     const skipBreakdownParts: string[] = [];
-    if (skipReasons.missingTeamHistory > 0) skipBreakdownParts.push(`${skipReasons.missingTeamHistory} missing team history/standings`);
-    if (skipReasons.below70Score > 0) skipBreakdownParts.push(`${skipReasons.below70Score} <70% data`);
     if (skipReasons.missingMetadata > 0) skipBreakdownParts.push(`${skipReasons.missingMetadata} missing metadata`);
     if (skipReasons.errors > 0) skipBreakdownParts.push(`${skipReasons.errors} errors`);
-    if (skipReasons.multiCause > 0) skipBreakdownParts.push(`${skipReasons.multiCause} multi-cause (buckets overlap)`);
     const skipBreakdownText = skipBreakdownParts.length > 0 ? `: ${skipBreakdownParts.join(', ')}` : '';
-    const staleKeptText = staleKeptCount > 0 ? `, ${staleKeptCount} kept stale (1st gate fail)` : '';
+    const staleKeptText = staleKeptCount > 0 ? `, ${staleKeptCount} kept stale (1st metadata fail)` : '';
     const thinDataText = thinDataPredictedCount > 0 ? `, ${thinDataPredictedCount} thin-data LOW` : '';
 
     loggerService.addLog({

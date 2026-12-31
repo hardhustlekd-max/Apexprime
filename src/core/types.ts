@@ -1184,16 +1184,19 @@ export interface EngineSettings {
   formDecayRateOverride?: number;
   /** #4 — use OLS-fitted shot-threat weights (default true; false = old hard-coded weights, for A/B). */
   useFittedShotWeights?: boolean;
-  /** Fix 6 (skipped matches) — predict thin-data fixtures (both teams
-   * valid, depth 2–5) with extra shrinkage toward the league average
-   * instead of skipping them. Predictions are capped at LOW conviction,
-   * need a doubled EV bar for a pick, and are excluded from featured
-   * accumulators. Default ON: the synthetic A/B harness
-   * (scripts/engine-ab.ts `runThinDataAB`, n=200, depths 2–5) shows
-   * extra shrinkage is a wash vs no shrinkage (RPS 0.2168 vs 0.2163,
-   * LL 1.0428 vs 1.0418; holdout RPS 0.2051 vs 0.2055) and thin
-   * predictions overall sit close to full-history defaults
-   * (RPS 0.2168 vs 0.2147). Set false to go back to skipping them. */
+  /** Fix 6 (skipped matches), extended by the 70% gate removal
+   * (2026-12-31) — predict thin-data fixtures (below the former 70%
+   * bar, depth 0–5, including the old 0–1 hard floor) with extra
+   * shrinkage toward the league average instead of skipping them.
+   * Predictions are capped at LOW conviction, need a doubled EV bar
+   * for a pick, and are excluded from featured accumulators. Default
+   * ON: the synthetic A/B harness (scripts/engine-ab.ts
+   * `runThinDataAB`, n=200, depths 2–5) shows extra shrinkage is a
+   * wash vs no shrinkage (RPS 0.2168 vs 0.2163, LL 1.0428 vs 1.0418;
+   * holdout RPS 0.2051 vs 0.2055) and thin predictions overall sit
+   * close to full-history defaults (RPS 0.2168 vs 0.2147). Set false
+   * to predict thin fixtures WITHOUT the extra shrinkage — nothing is
+   * skipped either way anymore. */
   predictThinDataWithShrinkage?: boolean;
 }
 
@@ -1758,6 +1761,10 @@ export interface MelbetNameVariantPair {
 export interface DataCompletenessReport {
   evaluatedAt: string;
   totalUpcoming: number;
+  /** Score band (reporting only): fixtures scoring >= 0.70 on the
+   * 5-pillar availability measurement. The 70% gate is gone
+   * (2026-12-31) — this no longer means "eligible for prediction";
+   * the field name is kept so existing consumers keep working. */
   eligible70PlusCount: number;
   eligible70PlusPct: number;
   highData90PlusCount: number;
@@ -1769,9 +1776,11 @@ export interface DataCompletenessReport {
   melbetNotAvailableCount?: number;
   /** True when the snapshot was recorded with the Melbet-outage fallback. */
   melbetAvailabilityFallback?: boolean;
-  /** Fix 3 (coverage 745/1495) — fixtures that are BOTH eligible (>=70%)
-   * AND on Melbet: the true funnel denominator for "should have a
-   * prediction". Unset when no fresh Melbet snapshot exists. */
+  /** Fix 3 (coverage 745/1495) — fixtures on Melbet: the true funnel
+   * denominator for "should have a prediction". The 70% gate is gone
+   * (2026-12-31), so this no longer intersects with eligibility —
+   * Melbet-available IS the predicted set. Field name kept so existing
+   * consumers keep working. Unset when no fresh Melbet snapshot exists. */
   eligibleAndMelbetAvailableCount?: number;
   eligibleAndMelbetAvailablePct?: number;
   /** Fix 3 — aggregated Melbet miss reasons for the evaluated set

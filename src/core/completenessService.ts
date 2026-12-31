@@ -157,9 +157,11 @@ export class CompletenessService {
     const leagueCountCache = new Map<string, number>();
     const fixtureStandingsCache = new Map<string, LeagueStandingTable | null>();
 
-    // Fix 3 (coverage 745/1495) — the true funnel: eligible AND on Melbet.
-    // A fixture is Melbet-available when a fresh snapshot does not gate it
-    // out; without a fresh snapshot the intersection is unknown (unset).
+    // Fix 3 (coverage 745/1495) — the true funnel: on Melbet. A fixture
+    // is Melbet-available when a fresh snapshot does not gate it out;
+    // without a fresh snapshot the count is unknown (unset). The 70%
+    // gate is gone (2026-12-31), so the funnel no longer intersects
+    // with eligibility — Melbet-available IS the predicted set.
     const snapshotFreshForFunnel =
       Boolean(availabilitySnapshot) && isMelbetAvailabilitySnapshotFresh(availabilitySnapshot);
     let eligibleAndMelbetAvailableCount = 0;
@@ -332,12 +334,15 @@ export class CompletenessService {
       if (hasHomeShots || hasAwayShots) shotsCoveredFixtures++;
 
       scoreSum += availability.score;
+      // 70% gate removed (2026-12-31): this is a score band for
+      // reporting only — scoring >= 0.70 no longer gates prediction.
       if (availability.isEligible) eligible70PlusCount++;
       if (availability.score >= 0.9) highData90PlusCount++;
-      // Fix 3 — eligible AND on Melbet (the true "should be predicted" set).
+      // Fix 3 — on Melbet (the true "should be predicted" set, now
+      // that the 70% gate is gone: every Melbet-available fixture gets
+      // a prediction). The 70% half of the old intersection is gone.
       if (
         snapshotFreshForFunnel &&
-        availability.isEligible &&
         !isFixtureGatedOutBySnapshot(f, availabilitySnapshot)
       ) {
         eligibleAndMelbetAvailableCount++;
