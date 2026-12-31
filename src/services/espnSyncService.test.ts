@@ -194,6 +194,53 @@ test('espn sync: E0 standings + history land in the existing tables via the exis
   assert.equal(state.cursor, 'E0');
 });
 
+test('espn sync: site host 403 + web host 200 still lands rows (live Akamai-block reproduction)', async () => {
+  // LIVE REPRODUCTION (2026-12-31): Full Sync reported "ESPN: 0 standings
+  // saved, 0 history matches (52 leagues)" with warn status. Since
+  // 2026-12-02 Akamai 403s every request to site.api.espn.com from
+  // server/cloud IPs (sports-ntfy b837ec9d79; resenhazord2 PR #614;
+  // MenuScores #36), while the same paths on site.web.api.espn.com serve
+  // identical JSON. This stub reproduces the live network split: the site
+  // host 403s, the web host serves. Before the fix the client only ever
+  // calls the site host, so 0 standings / 0 history land and errors is
+  // non-empty — exactly the live symptom.
+  // NOTE: this file's earlier E0 test already inserted the same three
+  // espn_* history rows into the shared temp DB, and history insert
+  // counts only NEW rows (dedupe by id). Delete them first so this run
+  // must land them itself; the test re-inserts the same three rows,
+  // leaving the DB as the E0 test left it.
+  const { sqliteDb, db, svc } = await loadApp();
+  sqliteDb.prepare("DELETE FROM historical_matches WHERE div = 'E0'").run();
+  const fetchImpl = async (url: string, _init?: RequestInit) => {
+    const ok = (body: unknown) =>
+      ({ status: 200, ok: true, text: async () => JSON.stringify(body) }) as unknown as Response;
+    if (url.startsWith('https://site.api.espn.com/')) {
+      return { status: 403, ok: false, text: async () => '<html>Access Denied</html>' } as unknown as Response;
+    }
+    if (url.includes('/eng.1/standings')) return ok(STANDINGS_E0);
+    if (url.includes('/eng.1/scoreboard') && url.includes(`dates=${SEASON_YEAR_1}`)) return ok(SCOREBOARD_E0_2025);
+    if (url.includes('/eng.1/scoreboard') && url.includes(`dates=${SEASON_YEAR_2}`)) return ok(SCOREBOARD_E0_2026);
+    return { status: 404, ok: false, text: async () => '{}' } as unknown as Response;
+  };
+  const res = await svc.syncEspnLeagues({
+    upcoming: UPCOMING_E0,
+    onlyLeagueCodes: new Set(['e0']),
+    maxLeaguesPerSync: 1,
+    // Ungated, as Full Sync calls it — and because this file's earlier
+    // E0 test already persisted fresh TTL state for e0 in the shared
+    // temp DB, a gated run would skip the league as fresh.
+    ungated: true,
+    fetchImpl,
+  });
+  assert.equal(res.leaguesAttempted, 1);
+  assert.equal(res.standingsSaved, 1);
+  assert.equal(res.historyInserted, 3);
+  assert.deepEqual(res.errors, []);
+  const standings = db.getLeagueStandings('E0');
+  assert.ok(standings, 'standings table should exist after the sync');
+  assert.equal(standings.source, 'ESPN');
+});
+
 test('espn sync: second run within TTL skips fresh and inserts nothing (no hammering, no dupes)', async () => {
   const { sqliteDb, svc } = await loadApp();
   const res = await svc.syncEspnLeagues({

@@ -1601,7 +1601,8 @@ export class MelbetOddsService {
   private async resolveMelbetGame(
     lookup: MelbetFixtureLookup,
     forceRefresh = false,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    honorNegativeSinceMs?: number
   ): Promise<{ gameId: number; isLive: boolean } | null> {
     if (!isScrapingEnabled() || signal?.aborted) return null;
 
@@ -1618,6 +1619,21 @@ export class MelbetOddsService {
       const cached = this.gameMatchCache.get(matchCacheKey);
       if (cached && Date.now() - cached.resolvedAt < GAME_ID_CACHE_TTL_MS) {
         return cached.gameId ? { gameId: cached.gameId, isLive: cached.isLive } : null;
+      }
+    } else if (honorNegativeSinceMs !== undefined) {
+      // Job-scoped negative horizon (Full Sync second odds pass,
+      // 2026-12-31): a fixture lane 1 already proved absent from
+      // Melbet during THIS job fails fast here with zero requests,
+      // instead of re-paying the top-listing + up to 3 Web_SearchZip
+      // cost for a conclusion that cannot have changed in minutes.
+      // Only NEGATIVES are honoured: a positive entry is still
+      // re-resolved under forceRefresh (game ids can rotate; odds
+      // must refresh). A negative written by a transient 429 is also
+      // honoured — the next sync's lane 1 re-proves it (it does not
+      // pass the horizon), so nothing is permanently skipped.
+      const cached = this.gameMatchCache.get(matchCacheKey);
+      if (cached && !cached.gameId && cached.resolvedAt >= honorNegativeSinceMs) {
+        return null;
       }
     }
 
@@ -1988,11 +2004,12 @@ export class MelbetOddsService {
   async fetchAllMarketsForFixture(
     lookup: MelbetFixtureLookup,
     forceRefresh = false,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    honorNegativeSinceMs?: number
   ): Promise<ScrapedMarketOdds | null> {
     if (!isScrapingEnabled() || signal?.aborted) return null;
     const directId = this.extractDirectMelbetGameId(lookup.matchId);
-    const resolved = await this.resolveMelbetGame(lookup, forceRefresh, signal);
+    const resolved = await this.resolveMelbetGame(lookup, forceRefresh, signal, honorNegativeSinceMs);
     if (!resolved || signal?.aborted) return null;
 
     const fetchGameZipById = async (gameId: number, preferLive: boolean) => {
@@ -2019,7 +2036,8 @@ export class MelbetOddsService {
       const fallbackResolved = await this.resolveMelbetGame(
         { ...lookup, matchId: undefined },
         true,
-        signal
+        signal,
+        honorNegativeSinceMs
       );
       if (fallbackResolved && fallbackResolved.gameId !== activeGameId && !signal?.aborted) {
         activeGameId = fallbackResolved.gameId;
@@ -2093,6 +2111,11 @@ export class MelbetOddsService {
       forceRefresh?: boolean;
       skipDbSave?: boolean;
       signal?: AbortSignal;
+      /** Job-scoped negative game-match horizon (epoch ms): fail fast
+       * with zero requests when lane 1 proved this fixture absent
+       * from Melbet after this time. Only the second odds pass sets
+       * it; every other caller re-proves as before. */
+      honorNegativeGameCacheSinceMs?: number;
     }
   ): Promise<ScrapedMarketOdds | null> {
     const rawId = String(matchId || '').trim();
@@ -2181,7 +2204,8 @@ export class MelbetOddsService {
           status,
         },
         Boolean(options?.forceRefresh),
-        options?.signal
+        options?.signal,
+        options?.honorNegativeGameCacheSinceMs
       );
       console.log(
         `[Perf] melbet odds fetch: ${cleanId} ${result ? 'ok' : 'empty'} in ${Date.now() - melbetFetchStartedAt}ms`
@@ -2424,6 +2448,11 @@ export class MelbetOddsService {
       signal?: AbortSignal;
       /** Full Sync: fetch every candidate fresh, no cache skip, no breaker, no cooling stop. */
       ungated?: boolean;
+      /** Job-scoped negative game-match horizon (epoch ms): fixtures
+       * lane 1 proved absent from Melbet after this time fail fast
+       * with zero requests in this prefetch run. Only the second odds
+       * pass sets it. */
+      honorNegativeGameCacheSinceMs?: number;
     }
   ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
@@ -2666,6 +2695,7 @@ export class MelbetOddsService {
           forceRefresh: true,
           skipDbSave: true,
           signal: options?.signal,
+          honorNegativeGameCacheSinceMs: options?.honorNegativeGameCacheSinceMs,
         }).catch((oddsFetchErr: any) => {
           if (oddsFetchErr instanceof HostDeferredError) {
             // Record once and stop the lane; do not log per fixture.

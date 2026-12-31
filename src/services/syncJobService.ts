@@ -211,6 +211,16 @@ export interface FullSyncJobOptions {
   resetRawFeeds?: boolean;
   autoCalculatePredictions?: boolean;
   startFromStep?: number;
+  // Internal resume bookkeeping (set by buildResumedJobState, not by
+  // callers): when the job was resumed, how many times, and the
+  // ORIGINAL start time — the negative game-match cache horizon for
+  // the second odds pass (see melbetOddsService
+  // honorNegativeGameCacheSinceMs) must cover lane 1's work from the
+  // original run, not just the resumed run, because the in-memory
+  // game-match cache survives an in-process watchdog auto-resume.
+  _resumedAt?: number;
+  _resumeCount?: number;
+  _originalStartTime?: number;
 }
 
 export const FULL_SYNC_STEP_TITLES = [
@@ -310,6 +320,7 @@ export function buildResumedJobState(
     ...savedOptions,
     _resumedAt: now,
     _resumeCount: priorResumes + 1,
+    _originalStartTime: savedOptions._originalStartTime ?? saved.startTime,
   };
   const job: SyncJobState = {
     ...saved,
@@ -909,6 +920,9 @@ export class SyncJobService {
       resetRawFeeds: false,
       autoCalculatePredictions: true,
       startFromStep: 1,
+      _resumedAt: undefined,
+      _resumeCount: undefined,
+      _originalStartTime: undefined,
       ...options,
     };
     const existing = this.getActiveJob();
@@ -2324,6 +2338,17 @@ export class SyncJobService {
         // ungated (fresh fetch, no breaker) like the first lane. No
         // budget on the second pass either: it runs until done, bounded
         // only by the 90-min job watchdog and the memory governor.
+        //
+        // The pass reports progress live (2026-12-31 fix): before this
+        // fix it passed NO onProgress callback, so the job sat frozen
+        // at 82% with every Stage 3 action already 'done' for the whole
+        // pass (~10-15 min live) and looked stuck after Stage 3. It now
+        // updates the same step action / odds count lane 1 uses, and it
+        // fails fast on fixtures lane 1 already proved absent from
+        // Melbet in THIS job (negativeCacheHorizonMs, see
+        // melbetOddsService honorNegativeGameCacheSinceMs) instead of
+        // re-paying the full resolve cost (top listing + up to 3
+        // searches) for each of them.
         if (isSqliteEnabled() && upcoming.length > 0) {
           try {
             const oddsFixtureIds = db.getMelbetOddsFixtureIds(upcoming.map((f) => f.id));
@@ -2340,18 +2365,60 @@ export class SyncJobService {
               // 25-fixture chunks like the first lane, under its own
               // lane name, so a resumed job does not re-fetch odds it
               // already captured in this pass.
+              const lane1OddsCaptured = oddsCaptured;
+              // Job-scoped negative-cache horizon: after a watchdog
+              // auto-resume the clock is fresh but the in-memory
+              // game-match cache still holds lane 1's negatives from
+              // the ORIGINAL run, so the horizon is the original start.
+              const negativeCacheHorizonMs =
+                options._originalStartTime ?? job?.startTime ?? Date.now();
+              let secondProcessedTotal = 0;
+              let secondFetchedTotal = 0;
+              this.recordStepAction(
+                jobId,
+                3,
+                'melbet-odds',
+                `Melbet odds second pass: retrying ${stillMissingOdds.length.toLocaleString()} still-odds-less fixtures`,
+                'running',
+                true
+              );
               const secondPlanned = planFixtureChunks('odds-second', stillMissingOdds);
               let secondTotal = 0;
               const secondRes = await runChunkedLane(
                 jobId,
                 'odds-second',
                 secondPlanned,
-                async (chunk) =>
-                  melbetOddsService.prefetchOddsForUpcomingFixtures(chunk.items, 0, runtimeConstraints.scraperMaxConcurrency, undefined, {
-                    ungated: true,
-                    skipPredictionSync: true,
-                    shouldStop: () => this.isTerminated(jobId),
-                  }),
+                async (chunk) => {
+                  const chunkBase = secondProcessedTotal;
+                  const fetchedBase = secondFetchedTotal;
+                  const count = await melbetOddsService.prefetchOddsForUpcomingFixtures(
+                    chunk.items,
+                    0,
+                    runtimeConstraints.scraperMaxConcurrency,
+                    (processed: number, _total: number, fetchedCount: number) => {
+                      if (this.isTerminated(jobId)) return;
+                      oddsCaptured = lane1OddsCaptured + fetchedBase + fetchedCount;
+                      laneSummaries.melbet = `2nd pass ${oddsCaptured} saved`;
+                      this.recordStepAction(
+                        jobId,
+                        3,
+                        'melbet-odds',
+                        `Melbet odds second pass: ${chunkBase + processed}/${stillMissingOdds.length} checked (${fetchedBase + fetchedCount} more captured)`,
+                        'running'
+                      );
+                      emitStage3Progress();
+                    },
+                    {
+                      ungated: true,
+                      skipPredictionSync: true,
+                      shouldStop: () => this.isTerminated(jobId),
+                      honorNegativeGameCacheSinceMs: negativeCacheHorizonMs,
+                    }
+                  );
+                  secondProcessedTotal = chunkBase + chunk.items.length;
+                  secondFetchedTotal = fetchedBase + count;
+                  return count;
+                },
                 {
                   store: dbChunkStore,
                   shouldStop: () => this.isTerminated(jobId),
@@ -2362,7 +2429,10 @@ export class SyncJobService {
               );
               for (const r of secondRes.results) secondTotal += r.result;
               const secondCount = secondTotal;
-              oddsCaptured += secondCount;
+              // Assign (not +=): the live callback already folded every
+              // captured odd into oddsCaptured, so adding again would
+              // double-count.
+              oddsCaptured = lane1OddsCaptured + secondCount;
               this.recordStepAction(
                 jobId,
                 3,

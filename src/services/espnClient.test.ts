@@ -172,13 +172,13 @@ const SCOREBOARD_2026 = {
 };
 
 test('espn: standings URL uses /apis/v2/ and the season-ending year', () => {
-  assert.equal(espnStandingsUrl('eng.1', 2026), 'https://site.api.espn.com/apis/v2/sports/soccer/eng.1/standings?season=2026');
+  assert.equal(espnStandingsUrl('eng.1', 2026), 'https://site.web.api.espn.com/apis/v2/sports/soccer/eng.1/standings?season=2026');
 });
 
 test('espn: scoreboard URL uses /apis/site/v2/ with limit and dates', () => {
   assert.equal(
     espnScoreboardUrl('eng.1', '2025'),
-    `https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard?limit=${ESPN_SCOREBOARD_LIMIT}&dates=2025`
+    `https://site.web.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard?limit=${ESPN_SCOREBOARD_LIMIT}&dates=2025`
   );
 });
 
@@ -454,4 +454,70 @@ test('espn: fetches go through the shared host limiter — same-host calls space
   const parsed = await fetchEspnJson(url, { fetchImpl: flaky });
   assert.deepEqual(parsed, { ok: true });
   assert.equal(n, 2, '429 retried once by the pacer, then 200');
+});
+
+// --- host fallback: site.api.espn.com 403s server IPs since 2026-12-02 ---
+// LIVE REPRODUCTION (2026-12-31): Full Sync reported "ESPN: 0 standings
+// saved, 0 history matches (52 leagues)" with warn status. Since
+// 2026-12-02 Akamai returns 403 Access Denied for EVERY request to
+// site.api.espn.com from server/cloud IPs, with any User-Agent
+// (sports-ntfy commit b837ec9d79, 2026-12-10; resenhazord2 PR #614,
+// 2026-12-25 — "answers 403 to the core and edge IPs, with any
+// User-Agent, since at least 2026-12-24. All 17 leagues failed at once";
+// MenuScores issue #36, tested 2026-12-20), while the SAME paths on
+// site.web.api.espn.com still serve identical JSON (200). The client must
+// therefore build web-host URLs and fall back to the site host on 403.
+// These tests FAIL against the site-host-only client.
+
+function hostSplitStub(seen: string[]) {
+  return async (url: string, _init?: RequestInit) => {
+    seen.push(url);
+    if (url.startsWith('https://site.web.api.espn.com/')) {
+      return stubResponse(403, '<html>Access Denied</html>');
+    }
+    if (url.startsWith('https://site.api.espn.com/')) {
+      return stubResponse(200, '{"ok":true}');
+    }
+    throw new Error(`unexpected ESPN host in ${url}`);
+  };
+}
+
+test('espn: 403 on the web host falls back to the site host', async () => {
+  const seen: string[] = [];
+  const parsed = await fetchEspnJson(
+    'https://site.web.api.espn.com/apis/v2/sports/soccer/eng.1/standings?season=2026',
+    { fetchImpl: hostSplitStub(seen) }
+  );
+  assert.deepEqual(parsed, { ok: true });
+  assert.equal(seen.length, 2);
+  assert.ok(seen[0]!.startsWith('https://site.web.api.espn.com/'), 'web host tried first');
+  assert.ok(seen[1]!.startsWith('https://site.api.espn.com/'), 'site host used as fallback');
+});
+
+test('espn: 403 on both hosts still surfaces blocked (no infinite fallback)', async () => {
+  const seen: string[] = [];
+  await assert.rejects(
+    fetchEspnJson('https://site.web.api.espn.com/apis/v2/sports/soccer/eng.1/standings?season=2026', {
+      fetchImpl: async (url: string) => {
+        seen.push(url);
+        return stubResponse(403, '<html>Access Denied</html>');
+      },
+    }),
+    (err: any) => err instanceof EspnFetchError && err.kind === 'blocked'
+  );
+  assert.equal(seen.length, 2, 'exactly one fallback attempt, then the error surfaces');
+});
+
+test('espn: 404 on the web host does NOT fall back (league problem, not host problem)', async () => {
+  const seen: string[] = [];
+  await assert.rejects(
+    fetchEspnJson('https://site.web.api.espn.com/apis/v2/sports/soccer/eng.1/standings?season=2026', {
+      fetchImpl: async (url: string) => {
+        seen.push(url);
+        return stubResponse(404, '{}');
+      },
+    }),
+    (err: any) => err instanceof EspnFetchError && err.kind === 'not_found'
+  );
+  assert.equal(seen.length, 1, 'a 404 is about the league, not the host — no second request');
 });

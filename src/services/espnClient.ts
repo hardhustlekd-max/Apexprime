@@ -8,17 +8,32 @@
  * are the documented raw shapes and every parser is defensive: a missing
  * or mistyped field skips that row, never throws):
  *
- *   Standings:  GET https://site.api.espn.com/apis/v2/sports/soccer/{slug}/standings?season={year}
+ *   Standings:  GET https://site.web.api.espn.com/apis/v2/sports/soccer/{slug}/standings?season={year}
  *                 (note /apis/v2/, NOT /apis/site/v2/ — the site/v2 path
  *                 returns only a link stub for standings)
- *   Scoreboard: GET https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?limit=500&dates={YYYY}
+ *   Scoreboard: GET https://site.web.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?limit=500&dates={YYYY}
  *                 (`dates` takes ONE day YYYYMMDD or ONE calendar year
  *                 YYYY; a date RANGE answers HTTP 400, so a season is
  *                 read as its two calendar years)
- *   Teams:      GET https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/teams?limit=1000
- *   Team sched: GET https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/teams/{id}/schedule?season={year}
+ *   Teams:      GET https://site.web.api.espn.com/apis/site/v2/sports/soccer/{slug}/teams?limit=1000
+ *   Team sched: GET https://site.web.api.espn.com/apis/site/v2/sports/soccer/{slug}/teams/{id}/schedule?season={year}
  *                 (not used: one request per team per season; the
  *                 scoreboard-by-year covers a league in 2 requests)
+ *
+ * HOST (changed 2026-12-31 — this was the live 0-standings / 0-history
+ * failure): the client originally used site.api.espn.com, which is what
+ * every reference above documents. On 2026-12-02 Akamai started
+ * returning 403 Access Denied for EVERY request to that host from
+ * server/cloud IPs, with any User-Agent (sports-ntfy commit b837ec9d79,
+ * 2026-12-10; resenhazord2 PR #614, 2026-12-25 — "answers 403 to the
+ * core and edge IPs, with any User-Agent, since at least 2026-12-24.
+ * All 17 leagues failed at once"; MenuScores issue #36, tested
+ * 2026-12-20). The same paths on site.web.api.espn.com still serve
+ * identical JSON (200, from cloud nodes too), so that is now the
+ * primary host. The old host is kept as a one-shot fallback: a 403 on
+ * the web host retries the same path once on the site host, because
+ * ESPN's host posture has already flipped once and may flip again.
+ * A 404/400 never falls back — that is about the league, not the host.
  *
  * Raw shapes (documented):
  *   Standings: { children: [{ name, standings: { entries: [{ team: { id,
@@ -36,7 +51,10 @@
  *
  * Quirks the client handles (measured by third parties):
  *   - Akamai refuses browser-shaped User-Agents with HTML 403s; a plain
- *     `curl/8.0` agent is accepted. That is the agent used here.
+ *     `curl/8.0` agent is accepted. That is the agent used here. Since
+ *     2026-12-02 the site host ALSO 403s that agent (and every agent)
+ *     from server/cloud IPs regardless of headers — see HOST above —
+ *     which is why the web host is primary with a site-host fallback.
  *   - ESPN sometimes labels JSON responses `text/plain`; the body is
  *     parsed as JSON regardless of content-type.
  *   - The standings endpoint answers a season it lacks with another
@@ -56,8 +74,11 @@ import { teamMatchScore } from '../core/feedParser.js';
 import { pacedFetch, HostDeferredError } from './hostRateLimiter.js';
 import type { HistoricalMatch, LeagueStandingEntry, LeagueStandingTable } from '../core/types.js';
 
-export const ESPN_SITE_BASE = 'https://site.api.espn.com/apis/site/v2/sports/soccer';
-export const ESPN_STANDINGS_BASE = 'https://site.api.espn.com/apis/v2/sports/soccer';
+/** Primary ESPN host since 2026-12-31: site.api.espn.com 403s every request from server/cloud IPs since 2026-12-02 (see header). */
+export const ESPN_SITE_BASE = 'https://site.web.api.espn.com/apis/site/v2/sports/soccer';
+export const ESPN_STANDINGS_BASE = 'https://site.web.api.espn.com/apis/v2/sports/soccer';
+/** One-shot fallback host for a 403 on the web host (same paths, identical JSON). */
+export const ESPN_SITE_FALLBACK_HOST = 'site.api.espn.com';
 /** Akamai in front of ESPN refuses browser-shaped agents; curl/8.0 is accepted. */
 export const ESPN_USER_AGENT = 'curl/8.0';
 export const ESPN_FETCH_TIMEOUT_MS = 15_000;
@@ -111,7 +132,24 @@ export function espnScoreboardUrl(espnSlug: string, dates: string): string {
  * anything else non-2xx / network / bad JSON is its own kind so the
  * caller can decide whether to mark the league unavailable or just retry.
  */
-export async function fetchEspnJson(
+/**
+ * Same path on the fallback host (site.api.espn.com), or null when the
+ * URL is not on the primary web host. A 403 is a property of the host,
+ * not the request, so only a 403 ever retries on the other host.
+ */
+export function espnFallbackUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.hostname !== 'site.web.api.espn.com') return null;
+  parsed.hostname = ESPN_SITE_FALLBACK_HOST;
+  return parsed.toString();
+}
+
+async function fetchEspnJsonOnce(
   url: string,
   options: { timeoutMs?: number; fetchImpl?: EspnFetchImpl } = {}
 ): Promise<unknown> {
@@ -178,6 +216,29 @@ export async function fetchEspnJson(
     return JSON.parse(text);
   } catch {
     throw new EspnFetchError('invalid_json', `ESPN returned non-JSON for ${url}`, res.status);
+  }
+}
+
+/**
+ * Fetch one ESPN JSON document, with a one-shot host fallback: if the
+ * primary web host answers 403 (Akamai), retry the same path once on
+ * the site host. Any other error kind (404/400/500/network/bad JSON)
+ * surfaces immediately — those are about the league or the request,
+ * not the host. If the fallback host also 403s, its 'blocked' error
+ * surfaces and the sync service treats it as a transient error (retry
+ * next sync, never fail the sync).
+ */
+export async function fetchEspnJson(
+  url: string,
+  options: { timeoutMs?: number; fetchImpl?: EspnFetchImpl } = {}
+): Promise<unknown> {
+  try {
+    return await fetchEspnJsonOnce(url, options);
+  } catch (err) {
+    if (!(err instanceof EspnFetchError) || err.kind !== 'blocked') throw err;
+    const fallbackUrl = espnFallbackUrl(url);
+    if (!fallbackUrl) throw err;
+    return await fetchEspnJsonOnce(fallbackUrl, options);
   }
 }
 
