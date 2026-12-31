@@ -4966,6 +4966,239 @@ export class FootballDB {
       sqliteDb.prepare('DELETE FROM sync_jobs').run();
     } catch {}
   }
+
+  // --- Checkpointed sync chunks (2026-12-31, research recommendation #2)
+  // One row per chunk of a sync job's lane; see the sync_chunks table
+  // comment in sqliteClient.ts. All methods are no-ops / empty when
+  // SQLite is off, and swallow errors like the sync_jobs methods above
+  // (a checkpoint failure must never fail the sync itself).
+
+  /** Insert the lane's chunk plan; existing rows (a resumed job) are kept. */
+  upsertSyncChunkPlan(
+    jobId: string,
+    lane: string,
+    chunks: Array<{ chunkKey: string; priority: number; itemIds: string[] }>
+  ): void {
+    if (!isSqliteEnabled() || !jobId || !chunks || chunks.length === 0) return;
+    try {
+      const now = Date.now();
+      const insert = sqliteDb.prepare(
+        `INSERT OR IGNORE INTO sync_chunks
+          (job_id, lane, chunk_key, status, priority, attempts, item_count, item_ids_json, created_at, updated_at)
+         VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?)`
+      );
+      const tx = sqliteDb.transaction(() => {
+        for (const c of chunks) {
+          insert.run(jobId, lane, c.chunkKey, c.priority, c.itemIds.length, JSON.stringify(c.itemIds), now, now);
+        }
+      });
+      tx();
+    } catch (err: any) {
+      console.warn('[FootballDB] Error persisting sync chunk plan:', err?.message);
+    }
+  }
+
+  getSyncChunks(jobId: string, lane?: string): Array<{
+    jobId: string;
+    lane: string;
+    chunkKey: string;
+    status: string;
+    priority: number;
+    attempts: number;
+    itemCount: number;
+    itemIds: string[];
+    resultJson: string | null;
+    error: string | null;
+    nextRunAt: number | null;
+    heartbeatAt: number | null;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    if (!isSqliteEnabled() || !jobId) return [];
+    try {
+      const rows = (
+        lane
+          ? sqliteDb
+              .prepare('SELECT * FROM sync_chunks WHERE job_id = ? AND lane = ? ORDER BY priority ASC, chunk_key ASC')
+              .all(jobId, lane)
+          : sqliteDb
+              .prepare('SELECT * FROM sync_chunks WHERE job_id = ? ORDER BY lane ASC, priority ASC, chunk_key ASC')
+              .all(jobId)
+      ) as any[];
+      return rows.map((r) => ({
+        jobId: r.job_id,
+        lane: r.lane,
+        chunkKey: r.chunk_key,
+        status: r.status,
+        priority: Number(r.priority || 0),
+        attempts: Number(r.attempts || 0),
+        itemCount: Number(r.item_count || 0),
+        itemIds: (() => {
+          try {
+            const parsed = JSON.parse(r.item_ids_json || '[]');
+            return Array.isArray(parsed) ? parsed.map(String) : [];
+          } catch {
+            return [];
+          }
+        })(),
+        resultJson: r.result_json ?? null,
+        error: r.error ?? null,
+        nextRunAt: r.next_run_at != null ? Number(r.next_run_at) : null,
+        heartbeatAt: r.heartbeat_at != null ? Number(r.heartbeat_at) : null,
+        createdAt: Number(r.created_at || 0),
+        updatedAt: Number(r.updated_at || 0),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  getSyncChunkSummary(jobId: string, lane: string): Record<string, number> {
+    const summary: Record<string, number> = { pending: 0, running: 0, done: 0, failed: 0, dead: 0, total: 0 };
+    for (const c of this.getSyncChunks(jobId, lane)) {
+      summary.total++;
+      if (c.status in summary) summary[c.status]++;
+    }
+    return summary;
+  }
+
+  /**
+   * Next chunk this job may work on, in priority order: pending first,
+   * then failed whose backoff has elapsed, then running whose heartbeat
+   * is stale (crashed mid-chunk — reclaimable). Cursor-based by
+   * (priority, chunk_key); never OFFSET.
+   */
+  getNextClaimableSyncChunk(
+    jobId: string,
+    lane: string,
+    now: number,
+    staleClaimMs: number
+  ): { chunkKey: string; priority: number; attempts: number; itemIds: string[] } | null {
+    if (!isSqliteEnabled() || !jobId) return null;
+    try {
+      const row = sqliteDb
+        .prepare(
+          `SELECT chunk_key, priority, attempts, item_ids_json FROM sync_chunks
+            WHERE job_id = ? AND lane = ? AND (
+              status = 'pending'
+              OR (status = 'failed' AND (next_run_at IS NULL OR next_run_at <= ?))
+              OR (status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < ?))
+            )
+            ORDER BY priority ASC, chunk_key ASC LIMIT 1`
+        )
+        .get(jobId, lane, now, now - staleClaimMs) as any;
+      if (!row) return null;
+      let itemIds: string[] = [];
+      try {
+        const parsed = JSON.parse(row.item_ids_json || '[]');
+        if (Array.isArray(parsed)) itemIds = parsed.map(String);
+      } catch {}
+      return { chunkKey: row.chunk_key, priority: Number(row.priority || 0), attempts: Number(row.attempts || 0), itemIds };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Atomically claim a chunk for work (increments attempts, stamps the heartbeat). */
+  claimSyncChunk(jobId: string, lane: string, chunkKey: string, now: number, staleClaimMs: number): boolean {
+    if (!isSqliteEnabled() || !jobId) return false;
+    try {
+      const res = sqliteDb
+        .prepare(
+          `UPDATE sync_chunks SET status = 'running', heartbeat_at = ?, updated_at = ?, attempts = attempts + 1
+            WHERE job_id = ? AND lane = ? AND chunk_key = ? AND (
+              status = 'pending'
+              OR (status = 'failed' AND (next_run_at IS NULL OR next_run_at <= ?))
+              OR (status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < ?))
+            )`
+        )
+        .run(now, now, jobId, lane, chunkKey, now, now - staleClaimMs);
+      return Number(res.changes || 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  heartbeatSyncChunk(jobId: string, lane: string, chunkKey: string, now: number): void {
+    if (!isSqliteEnabled() || !jobId) return;
+    try {
+      sqliteDb
+        .prepare("UPDATE sync_chunks SET heartbeat_at = ?, updated_at = ? WHERE job_id = ? AND lane = ? AND chunk_key = ? AND status = 'running'")
+        .run(now, now, jobId, lane, chunkKey);
+    } catch {}
+  }
+
+  completeSyncChunk(jobId: string, lane: string, chunkKey: string, resultJson: string | null, now: number): void {
+    if (!isSqliteEnabled() || !jobId) return;
+    try {
+      sqliteDb
+        .prepare("UPDATE sync_chunks SET status = 'done', result_json = ?, error = NULL, next_run_at = NULL, heartbeat_at = ?, updated_at = ? WHERE job_id = ? AND lane = ? AND chunk_key = ?")
+        .run(resultJson, now, now, jobId, lane, chunkKey);
+    } catch (err: any) {
+      console.warn('[FootballDB] Error completing sync chunk:', err?.message);
+    }
+  }
+
+  /**
+   * Record a chunk failure. attempts was already incremented at claim
+   * time; at maxAttempts the chunk goes dead (retried by the NEXT job's
+   * fresh plan, never silently dropped), otherwise failed with a
+   * backoff before it may be claimed again.
+   */
+  failSyncChunk(
+    jobId: string,
+    lane: string,
+    chunkKey: string,
+    error: string,
+    now: number,
+    maxAttempts: number,
+    backoffMs: number
+  ): void {
+    if (!isSqliteEnabled() || !jobId) return;
+    try {
+      sqliteDb
+        .prepare(
+          `UPDATE sync_chunks SET
+             status = CASE WHEN attempts >= ? THEN 'dead' ELSE 'failed' END,
+             next_run_at = CASE WHEN attempts >= ? THEN NULL ELSE ? END,
+             error = ?, updated_at = ?
+           WHERE job_id = ? AND lane = ? AND chunk_key = ?`
+        )
+        .run(maxAttempts, maxAttempts, now + backoffMs, String(error || 'chunk failed').slice(0, 500), now, jobId, lane, chunkKey);
+    } catch (err: any) {
+      console.warn('[FootballDB] Error failing sync chunk:', err?.message);
+    }
+  }
+
+  pruneOldSyncChunks(olderThanMs = 24 * 60 * 60 * 1000): number {
+    if (!isSqliteEnabled()) return 0;
+    try {
+      const cutoff = Date.now() - olderThanMs;
+      const res = sqliteDb.prepare('DELETE FROM sync_chunks WHERE created_at < ?').run(cutoff);
+      return Number(res.changes || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** A done chunk whose item-ids drifted from the current plan goes back to pending so it is re-run. */
+  resetSyncChunk(jobId: string, lane: string, chunkKey: string, now: number): void {
+    if (!isSqliteEnabled() || !jobId) return;
+    try {
+      sqliteDb
+        .prepare(
+          "UPDATE sync_chunks SET status = 'pending', attempts = 0, error = NULL, next_run_at = NULL, result_json = NULL, updated_at = ? WHERE job_id = ? AND lane = ? AND chunk_key = ?"
+        )
+        .run(now, jobId, lane, chunkKey);
+    } catch {}
+  }
+
+  clearSyncChunks(): void {
+    if (!isSqliteEnabled()) return;
+    try {
+      sqliteDb.prepare('DELETE FROM sync_chunks').run();
+    } catch {}
+  }
 }
 
 export const db = new FootballDB();

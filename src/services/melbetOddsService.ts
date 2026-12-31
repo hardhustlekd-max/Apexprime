@@ -27,6 +27,7 @@ import { getLeaguePriority } from '../core/leaguePriority.js';
 import { powerDevig2Way, powerDevig3Way, powerDevigOdds } from '../core/oddsMath.js';
 import { formatErrorDetails, loggerService } from './loggerService.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
+import { sharedHostRateLimiter, HostDeferredError } from './hostRateLimiter.js';
 
 const ALLOWLISTED_MELBET_ORIGINS = [
   'https://melbet.com',
@@ -48,7 +49,7 @@ const MELBET_HEADERS: Record<string, string> = {
 const LISTING_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 5 * 60 * 1000 : 3 * 60 * 1000;
 const SEARCH_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 5 * 60 * 1000 : 2 * 60 * 1000;
 const GAME_ID_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 5 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = runtimeConstraints.isRailwayRuntime ? 8500 : 10000;
+const REQUEST_TIMEOUT_MS = 10_000; // research §1: per-request timeout 10–30 s (was 8.5 s on Railway)
 const ORIGIN_BLOCK_COOLDOWN_MS = 2 * 60 * 1000;
 const ORIGIN_SOFT_RATE_LIMIT_COOLDOWN_MS = 8 * 1000;
 const ORIGIN_HARD_BLOCK_THRESHOLD = 3;
@@ -644,14 +645,26 @@ export class MelbetOddsService {
       }
     }
 
+    // Per-host pacing (hostRateLimiter): 1 req/s + jitter, concurrency 2
+    // per Melbet origin hostname, whole-host pause on 429. When EVERY
+    // candidate origin is deferred (Retry-After > 600 s) the deferral is
+    // thrown so the calling lane stops instead of churning.
+    const deferredErrors: HostDeferredError[] = [];
+
     for (const idx of candidateIndices) {
       if (!isScrapingEnabled() || externalSignal?.aborted) {
         return { data: null, ok: false, status: lastStatus, rateLimited: sawRateLimit, transient: sawTransient };
       }
       const origin = ALLOWLISTED_MELBET_ORIGINS[idx];
+      const url = `${origin}${pathAndQuery}`;
       let timer: ReturnType<typeof setTimeout> | null = null;
       let onExternalAbort: (() => void) | null = null;
+      let release: (() => void) | null = null;
       try {
+        // Acquire the per-host pacing slot before emitting the request.
+        // A deferred host throws here; the catch below moves on to the
+        // next origin (a different hostname, not paused).
+        release = await sharedHostRateLimiter.acquire(url, externalSignal);
         const controller = new AbortController();
         if (externalSignal) {
           onExternalAbort = () => controller.abort();
@@ -662,7 +675,6 @@ export class MelbetOddsService {
           externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         }
         timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-        const url = `${origin}${pathAndQuery}`;
         const res = await fetch(url, {
           method: 'GET',
           headers: MELBET_HEADERS,
@@ -679,6 +691,15 @@ export class MelbetOddsService {
               this.originConsecutiveBlocks[idx] = (this.originConsecutiveBlocks[idx] || 0) + 1;
               const retryAfterHeader = res.headers.get('retry-after');
               const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+              // Per-host pacing: pause the WHOLE hostname in the shared
+              // limiter too, so other workers stop hammering it. The raw
+              // Retry-After is passed uncapped — a value > 600 s makes the
+              // next acquire throw HostDeferredError (defer, don't sleep).
+              if (res.status === 429 && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+                sharedHostRateLimiter.noteRateLimited(url, retryAfterSec * 1000);
+              } else if (res.status === 429) {
+                sharedHostRateLimiter.noteRateLimited(url);
+              }
               const headerCooldownMs =
                 Number.isFinite(retryAfterSec) && retryAfterSec > 0
                   ? Math.min(ORIGIN_BLOCK_COOLDOWN_MS, Math.max(1000, retryAfterSec * 1000))
@@ -764,7 +785,13 @@ export class MelbetOddsService {
         lastStatus = res.status;
         sawTransient = true;
       } catch (fetchErr: any) {
-        if (!externalSignal?.aborted) {
+        if (fetchErr instanceof HostDeferredError) {
+          // This origin's host is deferred (Retry-After > 600 s). The
+          // limiter already paused the host; record it and try the next
+          // origin (a different hostname) without adding a transient
+          // cooldown or logging per attempt.
+          deferredErrors.push(fetchErr);
+        } else if (!externalSignal?.aborted) {
           sawTransient = true;
           this.originCooldownUntil[idx] = Date.now() + ORIGIN_TRANSIENT_COOLDOWN_MS;
           if (loggerService.isSyncVerboseMode()) {
@@ -779,6 +806,10 @@ export class MelbetOddsService {
           }
         }
       } finally {
+        if (release) {
+          release();
+          release = null;
+        }
         if (timer) {
           clearTimeout(timer);
           timer = null;
@@ -787,6 +818,11 @@ export class MelbetOddsService {
           externalSignal.removeEventListener('abort', onExternalAbort);
         }
       }
+    }
+    // Every candidate origin deferred: surface the deferral so the
+    // calling lane stops instead of treating this as an ordinary failure.
+    if (deferredErrors.length > 0 && deferredErrors.length >= candidateIndices.length) {
+      throw deferredErrors[0]!;
     }
     return {
       data: null,
@@ -1493,15 +1529,11 @@ export class MelbetOddsService {
         failedChamps < Math.max(1, Math.floor(champs.length * 0.25)) &&
         scrapedFixtures.length > 0;
 
-      // Record scrape health for the Melbet availability gate (see
-      // getLastMelbetScrapeHealth): only a healthy run may gate scraping.
+      // Record scrape health (see getLastMelbetScrapeHealth). Nothing
+      // gates on it any more: the Melbet availability gate was removed
+      // from the Full Sync on 2026-12-31, so a healthy run no longer
+      // purges non-Melbet leagues/fixtures from the database.
       this.lastMelbetScrapeHealth = { healthy: isHealthyFullScrape, at: Date.now() };
-
-      if (isHealthyFullScrape && this.hasActiveMelbetLeaguesLoaded()) {
-        db.purgeNonMelbetLeagues((code, leagueName, country, stage) =>
-          this.isLeagueOnMelbet(code, leagueName, country, stage)
-        );
-      }
 
       if (scrapedFixtures.length > 0) {
         predictionsDb.syncMissingUpcomingPredictionsFromUpcomingTable();
@@ -2164,7 +2196,11 @@ export class MelbetOddsService {
       }
 
       return result;
-    } catch {
+    } catch (err) {
+      // A HostDeferredError is not an ordinary fetch failure: the host
+      // demanded a > 600 s pause, so let it propagate — the prefetch
+      // worker stops the lane on it instead of churning.
+      if (err instanceof HostDeferredError) throw err;
       return null;
     }
   }
@@ -2363,6 +2399,19 @@ export class MelbetOddsService {
    * (match_odds_cache & upcoming_fixtures) with tiered kickoff-proximity TTL refreshes so
    * closing/opening line steam deltas populate accurately prior to kickoff.
    */
+  /**
+   * Prefetches Melbet odds for upcoming fixtures.
+   *
+   * `ungated` (Full Sync only, since the 2026-12-31 sync-gate removal):
+   * fetch every candidate fresh — ignore the match-odds cache (a fixture
+   * with fresh cached odds is re-fetched), run at the caller-provided
+   * concurrency instead of the internal 2/4 JSON cap, and never trip the
+   * consecutive-failure breaker or stop merely because origins are
+   * cooling. The run still stops on job termination, scraping disabled,
+   * or ALL Melbet origins hard-blocked (isStopped), and per-request
+   * timeouts still apply. Fetched odds are still WRITTEN to
+   * match_odds_cache (display / prediction read it).
+   */
   async prefetchOddsForUpcomingFixtures(
     upcoming: Fixture[],
     limit = 200,
@@ -2373,13 +2422,16 @@ export class MelbetOddsService {
       skipPredictionSync?: boolean;
       shouldStop?: () => boolean;
       signal?: AbortSignal;
+      /** Full Sync: fetch every candidate fresh, no cache skip, no breaker, no cooling stop. */
+      ungated?: boolean;
     }
   ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
 
     const existingOddsMap = db.getBatchMatchOddsCache(upcoming.map((f) => f.id));
     const nowMs = Date.now();
-    const forceRefreshAll = options?.forceRefreshAll ?? false;
+    const ungated = options?.ungated ?? false;
+    const forceRefreshAll = options?.forceRefreshAll || ungated;
     const isStopped = () =>
       Boolean(
         options?.signal?.aborted ||
@@ -2573,12 +2625,29 @@ export class MelbetOddsService {
     let consecutiveFailures = 0;
     let totalFailures = 0;
     let breakerTripped = false;
-    const maxConsecutiveFailures = runtimeConstraints.isLowMemoryMode ? 8 : 12;
+    // Per-host pacing deferral: a HostDeferredError (Melbet Retry-After >
+    // 600 s) stops the whole lane — remaining fixtures are retried on the
+    // next sync, not churned through while the host is paused.
+    let hostDeferred: HostDeferredError | null = null;
+    // Ungated (Full Sync): no consecutive-failure breaker — every
+    // candidate is attempted. (The hard-block stop in isStopped stays.)
+    const maxConsecutiveFailures = ungated
+      ? Number.POSITIVE_INFINITY
+      : runtimeConstraints.isLowMemoryMode
+        ? 8
+        : 12;
     const jsonConcurrencyCap = runtimeConstraints.isLowMemoryMode ? 2 : 4;
-    const safeConcurrency = Math.max(1, Math.min(jsonConcurrencyCap, concurrency || jsonConcurrencyCap));
+    // Ungated (Full Sync): run at the caller-provided concurrency
+    // instead of the internal 2/4 JSON cap.
+    const safeConcurrency = ungated
+      ? Math.max(1, concurrency || 6)
+      : Math.max(1, Math.min(jsonConcurrencyCap, concurrency || jsonConcurrencyCap));
     let lastProgressReportAt = Date.now();
 
-    const shouldAbortWorkers = () => isStopped() || breakerTripped || this.areAllOriginsCooling(3_000);
+    // Ungated (Full Sync): do not stop merely because origins are
+    // cooling — keep attempting until the job itself terminates.
+    const shouldAbortWorkers = () =>
+      isStopped() || breakerTripped || hostDeferred !== null || (!ungated && this.areAllOriginsCooling(3_000));
 
     const worker = async () => {
       while (!shouldAbortWorkers()) {
@@ -2598,6 +2667,11 @@ export class MelbetOddsService {
           skipDbSave: true,
           signal: options?.signal,
         }).catch((oddsFetchErr: any) => {
+          if (oddsFetchErr instanceof HostDeferredError) {
+            // Record once and stop the lane; do not log per fixture.
+            if (!hostDeferred) hostDeferred = oddsFetchErr;
+            return null;
+          }
           if (loggerService.isSyncVerboseMode() && (totalFailures < 12 || totalFailures % 15 === 0)) {
             loggerService.addLog({
               level: 'WARN',
@@ -2620,7 +2694,7 @@ export class MelbetOddsService {
         } else if (!options?.signal?.aborted) {
           consecutiveFailures++;
           totalFailures++;
-          if (consecutiveFailures >= maxConsecutiveFailures || this.areAllOriginsCooling(3_000)) {
+          if (consecutiveFailures >= maxConsecutiveFailures || (!ungated && this.areAllOriginsCooling(3_000))) {
             breakerTripped = true;
           }
         }
@@ -2655,7 +2729,15 @@ export class MelbetOddsService {
       } catch {}
     }
 
-    if (breakerTripped || this.areAllOriginsCooling(3_000)) {
+    if (hostDeferred) {
+      loggerService.addLog({
+        level: 'WARN',
+        category: 'SCRAPER',
+        source: 'MelbetOdds',
+        message: `Melbet odds prefetch deferred: ${hostDeferred.host} demanded Retry-After ${Math.round(hostDeferred.retryAfterMs / 1000)}s (> 600s) — ${fetchedCount} captured, ${candidates.length - processedCount} deferred to the next sync`,
+        details: { fetchedCount, processedCount, totalFailures, totalCandidates: candidates.length },
+      });
+    } else if (!ungated && (breakerTripped || this.areAllOriginsCooling(3_000))) {
       loggerService.addLog({
         level: 'WARN',
         category: 'SCRAPER',

@@ -53,6 +53,7 @@
 
 import { getSeasonForDateStr, getCurrentSeason } from '../core/dateUtils.js';
 import { teamMatchScore } from '../core/feedParser.js';
+import { pacedFetch, HostDeferredError } from './hostRateLimiter.js';
 import type { HistoricalMatch, LeagueStandingEntry, LeagueStandingTable } from '../core/types.js';
 
 export const ESPN_SITE_BASE = 'https://site.api.espn.com/apis/site/v2/sports/soccer';
@@ -133,18 +134,32 @@ export async function fetchEspnJson(
   }, timeoutMs);
   let res: Response;
   try {
+    // Per-host pacing (hostRateLimiter): 1 req/s + jitter, concurrency 2,
+    // full-jitter backoff, Retry-After honoured. maxAttempts: 3 (within
+    // the research 3–5 range): ESPN is a secondary source and this call
+    // is bounded by the 15 s timeout race — 3 attempts keep the worst
+    // backoff (~3 s) inside it, so a persistent 500 still surfaces as
+    // 'http' instead of timing out into 'network'. The 15 s timeout still
+    // bounds the whole paced call — a retry that does not fit in it is
+    // cut off by the timeout, as before. A HostDeferredError (Retry-After
+    // > 600 s) propagates unwrapped so the sync service can defer the lane.
     res = await Promise.race([
-      doFetch(url, {
-        headers: {
-          'User-Agent': ESPN_USER_AGENT,
-          Accept: 'application/json, text/plain, */*',
+      pacedFetch(
+        url,
+        {
+          headers: {
+            'User-Agent': ESPN_USER_AGENT,
+            Accept: 'application/json, text/plain, */*',
+          },
+          signal: controller.signal,
         },
-        signal: controller.signal,
-      }),
+        { fetchImpl: doFetch, signal: controller.signal, maxAttempts: 3 }
+      ),
       timeoutPromise,
     ]);
   } catch (err: any) {
     if (err instanceof EspnFetchError) throw err;
+    if (err instanceof HostDeferredError) throw err;
     throw new EspnFetchError('network', `ESPN request failed: ${err?.message || err}`, undefined);
   } finally {
     clearTimeout(timer);

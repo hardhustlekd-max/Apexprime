@@ -1391,6 +1391,44 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_sync_jobs_status_updated ON sync_jobs(status, last_updated_at DESC);
 
+    -- Checkpointed Full Sync chunks (2026-12-31, research recommendation
+    -- #2): one row per chunk of a sync job's lane. A chunk is a
+    -- deterministic slice of the lane's work — 20-50 fixtures, or a
+    -- group of leagues — identified by (job_id, lane, chunk_key), where
+    -- chunk_key is the chunk's index in the lane's deterministically
+    -- sorted plan and item_ids_json is the exact item list, so a resumed
+    -- job can tell whether a done chunk still matches the plan. Status
+    -- is pending -> running -> done, or failed (retryable after
+    -- next_run_at, with backoff) -> dead (exhausted attempts; retried
+    -- by the NEXT job's fresh plan, never silently dropped). A chunk
+    -- stuck in running whose heartbeat is stale is reclaimable — that
+    -- is how a watchdog-aborted job resumes without re-running done
+    -- chunks. Chunk data + checkpoint are NOT in one transaction here
+    -- (the lane functions write through their own upserts); instead
+    -- every lane write is an idempotent upsert by natural key, so
+    -- re-running an interrupted chunk is safe and a no-op when nothing
+    -- changed. Created by the schema init (idempotent, no version key
+    -- — the schema_hygiene_version key stays at v7).
+    CREATE TABLE IF NOT EXISTS sync_chunks (
+      job_id TEXT NOT NULL,
+      lane TEXT NOT NULL,
+      chunk_key TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      priority INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      item_count INTEGER NOT NULL DEFAULT 0,
+      item_ids_json TEXT,
+      result_json TEXT,
+      error TEXT,
+      next_run_at INTEGER,
+      heartbeat_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (job_id, lane, chunk_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_sync_chunks_job_lane ON sync_chunks(job_id, lane, status, priority);
+    CREATE INDEX IF NOT EXISTS idx_sync_chunks_created ON sync_chunks(created_at);
+
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL

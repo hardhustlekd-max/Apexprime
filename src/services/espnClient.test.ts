@@ -424,3 +424,34 @@ test('espn: fetch sends curl/8.0 (Akamai refuses browser-shaped agents) and pars
   assert.equal(seen.headers?.['User-Agent'], 'curl/8.0');
   assert.equal(seen.headers?.Accept, 'application/json, text/plain, */*');
 });
+
+test('espn: fetches go through the shared host limiter — same-host calls spaced >= 1s, 429 retried with backoff', async () => {
+  // Wiring proof for the per-host pacing (hostRateLimiter): two sequential
+  // ESPN calls must start >= ~1s apart, and a 429 must be retried by the
+  // pacer (full-jitter backoff) instead of surfacing as an EspnFetchError.
+  // Uses real time (~2-3s); the stub is a real Response so the pacer can
+  // read headers.
+  const url = 'https://site.api.espn.com/apis/v2/sports/soccer/eng.1/standings?season=2026';
+  const calls: number[] = [];
+  const okImpl = async () => {
+    calls.push(Date.now());
+    return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  await fetchEspnJson(url, { fetchImpl: okImpl });
+  await fetchEspnJson(url, { fetchImpl: okImpl });
+  assert.equal(calls.length, 2);
+  assert.ok(
+    calls[1]! - calls[0]! >= 900,
+    `same-host ESPN calls spaced ${calls[1]! - calls[0]!}ms, expected >= ~1000ms`
+  );
+
+  let n = 0;
+  const flaky = async () => {
+    n++;
+    if (n === 1) return new Response('', { status: 429 });
+    return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const parsed = await fetchEspnJson(url, { fetchImpl: flaky });
+  assert.deepEqual(parsed, { ok: true });
+  assert.equal(n, 2, '429 retried once by the pacer, then 200');
+});

@@ -70,6 +70,7 @@ import {
   parseEspnStandings,
   type EspnFetchImpl,
 } from './espnClient.js';
+import { HostDeferredError } from './hostRateLimiter.js';
 import { loggerService } from './loggerService.js';
 import type { HistoricalMatch } from '../core/types.js';
 
@@ -94,7 +95,7 @@ export interface EspnSyncState {
 
 export interface EspnSyncOptions {
   upcoming?: Array<{ league?: string; leagueName?: string; homeTeam?: string; awayTeam?: string }>;
-  /** Melbet-gated league codes (lower-cased), same set the standings step uses. */
+  /** League codes (lower-cased) to restrict to. No current caller passes this (the Full Sync stopped on 2026-12-31). */
   onlyLeagueCodes?: Set<string>;
   maxLeaguesPerSync?: number;
   shouldStop?: () => boolean;
@@ -102,6 +103,15 @@ export interface EspnSyncOptions {
   deadlineAtMs?: number;
   fetchImpl?: EspnFetchImpl;
   nowMs?: number;
+  /**
+   * Full Sync (since the 2026-12-31 sync-gate removal): attempt EVERY
+   * slug-mapped league (no max-leagues cap, no rotation cursor), ignore
+   * the standings/history TTL fresh-skips and the 30-day unavailable
+   * marks, no deadline, no consecutive-failure breaker. The
+   * league-mismatch correctness guard and the critical-memory check
+   * still apply.
+   */
+  ungated?: boolean;
 }
 
 export interface EspnSyncResult {
@@ -209,9 +219,17 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
   };
   const nowMs = options.nowMs ?? Date.now();
   const shouldStop = options.shouldStop ?? (() => false);
-  const deadlineAtMs = options.deadlineAtMs ?? nowMs + 10 * 60 * 1000;
-  const maxLeagues = options.maxLeaguesPerSync ?? (runtimeConstraints.isLowMemoryMode ? 6 : 10);
-  const maxConsecutiveFailures = runtimeConstraints.isLowMemoryMode ? 6 : 10;
+  // Ungated (Full Sync): no deadline, no max-leagues cap, no breaker.
+  const ungated = options.ungated ?? false;
+  const deadlineAtMs = ungated ? Number.POSITIVE_INFINITY : (options.deadlineAtMs ?? nowMs + 10 * 60 * 1000);
+  const maxLeagues = ungated
+    ? Number.POSITIVE_INFINITY
+    : (options.maxLeaguesPerSync ?? (runtimeConstraints.isLowMemoryMode ? 6 : 10));
+  const maxConsecutiveFailures = ungated
+    ? Number.POSITIVE_INFINITY
+    : runtimeConstraints.isLowMemoryMode
+      ? 6
+      : 10;
   const season = getCurrentSeason();
   const seasonEndYear = currentSeasonEndYear();
 
@@ -253,7 +271,9 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
     const codeLower = league.code.toLowerCase();
     if (onlyLeagueCodes && !onlyLeagueCodes.has(codeLower)) continue;
     const leagueState = state.leagues[codeLower];
-    if (leagueState?.unavailableUntil && nowMs < leagueState.unavailableUntil) {
+    // Ungated (Full Sync): unavailable marks are ignored — the league
+    // is attempted anyway.
+    if (!ungated && leagueState?.unavailableUntil && nowMs < leagueState.unavailableUntil) {
       result.skippedUnavailable++;
       continue;
     }
@@ -274,8 +294,14 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
     });
   }
 
-  const targets = selectEspnTargets(candidates, state.cursor, maxLeagues);
+  // Ungated (Full Sync): no rotation cursor, no cap — every candidate,
+  // in ranked order.
+  const targets = selectEspnTargets(candidates, ungated ? null : state.cursor, maxLeagues);
   let consecutiveFailures = 0;
+  // Per-host pacing deferral: a HostDeferredError (ESPN Retry-After >
+  // 600 s) stops the whole ESPN lane — the remaining leagues are retried
+  // on the next sync, not churned through while the host is paused.
+  let espnDeferred: HostDeferredError | null = null;
 
   for (const target of targets) {
     if (shouldStop() || Date.now() >= deadlineAtMs) break;
@@ -305,7 +331,8 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
     const knownNames = knownNamesByCode.get(codeLower) ?? [];
 
     // ---- Standings (1 request, 24h TTL) ----
-    if (isFresh(leagueState.standingsAt, ESPN_STANDINGS_TTL_MS, nowMs)) {
+    // Ungated (Full Sync): the TTL fresh-skip is ignored — re-fetch.
+    if (!ungated && isFresh(leagueState.standingsAt, ESPN_STANDINGS_TTL_MS, nowMs)) {
       result.standingsSkippedFresh++;
     } else {
       try {
@@ -347,6 +374,10 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
         }
         consecutiveFailures = 0;
       } catch (err: any) {
+        if (err instanceof HostDeferredError) {
+          espnDeferred = err;
+          break;
+        }
         const outcome = handleEspnError(err, target.code, leagueState, nowMs, result);
         if (outcome === 'failed') consecutiveFailures++;
         else consecutiveFailures = 0;
@@ -354,9 +385,11 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
     }
 
     // ---- History backfill (up to 2 scoreboard requests, 7-day TTL) ----
-    if (isFresh(leagueState.historyAt, ESPN_HISTORY_TTL_MS, nowMs) && leagueState.historySeason === season) {
+    // Ungated (Full Sync): the TTL fresh-skip and the unavailable guard
+    // are ignored — re-fetch.
+    if (!ungated && isFresh(leagueState.historyAt, ESPN_HISTORY_TTL_MS, nowMs) && leagueState.historySeason === season) {
       result.historySkippedFresh++;
-    } else if (!leagueState.unavailableUntil || nowMs >= leagueState.unavailableUntil) {
+    } else if (ungated || !leagueState.unavailableUntil || nowMs >= leagueState.unavailableUntil) {
       try {
         const years = calendarYearsForSeason(season);
         const seasonStartDate = `${years[0]}-07-01`;
@@ -412,14 +445,29 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
         }
         consecutiveFailures = 0;
       } catch (err: any) {
+        if (err instanceof HostDeferredError) {
+          espnDeferred = err;
+          break;
+        }
         const outcome = handleEspnError(err, target.code, leagueState, nowMs, result);
         if (outcome === 'failed') consecutiveFailures++;
         else consecutiveFailures = 0;
       }
     }
 
-    state.cursor = target.code;
+    // Ungated (Full Sync): do not move the rotation cursor — the
+    // ungated run must not change where the next gated run resumes.
+    if (!ungated) state.cursor = target.code;
     saveEspnSyncState(state);
+  }
+
+  if (espnDeferred) {
+    loggerService.addLog({
+      level: 'WARN',
+      category: 'SCRAPER',
+      source: 'EspnSync',
+      message: `ESPN sync deferred: ${espnDeferred.host} demanded Retry-After ${Math.round(espnDeferred.retryAfterMs / 1000)}s (> 600s) — remaining leagues retried on the next sync`,
+    });
   }
 
   loggerService.addLog({

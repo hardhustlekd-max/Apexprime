@@ -23,12 +23,19 @@ import { invalidatePublicPerformanceCache } from './publicMetricsService.js';
 import { completenessService } from '../core/completenessService.js';
 import { hydrationWorkerService } from './hydrationWorkerService.js';
 import { getLeaguePopularityScore } from '../core/leaguePriority.js';
+import { getCanonicalLeagues } from '../core/canonicalLeagues.js';
+import { ESPN_COVERED_LEAGUE_CODES } from '../core/espnLeagueSlugs.js';
 import {
-  buildMelbetAvailabilitySnapshot,
+  dbChunkStore,
+  planFixtureChunks,
+  planLeagueChunks,
+  runChunkedLane,
+  SYNC_CHUNK_PREDICTION_SIZE,
+} from './syncChunks.js';
+import {
   filterFixturesByMelbetAvailabilitySnapshot,
   isFixtureGatedOutBySnapshot,
   isMelbetAvailabilitySnapshotFresh,
-  matchFixturesToMelbet,
   MELBET_AVAILABILITY_SETTING_KEY,
   MelbetAvailabilitySnapshot,
 } from './melbetAvailability.js';
@@ -120,6 +127,47 @@ function getUnstartedUpcomingFixturesForPrediction(): Fixture[] {
   return upcoming.filter((f) => !isMatchStarted(f));
 }
 
+/**
+ * Full Sync universe merge (since the 2026-12-31 sync-gate removal):
+ * the union of the Flashscore upcoming slate and the Melbet slate,
+ * deduped by normalised team names + UTC kickoff date — the same
+ * keying the old Melbet availability matcher used
+ * (buildMelbetTeamDateKey). The Melbet row wins a collision because it
+ * carries the Melbet identity/odds; a Flashscore row with no Melbet
+ * counterpart survives as-is, so not-on-Melbet matches flow through
+ * every stage. Fixtures with no usable team names are kept by id
+ * (they are dropped later by the prediction input filter, not here).
+ */
+export function mergeFlashscoreAndMelbetUpcoming(
+  flashscore: Fixture[],
+  melbet: Fixture[]
+): Fixture[] {
+  const keyOf = (f: Fixture): string => {
+    const home = cleanStr(f.homeTeam || '');
+    const away = cleanStr(f.awayTeam || '');
+    let date = String(f.matchDate || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) && f.timestamp) {
+      const ms = f.timestamp > 1e11 ? f.timestamp : f.timestamp * 1000;
+      date = new Date(ms).toISOString().slice(0, 10);
+    }
+    if (home && away && date) return `${home}:::${away}:::${date}`;
+    return `id:${f.id}`;
+  };
+  const byKey = new Map<string, Fixture>();
+  for (const f of flashscore || []) {
+    if (!f?.id) continue;
+    const key = keyOf(f);
+    if (!byKey.has(key)) byKey.set(key, f);
+  }
+  for (const f of melbet || []) {
+    if (!f?.id) continue;
+    const key = keyOf(f);
+    // Melbet row wins the collision.
+    byKey.set(key, f);
+  }
+  return Array.from(byKey.values());
+}
+
 export interface SyncJobState {
   id: string;
   status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
@@ -130,14 +178,6 @@ export interface SyncJobState {
   matchesCount: number;
   skippedCount?: number;
   upcomingCount: number;
-  /** Melbet availability funnel (Stage 2): Flashscore upcoming universe. */
-  flashscoreUpcomingCount?: number;
-  /** Melbet availability funnel: upcoming matches found on Melbet. */
-  melbetAvailableCount?: number;
-  /** Melbet availability funnel: upcoming matches not on Melbet (listed, not scraped). */
-  melbetSkippedCount?: number;
-  /** True when the Melbet check itself failed and the run fell back to scraping all matches. */
-  melbetAvailabilityFallback?: boolean;
   predictionsCount: number;
   historicalPredictionsCount: number;
   livePredictionsCount: number;
@@ -204,31 +244,18 @@ export const JOB_INACTIVITY_TIMEOUT_MS = 120 * 1000; // 120s without progress/he
 // and the live 346 reading that prompted the removal came ~6 min after
 // the 7d3c9b0 push — before a Railway deploy + Full Sync could possibly
 // have run the new code, i.e. it was the old N x 400 ms cap. Either
-// way the lane no longer has any budget of its own: the prefetch runs
-// until every Melbet-available fixture has been attempted, and stops
-// only on job termination (the 90-min watchdog abort, user cancel,
-// scraping/SQLite off) or its own rate-limit breaker / origin cooling.
-// Per-request timeouts (8.5 s on Railway) bound every individual
-// fetch, and the prefetch's progress callbacks keep the job heartbeat
-// alive. The 90-min watchdog, the memory governor and chunking stay
-// the safety net. Stage 4 keeps its own budget below (it was fixed
-// separately and is not the odds gate).
-export const FULL_SYNC_COMPLETION_RESERVE_MS = 300_000;
-
-/** Full Sync Stage 4 budget: the largest of the floor, the old
- * per-fixture term, and the remaining watchdog minus the completion
- * reserve — so a ~1,000-fixture set gets ~40 min instead of ~10. */
-export function computeFullSyncStage4TimeoutMs(
-  fixtureCount: number,
-  jobStartMs: number,
-  nowMs = Date.now()
-): number {
-  return Math.max(
-    300_000,
-    fixtureCount * 600,
-    jobStartMs + FULL_SYNC_MAX_DURATION_MS - nowMs - FULL_SYNC_COMPLETION_RESERVE_MS
-  );
-}
+// way the lane no longer has any budget of its own, and since the
+// 2026-12-31 sync-gate removal it runs UNGATED: the prefetch fetches
+// fresh odds for every upcoming fixture (no match-odds-cache skip), at
+// the caller concurrency, with no consecutive-failure breaker and no
+// origin-cooling stop. It stops only on job termination (the 90-min
+// watchdog abort, user cancel, scraping/SQLite off) or when ALL Melbet
+// origins are hard-blocked. Per-request timeouts (8.5 s on Railway)
+// bound every individual fetch, and the prefetch's progress callbacks
+// keep the job heartbeat alive. The 90-min watchdog, the memory
+// governor and chunking stay the safety net. Stage 4 has no budget any
+// more either (removed 2026-12-31): it runs until every upcoming
+// fixture is predicted or the job terminates.
 
 /**
  * Map a persisted interrupted job's step onto the 1..4 stage to resume
@@ -240,9 +267,10 @@ export function computeFullSyncStage4TimeoutMs(
  * second odds pass live, and the old code advanced it straight to
  * Stage 4, so the resumed job never re-ran the odds lane and odds froze
  * at the pre-interruption count (~346-351) for that sync cycle. The
- * re-run is cheap: the odds prefetch skips fixtures with fresh cached
- * odds, standings has a fresh-skip, and backfill rotates via its
- * persisted cursor — only the missing work is redone.
+ * re-run is ungated since the 2026-12-31 sync-gate removal (fresh odds
+ * for every fixture, no breaker, no rotation, no TTL fresh-skips), so a
+ * resumed Stage 3 redo is the full enrichment, not just the missing
+ * work.
  */
 export function resolveResumeStep(rawStepIndex: number, totalSteps: number): number {
   const normalizedStep =
@@ -297,6 +325,40 @@ export function buildResumedJobState(
   const step = resolveResumeStep(saved.stepIndex || 1, saved.totalSteps || 4);
   return { job, step, options: nextOptions };
 }
+/**
+ * Decide whether a watchdog-aborted job may resume itself in-process.
+ *
+ * A Full Sync aborted by the 90-min watchdog is NOT resumed by boot
+ * recovery (that only runs on restart, and the job row is FAILED, not
+ * RUNNING) — and there is no automatic Full Sync trigger anywhere
+ * (providersRouter is the only startJob caller), so without this the
+ * next manual sync would start a NEW job and re-run everything from
+ * scratch, checkpoints included. A max-duration abort is therefore
+ * auto-resumed exactly once, in-process, with a fresh clock (the same
+ * buildResumedJobState the boot path uses): the resumed run skips done
+ * chunks and continues at the next cursor.
+ *
+ * Strictly bounded: FULL jobs only (the prediction job has no chunk
+ * checkpoints, so resuming it would redo everything), only when the
+ * job actually timed out on max duration (an inactivity stall is a
+ * genuinely stuck job — e.g. a long Retry-After pause — and must NOT
+ * come back on its own), only once per job (resumeCount < 1, the same
+ * "interrupted more than once fails" policy as the boot path), and
+ * never while another job is active.
+ */
+export function shouldAutoResumeAfterWatchdog(
+  job: SyncJobState | null | undefined,
+  hasActiveJob: boolean
+): boolean {
+  return Boolean(
+    job &&
+      job.jobType === 'FULL' &&
+      job.status === 'FAILED' &&
+      job.timedOut === true &&
+      (job.resumeCount || 0) < 1 &&
+      !hasActiveJob
+  );
+}
 const COMPLETED_JOB_RETENTION_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 30 * 60 * 1000;
 const WATCHDOG_INTERVAL_MS = 5000;
 const DB_PERSIST_HEARTBEAT_THROTTLE_MS = 2500;
@@ -350,6 +412,7 @@ export class SyncJobService {
 
     try {
       db.pruneOldSyncJobs(24 * 60 * 60 * 1000);
+      db.pruneOldSyncChunks(24 * 60 * 60 * 1000);
       const interrupted = db.getInterruptedSyncJobs();
       if (interrupted.length === 0) return 0;
 
@@ -499,7 +562,7 @@ export class SyncJobService {
     return job.jobType === 'PREDICTIONS' ? PREDICTION_JOB_MAX_DURATION_MS : FULL_SYNC_MAX_DURATION_MS;
   }
 
-  private failStaleJob(job: SyncJobState, reason: string): void {
+  private failStaleJob(job: SyncJobState, reason: string, isMaxDuration = false): void {
     const now = Date.now();
     const prevUpdatedAt = job.lastUpdatedAt || job.startTime;
     job.status = 'FAILED';
@@ -539,6 +602,72 @@ export class SyncJobService {
         lastStageActions,
       },
     });
+
+    // Max-duration abort of a Full Sync: resume it in-process (once)
+    // instead of leaving it FAILED — see shouldAutoResumeAfterWatchdog.
+    // Inactivity stalls never auto-resume. The 5 s delay lets the
+    // aborted executeJob settle (its finally block) before the resume
+    // re-enters it.
+    if (isMaxDuration && shouldAutoResumeAfterWatchdog(job, Boolean(this.getActiveJobUnsafe()))) {
+      this.scheduleWatchdogResume(job.id);
+    }
+  }
+
+  private scheduleWatchdogResume(jobId: string): void {
+    const timer = setTimeout(() => {
+      this.resumeWatchdogAbortedJob(jobId).catch((err) => {
+        console.error(`[SyncJobService] Uncaught error resuming watchdog-aborted job ${jobId}:`, err);
+      });
+    }, 5000);
+    if (typeof (timer as any)?.unref === 'function') (timer as any).unref();
+  }
+
+  /**
+   * In-process resume of a Full Sync the 90-min watchdog aborted.
+   * Same state construction as the boot path (fresh clock, resume at
+   * the interrupted stage, _resumeCount persisted so a second
+   * interruption still fails the job), but without the boot path's
+   * expiry check — the original startTime is by definition > 90 min
+   * old here, and the fresh clock is the point. Guards re-checked at
+   * resume time: still FAILED + timed out, still no active job,
+   * scraping still on, resumeCount still < 1.
+   */
+  private async resumeWatchdogAbortedJob(jobId: string): Promise<boolean> {
+    const saved = this.jobs.get(jobId) ?? (isSqliteEnabled() ? db.getSyncJobById(jobId) : null);
+    if (!saved || !shouldAutoResumeAfterWatchdog(saved, Boolean(this.getActiveJobUnsafe()))) return false;
+    if (!isScrapingEnabled()) return false;
+
+    const now = Date.now();
+    const savedState = saved as SyncJobState & { options?: Record<string, any> };
+    const { job: resumedJob, step: resumeStep, options: nextOptions } = buildResumedJobState(
+      savedState,
+      now,
+      savedState.resumeCount || 0
+    );
+    this.jobs.set(resumedJob.id, resumedJob);
+    this.abortControllers.set(resumedJob.id, new AbortController());
+    this.startWatchdog();
+    this.persistJobState(resumedJob, true, nextOptions);
+
+    loggerService.addLog({
+      level: 'INFO',
+      category: 'DATABASE',
+      source: 'SyncJobService',
+      message: `Auto-resuming Full Data Sync job ${resumedJob.id} after 90-min watchdog abort (chunk checkpoints: done chunks skipped)`,
+      details: { jobId: resumedJob.id, resumeStep, originalStartTime: saved.startTime, resumedStartTime: now },
+    });
+
+    setTimeout(() => {
+      this.executeJob(resumedJob.id, {
+        resetDatabase: false,
+        resetRawFeeds: false,
+        autoCalculatePredictions: true,
+        startFromStep: resumeStep,
+      }).catch((err) => {
+        console.error(`[SyncJobService] Uncaught error resuming watchdog-aborted job ${resumedJob.id}:`, err);
+      });
+    }, 50);
+    return true;
   }
 
   public reapStaleJobs(): void {
@@ -550,12 +679,14 @@ export class SyncJobService {
         if (now - job.startTime > maxDuration) {
           this.failStaleJob(
             job,
-            `Job exceeded maximum runtime limit (${Math.round(maxDuration / 1000)}s)`
+            `Job exceeded maximum runtime limit (${Math.round(maxDuration / 1000)}s)`,
+            true
           );
         } else if (now - lastTouch > JOB_INACTIVITY_TIMEOUT_MS) {
           this.failStaleJob(
             job,
-            `Job stalled with no progress update for ${Math.round((now - lastTouch) / 1000)}s`
+            `Job stalled with no progress update for ${Math.round((now - lastTouch) / 1000)}s`,
+            false
           );
         }
       } else if (job.endTime && now - job.endTime > COMPLETED_JOB_RETENTION_MS) {
@@ -679,6 +810,7 @@ export class SyncJobService {
     this.lastDbPersistAt.clear();
     this.lastDbPersistedStep.clear();
     db.clearSyncJobs();
+    db.clearSyncChunks();
     this.stopWatchdogIfEmpty();
     return cancelled;
   }
@@ -1123,53 +1255,10 @@ export class SyncJobService {
       },
     });
 
-    const createScopedController = (softTimeoutMs: number, reason: string) => {
-      const parent = this.abortControllers.get(jobId);
-      const controller = new AbortController();
-      const onParentAbort = () => {
-        if (!controller.signal.aborted) {
-          controller.abort(new Error('Parent sync job aborted'));
-        }
-      };
-      if (parent) {
-        if (parent.signal.aborted) {
-          onParentAbort();
-        } else {
-          parent.signal.addEventListener('abort', onParentAbort, { once: true });
-        }
-      }
-      const timer = setTimeout(() => {
-        if (!controller.signal.aborted) {
-          loggerService.addLog({
-            level: 'WARN',
-            category: 'SCRAPER',
-            source: 'FullSyncDeadline',
-            message: `Soft deadline abort fired: ${reason} (${Math.round(softTimeoutMs / 1000)}s)`,
-            details: {
-              jobId,
-              reason,
-              softTimeoutMs,
-              stepIndex: job.stepIndex,
-              memoryRssMB: getRuntimeMemoryStats().rssMB,
-            },
-          });
-          controller.abort(new Error(reason));
-        }
-      }, softTimeoutMs);
-      if (typeof (timer as any)?.unref === 'function') {
-        (timer as any).unref();
-      }
-      return {
-        controller,
-        deadlineMs: Date.now() + softTimeoutMs,
-        cleanup: () => {
-          clearTimeout(timer);
-          if (parent) {
-            parent.signal.removeEventListener('abort', onParentAbort);
-          }
-        },
-      };
-    };
+    // NOTE: there is no scoped soft-deadline controller any more
+    // (removed 2026-12-31 with the sync gates): no Full Sync scraping
+    // step has a deadline of its own. Steps stop only on job
+    // termination; the 90-min watchdog is the bound.
 
     try {
       const totalStages = FULL_SYNC_STEP_TITLES.length; // 4
@@ -1234,60 +1323,22 @@ export class SyncJobService {
       // STAGE 2 (12% -> 44%): Discover Schedules & History (Parallel Origins)
       // Lane A: Melbet schedules (+ top listing base odds)
       // Lane B: Flashscore upcoming -> incremental 7d historical results
-      // Then the Melbet availability gate: Flashscore is the upcoming
-      // universe; only matches Melbet lists flow into backfill and Stages 3/4.
+      // Then the universe merge: Flashscore is the upcoming universe
+      // and the Melbet slate is merged into it — NO Melbet availability
+      // gate any more (removed 2026-12-31). Every upcoming fixture,
+      // on Melbet or not, flows into backfill and Stages 3/4.
       // =========================================================================
       let upcoming: Fixture[] = [];
       let historicalMatchesCount = 0;
-      // Melbet availability gate state (computed in Stage 2, consumed by
-      // Stages 3/4): `upcoming` is narrowed to Melbet-available fixtures;
-      // the full Flashscore upcoming set is what the gate was checked against.
-      let melbetGateActive = false;
-      let melbetFallbackUsed = false;
-      let flashscoreUpcomingCount = 0;
-      let melbetAvailableCount = 0;
-      let melbetSkippedCount = 0;
-      let availableFixtureIds = new Set<string>();
 
       if (shouldSkipStep(2)) {
         // No row limit: db.getUpcomingFixtures defaults to 100000 rows, which
         // is the safety bound; the old limit: 4000 silently dropped fixtures.
         upcoming = db.getUpcomingFixtures({ skipSort: true });
         historicalMatchesCount = db.getStatsSummary().totalMatches;
-        // Resumed job: Stage 2 ran in the previous attempt — reuse the
-        // persisted Melbet availability snapshot so Stages 3/4 stay gated
-        // without re-running discovery. A stale/missing snapshot, or one
-        // recorded with the Melbet-outage fallback, means ungated (previous
-        // behaviour).
-        const resumedSnapshot = db.getAppSettingJson<MelbetAvailabilitySnapshot>(
-          MELBET_AVAILABILITY_SETTING_KEY
-        );
-        if (
-          isMelbetAvailabilitySnapshotFresh(resumedSnapshot) &&
-          resumedSnapshot &&
-          !resumedSnapshot.fallbackUsed
-        ) {
-          melbetGateActive = true;
-          availableFixtureIds = new Set(resumedSnapshot.availableIds);
-          flashscoreUpcomingCount = resumedSnapshot.flashscoreUpcomingCount;
-          melbetAvailableCount = resumedSnapshot.melbetAvailableCount;
-          melbetSkippedCount = resumedSnapshot.melbetNotAvailableCount;
-          const beforeGate = upcoming.length;
-          upcoming = upcoming.filter((f) => availableFixtureIds.has(f.id));
-          loggerService.addLog({
-            level: 'INFO',
-            category: 'SCRAPER',
-            source: 'MelbetAvailabilityGate',
-            message: `Resumed sync: reusing Melbet availability snapshot (${melbetAvailableCount} available, ${melbetSkippedCount} not on Melbet; ${beforeGate} -> ${upcoming.length} fixtures for scraping)`,
-            details: {
-              jobId,
-              flashscoreUpcomingCount,
-              melbetAvailableCount,
-              melbetSkippedCount,
-              checkedAt: resumedSnapshot.checkedAt,
-            },
-          });
-        }
+        // Resumed job: Stage 2 ran in the previous attempt — the full
+        // stored upcoming set is reused as-is. No Melbet availability
+        // snapshot is consulted any more (gate removed 2026-12-31).
       } else {
         this.updateProgress(jobId, {
           progress: 14,
@@ -1313,34 +1364,33 @@ export class SyncJobService {
           });
         };
 
-        // Discovery-lane safety watchdogs (were ~3.7-min hard caps that could
-        // truncate schedule/history discovery mid-run); the 90-min job
-        // watchdog is the real bound.
-        // Stage 1 of the new flow: the Flashscore upcoming slate is the
-        // universe; Lane A below fetches the Melbet slate to gate it against.
+        // Discovery lanes have NO timeout any more (removed 2026-12-31):
+        // the old 910 s step timeouts could truncate schedule/history
+        // discovery mid-run. Both lanes run until done or job
+        // termination; the 90-min job watchdog is the bound.
+        // The Flashscore upcoming slate is the universe; the Melbet
+        // slate is merged into it below (no gate).
         let flashscoreUpcoming: Fixture[] = [];
-        const melbetSchedScope = createScopedController(900_000, 'Melbet schedule discovery deadline reached');
-        const laneMelbet = this.runStepWithTimeout(jobId, 'Melbet upcoming discovery', 910_000, async () => {
-          const fixtures = await melbetOddsService.scrapeUpcomingFixtures({
-            forceRefresh: true,
-            manualFullSync: true,
-            shouldStop: () => this.isTerminated(jobId) || Date.now() >= melbetSchedScope.deadlineMs,
-            signal: melbetSchedScope.controller.signal,
-          });
-          upcoming = fixtures;
-          laneMelbetPct = 100;
-          this.recordStepAction(
-            jobId,
-            2,
-            'lane-melbet-sched',
-            `Melbet schedules: ${fixtures.length.toLocaleString()} upcoming fixtures captured`,
-            'done',
-            true
-          );
-          emitStage2Progress(`Discovered ${fixtures.length.toLocaleString()} upcoming fixtures...`);
-          return fixtures;
-        })
-          .catch((err: any) => {
+        const laneMelbet = (async (): Promise<Fixture[]> => {
+          try {
+            const fixtures = await melbetOddsService.scrapeUpcomingFixtures({
+              forceRefresh: true,
+              manualFullSync: true,
+              shouldStop: () => this.isTerminated(jobId),
+            });
+            upcoming = fixtures;
+            laneMelbetPct = 100;
+            this.recordStepAction(
+              jobId,
+              2,
+              'lane-melbet-sched',
+              `Melbet schedules: ${fixtures.length.toLocaleString()} upcoming fixtures captured`,
+              'done',
+              true
+            );
+            emitStage2Progress(`Discovered ${fixtures.length.toLocaleString()} upcoming fixtures...`);
+            return fixtures;
+          } catch (err: any) {
             if (this.isTerminated(jobId)) return [] as Fixture[];
             laneMelbetPct = 100;
             logSyncError('ERROR', 'SCRAPER', 'Stage 2 Melbet Schedule Lane', err);
@@ -1353,153 +1403,114 @@ export class SyncJobService {
               true
             );
             return db.getUpcomingFixtures({ skipSort: true });
-          })
-          .finally(() => melbetSchedScope.cleanup());
+          }
+        })();
 
-        const laneFlashscore = this.runStepWithTimeout(jobId, 'Flashscore discovery & 7d history', 910_000, async () => {
-          const fsUpcoming = await flashscoreScraperService.syncUpcomingFlashscoreMatches({
-            shouldStop: () => this.isTerminated(jobId),
-          });
-          flashscoreUpcoming = fsUpcoming.fixtures;
-          laneFsPct = 40;
-          emitStage2Progress(`Flashscore schedules synced (${fsUpcoming.count.toLocaleString()} upcoming); fetching 7-day incremental results...`);
-          if (this.isTerminated(jobId)) return 0;
+        const laneFlashscore = (async (): Promise<number> => {
+          try {
+            const fsUpcoming = await flashscoreScraperService.syncUpcomingFlashscoreMatches({
+              shouldStop: () => this.isTerminated(jobId),
+            });
+            flashscoreUpcoming = fsUpcoming.fixtures;
+            laneFsPct = 40;
+            emitStage2Progress(`Flashscore schedules synced (${fsUpcoming.count.toLocaleString()} upcoming); fetching 7-day incremental results...`);
+            if (this.isTerminated(jobId)) return 0;
 
-          const histRes = await flashscoreScraperService.syncHistoricalData(7, false, {
-            skipUpcomingRefresh: true,
-            skipStandings: true,
-            shouldStop: () => this.isTerminated(jobId),
-          });
-          historicalMatchesCount = histRes.matchesCount;
-          laneFsPct = 100;
-          this.recordStepAction(
-            jobId,
-            2,
-            'lane-fs-sched',
-            `Flashscore 7d history: ${histRes.matchesCount.toLocaleString()} matches indexed`,
-            'done',
-            true
-          );
-          emitStage2Progress(`History synced (${histRes.matchesCount.toLocaleString()} matches)...`);
-          return histRes.matchesCount;
-        }).catch((err: any) => {
-          if (this.isTerminated(jobId)) return 0;
-          laneFsPct = 100;
-          const fallbackHist = db.getStatsSummary().totalMatches;
-          historicalMatchesCount = fallbackHist;
-          logSyncError('ERROR', 'SCRAPER', 'Stage 2 Flashscore Discovery/History Lane', err, { fallbackHist });
-          this.recordStepAction(
-            jobId,
-            2,
-            'lane-fs-sched',
-            `Partial history fallback (${fallbackHist.toLocaleString()} stored matches retained)`,
-            'warn',
-            true
-          );
-          return fallbackHist;
-        });
+            const histRes = await flashscoreScraperService.syncHistoricalData(7, false, {
+              skipUpcomingRefresh: true,
+              skipStandings: true,
+              shouldStop: () => this.isTerminated(jobId),
+            });
+            historicalMatchesCount = histRes.matchesCount;
+            laneFsPct = 100;
+            this.recordStepAction(
+              jobId,
+              2,
+              'lane-fs-sched',
+              `Flashscore 7d history: ${histRes.matchesCount.toLocaleString()} matches indexed`,
+              'done',
+              true
+            );
+            emitStage2Progress(`History synced (${histRes.matchesCount.toLocaleString()} matches)...`);
+            return histRes.matchesCount;
+          } catch (err: any) {
+            if (this.isTerminated(jobId)) return 0;
+            laneFsPct = 100;
+            const fallbackHist = db.getStatsSummary().totalMatches;
+            historicalMatchesCount = fallbackHist;
+            logSyncError('ERROR', 'SCRAPER', 'Stage 2 Flashscore Discovery/History Lane', err, { fallbackHist });
+            this.recordStepAction(
+              jobId,
+              2,
+              'lane-fs-sched',
+              `Partial history fallback (${fallbackHist.toLocaleString()} stored matches retained)`,
+              'warn',
+              true
+            );
+            return fallbackHist;
+          }
+        })();
 
         const [melbetSettled] = await Promise.allSettled([laneMelbet, laneFlashscore]);
-        if (melbetSettled.status === 'fulfilled' && Array.isArray(melbetSettled.value) && melbetSettled.value.length > 0) {
-          upcoming = melbetSettled.value;
+        const melbetSlate: Fixture[] =
+          melbetSettled.status === 'fulfilled' && Array.isArray(melbetSettled.value)
+            ? melbetSettled.value
+            : [];
+        // --- Universe merge (end of Stage 2) ---
+        // The Full Sync universe is the UNION of the Flashscore upcoming
+        // slate and the Melbet slate, deduped by team names + UTC
+        // kickoff date (the Melbet row wins a collision — it carries the
+        // Melbet identity/odds). No Melbet availability gate any more
+        // (removed 2026-12-31): matches not on Melbet flow through
+        // every stage like the rest. If both lanes produced nothing,
+        // fall back to the stored upcoming table so an outage does not
+        // empty the sync.
+        if (flashscoreUpcoming.length > 0 || melbetSlate.length > 0) {
+          upcoming = mergeFlashscoreAndMelbetUpcoming(flashscoreUpcoming, melbetSlate);
         } else if (upcoming.length === 0) {
           upcoming = db.getUpcomingFixtures({ skipSort: true });
         }
-
-        // --- Melbet availability gate (end of Stage 2) ---
-        // Stage 1 fetched ALL upcoming matches from Flashscore; Stage 2
-        // compares each to the Melbet slate. A match is available when
-        // Melbet lists it (team names + UTC kickoff date, same cleanStr
-        // keying the odds prefetch uses). The join is pure in-memory over
-        // the two slates above — no extra Melbet requests, and the result
-        // is cached in the snapshot for this run. Matches not on Melbet
-        // are saved as fs_ rows so they stay listed without a prediction,
-        // and only the available set flows into backfill (below) and
-        // Stages 3/4. If the Melbet check itself failed (down / feed
-        // error / timeout), the gate falls back to scraping all matches
-        // for this run instead of silently skipping everything.
-        const melbetHealth = melbetOddsService.getLastMelbetScrapeHealth();
+        // The Flashscore lane only writes its fixtures to the
+        // flashscore_scraped_matches index — persist the full Flashscore
+        // set into upcoming_fixtures here so not-on-Melbet matches stay
+        // listed (the old gate block did this for the not-available
+        // subset only).
         if (flashscoreUpcoming.length > 0) {
-          const gate = matchFixturesToMelbet(flashscoreUpcoming, upcoming, {
-            melbetHealthy: melbetHealth.healthy,
-          });
-          flashscoreUpcomingCount = flashscoreUpcoming.length;
-          melbetAvailableCount = gate.availableFlashscore.length;
-          melbetSkippedCount = gate.notAvailable.length;
-          melbetFallbackUsed = gate.fallbackUsed;
-          melbetGateActive = !gate.fallbackUsed;
-          availableFixtureIds = new Set(gate.availableMelbet.map((f) => f.id));
-          upcoming = gate.availableMelbet;
           try {
-            db.setAppSettingJson(
-              MELBET_AVAILABILITY_SETTING_KEY,
-              buildMelbetAvailabilitySnapshot(gate, flashscoreUpcoming.length)
-            );
-          } catch {}
-          if (gate.notAvailable.length > 0) {
-            try {
-              await db.saveUpcomingFixtures(gate.notAvailable);
-            } catch (saveErr: any) {
-              logSyncError('WARN', 'DATABASE', 'Stage 2 Save Non-Melbet Fixtures', saveErr, {
-                count: gate.notAvailable.length,
-              });
-            }
+            await db.saveUpcomingFixtures(flashscoreUpcoming);
+          } catch (saveErr: any) {
+            logSyncError('WARN', 'DATABASE', 'Stage 2 Save Flashscore Fixtures', saveErr, {
+              count: flashscoreUpcoming.length,
+            });
           }
-          const funnelMsg = `Melbet availability gate: ${flashscoreUpcomingCount.toLocaleString()} Flashscore upcoming · ${melbetAvailableCount.toLocaleString()} on Melbet · ${melbetSkippedCount.toLocaleString()} not on Melbet (listed, not scraped)${gate.fallbackUsed ? ' · Melbet check FAILED — falling back to scraping all matches' : ''}`;
-          loggerService.addLog({
-            level: gate.fallbackUsed ? 'WARN' : 'SUCCESS',
-            category: 'SCRAPER',
-            source: 'MelbetAvailabilityGate',
-            message: funnelMsg,
-            details: {
-              jobId,
-              flashscoreUpcomingCount,
-              melbetAvailableCount,
-              melbetSkippedCount,
-              melbetHealthy: melbetHealth.healthy,
-              melbetScrapeAt: melbetHealth.at ? new Date(melbetHealth.at).toISOString() : null,
-              fallbackUsed: gate.fallbackUsed,
-            },
-          });
-          this.recordStepAction(
-            jobId,
-            2,
-            'melbet-gate',
-            `Melbet gate: ${melbetAvailableCount.toLocaleString()}/${flashscoreUpcomingCount.toLocaleString()} upcoming on Melbet (${melbetSkippedCount.toLocaleString()} listed without scraping)${gate.fallbackUsed ? ' — Melbet check failed, scraping all' : ''}`,
-            gate.fallbackUsed ? 'warn' : 'done',
-            true
-          );
-          this.updateProgress(jobId, {
-            progress: 37,
-            stepIndex: 2,
-            totalSteps: totalStages,
-            upcomingCount: upcoming.length,
-            matchesCount: historicalMatchesCount,
-            flashscoreUpcomingCount,
-            melbetAvailableCount,
-            melbetSkippedCount,
-            melbetAvailabilityFallback: melbetFallbackUsed,
-          });
-        } else {
-          // Flashscore lane produced nothing (Flashscore down or empty
-          // slate): keep the previous behaviour — the Melbet slate as-is,
-          // ungated — so a Flashscore outage does not empty the sync.
-          loggerService.addLog({
-            level: 'WARN',
-            category: 'SCRAPER',
-            source: 'MelbetAvailabilityGate',
-            message: `Melbet availability gate skipped: Flashscore discovery returned 0 upcoming fixtures; using Melbet slate (${upcoming.length} fixtures) as-is`,
-            details: { jobId, melbetCount: upcoming.length },
-          });
-          this.recordStepAction(
-            jobId,
-            2,
-            'melbet-gate',
-            'Melbet gate skipped (no Flashscore slate); using Melbet slate as-is',
-            'warn',
-            true
-          );
         }
+        loggerService.addLog({
+          level: 'SUCCESS',
+          category: 'SCRAPER',
+          source: 'FullSyncUniverse',
+          message: `Full Sync universe: ${upcoming.length.toLocaleString()} upcoming fixtures (${flashscoreUpcoming.length.toLocaleString()} Flashscore, ${melbetSlate.length.toLocaleString()} Melbet) — no availability gate`,
+          details: {
+            jobId,
+            flashscoreUpcomingCount: flashscoreUpcoming.length,
+            melbetSlateCount: melbetSlate.length,
+            upcomingCount: upcoming.length,
+          },
+        });
+        this.recordStepAction(
+          jobId,
+          2,
+          'universe-merge',
+          `Universe: ${upcoming.length.toLocaleString()} upcoming fixtures (${flashscoreUpcoming.length.toLocaleString()} Flashscore, ${melbetSlate.length.toLocaleString()} Melbet)`,
+          'done',
+          true
+        );
+        this.updateProgress(jobId, {
+          progress: 37,
+          stepIndex: 2,
+          totalSteps: totalStages,
+          upcomingCount: upcoming.length,
+          matchesCount: historicalMatchesCount,
+        });
 
         if (this.isTerminated(jobId)) return;
 
@@ -1523,7 +1534,10 @@ export class SyncJobService {
           });
 
           try {
-            flashscoreScraperService.seedAndSyncLeagueRegistry(upcoming);
+            // skipMelbetPurge: the registry seed must not delete the
+            // not-on-Melbet fixtures Stage 2 just saved (gate removed
+            // 2026-12-31).
+            flashscoreScraperService.seedAndSyncLeagueRegistry(upcoming, { skipMelbetPurge: true });
           } catch (seedErr: any) {
             logSyncError('WARN', 'DATABASE', 'Stage 2 Registry Seed', seedErr);
           }
@@ -1566,15 +1580,14 @@ export class SyncJobService {
               const lowAlignment = Array.from(leagueStats.values())
                 .filter((l) => l.total > 0 && l.aligned / l.total < 0.35)
                 .sort((a, b) => b.total - a.total || b.pop - a.pop);
-              // No per-run league cap (was top 22/30): every low-alignment
-              // league is attempted, bounded only by the safety deadline below.
-
-              const alignDeadline = Date.now() + 120_000;
+              // No per-run league cap (was top 22/30) and no deadline
+              // any more (removed 2026-12-31): every low-alignment
+              // league is attempted, until the job terminates.
               for (let i = 0; i < lowAlignment.length; i += 4) {
-                if (this.isTerminated(jobId) || Date.now() >= alignDeadline) break;
+                if (this.isTerminated(jobId)) break;
                 await Promise.allSettled(
                   lowAlignment.slice(i, i + 4).map(async (item) => {
-                    if (this.isTerminated(jobId) || Date.now() >= alignDeadline) return;
+                    if (this.isTerminated(jobId)) return;
                     const reg = regByCode.get(item.code);
                     const path =
                       reg?.flashscoreUrl ||
@@ -1600,23 +1613,75 @@ export class SyncJobService {
             }
           })();
 
-          // No maxLeagues cap and no 70s/85s backfill deadline: the service
-          // ranks thin archives by deficit and rotates a persisted cursor so
-          // leagues beyond the old top-32/42 cut are reached on later syncs.
-          // The 20-min deadline below is a safety watchdog only, and the
-          // step timeout sits above it.
-          const backfillTask = this.runStepWithTimeout(
-            jobId,
-            'Active league archive backfill',
-            25 * 60 * 1000,
-            () =>
-              flashscoreScraperService.syncHistoricalArchivesForUpcomingLeagues(upcoming, {
-                minHistoricalThreshold: 50,
-                maxSeasons: 2,
-                deadlineMs: 20 * 60 * 1000,
+          // No maxLeagues cap, no backfill deadline and no step timeout
+          // any more (removed 2026-12-31): the service attempts every
+          // under-covered league in deficit order until the job
+          // terminates. The 90-min job watchdog is the bound.
+          //
+          // Checkpointed (2026-12-31): the backfill runs in league-group
+          // chunks (syncChunks.ts), so a watchdog abort resumes at the
+          // next league group instead of re-running the whole backfill.
+          // Each chunk call re-derives its active leagues from its own
+          // fixture subset; leagues already at the 50-match threshold
+          // are skipped inside the service, as before.
+          const backfillTask = (async () => {
+            const byLeague = new Map<string, Fixture[]>();
+            for (const f of upcoming) {
+              const code = String(f.league || '').toLowerCase().trim();
+              if (!code || code === 'all') continue;
+              const arr = byLeague.get(code) ?? [];
+              arr.push(f);
+              byLeague.set(code, arr);
+            }
+            let histMap: Map<string, number>;
+            try {
+              histMap = db.getLeagueRegistryMatchCountMap();
+            } catch {
+              histMap = new Map();
+            }
+            const leagueCodes = [...byLeague.keys()].sort((a, b) => {
+              const deficitA = 50 - (histMap.get(a) || 0);
+              const deficitB = 50 - (histMap.get(b) || 0);
+              return deficitB - deficitA || (byLeague.get(b)?.length || 0) - (byLeague.get(a)?.length || 0);
+            });
+            const planned = planLeagueChunks('backfill', leagueCodes);
+            let leaguesAttempted = 0;
+            let matchesInserted = 0;
+            const res = await runChunkedLane(
+              jobId,
+              'backfill',
+              planned,
+              async (chunk) => {
+                const chunkFixtures = (chunk.items as string[]).flatMap((code) => byLeague.get(code) ?? []);
+                return flashscoreScraperService.syncHistoricalArchivesForUpcomingLeagues(chunkFixtures, {
+                  minHistoricalThreshold: 50,
+                  maxSeasons: 2,
+                  shouldStop: () => this.isTerminated(jobId),
+                });
+              },
+              {
+                store: dbChunkStore,
                 shouldStop: () => this.isTerminated(jobId),
-              })
-          ).catch((bfErr: any) => {
+                onHeartbeat: () => this.touchHeartbeat(jobId),
+                onChunkDead: (key, err) =>
+                  logSyncError('WARN', 'SCRAPER', `Stage 2 Backfill Chunk ${key} dead-lettered`, new Error(err)),
+              }
+            );
+            for (const r of res.results) {
+              leaguesAttempted += r.result.leaguesAttempted;
+              matchesInserted += r.result.matchesInserted;
+            }
+            if (res.dead > 0) {
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'SCRAPER',
+                source: 'SyncJobService',
+                message: `Stage 2 backfill: ${res.dead} league chunk(s) dead-lettered (retried on the next sync)`,
+                details: { jobId, deadChunks: res.deadChunks.map((d) => d.chunkKey) },
+              });
+            }
+            return { leaguesAttempted, matchesInserted };
+          })().catch((bfErr: any) => {
             logSyncError('ERROR', 'SCRAPER', 'Stage 2 Archive Backfill', bfErr);
             return { leaguesAttempted: 0, matchesInserted: 0 };
           });
@@ -1640,10 +1705,6 @@ export class SyncJobService {
           totalSteps: totalStages,
           upcomingCount: upcoming.length,
           matchesCount: historicalMatchesCount,
-          flashscoreUpcomingCount,
-          melbetAvailableCount,
-          melbetSkippedCount,
-          melbetAvailabilityFallback: melbetFallbackUsed,
         });
         this.setStepStatus(jobId, 2, 'done');
         trimTransientMemory();
@@ -1693,16 +1754,18 @@ export class SyncJobService {
           });
         };
 
-        // Lane A: Melbet Odds — NO lane budget any more (odds gate
-        // removed 2026-12-31). A per-fixture GetGameZip costs ~2.3 s
-        // once the top-listing preload is exhausted, and that preload
-        // only covers today's games (verified live: the Get1x2_VZip top
-        // listing returned ~50 games, all kicking off within hours;
-        // GetChampZip carries no odds at all). The prefetch below runs
-        // until every Melbet-available fixture has been attempted and
-        // stops only on job termination or its own rate-limit breaker /
-        // origin cooling — the 90-min job watchdog and the memory
-        // governor are the safety net, not a lane timeout.
+        // Lane A: Melbet Odds — NO lane budget and NO cache/breaker
+        // gates any more (odds gate removed 2026-12-31; cache skip,
+        // breaker and cooling stop removed 2026-12-31 — the prefetch
+        // runs UNGATED). A per-fixture GetGameZip costs ~2.3 s once the
+        // top-listing preload is exhausted, and that preload only covers
+        // today's games (verified live: the Get1x2_VZip top listing
+        // returned ~50 games, all kicking off within hours; GetChampZip
+        // carries no odds at all). The prefetch below runs until every
+        // upcoming fixture has been attempted, fresh, and stops only on
+        // job termination or when ALL Melbet origins are hard-blocked —
+        // the 90-min job watchdog and the memory governor are the
+        // safety net, not a lane timeout.
         this.recordStepAction(
           jobId,
           3,
@@ -1712,33 +1775,64 @@ export class SyncJobService {
           true
         );
 
-        const laneMelbetOdds = melbetOddsService
-          .prefetchOddsForUpcomingFixtures(
-            upcoming,
-            0,
-            runtimeConstraints.scraperMaxConcurrency,
-            (processed, total, fetchedCount) => {
-              if (this.isTerminated(jobId)) return;
-              oddsCaptured = fetchedCount;
-              melbetLaneFrac = total > 0 ? Math.min(1, processed / total) : 1;
-              laneSummaries.melbet = `${fetchedCount}/${processed}`;
-              this.recordStepAction(
-                jobId,
-                3,
-                'melbet-odds',
-                `Melbet odds: ${processed}/${total} checked (${fetchedCount} captured)`,
-                'running'
-              );
-              emitStage3Progress();
-            },
-            {
-              forceRefreshAll: isResetMode,
-              skipPredictionSync: true,
-              shouldStop: () => this.isTerminated(jobId),
-            }
-          )
-          .then((count) => {
-            oddsCaptured = Math.max(oddsCaptured, count);
+        // Checkpointed (2026-12-31): the odds lane runs in 25-fixture
+        // chunks (syncChunks.ts) instead of one call over the whole
+        // universe. A resumed job skips chunks whose odds are already
+        // fetched and continues at the next cursor — previously a
+        // resumed Stage 3 re-fetched every fixture's odds (~20 min
+        // wasted). Chunks run in LIVE -> today -> upcoming order; the
+        // prefetch still sorts candidates inside each chunk exactly as
+        // before (missing-first, popularity, kickoff).
+        const laneMelbetOdds = (async () => {
+          try {
+            const planned = planFixtureChunks('odds', upcoming);
+            let processedTotal = 0;
+            let fetchedTotal = 0;
+            const res = await runChunkedLane(
+              jobId,
+              'odds',
+              planned,
+              async (chunk) => {
+                const chunkBase = processedTotal;
+                const fetchedBase = fetchedTotal;
+                const count = await melbetOddsService.prefetchOddsForUpcomingFixtures(
+                  chunk.items,
+                  0,
+                  runtimeConstraints.scraperMaxConcurrency,
+                  (processed, total, fetchedCount) => {
+                    if (this.isTerminated(jobId)) return;
+                    oddsCaptured = fetchedBase + fetchedCount;
+                    melbetLaneFrac =
+                      upcoming.length > 0 ? Math.min(1, (chunkBase + processed) / upcoming.length) : 1;
+                    laneSummaries.melbet = `${oddsCaptured}/${chunkBase + processed}`;
+                    this.recordStepAction(
+                      jobId,
+                      3,
+                      'melbet-odds',
+                      `Melbet odds: ${chunkBase + processed}/${upcoming.length} checked (${oddsCaptured} captured)`,
+                      'running'
+                    );
+                    emitStage3Progress();
+                  },
+                  {
+                    ungated: true,
+                    skipPredictionSync: true,
+                    shouldStop: () => this.isTerminated(jobId),
+                  }
+                );
+                processedTotal = chunkBase + chunk.items.length;
+                fetchedTotal = fetchedBase + count;
+                return count;
+              },
+              {
+                store: dbChunkStore,
+                shouldStop: () => this.isTerminated(jobId),
+                onHeartbeat: () => this.touchHeartbeat(jobId),
+                onChunkDead: (key, err) =>
+                  logSyncError('WARN', 'SCRAPER', `Stage 3 Odds Chunk ${key} dead-lettered`, new Error(err)),
+              }
+            );
+            oddsCaptured = Math.max(oddsCaptured, fetchedTotal);
             melbetLaneFrac = 1;
             laneSummaries.melbet = `${oddsCaptured} saved`;
             this.recordStepAction(
@@ -1750,8 +1844,16 @@ export class SyncJobService {
               true
             );
             emitStage3Progress();
-          })
-          .catch((oddsErr: any) => {
+            if (res.dead > 0) {
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'SCRAPER',
+                source: 'SyncJobService',
+                message: `Stage 3 odds lane: ${res.dead} chunk(s) dead-lettered (retried on the next sync)`,
+                details: { jobId, deadChunks: res.deadChunks.map((d) => d.chunkKey) },
+              });
+            }
+          } catch (oddsErr: any) {
             if (this.isTerminated(jobId)) return;
             melbetLaneFrac = 1;
             laneSummaries.melbet = `${oddsCaptured} partial`;
@@ -1765,62 +1867,115 @@ export class SyncJobService {
               true
             );
             emitStage3Progress();
-          });
+          }
+        })();
 
         // Lane B: Flashscore serialized sub-pipeline (prevents origin 429s)
         const laneFlashscoreEnrich = (async () => {
-          // B1. League Standings (0 -> 0.35) with abort signal + circuit breaker + fresh skip.
-          // The 20-min timeout is a safety watchdog only (was an 80s/115s
-          // hard cap); no maxHtmlTargets is passed any more, so
-          // syncAllCatalogStandings rotates HTML-only targets across syncs
-          // via a persisted cursor instead of stopping at 24/50.
-          // Melbet gate: standings are league-level, so gate them by the
-          // leagues of Melbet-available matches; ungated runs keep the
-          // previous all-catalog behaviour.
-          const availableLeagueCodes = melbetGateActive
-            ? new Set(
-                upcoming
-                  .map((f) => cleanStr(f.league || '').toLowerCase())
-                  .filter((c) => Boolean(c))
-              )
-            : undefined;
+          // B1. League Standings (0 -> 0.35), ungated since the
+          // 2026-12-31 sync-gate removal: no step timeout, no fresh-skip
+          // (skipFreshMs 0 — every table is re-fetched), no rotation
+          // cursor, no circuit breaker, no league restriction. Every
+          // catalog league is attempted until the job terminates.
           if (!this.isTerminated(jobId)) {
-            const standingsSoftTimeoutMs = 20 * 60 * 1000;
-            const standingsScope = createScopedController(
-              standingsSoftTimeoutMs,
-              'Standings sync deadline reached'
-            );
             this.recordStepAction(jobId, 3, 'standings', 'Syncing league standings tables', 'running', true);
-            const standRes = await this.runStepWithTimeout(
+            // Checkpointed (2026-12-31): standings run in league-code
+            // chunks via onlyLeagueCodes, so a watchdog abort resumes at
+            // the next league group. The code list is the union of the
+            // sources syncAllCatalogStandings seeds from (active
+            // upcoming leagues, canonical list, registry, cached Melbet
+            // leagues) so no league the unchunked call would have
+            // attempted is dropped by chunking.
+            const standingsCodes = new Set<string>();
+            for (const f of upcoming) {
+              const c = String(f.league || '').toLowerCase().trim();
+              if (c && c !== 'all') standingsCodes.add(c);
+            }
+            for (const l of getCanonicalLeagues()) standingsCodes.add(String(l.code || '').toLowerCase());
+            try {
+              for (const r of db.getLeagueRegistryAll()) {
+                standingsCodes.add(String(r.leagueCode || '').toLowerCase());
+              }
+            } catch {}
+            try {
+              for (const ml of melbetOddsService.getCachedMelbetLeagues()) {
+                standingsCodes.add(String(ml.code || '').toLowerCase());
+              }
+            } catch {}
+            const standingsPlanned = planLeagueChunks('standings', [...standingsCodes]);
+            let standTotalAttempted = 0;
+            let standSavedCount = 0;
+            let standSkippedFresh = 0;
+            let standAborted = false;
+            let standCircuitBroken = false;
+            const standRes = await runChunkedLane(
               jobId,
-              'All-catalog standings sync',
-              standingsSoftTimeoutMs + 5_000,
-              () =>
-                flashscoreScraperService.syncAllCatalogStandings(
+              'standings',
+              standingsPlanned,
+              async (chunk) => {
+                const chunkBase = standTotalAttempted;
+                const savedBase = standSavedCount;
+                return flashscoreScraperService.syncAllCatalogStandings(
                   (processed, total, saved) => {
                     if (this.isTerminated(jobId)) return;
-                    standingsSaved = saved;
-                    fsLaneFrac = total > 0 ? Math.min(0.35, (processed / total) * 0.35) : 0.35;
-                    laneSummaries.fs = `standings ${saved}/${processed}`;
+                    standingsSaved = savedBase + saved;
+                    fsLaneFrac =
+                      standingsPlanned.length > 0
+                        ? Math.min(0.35, ((chunkBase + processed) / Math.max(1, standingsPlanned.length * 15)) * 0.35)
+                        : 0.35;
+                    laneSummaries.fs = `standings ${standingsSaved}/${chunkBase + processed}`;
                     this.recordStepAction(
                       jobId,
                       3,
                       'standings',
-                      `Standings: ${processed}/${total} checked (${saved} saved)`,
+                      `Standings: ${chunkBase + processed} checked (${standingsSaved} saved)`,
                       'running'
                     );
                     emitStage3Progress();
                   },
                   {
-                    shouldStop: () =>
-                      this.isTerminated(jobId) || Date.now() >= standingsScope.deadlineMs,
-                    signal: standingsScope.controller.signal,
-                    deadlineMs: standingsScope.deadlineMs,
-                    skipFreshMs: options.resetDatabase ? 0 : 6 * 3600_000,
-                    ...(availableLeagueCodes ? { onlyLeagueCodes: availableLeagueCodes } : {}),
+                    shouldStop: () => this.isTerminated(jobId),
+                    skipFreshMs: 0,
+                    noRotation: true,
+                    disableCircuitBreaker: true,
+                    onlyLeagueCodes: new Set(chunk.items as string[]),
                   }
-                )
+                );
+              },
+              {
+                store: dbChunkStore,
+                shouldStop: () => this.isTerminated(jobId),
+                onHeartbeat: () => this.touchHeartbeat(jobId),
+                onChunkDead: (key, err) =>
+                  logSyncError('WARN', 'SCRAPER', `Stage 3 Standings Chunk ${key} dead-lettered`, new Error(err)),
+              }
             )
+              .then((res) => {
+                for (const r of res.results) {
+                  standTotalAttempted += r.result.totalAttempted;
+                  standSavedCount += r.result.savedCount;
+                  standSkippedFresh += r.result.skippedFresh || 0;
+                  standAborted = standAborted || Boolean(r.result.aborted);
+                  standCircuitBroken = standCircuitBroken || Boolean(r.result.circuitBroken);
+                }
+                if (res.dead > 0) {
+                  standAborted = true;
+                  loggerService.addLog({
+                    level: 'WARN',
+                    category: 'SCRAPER',
+                    source: 'SyncJobService',
+                    message: `Stage 3 standings: ${res.dead} league chunk(s) dead-lettered (retried on the next sync)`,
+                    details: { jobId, deadChunks: res.deadChunks.map((d) => d.chunkKey) },
+                  });
+                }
+                return {
+                  totalAttempted: standTotalAttempted,
+                  savedCount: standSavedCount,
+                  skippedFresh: standSkippedFresh,
+                  aborted: standAborted,
+                  circuitBroken: standCircuitBroken,
+                };
+              })
               .catch((err: any) => {
                 if (this.isTerminated(jobId)) {
                   return { totalAttempted: 0, savedCount: 0, skippedFresh: 0, aborted: true, circuitBroken: false };
@@ -1833,8 +1988,7 @@ export class SyncJobService {
                   aborted: true,
                   circuitBroken: false,
                 };
-              })
-              .finally(() => standingsScope.cleanup());
+              });
 
             standingsSaved = standRes.savedCount;
             fsLaneFrac = 0.35;
@@ -1862,25 +2016,69 @@ export class SyncJobService {
           // B1.5. ESPN standings + history backfill — after Flashscore
           // standings (ESPN only fills leagues Flashscore left thin) and
           // before H2H, so the backfilled history is already in
-          // historical_matches when H2H is derived from it. Same
-          // Melbet-gated league set as standings; 10-min watchdog; never
-          // fails the sync (errors are logged, step reports warn/done).
+          // historical_matches when H2H is derived from it. Ungated
+          // since the 2026-12-31 sync-gate removal: every slug-mapped
+          // league is attempted, TTL fresh-skips and unavailable marks
+          // ignored, no deadline, no breaker; never fails the sync
+          // (errors are logged, step reports warn/done).
           if (!this.isTerminated(jobId)) {
             this.recordStepAction(jobId, 3, 'espn', 'ESPN standings & history backfill', 'running', true);
-            const espnSoftTimeoutMs = 10 * 60 * 1000;
-            const espnScope = createScopedController(espnSoftTimeoutMs, 'ESPN sync deadline reached');
-            const espnRes = await this.runStepWithTimeout(
+            // Checkpointed (2026-12-31): ESPN runs in league-code chunks
+            // via onlyLeagueCodes, so a watchdog abort resumes at the
+            // next league group. syncEspnLeagues re-ranks from its
+            // persisted state per call; with ungated (no max-leagues
+            // cap) every league in the chunk's set is attempted.
+            const espnPlanned = planLeagueChunks('espn', ESPN_COVERED_LEAGUE_CODES);
+            const espnAgg = {
+              leaguesAttempted: 0,
+              standingsSaved: 0,
+              standingsSkippedFresh: 0,
+              historyInserted: 0,
+              historySkippedFresh: 0,
+              skippedUnavailable: 0,
+              errors: [] as string[],
+            };
+            const espnRes = await runChunkedLane(
               jobId,
-              'ESPN standings & history',
-              espnSoftTimeoutMs + 5_000,
-              () =>
+              'espn',
+              espnPlanned,
+              async (chunk) =>
                 syncEspnLeagues({
                   upcoming,
-                  ...(availableLeagueCodes ? { onlyLeagueCodes: availableLeagueCodes } : {}),
-                  shouldStop: () => this.isTerminated(jobId) || Date.now() >= espnScope.deadlineMs,
-                  deadlineAtMs: espnScope.deadlineMs,
-                })
+                  ungated: true,
+                  shouldStop: () => this.isTerminated(jobId),
+                  onlyLeagueCodes: new Set(chunk.items as string[]),
+                }),
+              {
+                store: dbChunkStore,
+                shouldStop: () => this.isTerminated(jobId),
+                onHeartbeat: () => this.touchHeartbeat(jobId),
+                onChunkDead: (key, err) =>
+                  logSyncError('WARN', 'SCRAPER', `Stage 3 ESPN Chunk ${key} dead-lettered`, new Error(err)),
+              }
             )
+              .then((res) => {
+                for (const r of res.results) {
+                  espnAgg.leaguesAttempted += r.result.leaguesAttempted;
+                  espnAgg.standingsSaved += r.result.standingsSaved;
+                  espnAgg.standingsSkippedFresh += r.result.standingsSkippedFresh;
+                  espnAgg.historyInserted += r.result.historyInserted;
+                  espnAgg.historySkippedFresh += r.result.historySkippedFresh;
+                  espnAgg.skippedUnavailable += r.result.skippedUnavailable;
+                  espnAgg.errors.push(...(r.result.errors || []));
+                }
+                if (res.dead > 0) {
+                  espnAgg.errors.push(`${res.dead} ESPN league chunk(s) dead-lettered (retried on the next sync)`);
+                  loggerService.addLog({
+                    level: 'WARN',
+                    category: 'SCRAPER',
+                    source: 'SyncJobService',
+                    message: `Stage 3 ESPN: ${res.dead} league chunk(s) dead-lettered (retried on the next sync)`,
+                    details: { jobId, deadChunks: res.deadChunks.map((d) => d.chunkKey) },
+                  });
+                }
+                return espnAgg;
+              })
               .catch((err: any) => {
                 if (this.isTerminated(jobId)) {
                   return {
@@ -1903,8 +2101,7 @@ export class SyncJobService {
                   skippedUnavailable: 0,
                   errors: [String(err?.message || err)],
                 };
-              })
-              .finally(() => espnScope.cleanup());
+              });
             this.recordStepAction(
               jobId,
               3,
@@ -1918,27 +2115,55 @@ export class SyncJobService {
           }
 
           // B2. H2H & Recent Form (0.35 -> 0.65) — no fixture cap (was 450
-          // priority fixtures) and a 20-min safety watchdog (was 90s), so
-          // H2H is prefetched for all upcoming fixtures.
+          // priority fixtures) and no step timeout any more (removed
+          // 2026-12-31), so H2H is prefetched for all upcoming fixtures
+          // until the job terminates. The populated-H2H measurement
+          // cache skip stays: H2H for a fixture pair is static once
+          // measured, and re-fetching it every sync adds nothing.
           if (!this.isTerminated(jobId)) {
             laneSummaries.fs = 'H2H & form';
             this.recordStepAction(jobId, 3, 'h2h', `Hydrating H2H & form (all ${upcoming.length.toLocaleString()} upcoming matches)`, 'running', true);
-            h2hHydrated = await this.runStepWithTimeout(
+            // Checkpointed (2026-12-31): H2H runs in 25-fixture chunks,
+            // so a watchdog abort resumes at the next chunk. The
+            // populated-H2H measurement cache skip still applies inside
+            // each chunk call (H2H for a fixture pair is static once
+            // measured), so a re-run chunk is cheap.
+            const h2hPlanned = planFixtureChunks('h2h', upcoming);
+            let h2hTotal = 0;
+            const h2hRes = await runChunkedLane(
               jobId,
-              'H2H prefetch',
-              20 * 60 * 1000,
-              () =>
+              'h2h',
+              h2hPlanned,
+              async (chunk) =>
                 flashscoreScraperService.prefetchH2HForUpcomingFixtures(
-                  upcoming,
+                  chunk.items,
                   0,
                   runtimeConstraints.isLowMemoryMode ? 4 : 6,
                   () => this.isTerminated(jobId)
-                )
+                ),
+              {
+                store: dbChunkStore,
+                shouldStop: () => this.isTerminated(jobId),
+                onHeartbeat: () => this.touchHeartbeat(jobId),
+                onChunkDead: (key, err) =>
+                  logSyncError('WARN', 'SCRAPER', `Stage 3 H2H Chunk ${key} dead-lettered`, new Error(err)),
+              }
             ).catch((err: any) => {
-              if (this.isTerminated(jobId)) return 0;
+              if (this.isTerminated(jobId)) return { done: 0, dead: 0, failed: 0, results: [], deadChunks: [], summary: {} };
               logSyncError('ERROR', 'SCRAPER', 'Stage 3 H2H Prefetch', err, { h2hHydrated });
-              return 0;
+              return { done: 0, dead: 0, failed: 0, results: [], deadChunks: [], summary: {} };
             });
+            for (const r of h2hRes.results) h2hTotal += r.result;
+            h2hHydrated = h2hTotal;
+            if (h2hRes.dead > 0) {
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'SCRAPER',
+                source: 'SyncJobService',
+                message: `Stage 3 H2H: ${h2hRes.dead} chunk(s) dead-lettered (retried on the next sync)`,
+                details: { jobId, deadChunks: h2hRes.deadChunks.map((d) => d.chunkKey) },
+              });
+            }
             fsLaneFrac = 0.65;
             this.recordStepAction(
               jobId,
@@ -1951,13 +2176,13 @@ export class SyncJobService {
             emitStage3Progress();
           }
 
-          // B3. Shot Telemetry (0.65 -> 0.95) with abort signal + worker pool + circuit breaker.
-          // No team cap (was 40/70) and no fixture-window cap; the 10-min
-          // timeout is a safety watchdog only (was 30s/38s).
+          // B3. Shot Telemetry (0.65 -> 0.95), ungated since the
+          // 2026-12-31 sync-gate removal: no step timeout, no deadline,
+          // no circuit breaker, no 1,000-target cap. No team cap (was
+          // 40/70) and no fixture-window cap. Per-item 4.5 s hard caps
+          // stay (a hung feed must still fail fast).
           if (!this.isTerminated(jobId)) {
             laneSummaries.fs = 'shots';
-            const shotSoftTimeoutMs = 10 * 60 * 1000;
-            const shotScope = createScopedController(shotSoftTimeoutMs, 'Shot telemetry deadline reached');
             let shotMeta = {
               enriched: 0,
               processed: 0,
@@ -1966,46 +2191,85 @@ export class SyncJobService {
               circuitBroken: false,
             };
             this.recordStepAction(jobId, 3, 'shots', 'Enriching recent shot & corner telemetry', 'running', true);
-            shotsEnriched = await this.runStepWithTimeout(
+            // Checkpointed (2026-12-31): shots run in 25-fixture chunks,
+            // so a watchdog abort resumes at the next chunk. Progress
+            // aggregates across chunks (chunkBase + within-chunk).
+            const shotsPlanned = planFixtureChunks('shots', upcoming);
+            let shotsProcessedTotal = 0;
+            let shotsEnrichedTotal = 0;
+            let shotsTotal = 0;
+            const shotsRes = await runChunkedLane(
               jobId,
-              'Shot statistics enrichment',
-              shotSoftTimeoutMs + 5_000,
-              () =>
-                flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(
-                  upcoming,
+              'shots',
+              shotsPlanned,
+              async (chunk) => {
+                const chunkBase = shotsProcessedTotal;
+                const enrichedBase = shotsEnrichedTotal;
+                let chunkMeta = { enriched: 0, processed: 0, total: 0, aborted: false, circuitBroken: false };
+                const n = await flashscoreScraperService.enrichHistoricalShotStatsForUpcomingTeams(
+                  chunk.items,
                   0,
                   runtimeConstraints.scraperMaxConcurrency,
                   {
                     fixtureWindowLimit: 0,
-                    shouldStop: () => this.isTerminated(jobId) || Date.now() >= shotScope.deadlineMs,
-                    signal: shotScope.controller.signal,
-                    deadlineMs: shotScope.deadlineMs,
+                    shouldStop: () => this.isTerminated(jobId),
+                    disableCircuitBreaker: true,
+                    noTargetLimit: true,
                     onProgress: (processed, total, enriched) => {
                       if (this.isTerminated(jobId)) return;
-                      shotsEnriched = enriched;
-                      fsLaneFrac = total > 0 ? Math.min(0.95, 0.8 + (processed / total) * 0.15) : 0.95;
-                      laneSummaries.fs = `shots ${enriched}/${processed}`;
+                      shotsEnriched = enrichedBase + enriched;
+                      shotsTotal = Math.max(shotsTotal, chunkBase + total);
+                      fsLaneFrac =
+                        shotsTotal > 0 ? Math.min(0.95, 0.8 + ((chunkBase + processed) / shotsTotal) * 0.15) : 0.95;
+                      laneSummaries.fs = `shots ${shotsEnriched}/${chunkBase + processed}`;
                       this.recordStepAction(
                         jobId,
                         3,
                         'shots',
-                        `Shot telemetry: ${processed}/${total} feeds (${enriched} enriched)`,
+                        `Shot telemetry: ${chunkBase + processed}/${shotsTotal} feeds (${shotsEnriched} enriched)`,
                         'running'
                       );
                       emitStage3Progress();
                     },
                     onComplete: (meta) => {
-                      shotMeta = meta;
+                      chunkMeta = meta;
                     },
                   }
-                )
-            )
-              .catch((shotErr: any) => {
-                shotMeta.aborted = true;
-                logSyncError('ERROR', 'SCRAPER', 'Stage 3 Shot Telemetry', shotErr, { shotsEnriched, shotMeta });
-                return shotsEnriched;
-              })
-              .finally(() => shotScope.cleanup());
+                );
+                shotsProcessedTotal = chunkBase + chunk.items.length;
+                shotsEnrichedTotal = enrichedBase + n;
+                return { count: n, meta: chunkMeta };
+              },
+              {
+                store: dbChunkStore,
+                shouldStop: () => this.isTerminated(jobId),
+                onHeartbeat: () => this.touchHeartbeat(jobId),
+                onChunkDead: (key, err) =>
+                  logSyncError('WARN', 'SCRAPER', `Stage 3 Shots Chunk ${key} dead-lettered`, new Error(err)),
+              }
+            ).catch((shotErr: any) => {
+              shotMeta.aborted = true;
+              logSyncError('ERROR', 'SCRAPER', 'Stage 3 Shot Telemetry', shotErr, { shotsEnriched, shotMeta });
+              return { done: 0, dead: 0, failed: 0, results: [], deadChunks: [], summary: {} };
+            });
+            for (const r of shotsRes.results) {
+              shotMeta.enriched += r.result.meta.enriched;
+              shotMeta.processed += r.result.meta.processed;
+              shotMeta.total += r.result.meta.total;
+              shotMeta.aborted = shotMeta.aborted || r.result.meta.aborted;
+              shotMeta.circuitBroken = shotMeta.circuitBroken || r.result.meta.circuitBroken;
+            }
+            shotsEnriched = shotsEnrichedTotal;
+            if (shotsRes.dead > 0) {
+              shotMeta.aborted = true;
+              loggerService.addLog({
+                level: 'WARN',
+                category: 'SCRAPER',
+                source: 'SyncJobService',
+                message: `Stage 3 shots: ${shotsRes.dead} chunk(s) dead-lettered (retried on the next sync)`,
+                details: { jobId, deadChunks: shotsRes.deadChunks.map((d) => d.chunkKey) },
+              });
+            }
 
             fsLaneFrac = 0.95;
             const shotPartial = Boolean(shotMeta.aborted || shotMeta.circuitBroken);
@@ -2025,18 +2289,17 @@ export class SyncJobService {
             emitStage3Progress();
           }
 
-          // B5. Live Scores Snapshot (0.95 -> 1.0)
+          // B5. Live Scores Snapshot (0.95 -> 1.0) — no step timeout
+          // any more (removed 2026-12-31); the single feed fetch runs
+          // until done or job termination.
           if (!this.isTerminated(jobId)) {
             laneSummaries.fs = 'live scores';
-            liveScores = await this.runStepWithTimeout(
-              jobId,
-              'Live scores scrape',
-              60_000,
-              () => flashscoreScraperService.getLiveScores()
-            ).catch((liveErr: any) => {
+            try {
+              liveScores = await flashscoreScraperService.getLiveScores();
+            } catch (liveErr: any) {
               logSyncError('ERROR', 'SCRAPER', 'Stage 3 Live Scores Scrape', liveErr);
-              return [];
-            });
+              liveScores = [];
+            }
             fsLaneFrac = 1;
             laneSummaries.fs = `${liveScores.length} live`;
             emitStage3Progress();
@@ -2046,14 +2309,11 @@ export class SyncJobService {
         await Promise.allSettled([laneMelbetOdds, laneFlashscoreEnrich]);
         if (this.isTerminated(jobId)) return;
 
-        // Second cheap odds pass, before Stage 4 gates on the data:
-        // prefetchOddsForUpcomingFixtures only processes fixtures still
-        // missing/expired Melbet odds, so re-running it over the
-        // still-odds-less subset retries whatever the first lane missed
-        // (transient failure). No gate-failure list is
-        // reachable here — recalculateUpcomingFromDbInChunks returns only
-        // skippedCount, not fixture ids — so "still missing odds" is the
-        // proxy for "failed the gate for want of odds".
+        // Second odds pass, before Stage 4: the still-odds-less subset
+        // is retried whatever the first lane missed (transient failure),
+        // ungated (fresh fetch, no breaker) like the first lane. No
+        // budget on the second pass either: it runs until done, bounded
+        // only by the 90-min job watchdog and the memory governor.
         if (isSqliteEnabled() && upcoming.length > 0) {
           try {
             const oddsFixtureIds = db.getMelbetOddsFixtureIds(upcoming.map((f) => f.id));
@@ -2066,21 +2326,32 @@ export class SyncJobService {
               );
             });
             if (stillMissingOdds.length > 0) {
-              // No budget on the second pass either (odds gate removed
-              // 2026-12-31): it retries whatever the first lane missed
-              // (transient failure) until done, bounded only by the
-              // 90-min job watchdog and the memory governor.
-              const secondCount = await melbetOddsService.prefetchOddsForUpcomingFixtures(
-                stillMissingOdds,
-                0,
-                runtimeConstraints.scraperMaxConcurrency,
-                undefined,
+              // Checkpointed (2026-12-31): the second pass runs in
+              // 25-fixture chunks like the first lane, under its own
+              // lane name, so a resumed job does not re-fetch odds it
+              // already captured in this pass.
+              const secondPlanned = planFixtureChunks('odds-second', stillMissingOdds);
+              let secondTotal = 0;
+              const secondRes = await runChunkedLane(
+                jobId,
+                'odds-second',
+                secondPlanned,
+                async (chunk) =>
+                  melbetOddsService.prefetchOddsForUpcomingFixtures(chunk.items, 0, runtimeConstraints.scraperMaxConcurrency, undefined, {
+                    ungated: true,
+                    skipPredictionSync: true,
+                    shouldStop: () => this.isTerminated(jobId),
+                  }),
                 {
-                  forceRefreshAll: isResetMode,
-                  skipPredictionSync: true,
+                  store: dbChunkStore,
                   shouldStop: () => this.isTerminated(jobId),
+                  onHeartbeat: () => this.touchHeartbeat(jobId),
+                  onChunkDead: (key, err) =>
+                    logSyncError('WARN', 'SCRAPER', `Stage 3 Odds Second-Pass Chunk ${key} dead-lettered`, new Error(err)),
                 }
               );
+              for (const r of secondRes.results) secondTotal += r.result;
+              const secondCount = secondTotal;
               oddsCaptured += secondCount;
               this.recordStepAction(
                 jobId,
@@ -2090,6 +2361,15 @@ export class SyncJobService {
                 'done',
                 true
               );
+              if (secondRes.dead > 0) {
+                loggerService.addLog({
+                  level: 'WARN',
+                  category: 'SCRAPER',
+                  source: 'SyncJobService',
+                  message: `Stage 3 odds second pass: ${secondRes.dead} chunk(s) dead-lettered (retried on the next sync)`,
+                  details: { jobId, deadChunks: secondRes.deadChunks.map((d) => d.chunkKey) },
+                });
+              }
             }
           } catch (secondOddsErr: any) {
             logSyncError('WARN', 'SCRAPER', 'Stage 3 Melbet Odds Second Pass', secondOddsErr, {
@@ -2113,15 +2393,12 @@ export class SyncJobService {
         trimTransientMemory();
         await new Promise<void>((resolve) => setImmediate(resolve));
       } else {
-        liveScores = await this.runStepWithTimeout(
-          jobId,
-          'Live scores scrape',
-          60_000,
-          () => flashscoreScraperService.getLiveScores()
-        ).catch((liveErr: any) => {
+        try {
+          liveScores = await flashscoreScraperService.getLiveScores();
+        } catch (liveErr: any) {
           logSyncError('WARN', 'SCRAPER', 'Stage 3 Live Scores Scrape (Skipped)', liveErr);
-          return [];
-        });
+          liveScores = [];
+        }
       }
 
       if (this.isTerminated(jobId)) return;
@@ -2257,99 +2534,13 @@ export class SyncJobService {
         }
 
         if (options.autoCalculatePredictions !== false && isSqliteEnabled() && !this.isTerminated(jobId)) {
+          // No Melbet gate any more (removed 2026-12-31): every
+          // unstarted upcoming fixture is predicted, on Melbet or not.
+          // The stale-marking / deletion on consecutive Melbet misses
+          // is gone with it — a fixture keeps its prediction unless the
+          // engine itself skips it.
           let unpredictedUpcoming = getUnstartedUpcomingFixturesForPrediction();
           await yieldToEventLoop();
-          // Melbet gate: predict only matches on Melbet. Fixtures outside
-          // the gate keep their rows (listed without a prediction); a match
-          // that was available before and is not now keeps its last
-          // prediction marked stale per the engine's stale-prediction rule
-          // (Fix 7: stale on the 1st consecutive miss, removed on the 2nd).
-          // The 70% data-availability gate still runs inside the engine on
-          // the Melbet-available subset — a Melbet match without enough
-          // history is skipped by the 70% gate, not by this check.
-          let melbetGatedOutCount = 0;
-          let melbetStaleKeptCount = 0;
-          let melbetStaleRemovedCount = 0;
-          if (melbetGateActive) {
-            const gatedOut = unpredictedUpcoming.filter(
-              (f) =>
-                !availableFixtureIds.has(f.id) &&
-                !(cleanFixtureId(f.id) && availableFixtureIds.has(cleanFixtureId(f.id)))
-            );
-            melbetGatedOutCount = gatedOut.length;
-            if (gatedOut.length > 0) {
-              unpredictedUpcoming = unpredictedUpcoming.filter(
-                (f) =>
-                  availableFixtureIds.has(f.id) ||
-                  Boolean(cleanFixtureId(f.id) && availableFixtureIds.has(cleanFixtureId(f.id)))
-              );
-              const withPred = gatedOut.filter(
-                (f) => Boolean((f as any)._hasExistingPrediction) || f.prediction !== undefined
-              );
-              if (withPred.length > 0) {
-                try {
-                  const existingMap = predictionsDb.getPredictionsByIds(withPred.map((f) => f.id));
-                  const toKeepStale: Fixture[] = [];
-                  const toDelete: string[] = [];
-                  for (const f of withPred) {
-                    const existing =
-                      existingMap.get(f.id) ??
-                      (cleanFixtureId(f.id) ? existingMap.get(cleanFixtureId(f.id)) : undefined);
-                    if (!existing?.prediction) continue;
-                    const prevStreak = existing.prediction.gateFailStreak ?? 0;
-                    if (prevStreak < 1) {
-                      existing.prediction.stalePrediction = true;
-                      existing.prediction.gateFailStreak = prevStreak + 1;
-                      toKeepStale.push(existing);
-                    } else {
-                      toDelete.push(f.id);
-                    }
-                  }
-                  if (toKeepStale.length > 0) {
-                    predictionsDb.savePredictionsSync(toKeepStale, { quiet: true });
-                    melbetStaleKeptCount = toKeepStale.length;
-                  }
-                  if (toDelete.length > 0) {
-                    // Fix 6 (coverage 745/1495) — a match that dropped off
-                    // Melbet keeps its prediction while its hydration tasks
-                    // are still pending; only delete once the data has
-                    // actually arrived and the gate still fails.
-                    const pendingHydration = db.getFixturesWithPendingHydration(toDelete);
-                    const deletable = toDelete.filter((id) => !pendingHydration.has(id));
-                    if (deletable.length > 0) {
-                      predictionsDb.removePredictionsSync(deletable);
-                      db.clearPredictionsOnUpcomingFixtures(deletable);
-                      melbetStaleRemovedCount = deletable.length;
-                    }
-                  }
-                } catch (staleErr: any) {
-                  logSyncError('WARN', 'PREDICTION', 'Stage 4 Melbet Stale Marking', staleErr, {
-                    gatedOut: withPred.length,
-                  });
-                }
-              }
-              loggerService.addLog({
-                level: 'INFO',
-                category: 'PREDICTION',
-                source: 'MelbetAvailabilityGate',
-                message: `Melbet gate: ${melbetGatedOutCount} upcoming fixtures not on Melbet excluded from prediction (${melbetStaleKeptCount} kept stale, ${melbetStaleRemovedCount} removed after 2nd consecutive miss)`,
-                details: {
-                  jobId,
-                  melbetGatedOutCount,
-                  melbetStaleKeptCount,
-                  melbetStaleRemovedCount,
-                },
-              });
-              this.recordStepAction(
-                jobId,
-                4,
-                'melbet-gate',
-                `Melbet gate: ${melbetGatedOutCount} fixtures not on Melbet excluded from prediction`,
-                'done',
-                true
-              );
-            }
-          }
           if (unpredictedUpcoming.length > 0) {
             this.updateProgress(jobId, {
               progress: 87,
@@ -2368,46 +2559,69 @@ export class SyncJobService {
             // Flush "Calculating predictions..." state before entering prediction engine
             await yieldToEventLoop();
             try {
-              const predResult = await this.runStepWithTimeout(
+              // No Stage 4 budget any more (removed 2026-12-31): the
+              // prediction run goes until every upcoming fixture is
+              // predicted or the job terminates. Chunk size 150 stays
+              // as a memory control. (The old budget — 300 s floor,
+              // 600 ms/fixture, remaining watchdog minus a completion
+              // reserve — timed out at ~347 of 1,116 live, because every
+              // fixture without cached H2H costs one sequential inline
+              // remote fetch at ~1.7 s.)
+              //
+              // Checkpointed (2026-12-31): predictions run in 50-fixture
+              // chunks (syncChunks.ts) instead of one call over the
+              // whole slate. A resumed job skips chunks already
+              // predicted and continues at the next cursor — previously
+              // a resumed Stage 4 re-predicted from the start (~28 min
+              // wasted). Each chunk call reuses the precomputed
+              // volatilities / rules / calibration from above, and only
+              // clears predictions for ITS OWN skipped fixtures
+              // (alreadyClearedUpcoming: false), exactly like the single
+              // call did for the whole slate.
+              const predPlanned = planFixtureChunks('predictions', unpredictedUpcoming, SYNC_CHUNK_PREDICTION_SIZE);
+              const predTotal = unpredictedUpcoming.length;
+              let predProcessedTotal = 0;
+              let predPredictedTotal = 0;
+              let predSkippedTotal = 0;
+              const predAgg = {
+                predictedCount: 0,
+                skippedCount: 0,
+                melbetOddsCount: 0,
+                highData90Count: 0,
+                simplexNormalizedCount: 0,
+                staleKeptCount: 0,
+                thinDataPredictedCount: 0,
+                skipReasons: { missingMetadata: 0, errors: 0, matchingMissCohort: 0, matchingMissNameVariant: 0 },
+              };
+              const predRes = await runChunkedLane(
                 jobId,
-                'Prediction calculation',
-                // Fix 6 (coverage 745/1495) — the old budget (120 s floor,
-                // 400 ms/fixture ≈ 7.5 min for 1,122 fixtures) could time
-                // out and silently drop the tail of the batch (latest
-                // dates, last leagues alphabetically) on 1 vCPU in
-                // low-memory mode; runStepWithTimeout REJECTS on timeout,
-                // so the whole step was lost. 300 s floor, 600 ms/fixture
-                // (≈ 11 min for 1,122) stays inside the 90-min job
-                // watchdog while covering the batch.
-                // Odds-cap-347 fix: 600 ms/fixture still did not cover
-                // the batch — every fixture without cached H2H costs one
-                // sequential inline remote fetch (~1.7 s), so Stage 4
-                // timed out at ~347 of 1,116 live. The budget is now
-                // also the remaining watchdog minus a completion reserve
-                // (see computeFullSyncStage4TimeoutMs), ~40 min for a
-                // ~1,000-fixture set; the old terms stay as floors.
-                computeFullSyncStage4TimeoutMs(unpredictedUpcoming.length, job.startTime),
-                () =>
-                  ServerEngine.recalculateUpcomingFromDbInChunks(
-                    unpredictedUpcoming,
+                'predictions',
+                predPlanned,
+                async (chunk) => {
+                  const chunkBase = predProcessedTotal;
+                  const predictedBase = predPredictedTotal;
+                  const skippedBase = predSkippedTotal;
+                  const r = await ServerEngine.recalculateUpcomingFromDbInChunks(
+                    chunk.items,
                     150,
                     (processed, total, predicted, skipped) => {
                       if (this.isTerminated(jobId)) return;
-                      const pct = total > 0 ? Math.min(97, Math.round(87 + (processed / total) * 10)) : 92;
+                      const pct =
+                        predTotal > 0 ? Math.min(97, Math.round(87 + ((chunkBase + processed) / predTotal) * 10)) : 92;
                       this.recordStepAction(
                         jobId,
                         4,
                         'predictions',
-                        `Predicted ${processed}/${total} (${predicted} scored, ${skipped} skipped)`,
+                        `Predicted ${chunkBase + processed}/${predTotal} (${predictedBase + predicted} scored, ${skippedBase + skipped} skipped)`,
                         'running'
                       );
                       this.updateProgress(jobId, {
                         progress: pct,
                         stepIndex: 4,
                         totalSteps: totalStages,
-                        currentStep: `Calculating predictions (${processed}/${total} matches)...`,
-                        skippedCount: skipped,
-                        predictionsCount: predicted,
+                        currentStep: `Calculating predictions (${chunkBase + processed}/${predTotal} matches)...`,
+                        skippedCount: skippedBase + skipped,
+                        predictionsCount: predictedBase + predicted,
                       });
                     },
                     {
@@ -2423,25 +2637,58 @@ export class SyncJobService {
                       precomputedLeagueRules: stage4LeagueRules,
                       precomputedCalibrationProfile: stage4CalProfile,
                     }
-                  )
+                  );
+                  predProcessedTotal = chunkBase + chunk.items.length;
+                  predPredictedTotal = predictedBase + r.predictedCount;
+                  predSkippedTotal = skippedBase + r.skippedCount;
+                  return r;
+                },
+                {
+                  store: dbChunkStore,
+                  shouldStop: () => this.isTerminated(jobId),
+                  onHeartbeat: () => this.touchHeartbeat(jobId),
+                  onChunkDead: (key, err) =>
+                    logSyncError('WARN', 'PREDICTION', `Stage 4 Prediction Chunk ${key} dead-lettered`, new Error(err)),
+                }
               );
+              for (const r of predRes.results) {
+                predAgg.predictedCount += r.result.predictedCount;
+                predAgg.skippedCount += r.result.skippedCount;
+                predAgg.melbetOddsCount += r.result.melbetOddsCount;
+                predAgg.highData90Count += r.result.highData90Count;
+                predAgg.simplexNormalizedCount += r.result.simplexNormalizedCount;
+                predAgg.staleKeptCount += r.result.staleKeptCount;
+                predAgg.thinDataPredictedCount += r.result.thinDataPredictedCount;
+                predAgg.skipReasons.missingMetadata += r.result.skipReasons.missingMetadata;
+                predAgg.skipReasons.errors += r.result.skipReasons.errors;
+                predAgg.skipReasons.matchingMissCohort += r.result.skipReasons.matchingMissCohort;
+                predAgg.skipReasons.matchingMissNameVariant += r.result.skipReasons.matchingMissNameVariant;
+              }
+              if (predRes.dead > 0) {
+                loggerService.addLog({
+                  level: 'WARN',
+                  category: 'PREDICTION',
+                  source: 'SyncJobService',
+                  message: `Stage 4 predictions: ${predRes.dead} chunk(s) dead-lettered (retried on the next sync)`,
+                  details: { jobId, deadChunks: predRes.deadChunks.map((d) => d.chunkKey) },
+                });
+              }
+              const predResult = predAgg;
               calculatedPredictionsCount = predResult.predictedCount;
               unpredictedUpcoming.length = 0;
               // Fix 3 (coverage 745/1495) — surface the Stage 4 skip-reason
               // breakdown per run, so the sync log says *why* fixtures were
-              // skipped (below 70%, missing history, errors, Melbet-gated
-              // out) instead of just how many.
+              // skipped (missing history, errors) instead of just how many.
               loggerService.addLog({
                 level: 'INFO',
                 category: 'PREDICTION',
                 source: 'SyncJob',
-                message: `Stage 4 skip reasons: ${predResult.skippedCount} skipped of ${predResult.predictedCount + predResult.skippedCount} — ${predResult.skipReasons.missingMetadata} missing metadata, ${predResult.skipReasons.errors} errors, ${melbetGatedOutCount} not on Melbet`,
+                message: `Stage 4 skip reasons: ${predResult.skippedCount} skipped of ${predResult.predictedCount + predResult.skippedCount} — ${predResult.skipReasons.missingMetadata} missing metadata, ${predResult.skipReasons.errors} errors`,
                 details: {
                   jobId,
                   predictedCount: predResult.predictedCount,
                   skippedCount: predResult.skippedCount,
                   skipReasons: predResult.skipReasons,
-                  melbetGatedOutCount,
                 },
               });
               this.recordStepAction(
@@ -2514,12 +2761,9 @@ export class SyncJobService {
 
       if (isSqliteEnabled() && isScrapingEnabled() && !this.isTerminated(jobId)) {
         try {
-          // Melbet gate: post-sync hydration only for Melbet-available
-          // matches (freshest in-memory allow-list); ungated runs keep the
-          // previous behaviour.
-          hydrationWorkerService.enqueueMissingDataForUpcoming(
-            melbetGateActive ? { onlyFixtureIds: availableFixtureIds } : undefined
-          );
+          // Post-sync hydration for ALL upcoming matches now (no
+          // Melbet allow-list any more — gate removed 2026-12-31).
+          hydrationWorkerService.enqueueMissingDataForUpcoming();
         } catch (hydErr: any) {
           logSyncError('WARN', 'ENGINE', 'Stage 4 Post-Sync Hydration Enqueue', hydErr);
         }
@@ -2531,13 +2775,9 @@ export class SyncJobService {
       const updatedStats = await collectEngineStatsSummary();
       const totalStoredPredictions = updatedStats.predictionsCount;
 
-      const melbetFunnelSuffix =
-        flashscoreUpcomingCount > 0
-          ? ` · Melbet ${melbetAvailableCount}/${flashscoreUpcomingCount} on Melbet${melbetFallbackUsed ? ' (fallback: Melbet check failed)' : ''}`
-          : '';
       const finalMessage = isResetMode
-        ? `Sync complete: ${historicalMatchesCount.toLocaleString()} historical, ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${(calculatedPredictionsCount || totalStoredPredictions).toLocaleString()} predicted${melbetFunnelSuffix}`
-        : `Sync complete: ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${standingsSaved.toLocaleString()} standings, ${liveEnrichedCount.toLocaleString()} live${melbetFunnelSuffix}`;
+        ? `Sync complete: ${historicalMatchesCount.toLocaleString()} historical, ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${(calculatedPredictionsCount || totalStoredPredictions).toLocaleString()} predicted`
+        : `Sync complete: ${upcomingTotal.toLocaleString()} upcoming, ${oddsCaptured.toLocaleString()} odds, ${standingsSaved.toLocaleString()} standings, ${liveEnrichedCount.toLocaleString()} live`;
 
       const now = Date.now();
       this.updateProgress(jobId, {
@@ -2548,10 +2788,6 @@ export class SyncJobService {
         currentStep: 'Completed',
         matchesCount: historicalMatchesCount,
         upcomingCount: upcomingTotal,
-        flashscoreUpcomingCount,
-        melbetAvailableCount,
-        melbetSkippedCount,
-        melbetAvailabilityFallback: melbetFallbackUsed,
         oddsCount: oddsCaptured,
         standingsCount: standingsSaved,
         h2hCount: h2hHydrated,
@@ -2569,13 +2805,9 @@ export class SyncJobService {
         level: 'SUCCESS',
         category: 'DATABASE',
         source: 'SyncJobService',
-        message: `4-stage Full Data Sync ${jobId} completed in ${((now - job.startTime) / 1000).toFixed(1)}s (${upcomingTotal} upcoming, ${oddsCaptured} odds, ${standingsSaved} standings, ${liveEnrichedCount} live${flashscoreUpcomingCount > 0 ? `; Melbet gate ${melbetAvailableCount}/${flashscoreUpcomingCount} on Melbet, ${melbetSkippedCount} not on Melbet${melbetFallbackUsed ? ' (fallback: Melbet check failed)' : ''}` : ''})`,
+        message: `4-stage Full Data Sync ${jobId} completed in ${((now - job.startTime) / 1000).toFixed(1)}s (${upcomingTotal} upcoming, ${oddsCaptured} odds, ${standingsSaved} standings, ${liveEnrichedCount} live)`,
         details: {
           stats: updatedStats,
-          flashscoreUpcomingCount,
-          melbetAvailableCount,
-          melbetSkippedCount,
-          melbetAvailabilityFallback: melbetFallbackUsed,
         },
       });
 

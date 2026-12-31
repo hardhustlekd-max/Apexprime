@@ -58,8 +58,9 @@ import path from 'node:path';
 // off) or its own rate-limit breaker / origin cooling. The 90-min
 // watchdog and the memory governor stay the safety net. The two
 // behavioural tests below run the Full Sync regimes with NO deadline
-// and assert the full set completes; the arithmetic test pins Stage 4
-// (which keeps its budget — it is not the odds gate).
+// and assert the full set completes. Stage 4 used to keep a budget
+// (it was not the odds gate); the budget was removed on 2026-12-31
+// and a guard test pins its absence instead of its formula.
 //
 // These tests run the REAL recalculateUpcomingFromDbInChunks and the REAL
 // prefetchOddsForUpcomingFixtures against a fresh temp DB (real schema via
@@ -102,11 +103,11 @@ async function loadApp() {
   const { flashscoreScraperService }: any = await import('./flashscoreScraperService.js');
   const { melbetOddsService }: any = await import('./melbetOddsService.js');
   const { enableScrapingManually }: any = await import('../core/scrapingGate.js');
-  const {
-    computeFullSyncStage4TimeoutMs,
-  }: any = await import('./syncJobService.js');
+  // Imported for its side effects / module-load check only: the Stage 4
+  // budget helper used to come from here (removed 2026-12-31).
+  await import('./syncJobService.js');
   enableScrapingManually();
-  loaded = { sqliteClient, db, predictionsDb, ServerEngine, flashscoreScraperService, melbetOddsService, computeFullSyncStage4TimeoutMs };
+  loaded = { sqliteClient, db, predictionsDb, ServerEngine, flashscoreScraperService, melbetOddsService };
   return loaded;
 }
 
@@ -167,8 +168,8 @@ function withBudget<T>(
   });
 }
 
-test('cap-347: Full Sync Stage 4 budget truncates predictions, standalone budget completes them', async () => {
-  const { ServerEngine, predictionsDb, flashscoreScraperService, computeFullSyncStage4TimeoutMs } = await loadApp();
+test('cap-347: Full Sync Stage 4 predicts the full set with no budget, like standalone', async () => {
+  const { ServerEngine, predictionsDb, flashscoreScraperService } = await loadApp();
   const N = 30;
   // Production per-fixture cost in Stage 4: one sequential inline remote
   // H2H fetch per fixture without a populated cached measurement (~1.7 s
@@ -205,19 +206,21 @@ test('cap-347: Full Sync Stage 4 budget truncates predictions, standalone budget
       return n;
     };
 
-    // --- Full Sync Stage 4 regime ---
-    // syncJobService.ts Stage 4 budget, via the REAL helper
-    // (computeFullSyncStage4TimeoutMs): the largest of the floor, the
-    // old N x 600 term, and the remaining 90-min watchdog minus a
-    // completion reserve. Before the fix this was just
-    // Math.max(300_000, N * 600) — at production N ~= 1,002 the N * 600
-    // term bound (~601 s) and the run stored only ~1/3 of the set; with
-    // the fixed budget the same run must complete. (The reproduction
-    // run against the old formula stored 10/30 at the timeout.)
+    // --- Full Sync Stage 4 regime (NO budget any more) ---
+    // Stage 4 calls recalculateUpcomingFromDbInChunks directly, with
+    // no runStepWithTimeout wrapper (budget removed 2026-12-31): the
+    // run must complete the full set, however long the per-fixture H2H
+    // fetches take. Before the removal this regime used the REAL budget
+    // helper (computeFullSyncStage4TimeoutMs): at production N ~= 1,002
+    // the old N x 600 term bound (~601 s) and the run stored only ~1/3
+    // of the set; with the fixed budget the same run must complete.
+    // (The reproduction run against the old formula stored 10/30 at the
+    // timeout.) No budget is computed here at all — the engine call is
+    // awaited directly, exactly like Stage 4 does now.
     const fullSyncFixtures = makePredictionFixtures('fs_cap347_pred', N);
     const fullSyncIds = fullSyncFixtures.map((f: any) => f.id);
     let cancelled = false;
-    const fullSyncRun = ServerEngine.recalculateUpcomingFromDbInChunks(
+    await ServerEngine.recalculateUpcomingFromDbInChunks(
       fullSyncFixtures,
       10, // small chunk size so chunk saves are observable at small N
       undefined,
@@ -232,10 +235,6 @@ test('cap-347: Full Sync Stage 4 budget truncates predictions, standalone budget
         precomputedCalibrationProfile: null,
       }
     );
-    const fullSyncBudgetMs = computeFullSyncStage4TimeoutMs(N, Date.now());
-    const fullSyncRace = await withBudget(fullSyncRun, fullSyncBudgetMs);
-    assert.equal(fullSyncRace.timedOut, false, 'Full Sync Stage 4 step must finish inside its fixed budget');
-    assert.equal(fullSyncRace.error, undefined);
     const fullSyncStoredAtTimeout = countStored(fullSyncIds);
 
     // --- Standalone Calculate Predictions regime ---
@@ -269,7 +268,7 @@ test('cap-347: Full Sync Stage 4 budget truncates predictions, standalone budget
     assert.equal(
       fullSyncStoredAtTimeout,
       N,
-      `Full Sync Stage 4 must predict all ${N} fixtures like standalone, but only ${fullSyncStoredAtTimeout} were stored under its budget`
+      `Full Sync Stage 4 must predict all ${N} fixtures like standalone, but only ${fullSyncStoredAtTimeout} were stored with no budget`
     );
   } finally {
     flashscoreScraperService.getMatchHeadToHead = origGetH2H;
@@ -433,36 +432,24 @@ test('cap-347: Full Sync odds lane fetches odds for ALL fixtures (no gate), like
   }
 });
 
-test('cap-347: Stage 4 budget covers a production-scale set at measured per-fixture costs', async () => {
-  const { computeFullSyncStage4TimeoutMs } = await loadApp();
-  // Live scale on 2026-12-31: 1,002 Melbet-available of 1,116 upcoming.
-  const N = 1002;
-  const jobStartMs = Date.now();
-
-  // Stage 4: every fixture without cached H2H costs one sequential
-  // inline remote fetch, ~1.7 s live. The budget must cover N x 1.7 s.
-  const stage4Fresh = computeFullSyncStage4TimeoutMs(N, jobStartMs, jobStartMs);
-  assert.ok(
-    stage4Fresh >= N * 1700,
-    `Stage 4 budget ${stage4Fresh} ms must cover ${N} fixtures at ~1.7 s each`
+test('cap-347: no Stage 4 budget helper exists any more (budget removed)', async () => {
+  // Regression guard for the 2026-12-31 sync-gate removal: the Stage 4
+  // budget helper and its completion reserve must not exist — if either
+  // is reintroduced, Stage 4 can truncate again (the old formula
+  // covered only ~353 of 1,002 at production per-fixture costs). The
+  // behavioural test above proves Stage 4 completes the full set with
+  // no budget at all.
+  const syncJobService: any = await import('./syncJobService.js');
+  assert.equal(
+    syncJobService.computeFullSyncStage4TimeoutMs,
+    undefined,
+    'computeFullSyncStage4TimeoutMs must not exist — Stage 4 has no budget'
   );
-
-  // A sync whose Stage 2 took 15 min (typical) must still leave Stage 4
-  // enough room inside the 90-min watchdog.
-  const lateNowMs = jobStartMs + 15 * 60_000;
-  const stage4Late = computeFullSyncStage4TimeoutMs(N, jobStartMs, lateNowMs);
-  assert.ok(stage4Late >= N * 1700, `late Stage 4 budget ${stage4Late} ms must still cover ${N} x 1.7 s`);
-
-  // Regression guard: the old formula fails this same assertion
-  // (601 s < 1,703 s).
-  assert.ok(Math.max(300_000, N * 600) < N * 1700, 'sanity: old Stage 4 formula is the truncating one');
-
-  // The odds lane has NO budget any more (gate removed 2026-12-31), so
-  // there is no odds-lane helper to pin here — the behavioural test
-  // above proves the lane completes all fixtures with no deadline, at
-  // any job age. (The old odds-lane formula, N x 400 ms, covered only
-  // 2 x 400 / 2.3 ~= 348 of 1,002; the 7d3c9b0 formula still covered
-  // only ~344 when the lane started ~50 min into the job.)
+  assert.equal(
+    syncJobService.FULL_SYNC_COMPLETION_RESERVE_MS,
+    undefined,
+    'FULL_SYNC_COMPLETION_RESERVE_MS must not exist — it only fed the Stage 4 budget'
+  );
 });
 
 test('cap-347-still: no odds-lane budget exists any more (gate removed)', async () => {

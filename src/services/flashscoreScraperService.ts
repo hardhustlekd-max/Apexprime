@@ -43,6 +43,7 @@ import {
   getStandardDateStr,
 } from '../core/dateUtils.js';
 import { formatErrorDetails, loggerService } from './loggerService.js';
+import { pacedFetch } from './hostRateLimiter.js';
 
 
 
@@ -64,7 +65,6 @@ import {
 // existing app_settings kv store (no new table). Each cursor records the last
 // league attempted, so the next sync starts after it and leagues beyond an
 // old top-N cut are reached within N syncs instead of being re-ranked out.
-const BACKFILL_ROTATION_CURSOR_KEY = 'backfill_rotation_cursor_v1';
 const STANDINGS_ROTATION_CURSOR_KEY = 'standings_rotation_cursor_v1';
 
 function readRotationCursor(key: string): string | null {
@@ -142,18 +142,26 @@ export class FlashscoreScraperService {
             const controller = new AbortController();
             timeout = setTimeout(() => controller.abort(), 6000);
 
-            const res = await fetch(url, {
-              headers: {
-                'x-fsign': FSIGN_HEADER,
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                'Referer': 'https://www.flashscore.com/',
-                'Origin': 'https://www.flashscore.com',
-                'X-Requested-With': 'XMLHttpRequest',
-                'Accept': '*/*',
-                'Accept-Language': 'en-US,en;q=0.9',
+            // Per-host pacing (hostRateLimiter): 1 req/s + jitter,
+            // concurrency 2 per mirror hostname. maxAttempts: 1 — the
+            // mirror loop IS the retry layer (a 429 pauses that mirror's
+            // host in the shared limiter and the next mirror is tried).
+            const res = await pacedFetch(
+              url,
+              {
+                headers: {
+                  'x-fsign': FSIGN_HEADER,
+                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                  'Referer': 'https://www.flashscore.com/',
+                  'Origin': 'https://www.flashscore.com',
+                  'X-Requested-With': 'XMLHttpRequest',
+                  'Accept': '*/*',
+                  'Accept-Language': 'en-US,en;q=0.9',
+                },
+                signal: controller.signal,
               },
-              signal: controller.signal,
-            });
+              { maxAttempts: 1, signal: controller.signal }
+            );
 
             if (res.ok) {
               const text = await res.text();
@@ -610,17 +618,23 @@ export class FlashscoreScraperService {
       try {
         const controller = new AbortController();
         timeout = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(url, {
-          headers: {
-            'x-fsign': FSIGN_HEADER,
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Referer': 'https://www.flashscore.com/',
-            'Origin': 'https://www.flashscore.com',
-            'X-Requested-With': 'XMLHttpRequest',
-            'Accept': '*/*',
+        // Per-host pacing: full pacedFetch (the mirror loop is the
+        // fallback, the pacer is the retry layer for 429/5xx/network).
+        const res = await pacedFetch(
+          url,
+          {
+            headers: {
+              'x-fsign': FSIGN_HEADER,
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+              'Referer': 'https://www.flashscore.com/',
+              'Origin': 'https://www.flashscore.com',
+              'X-Requested-With': 'XMLHttpRequest',
+              'Accept': '*/*',
+            },
+            signal: controller.signal,
           },
-          signal: controller.signal,
-        });
+          { signal: controller.signal }
+        );
 
         if (!res.ok) continue;
         const text = await res.text();
@@ -711,40 +725,44 @@ export class FlashscoreScraperService {
     const historicalMatches: HistoricalMatch[] = [];
     const seenMatchIds = new Set<string>();
 
+    // Retry at exactly one layer: the shared pacer retries 429/5xx +
+    // network errors with full-jitter backoff (max 5 attempts). The old
+    // 2-attempt loop with no delay is replaced, not stacked on top of it.
     const fetchPageWithRetry = async (url: string, timeoutMs = 10_000): Promise<string | null> => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        try {
-          const controller = new AbortController();
-          timer = setTimeout(() => controller.abort(), timeoutMs);
-          const res = await fetch(url, {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const controller = new AbortController();
+        timer = setTimeout(() => controller.abort(), timeoutMs);
+        const res = await pacedFetch(
+          url,
+          {
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
               'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
               'Accept-Language': 'en-US,en;q=0.9',
             },
             signal: controller.signal,
-          });
-          if (res.ok) {
-            return await res.text();
-          }
-          if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-            return null;
-          }
-        } catch (err) {
-          if (attempt === 1) {
-            loggerService.addLog({
-              level: 'INFO',
-              category: 'SCRAPER',
-              source: 'FlashscoreScraperService',
-              message: `Archive fetch note for ${leagueCode} (${url}): ${err}`,
-            });
-          }
-        } finally {
-          if (timer) clearTimeout(timer);
+          },
+          { signal: controller.signal }
+        );
+        if (res.ok) {
+          return await res.text();
         }
+        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+          return null;
+        }
+        return null;
+      } catch (err) {
+        loggerService.addLog({
+          level: 'INFO',
+          category: 'SCRAPER',
+          source: 'FlashscoreScraperService',
+          message: `Archive fetch note for ${leagueCode} (${url}): ${err}`,
+        });
+        return null;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      return null;
     };
 
     const normalizedBase = this.normalizeLeagueBasePath(baseLeaguePath);
@@ -1012,7 +1030,21 @@ export class FlashscoreScraperService {
    * Seeds and synchronizes `league_registry` from marquee leagues, global dataset,
    * discovered Flashscore feeds, upcoming fixtures, and historical match counts.
    */
-  public seedAndSyncLeagueRegistry(extraUpcoming?: Fixture[]): void {
+  /**
+   * Seeds the league registry from the canonical list + discovered
+   * tournaments + upcoming fixtures.
+   *
+   * `skipMelbetPurge` (Full Sync, since the 2026-12-31 sync-gate
+   * removal): do NOT delete registry rows / upcoming fixtures whose
+   * league is not on Melbet. The purge is a Melbet-gate enforcement —
+   * it would delete the not-on-Melbet fixtures Stage 2 just saved.
+   * Other callers (hydration worker, historical sync) keep the
+   * previous purge behaviour.
+   */
+  public seedAndSyncLeagueRegistry(
+    extraUpcoming?: Fixture[],
+    options?: { skipMelbetPurge?: boolean }
+  ): void {
     if (!isSqliteEnabled()) return;
     try {
       const matchCountMap = db.getLeagueRegistryMatchCountMap();
@@ -1171,7 +1203,12 @@ export class FlashscoreScraperService {
         db.upsertLeagueRegistryBatch(Array.from(merged.values()));
       }
 
-      if (melbetLoaded && melbetOddsService.getCachedMelbetLeagues().length >= 20 && merged.size >= 20) {
+      if (
+        !options?.skipMelbetPurge &&
+        melbetLoaded &&
+        melbetOddsService.getCachedMelbetLeagues().length >= 20 &&
+        merged.size >= 20
+      ) {
         db.purgeNonMelbetLeagues(
           (code, leagueName, country, stage) =>
             melbetOddsService.isLeagueOnMelbet(code, leagueName, country, stage),
@@ -1248,14 +1285,20 @@ export class FlashscoreScraperService {
       let attemptLinks: Array<{ path: string; slug: string; text: string }> = [];
       let got404 = false;
       try {
-        const res = await fetch(`https://www.flashscore.com/football/${attemptSlug}/`, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
+        // Per-host pacing: full pacedFetch (1 req/s + jitter, conc. 2,
+        // full-jitter backoff, Retry-After honoured).
+        const res = await pacedFetch(
+          `https://www.flashscore.com/football/${attemptSlug}/`,
+          {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+              'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            signal: scoped.controller.signal,
           },
-          signal: scoped.controller.signal,
-        });
+          { signal: scoped.controller.signal }
+        );
         if (res.ok) {
           const html = await this.readResponseTextWithLimit(res, 1_200_000);
           const escapedCountry = attemptSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1507,14 +1550,20 @@ export class FlashscoreScraperService {
     try {
       const controller = new AbortController();
       timeout = setTimeout(() => controller.abort(), 9000);
-      const res = await fetch(fixturesUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
+      // Per-host pacing: full pacedFetch (1 req/s + jitter, conc. 2,
+      // full-jitter backoff, Retry-After honoured).
+      const res = await pacedFetch(
+        fixturesUrl,
+        {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: controller.signal,
         },
-        signal: controller.signal,
-      });
+        { signal: controller.signal }
+      );
 
       if (!res.ok) return { scrapedCount: 0, scheduledMatchIds: [] };
       const html = await res.text();
@@ -1888,12 +1937,22 @@ export class FlashscoreScraperService {
    * Targeted archive backfill executed AFTER upcoming fixtures are scraped (fixes the reset-sync ordering gap
    * where Step 3 runs against an empty upcoming_fixtures table).
    */
+  /**
+   * Backfills historical archives for under-covered upcoming leagues.
+   *
+   * No deadline and no rotation (since the 2026-12-31 sync-gate
+   * removal): every league below `minHistoricalThreshold` is attempted
+   * in deficit order on every call, until the job terminates. The
+   * 90-min job watchdog in syncJobService is the outer bound.
+   * `minHistoricalThreshold` / `maxSeasons` are scope definitions, not
+   * truncation gates: they say which leagues need history and how far
+   * back to go, not how many may be attempted.
+   */
   public async syncHistoricalArchivesForUpcomingLeagues(
     upcoming: Fixture[],
     options?: {
       minHistoricalThreshold?: number;
       maxSeasons?: number;
-      deadlineMs?: number;
       shouldStop?: () => boolean;
     }
   ): Promise<{ leaguesAttempted: number; matchesInserted: number }> {
@@ -1903,10 +1962,6 @@ export class FlashscoreScraperService {
 
     const minHistoricalThreshold = options?.minHistoricalThreshold ?? 50;
     const maxSeasons = options?.maxSeasons ?? 2;
-    // Safety watchdog only (was a 70s/85s hard cap that truncated the tail):
-    // abort gracefully, never a coverage cap. The 90-min job watchdog in
-    // syncJobService is the outer bound.
-    const deadlineAt = Date.now() + (options?.deadlineMs ?? 20 * 60 * 1000);
 
     const histCountMap = db.getLeagueRegistryMatchCountMap();
     const registryByCode = new Map(db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r]));
@@ -1939,23 +1994,19 @@ export class FlashscoreScraperService {
     // Deficit-driven, not upcoming-count-driven: the thinnest archives go
     // first (deficit = threshold - archived matches), then the most upcoming
     // fixtures, then popularity. No maxLeagues slice any more (was top
-    // 32/42). A persisted rotation cursor round-robins the start point, so
-    // leagues past the old cut are reached on subsequent syncs when the
-    // watchdog binds. Note: below70Count from the completeness report is not
-    // used here — it needs a full fleet evaluation (universe rebuild) that
-    // would cost a second universe build mid-sync; archive deficit is the
-    // cheap proxy for the same thin leagues.
+    // 32/42) and no rotation cursor any more (removed 2026-12-31): every
+    // under-covered league is attempted on every call. Note: below70Count
+    // from the completeness report is not used here — it needs a full
+    // fleet evaluation (universe rebuild) that would cost a second
+    // universe build mid-sync; archive deficit is the cheap proxy for
+    // the same thin leagues.
     const ranked = Array.from(activeLeagues.values()).sort(
       (a, b) =>
         minHistoricalThreshold - a.hist - (minHistoricalThreshold - b.hist) ||
         b.count - a.count ||
         b.pop - a.pop
     );
-    const candidates = rotateListAfterCursor(
-      ranked,
-      (l) => l.code,
-      readRotationCursor(BACKFILL_ROTATION_CURSOR_KEY)
-    );
+    const candidates = ranked;
 
     if (candidates.length === 0) {
       return { leaguesAttempted: 0, matchesInserted: 0 };
@@ -1963,7 +2014,7 @@ export class FlashscoreScraperService {
 
     const targets: Array<{ path: string; code: string; name: string; country: string; prevCount: number }> = [];
     for (const item of candidates) {
-      if (options?.shouldStop?.() || Date.now() >= deadlineAt) break;
+      if (options?.shouldStop?.()) break;
       const reg = registryByCode.get(item.code);
       let baseUrl = this.normalizeLeagueBasePath(item.url || reg?.flashscoreUrl);
       if (!baseUrl) {
@@ -1999,10 +2050,9 @@ export class FlashscoreScraperService {
       ? Math.max(1, runtimeConstraints.scraperMaxConcurrency)
       : 6;
     let leaguesAttempted = 0;
-    const attemptedCodes: string[] = [];
 
     for (let i = 0; i < targets.length; i += batchSize) {
-      if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.() || Date.now() >= deadlineAt) {
+      if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) {
         break;
       }
       const batch = targets.slice(i, i + batchSize);
@@ -2010,7 +2060,6 @@ export class FlashscoreScraperService {
       await Promise.allSettled(
         batch.map(async (t) => {
           if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return;
-          attemptedCodes.push(t.code);
           try {
             const archived = await this.scrapeLeagueArchive(t.path, t.code, maxSeasons, false);
             for (const am of archived) {
@@ -2048,11 +2097,9 @@ export class FlashscoreScraperService {
     if (regUpdates.length > 0) {
       db.upsertLeagueRegistryBatch(regUpdates);
     }
-    // Advance the rotation cursor to the last league actually attempted, so
-    // the next sync starts after it.
-    if (attemptedCodes.length > 0) {
-      writeRotationCursor(BACKFILL_ROTATION_CURSOR_KEY, attemptedCodes[attemptedCodes.length - 1]);
-    }
+    // No rotation cursor any more (removed 2026-12-31): every
+    // under-covered league is attempted on every call, so there is no
+    // "next start point" to record.
     let inserted = 0;
     if (collected.length > 0) {
       inserted = db.insertHistoricalMatches(collected);
@@ -2609,17 +2656,24 @@ export class FlashscoreScraperService {
       const perAttemptMs = Math.max(500, Math.min(3_000, remainingMs));
       const scoped = this.createLinkedAbortController(perAttemptMs, externalSignal);
       try {
-        const res = await fetch(url, {
-          headers: {
-            'x-fsign': FSIGN_HEADER,
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Referer': 'https://www.flashscore.com/',
-            'Origin': 'https://www.flashscore.com',
-            'X-Requested-With': 'XMLHttpRequest',
-            'Accept': '*/*',
+        // Per-host pacing, maxAttempts: 1 — the mirror loop IS the retry
+        // layer (a 429 pauses that mirror's host and the next mirror is
+        // tried); the pacer still spaces starts and pauses the host.
+        const res = await pacedFetch(
+          url,
+          {
+            headers: {
+              'x-fsign': FSIGN_HEADER,
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+              'Referer': 'https://www.flashscore.com/',
+              'Origin': 'https://www.flashscore.com',
+              'X-Requested-With': 'XMLHttpRequest',
+              'Accept': '*/*',
+            },
+            signal: scoped.controller.signal,
           },
-          signal: scoped.controller.signal,
-        });
+          { maxAttempts: 1, signal: scoped.controller.signal }
+        );
         lastHttpStatus = res.status;
         lastFailedUrl = url;
         if (res.status === 404) {
@@ -2715,11 +2769,24 @@ export class FlashscoreScraperService {
             aborted: boolean;
             circuitBroken: boolean;
           }) => void;
+          /**
+           * Full Sync (since the 2026-12-31 sync-gate removal): never
+           * trip the consecutive-failure / blocked circuit breaker.
+           */
+          disableCircuitBreaker?: boolean;
+          /**
+           * Full Sync (since the 2026-12-31 sync-gate removal): no
+           * 1,000-target cap on recent finished matches missing shots.
+           */
+          noTargetLimit?: boolean;
         }
   ): Promise<number> {
     const shouldStop = typeof shouldStopOrOpts === 'function' ? shouldStopOrOpts : shouldStopOrOpts?.shouldStop;
     const signal = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.signal : undefined;
     const deadlineMs = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.deadlineMs : undefined;
+    const disableCircuitBreaker =
+      typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.disableCircuitBreaker : undefined;
+    const noTargetLimit = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.noTargetLimit : undefined;
     const onProgress = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.onProgress : undefined;
     const onComplete = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.onComplete : undefined;
     // fixtureWindowLimit <= 0 means all sorted fixtures (was 120).
@@ -2765,7 +2832,7 @@ export class FlashscoreScraperService {
     );
     if (teamNames.length === 0 || isStopped()) return 0;
 
-    const effectiveLimit = limit > 0 ? limit : 1000;
+    const effectiveLimit = noTargetLimit ? Number.POSITIVE_INFINITY : limit > 0 ? limit : 1000;
     const missingTargets = db.getRecentFinishedMatchesMissingShotsForTeams(teamNames, effectiveLimit);
     if (missingTargets.length === 0 || isStopped()) return 0;
 
@@ -2914,9 +2981,12 @@ export class FlashscoreScraperService {
           });
         }
 
+        // Full Sync (disableCircuitBreaker): failures are counted for
+        // logging but never trip the breaker.
         if (
-          consecutiveBlocked >= maxConsecutiveBlocked ||
-          consecutiveNetworkFailures >= maxConsecutiveNetworkFailures
+          !disableCircuitBreaker &&
+          (consecutiveBlocked >= maxConsecutiveBlocked ||
+            consecutiveNetworkFailures >= maxConsecutiveNetworkFailures)
         ) {
           breakerTripped = true;
         }
@@ -3139,18 +3209,25 @@ export class FlashscoreScraperService {
       }
       const scoped = this.createLinkedAbortController(3_500, externalSignal);
       try {
-        const res = await fetch(url, {
-          headers: {
-            'x-fsign': FSIGN_HEADER,
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Referer': 'https://www.flashscore.com/',
-            'Origin': 'https://www.flashscore.com',
-            'X-Requested-With': 'XMLHttpRequest',
-            'Accept': '*/*',
-            'Accept-Language': 'en-US,en;q=0.9',
+        // Per-host pacing, maxAttempts: 1 — the mirror loop IS the retry
+        // layer (a 429 pauses that mirror's host and the next mirror is
+        // tried); the pacer still spaces starts and pauses the host.
+        const res = await pacedFetch(
+          url,
+          {
+            headers: {
+              'x-fsign': FSIGN_HEADER,
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+              'Referer': 'https://www.flashscore.com/',
+              'Origin': 'https://www.flashscore.com',
+              'X-Requested-With': 'XMLHttpRequest',
+              'Accept': '*/*',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            signal: scoped.controller.signal,
           },
-          signal: scoped.controller.signal,
-        });
+          { maxAttempts: 1, signal: scoped.controller.signal }
+        );
 
         lastHttpStatus = res.status;
         lastFailedUrl = url;
@@ -3231,14 +3308,20 @@ export class FlashscoreScraperService {
       : `${standingsPath.replace(/\/$/, '')}/standings/`;
     const pageUrl = `https://www.flashscore.com${cleanPath}`;
     try {
-      const res = await fetch(pageUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
+      // Per-host pacing: full pacedFetch (1 req/s + jitter, conc. 2,
+      // full-jitter backoff, Retry-After honoured).
+      const res = await pacedFetch(
+        pageUrl,
+        {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: scoped.controller.signal,
         },
-        signal: scoped.controller.signal,
-      });
+        { signal: scoped.controller.signal }
+      );
 
       if (res.status === 404) {
         return { data: null, status: 'not_found', httpStatus: 404, failedUrl: pageUrl };
@@ -3580,12 +3663,22 @@ export class FlashscoreScraperService {
       skipFreshMs?: number;
       maxHtmlTargets?: number;
       /**
-       * Melbet availability gate: when set, only leagues in this set are
-       * attempted (leagues with at least one Melbet-available upcoming
-       * match). Standings are league-level, so this is the per-league form
-       * of "only scrape for matches on Melbet". Unset = previous behaviour.
+       * No current caller passes this (the Full Sync stopped on
+       * 2026-12-31 when the Melbet availability gate was removed).
+       * Kept for API compatibility: when set, only leagues in this set
+       * are attempted.
        */
       onlyLeagueCodes?: Set<string>;
+      /**
+       * Full Sync (since the 2026-12-31 sync-gate removal): attempt
+       * every HTML-only target in order, no rotation cursor.
+       */
+      noRotation?: boolean;
+      /**
+       * Full Sync (since the 2026-12-31 sync-gate removal): never trip
+       * the consecutive-failure / blocked circuit breaker.
+       */
+      disableCircuitBreaker?: boolean;
     }
   ): Promise<{
     totalAttempted: number;
@@ -3820,20 +3913,25 @@ export class FlashscoreScraperService {
       .filter((t) => Boolean(t.tournamentId && t.tournamentStageId))
       .sort((a, b) => b.priority - a.priority);
     // HTML-only targets are uncapped now (was max 24/50): every catalog
-    // league is attempted, rotated by a persisted cursor so a sync cut short
-    // by its safety watchdog covers a different slice next time. An explicit
-    // maxHtmlTargets option is still honoured when a caller passes one.
+    // league is attempted. Without noRotation they are rotated by a
+    // persisted cursor so a sync cut short by its safety watchdog covers
+    // a different slice next time; with noRotation (Full Sync) every
+    // target is attempted in order and the cursor is untouched. An
+    // explicit maxHtmlTargets option is still honoured when a caller
+    // passes one.
     const htmlTargetsAll = targets
       .filter((t) => !(t.tournamentId && t.tournamentStageId) && !isCupOrKnockout(t.leagueName, t.leagueCode))
       .sort((a, b) => b.priority - a.priority || a.leagueCode.localeCompare(b.leagueCode));
     const htmlTargets =
       options?.maxHtmlTargets !== undefined && options.maxHtmlTargets > 0
         ? htmlTargetsAll.slice(0, options.maxHtmlTargets)
-        : rotateListAfterCursor(
-            htmlTargetsAll,
-            (t) => t.leagueCode,
-            readRotationCursor(STANDINGS_ROTATION_CURSOR_KEY)
-          );
+        : options?.noRotation
+          ? htmlTargetsAll
+          : rotateListAfterCursor(
+              htmlTargetsAll,
+              (t) => t.leagueCode,
+              readRotationCursor(STANDINGS_ROTATION_CURSOR_KEY)
+            );
 
     const totalAttempted = directTargets.length + htmlTargets.length;
     let processed = 0;
@@ -3882,9 +3980,12 @@ export class FlashscoreScraperService {
         });
       }
 
+      // Full Sync (disableCircuitBreaker): failures are counted for
+      // logging but never trip the breaker.
       if (
-        consecutiveBlocked >= maxConsecutiveBlocked ||
-        consecutiveNetworkFailures >= maxConsecutiveNetworkFailures
+        !options?.disableCircuitBreaker &&
+        (consecutiveBlocked >= maxConsecutiveBlocked ||
+          consecutiveNetworkFailures >= maxConsecutiveNetworkFailures)
       ) {
         circuitBroken = true;
       }
@@ -3944,8 +4045,9 @@ export class FlashscoreScraperService {
       });
     }
     // Advance the rotation cursor to the last HTML target attempted, so the
-    // next sync starts after it.
-    if (lastHtmlTargetCode) {
+    // next sync starts after it. Skipped with noRotation (Full Sync):
+    // the ungated run must not move the cursor for gated callers.
+    if (lastHtmlTargetCode && !options?.noRotation) {
       writeRotationCursor(STANDINGS_ROTATION_CURSOR_KEY, lastHtmlTargetCode);
     }
 
