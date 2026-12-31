@@ -474,6 +474,16 @@ export async function pollBackgroundSyncJob(
     }
 
     const sig = `${cleanJob.status}|${cleanJob.progress}|${cleanJob.stepIndex}|${cleanJob.matchesCount}|${cleanJob.currentStep}|${cleanJob.lastUpdatedAt || ''}`;
+    if (typeof document !== 'undefined' && document.hidden) {
+      // Pause the inactivity clock while the tab is hidden — same pattern
+      // as the connection-lost path above, which resets lastActivityAt
+      // while the connection is down. Background-tab polls are throttled
+      // to ~1/min by the browser, so hidden time must not count toward
+      // the 120s stall cancel or a healthy-but-quiet job would be
+      // cancelled by a throttled poller. The clock restarts from the first
+      // visible poll, so the cancel still fires normally while visible.
+      lastActivityAt = now;
+    }
     if (sig !== lastSignature) {
       lastSignature = sig;
       lastActivityAt = now;
