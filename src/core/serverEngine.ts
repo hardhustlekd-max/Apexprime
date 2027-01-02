@@ -23,6 +23,7 @@ import {
 } from './engineTuning.js';
 import { loggerService } from '../services/loggerService.js';
 import { flashscoreScraperService } from '../services/flashscoreScraperService.js';
+import type { SyncCounters } from '../services/syncCounters.js';
 import { getLeagueAliases, cleanStr, isSimulationLeague, isHardExcludedMatch, mapTournamentToLeagueCode, getMatchesForLeague, hasAnyMatchesForLeague } from './leagueMapper.js';
 import { getRelativeDateStr, getCurrentSeason, getSeasonForDateStr, normalizeDateStr, normalizeTimeStr, parseDateMsNoon } from './dateUtils.js';
 import {
@@ -1452,6 +1453,10 @@ export class ServerEngine {
       precomputedVolatilityRecords?: LeagueVolatilityRecord[];
       precomputedLeagueRules?: LeagueRuleProfile[];
       precomputedCalibrationProfile?: CalibrationProfile | null;
+      /** PHASE 1 COUNTERS (2027-01-02): when provided, inline H2H
+       * consultations are classified into the H2H miss split.
+       * Omitted by non-Full-Sync callers. */
+      counters?: SyncCounters;
     }
   ): Promise<{
     predictedCount: number;
@@ -1478,7 +1483,26 @@ export class ServerEngine {
       matchingMissNameVariant: number;
     };
     fixtures: Fixture[];
+    /**
+     * PHASE 1 COUNTERS (2027-01-02, item 3): Stage 4 timing split —
+     * total wall time, time inside the synchronous predict call
+     * (engine CPU), and time awaiting inline remote H2H fetches.
+     * The rest of Stage 4's time is DB writes / chunk overhead.
+     */
+    timing: {
+      totalMs: number;
+      engineCpuMs: number;
+      h2hWaitMs: number;
+      fixtures: number;
+    };
   }> {
+    // PHASE 1 COUNTERS (item 3): Stage 4 timing split — wall time of
+    // this run, time inside the synchronous predict call (engine
+    // CPU), and time awaiting inline remote H2H fetches. Timers only;
+    // no behaviour change.
+    const recalcStartMs = Date.now();
+    let engineCpuMs = 0;
+    let h2hWaitMs = 0;
     const skipRemoteH2H = options?.skipRemoteH2H ?? false;
     const collectFixtures = options?.collectFixtures ?? true;
     const settings: EngineSettings = db.getSettings() || { ...DEFAULT_ENGINE_SETTINGS };
@@ -1542,6 +1566,7 @@ export class ServerEngine {
           matchingMissNameVariant: 0,
         },
         fixtures: [],
+        timing: { totalMs: Date.now() - recalcStartMs, engineCpuMs: 0, h2hWaitMs: 0, fixtures: 0 },
       };
     }
 
@@ -1739,12 +1764,20 @@ export class ServerEngine {
             // measurement cache, then fetches df_hh_1_* from Flashscore).
             if (!cachedH2H && !skipRemoteH2H) {
               try {
-                cachedH2H = await flashscoreScraperService.getMatchHeadToHead(
-                  f.id,
-                  f.homeTeam,
-                  f.awayTeam,
-                  { div: f.league, leagueName: f.leagueName, stage: f.stage }
-                );
+                // PHASE 1 COUNTERS: fetch/wait time for this fixture's
+                // inline remote H2H (the serial Stage 4 wait).
+                const h2hStartMs = performance.now();
+                try {
+                  cachedH2H = await flashscoreScraperService.getMatchHeadToHead(
+                    f.id,
+                    f.homeTeam,
+                    f.awayTeam,
+                    { div: f.league, leagueName: f.leagueName, stage: f.stage },
+                    options?.counters
+                  );
+                } finally {
+                  h2hWaitMs += performance.now() - h2hStartMs;
+                }
                 if (isPopulatedH2HMeasurement(cachedH2H)) {
                   chunkH2HMap.set(cleanId, cachedH2H!);
                 } else {
@@ -1808,6 +1841,10 @@ export class ServerEngine {
             if (!missingUsableTeams) {
               const causalEloMap = await getCausalEloForDate(f.matchDate);
               if (options?.shouldCancel?.()) break;
+              // PHASE 1 COUNTERS: engine CPU time for this fixture —
+              // the synchronous predict call only (DB reads, H2H
+              // waits and writes are outside the timer).
+              const cpuStartMs = performance.now();
               const enriched = this.predictFixtureUnified(
                 fWithOdds,
                 allMatches,
@@ -1830,6 +1867,7 @@ export class ServerEngine {
                   thinDataShrinkage: thinDataShrinkage > 0 ? thinDataShrinkage : undefined,
                 }
               );
+              engineCpuMs += performance.now() - cpuStartMs;
               if (enriched.prediction) {
                 const pSum =
                   enriched.prediction.homeWinProb +
@@ -2141,6 +2179,12 @@ export class ServerEngine {
       thinDataPredictedCount,
       skipReasons,
       fixtures: allEnriched,
+      timing: {
+        totalMs: Date.now() - recalcStartMs,
+        engineCpuMs: Math.round(engineCpuMs),
+        h2hWaitMs: Math.round(h2hWaitMs),
+        fixtures: predictedCount + skippedCount,
+      },
     };
   }
 

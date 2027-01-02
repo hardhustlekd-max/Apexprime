@@ -25,7 +25,11 @@ const DEFAULT_FULL_STAGE_TITLES = [
   'Prepare & Reconcile',
   'Discover Schedules & History',
   'Enrich Odds, Context & Standings',
-  'Calibrate, Predict & Index',
+  // P5 (2027-01-02): was the pre-P2 Stage 4 title 'Calibrate, Predict &
+  // Index' — Stage 4 is 'Finalize & Hand Off' since P2 (see
+  // FULL_SYNC_STEP_TITLES in syncJobService.ts); prediction now runs in
+  // its own PREDICTIONS job.
+  'Finalize & Hand Off',
 ];
 
 const DEFAULT_PREDICTION_STAGE_TITLES = [

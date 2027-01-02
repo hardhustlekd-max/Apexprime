@@ -2477,7 +2477,7 @@ test('Full Data Sync pipeline ordering, timeout unification, and cup filtering a
   assert.equal(FULL_SYNC_STEP_TITLES[0], 'Prepare & Reconcile');
   assert.equal(FULL_SYNC_STEP_TITLES[1], 'Discover Schedules & History');
   assert.equal(FULL_SYNC_STEP_TITLES[2], 'Enrich Odds, Context & Standings');
-  assert.equal(FULL_SYNC_STEP_TITLES[3], 'Calibrate, Predict & Index');
+  assert.equal(FULL_SYNC_STEP_TITLES[3], 'Finalize & Hand Off');
 
   // Unified timeout constants: 90-min safety watchdogs (were 16-min hard caps)
   assert.equal(FULL_SYNC_MAX_DURATION_MS, 90 * 60 * 1000);

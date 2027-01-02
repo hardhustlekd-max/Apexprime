@@ -44,6 +44,7 @@ import {
 } from '../core/dateUtils.js';
 import { formatErrorDetails, loggerService } from './loggerService.js';
 import { pacedFetch } from './hostRateLimiter.js';
+import type { SyncCounters } from './syncCounters.js';
 
 
 
@@ -718,12 +719,18 @@ export class FlashscoreScraperService {
     leagueCode: string,
     maxSeasons = 2,
     _allowPlaywrightFallback = false
-  ): Promise<HistoricalMatch[]> {
+  ): Promise<{ matches: HistoricalMatch[]; pagesOk: number }> {
     if (!isScrapingEnabled() || isSimulationLeague(leagueCode, undefined, undefined, baseLeaguePath)) {
-      return [];
+      return { matches: [], pagesOk: 0 };
     }
     const historicalMatches: HistoricalMatch[] = [];
     const seenMatchIds = new Set<string>();
+    // U4 (2027-01-02): pagesOk counts season pages that were actually
+    // fetched (HTTP 200 with a body). It is the success signal the
+    // callers use to tell a crawl that PROVED empty (pagesOk > 0, no
+    // matches) from a failed crawl (pagesOk 0, every fetch failed) —
+    // only the former may write an archive-empty marker.
+    let pagesOk = 0;
 
     // Retry at exactly one layer: the shared pacer retries 429/5xx +
     // network errors with full-jitter backoff (max 5 attempts). The old
@@ -767,7 +774,7 @@ export class FlashscoreScraperService {
 
     const normalizedBase = this.normalizeLeagueBasePath(baseLeaguePath);
     if (!normalizedBase) {
-      return [];
+      return { matches: [], pagesOk: 0 };
     }
 
     try {
@@ -806,6 +813,7 @@ export class FlashscoreScraperService {
         if (!isScrapingEnabled()) break;
         const html = await fetchPageWithRetry(seasonUrl, 10_000);
         if (!html) continue;
+        pagesOk++;
 
         const fullResultsMatch = html.match(/cjs\.initialFeeds\[['"]results['"]\]\s*=\s*\{\s*data:\s*[`"']([\s\S]*?)[`"']\s*\}/);
         const summaryResultsMatch = html.match(/cjs\.initialFeeds\[['"]summary-results['"]\]\s*=\s*\{\s*data:\s*[`"']([\s\S]*?)[`"']\s*\}/);
@@ -883,7 +891,7 @@ export class FlashscoreScraperService {
       });
     }
 
-    return historicalMatches;
+    return { matches: historicalMatches, pagesOk };
   }
 
   private static readonly FLASHSCORE_COUNTRY_ALIASES: Record<string, string> = {
@@ -1654,13 +1662,26 @@ export class FlashscoreScraperService {
   async syncHistoricalData(
     daysBack = 7,
     _shouldClear = false,
-    options?: { skipUpcomingRefresh?: boolean; skipStandings?: boolean; shouldStop?: () => boolean }
-  ): Promise<{ success: boolean; matchesCount: number; message: string }> {
+    options?: { skipUpcomingRefresh?: boolean; skipStandings?: boolean; shouldStop?: () => boolean; skipArchive?: boolean }
+  ): Promise<{
+    success: boolean;
+    matchesCount: number;
+    message: string;
+    /** PHASE 1 COUNTERS (item 6): leagues archive-crawled by this call. */
+    archiveLeaguesCrawled: number;
+    /** PHASE 1 COUNTERS (item 6): new matches the archive crawl found. */
+    archiveMatchesFound: number;
+    /** U4 (2027-01-02): leagues skipped by a live archive-empty marker. */
+    archiveMarkerSkipped: number;
+  }> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) {
       return {
         success: false,
         matchesCount: 0,
         message: 'Load Data is switched off until enabled manually.',
+        archiveLeaguesCrawled: 0,
+        archiveMatchesFound: 0,
+        archiveMarkerSkipped: 0,
       };
     }
     loggerService.addLog({
@@ -1772,11 +1793,21 @@ export class FlashscoreScraperService {
     // Archive crawl: ONLY the dynamically-added active under-covered leagues
     // below (fewer than 60 historical matches, thinnest first). There is no
     // fixed anchor list any more — the anchor list was removed 2026-12-31.
+    //
+    // U4 (2027-01-02): the Full Sync call passes skipArchive (the
+    // Stage 2d backfill task crawls the same leagues with threshold
+    // <50 — a strict subset of this <60 set, minutes later in the
+    // same sync — so this crawl would be the duplicate). The
+    // standalone historical-sync caller keeps the crawl (no flag).
     const archiveTargets: Array<{ path: string; code: string; name: string; country: string; seasons: number }> = [];
     const seenArchiveCodes = new Set<string>();
+    let archiveMarkerSkipped = 0;
 
     // Dynamically add up to 60 active upcoming leagues that currently have <60 historical matches
     try {
+      if (options?.skipArchive) {
+        // Skipped: the backfill task covers the archive crawl.
+      } else {
       const histCountMap = db.getLeagueRegistryMatchCountMap();
       const registryByCode = new Map(db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r]));
       const activeUpcoming = db.getUpcomingFixtures({ skipSort: true, skipPredictionBlobs: true });
@@ -1816,6 +1847,20 @@ export class FlashscoreScraperService {
 
       for (const item of topUnderCovered) {
         if (options?.shouldStop?.()) break;
+        // U4: skip leagues whose archive was already proven empty
+        // (successful crawl, 0 new matches) and whose history has
+        // not grown since the mark. The check sits BEFORE the
+        // tournament-path discovery below, so a marked league costs
+        // no network at all. A grown history clears the marker and
+        // the league is crawled again.
+        const archiveMarker = db.getArchiveEmptyMarker(item.code);
+        if (archiveMarker) {
+          if (item.hist <= archiveMarker.histCount) {
+            archiveMarkerSkipped++;
+            continue;
+          }
+          db.clearArchiveEmptyMarker(item.code);
+        }
         const reg = registryByCode.get(item.code);
         let baseUrl = this.normalizeLeagueBasePath(reg?.flashscoreUrl);
         if (!baseUrl) {
@@ -1833,6 +1878,7 @@ export class FlashscoreScraperService {
           });
         }
       }
+      } // else (!skipArchive)
     } catch {}
 
     const existingRegByCode = new Map(db.getLeagueRegistryAll().map((r) => [r.leagueCode.toLowerCase(), r]));
@@ -1850,18 +1896,32 @@ export class FlashscoreScraperService {
     const archiveBatchSize = runtimeConstraints.isLowMemoryMode
       ? Math.max(1, runtimeConstraints.scraperMaxConcurrency)
       : 6;
+    // PHASE 1 COUNTERS (item 6): new matches the archive crawl found.
+    let archiveMatchesFound = 0;
     for (let i = 0; i < archiveTargets.length; i += archiveBatchSize) {
       if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) break;
       const batch = archiveTargets.slice(i, i + archiveBatchSize);
       await Promise.allSettled(
         batch.map(async (t) => {
           if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return;
-          const archivedMatches = await this.scrapeLeagueArchive(t.path, t.code, t.seasons, false);
+          const { matches: archivedMatches, pagesOk } = await this.scrapeLeagueArchive(t.path, t.code, t.seasons, false);
+          // U4: "new" means new to the DB, not just new to this call
+          // — an archive that keeps returning the same already-stored
+          // matches gained nothing. A successful crawl (pagesOk > 0)
+          // with 0 new matches writes the marker; a failed crawl
+          // (pagesOk 0) never does.
+          const existingIds = db.getExistingHistoricalMatchIds(archivedMatches.map((m) => m.id));
+          let newCount = 0;
           for (const am of archivedMatches) {
             if (!seenHistIds.has(am.id)) {
               seenHistIds.add(am.id);
               historicalMatches.push(am);
+              archiveMatchesFound++;
+              if (!existingIds.has(am.id)) newCount++;
             }
+          }
+          if (pagesOk > 0 && newCount === 0) {
+            db.saveArchiveEmptyMarker(t.code, db.getLeagueRegistryMatchCountMap().get(t.code.toLowerCase()) || 0);
           }
           const prevCount = existingRegByCode.get(t.code.toLowerCase())?.archiveMatchesCount || 0;
           archiveRegistryUpdates.push({
@@ -1895,6 +1955,9 @@ export class FlashscoreScraperService {
       success: true,
       matchesCount: Math.max(inserted, historicalMatches.length),
       message: `FlashscoreScraping synchronized ${historicalMatches.length} historical results across ${archiveTargets.length} competitions into database.`,
+      archiveLeaguesCrawled: archiveTargets.length,
+      archiveMatchesFound,
+      archiveMarkerSkipped,
     };
   }
 
@@ -1920,9 +1983,9 @@ export class FlashscoreScraperService {
       maxSeasons?: number;
       shouldStop?: () => boolean;
     }
-  ): Promise<{ leaguesAttempted: number; matchesInserted: number }> {
+  ): Promise<{ leaguesAttempted: number; matchesInserted: number; markerSkipped: number }> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0 || options?.shouldStop?.()) {
-      return { leaguesAttempted: 0, matchesInserted: 0 };
+      return { leaguesAttempted: 0, matchesInserted: 0, markerSkipped: 0 };
     }
 
     const minHistoricalThreshold = options?.minHistoricalThreshold ?? 50;
@@ -1971,10 +2034,25 @@ export class FlashscoreScraperService {
         b.count - a.count ||
         b.pop - a.pop
     );
-    const candidates = ranked;
+    // U4 (2027-01-02): skip leagues whose archive was already proven
+    // empty (successful crawl, 0 new matches) and whose history has
+    // not grown since the mark. A grown history clears the marker and
+    // the league is crawled again. The check sits before any
+    // tournament-path discovery, so a marked league costs no network.
+    let markerSkipped = 0;
+    const candidates = ranked.filter((item) => {
+      const marker = db.getArchiveEmptyMarker(item.code);
+      if (!marker) return true;
+      if (item.hist <= marker.histCount) {
+        markerSkipped++;
+        return false;
+      }
+      db.clearArchiveEmptyMarker(item.code);
+      return true;
+    });
 
     if (candidates.length === 0) {
-      return { leaguesAttempted: 0, matchesInserted: 0 };
+      return { leaguesAttempted: 0, matchesInserted: 0, markerSkipped };
     }
 
     const targets: Array<{ path: string; code: string; name: string; country: string; prevCount: number }> = [];
@@ -2026,12 +2104,23 @@ export class FlashscoreScraperService {
         batch.map(async (t) => {
           if (!isScrapingEnabled() || !isSqliteEnabled() || options?.shouldStop?.()) return;
           try {
-            const archived = await this.scrapeLeagueArchive(t.path, t.code, maxSeasons, false);
+            const { matches: archived, pagesOk } = await this.scrapeLeagueArchive(t.path, t.code, maxSeasons, false);
+            // U4: "new" means new to the DB, not just new to this call
+            // — an archive that keeps returning the same already-stored
+            // matches gained nothing. A successful crawl (pagesOk > 0)
+            // with 0 new matches writes the marker; a failed crawl
+            // (pagesOk 0, or a throw below) never does.
+            const existingIds = db.getExistingHistoricalMatchIds(archived.map((m) => m.id));
+            let newCount = 0;
             for (const am of archived) {
               if (!seenIds.has(am.id)) {
                 seenIds.add(am.id);
                 collected.push(am);
+                if (!existingIds.has(am.id)) newCount++;
               }
+            }
+            if (pagesOk > 0 && newCount === 0) {
+              db.saveArchiveEmptyMarker(t.code, histCountMap.get(t.code.toLowerCase()) || 0);
             }
             if (archived.length > 0) {
               regUpdates.push({
@@ -2075,7 +2164,7 @@ export class FlashscoreScraperService {
         message: `Backfilled ${collected.length} historical matches across ${regUpdates.length}/${leaguesAttempted} under-covered upcoming leagues`,
       });
     }
-    return { leaguesAttempted, matchesInserted: Math.max(inserted, collected.length) };
+    return { leaguesAttempted, matchesInserted: Math.max(inserted, collected.length), markerSkipped };
   }
 
   public resolveFlashscoreMatchId(matchId: string, homeTeam?: string, awayTeam?: string, matchDate?: string): string | null {
@@ -2145,7 +2234,13 @@ export class FlashscoreScraperService {
     matchId: string,
     fixtureHomeTeam?: string,
     fixtureAwayTeam?: string,
-    competitionContext?: CompetitionContext | string | null
+    competitionContext?: CompetitionContext | string | null,
+    // PHASE 1 COUNTERS (2027-01-02): when provided, this consultation
+    // is classified into the H2H miss/never-met split (lacking /
+    // fetched / populated / neverMet / failed / unresolved /
+    // markerSkipped). Omitted by every caller except the Full Sync
+    // prefetch and Stage 4 inline loop.
+    counters?: SyncCounters
   ): Promise<HeadToHeadMeasurement> {
     let resolvedHome = fixtureHomeTeam;
     let resolvedAway = fixtureAwayTeam;
@@ -2188,7 +2283,7 @@ export class FlashscoreScraperService {
       return existingInFlight;
     }
 
-    const runPromise = this.executeGetMatchHeadToHead(matchId, cleanId, resolvedHome, resolvedAway, resolvedComp).finally(() => {
+    const runPromise = this.executeGetMatchHeadToHead(matchId, cleanId, resolvedHome, resolvedAway, resolvedComp, counters).finally(() => {
       if (this.inFlightH2HRequests.get(dedupKey) === runPromise) {
         this.inFlightH2HRequests.delete(dedupKey);
       }
@@ -2202,7 +2297,8 @@ export class FlashscoreScraperService {
     cleanId: string,
     fixtureHomeTeam?: string,
     fixtureAwayTeam?: string,
-    competitionContext?: CompetitionContext | string | null
+    competitionContext?: CompetitionContext | string | null,
+    counters?: SyncCounters
   ): Promise<HeadToHeadMeasurement> {
     const emptyZeroH2H: HeadToHeadMeasurement = {
       parserVersion: H2H_PARSER_VERSION,
@@ -2325,10 +2421,82 @@ export class FlashscoreScraperService {
       return existing;
     }
 
+    // PHASE 1 COUNTERS: past the cached-populated early return, this
+    // consultation is a fixture lacking populated H2H. Every return
+    // below classifies it into exactly one outcome bucket (populated
+    // / neverMet / failed / unresolved), so lacking = populated +
+    // neverMet + failed + unresolved.
+    if (counters) counters.h2h.lacking++;
+
+    // FULL SYNC SPEED — M1 (2027-01-02): never-met marker fast path.
+    // A pair already proven never-met skips the remote df_hh_1_ fetch
+    // here — this is the same call the Stage 3 prefetch and the Stage 4
+    // serial inline loop both make, so one marker cuts both re-fetches.
+    // The local supplement is STILL built fresh on every call: a
+    // fixture whose H2H fetch landed before ESPN wrote its league's
+    // history must get the supplement later in Stage 4 (Group 1), and
+    // the supplement is pure SQLite — zero network. Only the remote
+    // fetch is skipped. Invalidation is lazy and read from the same
+    // supplement: the merged supplement's matchesCount is > 0 exactly
+    // when a direct meeting exists in historical_matches (a finished
+    // match between the pair lands there from the daily feed), so the
+    // first consult after the teams play sees it, clears the marker
+    // and falls through to the remote fetch. A supplement populated
+    // only by team recents (matchesCount 0) keeps the marker — the
+    // teams still never met — and is returned as-is, exactly what the
+    // code below would have returned after a wasted remote fetch.
+    if (isSqliteEnabled() && fixtureHomeTeam && fixtureAwayTeam) {
+      const neverMetMarker = db.getNeverMetH2HMarker(fixtureHomeTeam, fixtureAwayTeam);
+      if (neverMetMarker) {
+        const markerSupplement = mergeH2HMeasurements(
+          existing,
+          buildHistoricalH2HSupplement(),
+          fixtureHomeTeam,
+          fixtureAwayTeam
+        );
+        if (markerSupplement && isPopulatedH2HMeasurement(markerSupplement)) {
+          if ((markerSupplement.matchesCount ?? 0) > 0) {
+            // The teams have played since the mark: clear it and fall
+            // through to the remote fetch below.
+            db.clearNeverMetH2HMarker(fixtureHomeTeam, fixtureAwayTeam);
+          } else {
+            // PHASE 1 COUNTERS: marker hit, H2H served from the local
+            // supplement (recents only — the teams still never met).
+            if (counters) {
+              counters.h2h.markerSkipped++;
+              counters.h2h.populated++;
+            }
+            persistH2H(markerSupplement);
+            return markerSupplement;
+          }
+        } else {
+          // PHASE 1 COUNTERS: marker hit, still never met.
+          if (counters) {
+            counters.h2h.markerSkipped++;
+            counters.h2h.neverMet++;
+          }
+          return emptyZeroH2H;
+        }
+      }
+    }
+
+    // Tracks whether the remote feed was PROVEN empty (a successful
+    // fetch that carried no meetings). Only then may a never-met marker
+    // be written at the end of this function — a failed/timed-out fetch
+    // (fetchFlashscoreFeed returns null) or a parse throw must never
+    // mark the pair: the next call re-proves it instead.
+    let remoteFeedProvenEmpty = false;
+    // PHASE 1 COUNTERS: whether a remote fetch was attempted at all,
+    // and whether it failed (null / network error) as opposed to
+    // answering empty.
+    let remoteFetchAttempted = false;
+    let remoteFetchFailed = false;
+
     try {
       let feedText: string | null = null;
 
       if (fsMatchId && !feedText && isScrapingEnabled()) {
+        remoteFetchAttempted = true;
         try {
           const fetched = await this.fetchFlashscoreFeed(`df_hh_1_${fsMatchId}`);
           if (fetched && (fetched.includes('KB÷') || fetched.includes('KC÷'))) {
@@ -2339,8 +2507,17 @@ export class FlashscoreScraperService {
               source: 'FlashscoreScraper',
               message: `Fetched fresh H2H feed from Flashscore network for resolved match ID ${fsMatchId} (original: ${cleanId})`,
             });
+          } else if (fetched) {
+            // Successful response with no H2H sections: the server
+            // answered and the pair has no meetings on Flashscore.
+            remoteFeedProvenEmpty = true;
+          } else {
+            // fetched === null means every mirror failed / timed out:
+            // NOT proven empty — the flag stays false.
+            remoteFetchFailed = true;
           }
         } catch (h2hNetErr: any) {
+          remoteFetchFailed = true;
           if (loggerService.isSyncVerboseMode()) {
             loggerService.addLog({
               level: 'WARN',
@@ -2353,6 +2530,9 @@ export class FlashscoreScraperService {
           // Continue to historical database fallback
         }
       }
+
+      // PHASE 1 COUNTERS: one remote fetch attempted (whatever its outcome).
+      if (remoteFetchAttempted && counters) counters.h2h.fetched++;
 
       if (feedText) {
         const parsed = parseHeadToHeadFeedText(feedText, fsMatchId || cleanId, fixtureHomeTeam, fixtureAwayTeam, competitionContext);
@@ -2371,8 +2551,13 @@ export class FlashscoreScraperService {
             message: `Scraped H2H for ${measurement.homeClub || fixtureHomeTeam} vs ${measurement.awayClub || fixtureAwayTeam}: ${measurement.matchesCount} meetings found`,
           });
 
+          // PHASE 1 COUNTERS: remote fetch populated the measurement.
+          if (counters) counters.h2h.populated++;
           return measurement;
         }
+        // The feed answered and carried H2H sections, but nothing
+        // parseable/populated came out of it: proven empty as well.
+        remoteFeedProvenEmpty = true;
       }
     } catch (h2hErr: any) {
       loggerService.addLog({
@@ -2394,11 +2579,37 @@ export class FlashscoreScraperService {
     );
 
     if (mergedFallback && isPopulatedH2HMeasurement(mergedFallback)) {
+      // PHASE 1 COUNTERS: the DB supplement populated the measurement
+      // (remote fetch empty or failed, history filled it in).
+      if (counters) counters.h2h.populated++;
       persistH2H(mergedFallback);
       return mergedFallback;
     }
 
-    // Zero encounters between teams in real records directly from Flashscore feed (never persist empty cache)
+    // Zero encounters between teams in real records directly from Flashscore feed (never persist empty cache).
+    // M1: persist a "never met" marker instead — but ONLY when the
+    // remote feed was proven empty above (successful fetch, no
+    // meetings) and the historical supplement is empty too (reaching
+    // this line already proves the supplement is unpopulated, so no
+    // direct meeting exists in the DB either). A failed fetch, a
+    // timeout, a parse error, or a missing Flashscore id leaves
+    // remoteFeedProvenEmpty false and writes nothing, so the pair is
+    // re-proved on the next call. The marker's 7-day TTL and the
+    // lazy invalidation in the marker fast path above bound any
+    // staleness.
+    // PHASE 1 COUNTERS: the empty-result split — proven never-met
+    // (marker written below), a failed fetch, or neither (no
+    // Flashscore id, or an unparseable feed). Exactly one bucket.
+    if (remoteFeedProvenEmpty) {
+      if (counters) counters.h2h.neverMet++;
+    } else if (remoteFetchFailed) {
+      if (counters) counters.h2h.failed++;
+    } else {
+      if (counters) counters.h2h.unresolved++;
+    }
+    if (remoteFeedProvenEmpty && isSqliteEnabled() && fixtureHomeTeam && fixtureAwayTeam) {
+      db.saveNeverMetH2HMarker(fixtureHomeTeam, fixtureAwayTeam);
+    }
     return emptyZeroH2H;
   }
 
@@ -2414,7 +2625,14 @@ export class FlashscoreScraperService {
     limit = 0,
     concurrency = 6,
     shouldStop?: () => boolean,
-    options?: { allowLocalFallback?: boolean }
+    options?: {
+      allowLocalFallback?: boolean;
+      // PHASE 1 COUNTERS (2027-01-02): when provided, the miss split
+      // is recorded via getMatchHeadToHead, and each remote candidate
+      // is checked for pre-existing DB history (withDbHistory buckets
+      // — U3 local-derivation sizing). Omitted by non-Full-Sync callers.
+      counters?: SyncCounters;
+    }
   ): Promise<number> {
     if (!isSqliteEnabled() || !upcoming || upcoming.length === 0 || shouldStop?.()) return 0;
 
@@ -2478,11 +2696,28 @@ export class FlashscoreScraperService {
         const settled = await Promise.allSettled(
           slice.map(async ({ fixture }) => {
             if (!isScrapingEnabled() || !isSqliteEnabled() || shouldStop?.()) return false;
+            // PHASE 1 COUNTERS (item 8): does this pair already have
+            // direct meetings in historical_matches? One query per
+            // remote candidate (limit 3 covers both buckets); only
+            // when a counters object is provided.
+            if (options?.counters) {
+              try {
+                const direct = db.getDirectH2HHistoricalMatches(
+                  fixture.homeTeam,
+                  fixture.awayTeam,
+                  3,
+                  { div: fixture.league, leagueName: fixture.leagueName, stage: fixture.stage }
+                );
+                if (direct.length >= 1) options.counters.h2h.withDbHistory1Plus++;
+                if (direct.length >= 3) options.counters.h2h.withDbHistory3Plus++;
+              } catch {}
+            }
             const res = await this.getMatchHeadToHead(
               fixture.id,
               fixture.homeTeam,
               fixture.awayTeam,
-              { div: fixture.league, leagueName: fixture.leagueName, stage: fixture.stage }
+              { div: fixture.league, leagueName: fixture.leagueName, stage: fixture.stage },
+              options?.counters
             );
             return isPopulatedH2HMeasurement(res);
           })
@@ -2560,6 +2795,15 @@ export class FlashscoreScraperService {
         if (isPopulatedH2HMeasurement(meas)) {
           localBatch.push({ fixtureId: cleanId, h2h: meas });
           count++;
+        }
+        // PHASE 1 COUNTERS: local-only fixtures bypass
+        // getMatchHeadToHead, so their outcome is classified here —
+        // populated from DB history, or unresolved (no remote attempt,
+        // nothing proven).
+        if (options?.counters) {
+          options.counters.h2h.lacking++;
+          if (isPopulatedH2HMeasurement(meas)) options.counters.h2h.populated++;
+          else options.counters.h2h.unresolved++;
         }
         if ((i & 15) === 15) {
           await new Promise((resolve) => setImmediate(resolve));
@@ -2744,6 +2988,22 @@ export class FlashscoreScraperService {
            * 1,000-target cap on recent finished matches missing shots.
            */
           noTargetLimit?: boolean;
+          /**
+           * PHASE 1 COUNTERS (2027-01-02): when provided, targets /
+           * empty / not_found / cross-chunk duplicates / enriched are
+           * recorded on this object (shared across the sync's chunk
+           * calls, so the duplicate count spans chunks). Omitted by
+           * non-Full-Sync callers.
+           */
+          counters?: SyncCounters;
+          /**
+           * U2 (2027-01-02): per-sync seen set of shot target ids,
+           * passed down the lane so a match shared by two chunks'
+           * teams is fetched once per sync, not twice. Defaults to
+           * `counters.seenShotTargetIds` when counters are provided;
+           * callers without counters may pass their own set.
+           */
+          seenShotTargetIds?: Set<string>;
         }
   ): Promise<number> {
     const shouldStop = typeof shouldStopOrOpts === 'function' ? shouldStopOrOpts : shouldStopOrOpts?.shouldStop;
@@ -2754,6 +3014,15 @@ export class FlashscoreScraperService {
     const noTargetLimit = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.noTargetLimit : undefined;
     const onProgress = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.onProgress : undefined;
     const onComplete = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.onComplete : undefined;
+    const counters = typeof shouldStopOrOpts === 'object' ? shouldStopOrOpts?.counters : undefined;
+    // U2: the dedup set for this sync — explicit option first, else
+    // the Phase 1 counters' shared set (same object across the sync's
+    // chunk calls). Without either, each call dedups only within
+    // itself (no cross-chunk set exists to share).
+    const dedupSet =
+      typeof shouldStopOrOpts === 'object'
+        ? shouldStopOrOpts?.seenShotTargetIds ?? counters?.seenShotTargetIds
+        : undefined;
     // fixtureWindowLimit <= 0 means all sorted fixtures (was 120).
     const fixtureWindowLimit =
       typeof shouldStopOrOpts === 'object' && shouldStopOrOpts?.fixtureWindowLimit !== undefined
@@ -2798,7 +3067,22 @@ export class FlashscoreScraperService {
     if (teamNames.length === 0 || isStopped()) return 0;
 
     const effectiveLimit = noTargetLimit ? Number.POSITIVE_INFINITY : limit > 0 ? limit : 1000;
-    const missingTargets = db.getRecentFinishedMatchesMissingShotsForTeams(teamNames, effectiveLimit);
+    let missingTargets = db.getRecentFinishedMatchesMissingShotsForTeams(teamNames, effectiveLimit);
+    // FULL SYNC SPEED — U2 (2027-01-02): drop targets whose shot
+    // feed was already proven empty (SQLite negative marker, 7-day
+    // TTL, expiry enforced on read). A marked match is not a fetch
+    // any more — it is a skip, counted as markerSkipped so the sync
+    // log shows the saving. No marker is consulted for the enrich
+    // path itself: a match that gained shot data since marking is no
+    // longer "missing shots" and never reaches this list, and the
+    // write path clears its marker when the data lands.
+    if (missingTargets.length > 0) {
+      const markedIds = db.getEmptyShotsMarkers(missingTargets.map((t) => t.matchId));
+      if (markedIds.size > 0) {
+        if (counters) counters.shots.markerSkipped += markedIds.size;
+        missingTargets = missingTargets.filter((t) => !markedIds.has(t.matchId));
+      }
+    }
     if (missingTargets.length === 0 || isStopped()) return 0;
 
     type ShotUpdateItem = {
@@ -2872,6 +3156,37 @@ export class FlashscoreScraperService {
         const myIdx = nextIdx++;
         if (myIdx >= missingTargets.length) break;
         const item = missingTargets[myIdx];
+        // U2: cross-chunk dedup. A target id already seen in an
+        // earlier chunk call of this sync is fetched once, not twice:
+        // count it as a duplicate (the Phase 1 counter now measures
+        // a real saving) and skip the fetch. It still counts as
+        // processed so chunk progress reaches its total. This is the
+        // only skip a failure gets — failures never write a marker
+        // (below), so without the dedup set a failed target would be
+        // re-fetched by every later chunk containing its teams.
+        if (dedupSet) {
+          if (dedupSet.has(item.matchId)) {
+            if (counters) {
+              counters.shots.targets++;
+              counters.shots.duplicates++;
+            }
+            processed++;
+            if (onProgress) {
+              try {
+                onProgress(processed, missingTargets.length, enrichedTotal);
+              } catch {}
+            }
+            continue;
+          }
+          dedupSet.add(item.matchId);
+        }
+        // PHASE 1 COUNTERS: one target attempted; a target id already
+        // seen in an earlier chunk call of this sync is a cross-chunk
+        // duplicate (U2 sizing — the same match re-targeted because
+        // two chunks' team sets contain its teams).
+        if (counters) {
+          counters.shots.targets++;
+        }
         const itemStartedAt = Date.now();
 
         let outcome: 'ok' | 'empty' | 'not_found' | 'blocked' | 'network_error' | 'aborted' = 'network_error';
@@ -2916,6 +3231,18 @@ export class FlashscoreScraperService {
           totalNetworkFailures++;
         } else if (outcome === 'empty' || outcome === 'not_found') {
           totalEmptyFeeds++;
+          // PHASE 1 COUNTERS: split the empty/not_found outcomes the
+          // old single totalEmptyFeeds counter merged.
+          if (counters) {
+            if (outcome === 'empty') counters.shots.empty++;
+            else counters.shots.notFound++;
+          }
+          // U2: persist the proven-empty outcome as a negative
+          // marker (7-day TTL). Only a successful feed proves
+          // emptiness — network_error/blocked/aborted never reach
+          // this branch, so a transient failure can never mark a
+          // match as shot-less.
+          db.saveEmptyShotsMarker(item.matchId);
           consecutiveNetworkFailures = 0;
           consecutiveBlocked = 0;
         } else if (outcome !== 'aborted') {
@@ -3018,6 +3345,8 @@ export class FlashscoreScraperService {
       aborted,
       circuitBroken: breakerTripped,
     });
+    // PHASE 1 COUNTERS: enriched total for this chunk call.
+    if (counters) counters.shots.enriched += enrichedTotal;
 
     return enrichedTotal;
   }
@@ -3644,6 +3973,17 @@ export class FlashscoreScraperService {
        * the consecutive-failure / blocked circuit breaker.
        */
       disableCircuitBreaker?: boolean;
+      /**
+       * M3 (2027-01-02, Full Sync only): dirty-check instead of a
+       * blind re-fetch — a league whose table was saved and whose
+       * league has no finished match in historical_matches on/after
+       * the day the table was saved keeps its table (counted as
+       * fresh-skipped). A league with no saved table, no
+       * finished-match record, or a finished match on/after the save
+       * day is dirty and is re-fetched. Nothing is ever skipped on
+       * missing data.
+       */
+      dirtyCheckStandings?: boolean;
     }
   ): Promise<{
     totalAttempted: number;
@@ -3676,6 +4016,12 @@ export class FlashscoreScraperService {
     const dedupMap = new Map<string, CatalogTarget>();
     const urlMap = this.getKnownStandingsUrlMap();
     const skipFreshMs = options?.skipFreshMs !== undefined ? options.skipFreshMs : 6 * 3600_000;
+    // M3: one grouped query for the dirty-check (latest finished-match
+    // date per league); empty map when the check is off.
+    const dirtyCheckStandings = options?.dirtyCheckStandings ?? false;
+    const latestFinishedByLeague = dirtyCheckStandings
+      ? db.getLatestFinishedMatchDateByLeague()
+      : new Map<string, string>();
     const nowMs = Date.now();
 
     // Load league_registry ONCE into a fast lookup Map (eliminates N full-table SQLite scans)
@@ -3695,6 +4041,25 @@ export class FlashscoreScraperService {
         r.lastStandingsSyncedAt &&
         (r.standingsTeamsCount || 0) > 0 &&
         nowMs - Date.parse(r.lastStandingsSyncedAt) < skipFreshMs
+      ) {
+        freshStandingsSkipCodes.add(code);
+      } else if (
+        // M3 dirty-check: the table was saved and no finished match
+        // in that league is recorded on/after the save day, so the
+        // table cannot have changed — keep it. A missing save
+        // timestamp, an empty table, a missing finished-match record,
+        // or a finished match on/after the save day all mean dirty
+        // (fetch). Date granularity is deliberate: a match that
+        // finished earlier on the save day is re-fetched (safe
+        // over-fetch), a match that finished after the save is never
+        // missed — its match_date is on/after the save day.
+        dirtyCheckStandings &&
+        r.lastStandingsSyncedAt &&
+        (r.standingsTeamsCount || 0) > 0 &&
+        Number.isFinite(Date.parse(r.lastStandingsSyncedAt)) &&
+        latestFinishedByLeague.has(code) &&
+        (latestFinishedByLeague.get(code) as string) <
+          new Date(Date.parse(r.lastStandingsSyncedAt)).toISOString().slice(0, 10)
       ) {
         freshStandingsSkipCodes.add(code);
       }

@@ -152,15 +152,15 @@ test('cap-351: no Stage 4 budget exists any more (a stale clock cannot collapse 
 // startJob caller), so without an in-process auto-resume the next
 // manual sync would start a NEW job and re-run everything from
 // scratch, checkpoints included. The watchdog therefore auto-resumes a
-// max-duration-aborted FULL job exactly once, with a fresh clock, so
-// the resumed run skips done chunks. Inactivity stalls never
+// max-duration-aborted FULL or PREDICTIONS job exactly once, with a
+// fresh clock, so the resumed run skips done chunks. Inactivity stalls never
 // auto-resume: a stalled job is genuinely stuck.
 
-test('checkpointed chunks: watchdog auto-resume decision — only FAILED + timedOut + FULL + first abort + no active job', async () => {
+test('checkpointed chunks: watchdog auto-resume decision — only FAILED + timedOut + FULL/PREDICTIONS + first abort + no active job', async () => {
   const { shouldAutoResumeAfterWatchdog } = await loadApp();
   const base = { ...makeSavedJob({}), status: 'FAILED', timedOut: true, resumeCount: 0, jobType: 'FULL' };
   assert.equal(shouldAutoResumeAfterWatchdog(base, false), true);
-  assert.equal(shouldAutoResumeAfterWatchdog({ ...base, jobType: 'PREDICTIONS' }, false), false, 'prediction jobs have no chunk checkpoints — no auto-resume');
+  assert.equal(shouldAutoResumeAfterWatchdog({ ...base, jobType: 'PREDICTIONS' }, false), true, 'P4: prediction jobs have chunk checkpoints since P1 — auto-resume on the same terms as FULL');
   assert.equal(shouldAutoResumeAfterWatchdog({ ...base, status: 'RUNNING' }, false), false);
   assert.equal(shouldAutoResumeAfterWatchdog({ ...base, timedOut: false }, false), false, 'an inactivity stall is not a max-duration abort');
   assert.equal(shouldAutoResumeAfterWatchdog({ ...base, resumeCount: 1 }, false), false, 'interrupted more than once fails, like the boot path');

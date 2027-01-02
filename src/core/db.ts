@@ -43,6 +43,25 @@ import { evaluateBetSlips, LiveScoreOverride } from './betEvaluator.js';
 
 export type DbClearOrigin = 'fullsync' | 'update_predictions';
 
+// FULL SYNC SPEED — M1 (2027-01-02): how long a "never met" H2H marker
+// is trusted before the pair is re-proved with a fresh fetch.
+export const NEVER_MET_H2H_MARKER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// FULL SYNC SPEED — U2 (2027-01-02): how long an "empty shots" marker
+// is trusted before the match's df_st_1_ feed is re-proved with a
+// fresh fetch. Same 7-day horizon as M1: a finished match's shot feed
+// almost never gains data later, and the TTL bounds the staleness if
+// it does (the write path below also clears the marker the moment
+// shot data lands, so the TTL is only the backstop).
+export const EMPTY_SHOTS_MARKER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// FULL SYNC SPEED — U4 (2027-01-02): how long an "archive attempted,
+// 0 new matches" marker is trusted before the league's archive is
+// crawled again. Same 7-day horizon as M1/U2; the hist-count check in
+// the caller is the primary invalidation (new finished matches since
+// the mark clear it immediately), the TTL is the backstop.
+export const ARCHIVE_EMPTY_MARKER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 /**
  * Fix 1 + Fix 5 (coverage 745/1495) — count of *real* unique unstarted
  * matches, not raw upcoming_fixtures rows. Excludes started / LIVE /
@@ -190,6 +209,9 @@ export class FootballDB {
         sqliteDb.exec('DELETE FROM flashscore_scraped_matches;');
         sqliteDb.exec('DELETE FROM predictions;');
         sqliteDb.exec('DELETE FROM prediction_measurements_cache;');
+        sqliteDb.exec('DELETE FROM h2h_never_met_markers;');
+        sqliteDb.exec('DELETE FROM shots_empty_markers;');
+        sqliteDb.exec('DELETE FROM archive_empty_markers;');
         sqliteDb.exec('DELETE FROM match_odds_cache;');
         sqliteDb.prepare('UPDATE league_standings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL').run(resetTs, resetTs);
         sqliteDb.prepare('UPDATE league_performance_rankings SET deleted_at = ?, sync_updated_at = ? WHERE deleted_at IS NULL').run(resetTs, resetTs);
@@ -2445,6 +2467,24 @@ export class FootballDB {
         }
       });
       tx(updates);
+      // FULL SYNC SPEED — U2 (2027-01-02): invalidation for the
+      // empty-shots markers. This is the one writer of shot stats
+      // for existing rows: if shot data is being written for a match,
+      // its proven-empty marker (if any) is stale — clear it so the
+      // next lane call treats the match as unproven again. Clearing
+      // is keyed on the write, not on `updated > 0`, because an
+      // upsert of identical values still proves the data exists.
+      for (const u of updates) {
+        if (
+          u.hs !== undefined ||
+          u.asShots !== undefined ||
+          u.hst !== undefined ||
+          u.ast !== undefined ||
+          (Array.isArray(u.statistics) && u.statistics.length > 0)
+        ) {
+          this.clearEmptyShotsMarker(u.matchId);
+        }
+      }
       if (updated > 0) {
         if (!options?.skipCheckpoint) {
           checkpointSqliteWal('PASSIVE');
@@ -2883,6 +2923,292 @@ export class FootballDB {
     } catch (err: any) {
       console.error('[FootballDB] Error batch saving prediction measurements:', err?.message);
     }
+  }
+
+  // FULL SYNC SPEED — M1 (2027-01-02): "never met" H2H markers.
+  //
+  // A never-met pair used to be re-fetched every sync — in the Stage 3
+  // H2H prefetch AND again in Stage 4's serial inline loop — because
+  // persistH2H returns early unless the measurement is populated
+  // ("never persist empty cache"), so an empty feed left nothing
+  // behind. A marker records that a pair was PROVEN never-met (a
+  // successful df_hh_1_ fetch returned no meetings and the historical
+  // supplement was empty too), so later calls skip the remote fetch
+  // for 7 days. Markers are keyed by the team pair, order-insensitive
+  // (sorted normalized names — a reverse fixture is the same pair).
+  //
+  // Invalidation is lazy and provable at every consult: the marker
+  // path always rebuilds the local historical supplement first, and
+  // the merged supplement's matchesCount is > 0 exactly when a direct
+  // meeting exists in historical_matches — a finished match between
+  // the pair lands there from the daily feed (fetchAndParseFeed), so
+  // the first consult after the teams play sees it, clears the marker
+  // and falls through to the remote fetch. Expiry is enforced on read
+  // (stale rows are deleted when seen). Markers are also wiped by the
+  // full reset above, which wipes historical_matches with them.
+  // A marker is NEVER written on a fetch failure or timeout — only
+  // the caller (flashscoreScraperService) can tell a successful empty
+  // feed from a failed one, so these methods take no position on that;
+  // they only store what they are told.
+
+  buildNeverMetH2HPairKey(homeTeam?: string, awayTeam?: string): string | null {
+    const a = cleanStr(homeTeam || '');
+    const b = cleanStr(awayTeam || '');
+    if (!a || !b) return null;
+    return [a, b].sort().join('::');
+  }
+
+  saveNeverMetH2HMarker(homeTeam: string, awayTeam: string, markedAtMs: number = Date.now()): boolean {
+    if (!isSqliteEnabled()) return false;
+    const pairKey = this.buildNeverMetH2HPairKey(homeTeam, awayTeam);
+    if (!pairKey) return false;
+    try {
+      sqliteDb.prepare(`
+        INSERT OR REPLACE INTO h2h_never_met_markers (pair_key, home_team, away_team, marked_at)
+        VALUES (?, ?, ?, ?)
+      `).run(pairKey, homeTeam, awayTeam, markedAtMs);
+      return true;
+    } catch (err: any) {
+      console.error('[FootballDB] Error saving never-met H2H marker:', err?.message);
+      return false;
+    }
+  }
+
+  getNeverMetH2HMarker(homeTeam: string, awayTeam: string): { markedAt: number } | null {
+    if (!isSqliteEnabled()) return null;
+    const pairKey = this.buildNeverMetH2HPairKey(homeTeam, awayTeam);
+    if (!pairKey) return null;
+    try {
+      const row = sqliteDb.prepare(
+        'SELECT marked_at FROM h2h_never_met_markers WHERE pair_key = ?'
+      ).get(pairKey) as { marked_at: number } | undefined;
+      if (!row) return null;
+      if (Date.now() - row.marked_at > NEVER_MET_H2H_MARKER_TTL_MS) {
+        // Expired: drop it so the pair is re-proved on this call.
+        try {
+          sqliteDb.prepare('DELETE FROM h2h_never_met_markers WHERE pair_key = ?').run(pairKey);
+        } catch {}
+        return null;
+      }
+      return { markedAt: row.marked_at };
+    } catch (err: any) {
+      console.error('[FootballDB] Error reading never-met H2H marker:', err?.message);
+      return null;
+    }
+  }
+
+  clearNeverMetH2HMarker(homeTeam: string, awayTeam: string): void {
+    if (!isSqliteEnabled()) return;
+    const pairKey = this.buildNeverMetH2HPairKey(homeTeam, awayTeam);
+    if (!pairKey) return;
+    try {
+      sqliteDb.prepare('DELETE FROM h2h_never_met_markers WHERE pair_key = ?').run(pairKey);
+    } catch (err: any) {
+      console.error('[FootballDB] Error clearing never-met H2H marker:', err?.message);
+    }
+  }
+
+  // FULL SYNC SPEED — U2 (2027-01-02): "empty shots" markers.
+  //
+  // A finished match whose df_st_1_ feed was PROVEN empty (a
+  // successful fetch returned no shot data, or the feed 404'd) used
+  // to be re-targeted in every later chunk and every sync, because
+  // the outcome was only counted, never persisted. A marker records
+  // that proof, so later calls skip the remote fetch for 7 days.
+  // Markers are keyed by the cleaned Flashscore match id.
+  //
+  // Invalidation is provable at the write path: the one writer of
+  // shot stats for existing rows (updateHistoricalAndScrapedShotStatsBatch
+  // below) clears the marker for every match it writes shots for, so
+  // the first call after a match's data appears re-fetches it. Expiry
+  // is enforced on read (stale rows are deleted when seen). Markers
+  // are also wiped by the full reset above, which wipes
+  // historical_matches with them. A marker is NEVER written on a
+  // fetch failure or timeout — only the caller
+  // (flashscoreScraperService) can tell a successful empty feed from
+  // a failed one, so these methods take no position on that; they
+  // only store what they are told.
+
+  saveEmptyShotsMarker(matchId: string, markedAtMs: number = Date.now()): boolean {
+    if (!isSqliteEnabled()) return false;
+    const cleanId = cleanFixtureId(matchId);
+    if (!cleanId) return false;
+    try {
+      sqliteDb.prepare(`
+        INSERT OR REPLACE INTO shots_empty_markers (match_id, marked_at)
+        VALUES (?, ?)
+      `).run(cleanId, markedAtMs);
+      return true;
+    } catch (err: any) {
+      console.error('[FootballDB] Error saving empty-shots marker:', err?.message);
+      return false;
+    }
+  }
+
+  getEmptyShotsMarker(matchId: string): { markedAt: number } | null {
+    if (!isSqliteEnabled()) return null;
+    const cleanId = cleanFixtureId(matchId);
+    if (!cleanId) return null;
+    try {
+      const row = sqliteDb.prepare(
+        'SELECT marked_at FROM shots_empty_markers WHERE match_id = ?'
+      ).get(cleanId) as { marked_at: number } | undefined;
+      if (!row) return null;
+      if (Date.now() - row.marked_at > EMPTY_SHOTS_MARKER_TTL_MS) {
+        // Expired: drop it so the match is re-proved on this call.
+        try {
+          sqliteDb.prepare('DELETE FROM shots_empty_markers WHERE match_id = ?').run(cleanId);
+        } catch {}
+        return null;
+      }
+      return { markedAt: row.marked_at };
+    } catch (err: any) {
+      console.error('[FootballDB] Error reading empty-shots marker:', err?.message);
+      return null;
+    }
+  }
+
+  /**
+   * Batch consult for the shots lane: which of these match ids carry
+   * a live (unexpired) empty-shots marker. One chunked IN query, so
+   * a 1,000-target chunk costs one round trip, not 1,000. Expired
+   * rows found on the way are deleted, like the single-getter.
+   */
+  getEmptyShotsMarkers(matchIds: string[]): Set<string> {
+    const live = new Set<string>();
+    if (!isSqliteEnabled() || !matchIds || matchIds.length === 0) return live;
+    const cleanIds = [...new Set(matchIds.map((id) => cleanFixtureId(String(id || ''))).filter(Boolean))];
+    if (cleanIds.length === 0) return live;
+    try {
+      const now = Date.now();
+      const expired: string[] = [];
+      for (let i = 0; i < cleanIds.length; i += 400) {
+        const chunk = cleanIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = sqliteDb.prepare(
+          `SELECT match_id, marked_at FROM shots_empty_markers WHERE match_id IN (${placeholders})`
+        ).all(...chunk) as Array<{ match_id: string; marked_at: number }>;
+        for (const row of rows) {
+          if (now - row.marked_at > EMPTY_SHOTS_MARKER_TTL_MS) expired.push(row.match_id);
+          else live.add(row.match_id);
+        }
+      }
+      for (const id of expired) {
+        try {
+          sqliteDb.prepare('DELETE FROM shots_empty_markers WHERE match_id = ?').run(id);
+        } catch {}
+      }
+    } catch (err: any) {
+      console.error('[FootballDB] Error reading empty-shots markers:', err?.message);
+    }
+    return live;
+  }
+
+  clearEmptyShotsMarker(matchId: string): void {
+    if (!isSqliteEnabled()) return;
+    const cleanId = cleanFixtureId(matchId);
+    if (!cleanId) return;
+    try {
+      sqliteDb.prepare('DELETE FROM shots_empty_markers WHERE match_id = ?').run(cleanId);
+    } catch (err: any) {
+      console.error('[FootballDB] Error clearing empty-shots marker:', err?.message);
+    }
+  }
+
+  // FULL SYNC SPEED — U4 (2027-01-02): "archive attempted, 0 new
+  // matches" markers.
+  //
+  // A league whose archive crawl SUCCEEDED but found nothing new to
+  // the DB used to be re-crawled every sync forever (the backfill
+  // attempts every under-covered league on every call). A marker
+  // records that proof, so later calls skip the crawl for 7 days.
+  // Markers are keyed by the lower-cased league code and store the
+  // league's historical-match count at mark time, so the caller can
+  // invalidate provably: if the count has grown since the mark, new
+  // finished matches landed in the DB and the league is crawled
+  // again. Expiry is enforced on read (stale rows are deleted when
+  // seen). Markers are also wiped by the full reset above, which
+  // wipes historical_matches with them. A marker is NEVER written on
+  // a failed crawl — only the caller (flashscoreScraperService) can
+  // tell a successful crawl from a failed one (pagesOk > 0), so these
+  // methods take no position on that; they only store what they are
+  // told.
+
+  saveArchiveEmptyMarker(leagueCode: string, histCount: number, markedAtMs: number = Date.now()): boolean {
+    if (!isSqliteEnabled()) return false;
+    const code = String(leagueCode || '').toLowerCase().trim();
+    if (!code) return false;
+    try {
+      sqliteDb.prepare(`
+        INSERT OR REPLACE INTO archive_empty_markers (league_code, hist_count, marked_at)
+        VALUES (?, ?, ?)
+      `).run(code, Math.max(0, Math.floor(histCount) || 0), markedAtMs);
+      return true;
+    } catch (err: any) {
+      console.error('[FootballDB] Error saving archive-empty marker:', err?.message);
+      return false;
+    }
+  }
+
+  getArchiveEmptyMarker(leagueCode: string): { markedAt: number; histCount: number } | null {
+    if (!isSqliteEnabled()) return null;
+    const code = String(leagueCode || '').toLowerCase().trim();
+    if (!code) return null;
+    try {
+      const row = sqliteDb.prepare(
+        'SELECT hist_count, marked_at FROM archive_empty_markers WHERE league_code = ?'
+      ).get(code) as { hist_count: number; marked_at: number } | undefined;
+      if (!row) return null;
+      if (Date.now() - row.marked_at > ARCHIVE_EMPTY_MARKER_TTL_MS) {
+        // Expired: drop it so the league is re-crawled on this call.
+        try {
+          sqliteDb.prepare('DELETE FROM archive_empty_markers WHERE league_code = ?').run(code);
+        } catch {}
+        return null;
+      }
+      return { markedAt: row.marked_at, histCount: Number(row.hist_count || 0) };
+    } catch (err: any) {
+      console.error('[FootballDB] Error reading archive-empty marker:', err?.message);
+      return null;
+    }
+  }
+
+  clearArchiveEmptyMarker(leagueCode: string): void {
+    if (!isSqliteEnabled()) return;
+    const code = String(leagueCode || '').toLowerCase().trim();
+    if (!code) return;
+    try {
+      sqliteDb.prepare('DELETE FROM archive_empty_markers WHERE league_code = ?').run(code);
+    } catch (err: any) {
+      console.error('[FootballDB] Error clearing archive-empty marker:', err?.message);
+    }
+  }
+
+  /**
+   * Which of these historical-match ids are already stored. One
+   * chunked IN query — the U4 marker logic uses it to tell "the
+   * crawl found nothing NEW" (0 ids outside this set) from "the
+   * crawl returned matches" (ids already stored still count as
+   * returned, but not as new).
+   */
+  getExistingHistoricalMatchIds(ids: string[]): Set<string> {
+    const existing = new Set<string>();
+    if (!isSqliteEnabled() || !ids || ids.length === 0) return existing;
+    const cleanIds = [...new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))];
+    if (cleanIds.length === 0) return existing;
+    try {
+      for (let i = 0; i < cleanIds.length; i += 400) {
+        const chunk = cleanIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = sqliteDb.prepare(
+          `SELECT id FROM historical_matches WHERE id IN (${placeholders})`
+        ).all(...chunk) as Array<{ id: string }>;
+        for (const row of rows) existing.add(String(row.id));
+      }
+    } catch (err: any) {
+      console.error('[FootballDB] Error checking existing historical match ids:', err?.message);
+    }
+    return existing;
   }
 
   getPredictionMeasurement(
@@ -3399,6 +3725,88 @@ export class FootballDB {
       console.error('[FootballDB] Error checking MELBET odds fixture IDs:', err?.message);
     }
     return idsWithOdds;
+  }
+
+  /**
+   * U6 INCREMENTAL SYNC (2027-01-02): per-fixture Melbet odds fetch
+   * time, for the planner's stale-odds classification. A fixture is
+   * stale when now - fetchedAt >= its Q4 TTL (getOddsTtlMsForFixture);
+   * a fixture with no row here has no cached odds at all. Keyed by
+   * the stored fixture_id as written (the planner looks ids up with
+   * the same fs_/mb_/clean variants getMelbetOddsFixtureIds uses).
+   * fetched_at is ISO text (see saveMatchOddsCache); unparseable
+   * values read as 0, i.e. stale — never fresh on missing data.
+   */
+  getMatchOddsFetchedAtMap(fixtureIds: string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!isSqliteEnabled() || !Array.isArray(fixtureIds) || fixtureIds.length === 0) return out;
+    try {
+      const candidates = new Set<string>();
+      for (const rawId of fixtureIds) {
+        const trimmed = String(rawId || '').trim();
+        if (!trimmed) continue;
+        const cId = cleanFixtureId(trimmed);
+        candidates.add(trimmed);
+        if (cId) {
+          candidates.add(cId);
+          candidates.add(`fs_${cId}`);
+          candidates.add(`mb_${cId}`);
+          candidates.add(`hist_${cId}`);
+        }
+      }
+      const list = Array.from(candidates);
+      const CHUNK = 400;
+      for (let i = 0; i < list.length; i += CHUNK) {
+        const chunk = list.slice(i, i + CHUNK);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = sqliteDb
+          .prepare(
+            `SELECT fixture_id, fetched_at FROM match_odds_cache
+             WHERE odds_json LIKE '%"provider":"MELBET"%' AND fixture_id IN (${placeholders})`
+          )
+          .all(...chunk) as Array<{ fixture_id: string; fetched_at?: string | number }>;
+        for (const row of rows) {
+          const rawId = String(row.fixture_id || '').trim();
+          if (!rawId) continue;
+          const ms =
+            typeof row.fetched_at === 'number'
+              ? row.fetched_at
+              : Date.parse(String(row.fetched_at || ''));
+          out.set(rawId, Number.isFinite(ms) ? ms : 0);
+        }
+      }
+    } catch (err: any) {
+      console.error('[FootballDB] Error reading match odds fetch times:', err?.message);
+    }
+    return out;
+  }
+
+  /**
+   * U6 INCREMENTAL SYNC (2027-01-02): fixture_deletions tombstones
+   * (Phase 3 delta sync) newer than `sinceMs`. A `__ALL__` wipe
+   * sentinel in the window invalidates the incremental baseline
+   * entirely — the planner falls back to the full pass.
+   */
+  getFixtureDeletionsSince(sinceMs: number): { ids: string[]; wiped: boolean } {
+    const out: { ids: string[]; wiped: boolean } = { ids: [], wiped: false };
+    if (!isSqliteEnabled() || !Number.isFinite(sinceMs)) return out;
+    try {
+      const rows = sqliteDb
+        .prepare('SELECT id FROM fixture_deletions WHERE deleted_at > ? ORDER BY deleted_at ASC LIMIT 100000')
+        .all(sinceMs) as Array<{ id: string }>;
+      for (const row of rows) {
+        const id = String(row.id || '').trim();
+        if (!id) continue;
+        if (id === '__ALL__') {
+          out.wiped = true;
+        } else {
+          out.ids.push(id);
+        }
+      }
+    } catch (err: any) {
+      console.error('[FootballDB] Error reading fixture deletions:', err?.message);
+    }
+    return out;
   }
 
   getAllMatchOddsCache(): Map<string, ScrapedMarketOdds> {
@@ -4571,6 +4979,32 @@ export class FootballDB {
       }
     } catch {}
     return counts;
+  }
+
+  /**
+   * FULL SYNC SPEED — M3 (2027-01-02): latest finished-match date per
+   * league (LOWER(div) -> MAX(match_date), YYYY-MM-DD) from
+   * historical_matches, which Stage 2's daily feeds + history backfill
+   * populate before the standings lane runs. One grouped query; the
+   * standings dirty-check uses it to keep a table whose league has no
+   * finished match on/after the day the table was saved. A league with
+   * no finished-match record at all is absent from the map (treated as
+   * dirty — fetched — never skipped on missing data).
+   */
+  getLatestFinishedMatchDateByLeague(): Map<string, string> {
+    const latest = new Map<string, string>();
+    if (!isSqliteEnabled()) return latest;
+    try {
+      const rows = sqliteDb
+        .prepare(
+          "SELECT LOWER(div) as div_low, MAX(match_date) as latest FROM historical_matches WHERE match_date IS NOT NULL AND match_date != '' GROUP BY LOWER(div)"
+        )
+        .all() as Array<{ div_low: string; latest: string }>;
+      for (const r of rows) {
+        if (r.div_low && r.latest) latest.set(r.div_low, String(r.latest).slice(0, 10));
+      }
+    } catch {}
+    return latest;
   }
 
   // ==========================================

@@ -64,6 +64,11 @@ export function isRetryableStatus(status: number): boolean {
   return RETRYABLE_STATUSES.has(status);
 }
 
+export interface HostRequestStats {
+  requests: number;
+  rateLimited429: number;
+}
+
 /** Hostname for a URL; falls back to the raw string when unparseable. */
 export function hostOf(url: string): string {
   try {
@@ -192,6 +197,21 @@ export class HostRateLimiter {
   private readonly deferAfterMs: number;
   private onActivity: (() => void) | null;
   private readonly hosts = new Map<string, HostState>();
+  /**
+   * PHASE 1 COUNTERS (2027-01-02): per-host request starts + 429
+   * responses, for the sync log (FULL_SYNC_SPEED_ANALYSIS.md §9 item
+   * 4). Counted here, at the one choke point every paced fetch goes
+   * through: `acquire()` grants one slot per request start (a
+   * pacedFetch retry re-acquires, so it counts as the new request it
+   * is; Melbet's raw fetch acquires directly, so it counts too).
+   * 429s are counted where a 429 response is observed — pacedFetch's
+   * 429 branch, and noteRateLimited (Melbet's raw path, which calls
+   * it on every 429). Counters only: no pacing change, no new
+   * requests. Read via getRequestStats(); SyncJobService snapshots
+   * and diffs per lane. Never reset implicitly — a snapshot/diff is
+   * always relative, so other consumers are unaffected.
+   */
+  private readonly requestStats = new Map<string, HostRequestStats>();
 
   constructor(options: HostRateLimiterOptions = {}) {
     this.nowFn = options.now ?? Date.now;
@@ -283,6 +303,30 @@ export class HostRateLimiter {
   noteRateLimited(url: string, retryAfterMs?: number): void {
     const pauseMs = retryAfterMs ?? this.backoffMs(0);
     this.pauseHost(url, this.now() + pauseMs);
+    // PHASE 1 COUNTERS: Melbet's raw fetch path observes its 429s
+    // here (pacedFetch counts its own 429s in its 429 branch below,
+    // so a response is never counted twice).
+    this.record429(hostOf(url));
+  }
+
+  /** Per-host request/429 counters (PHASE 1, see requestStats). */
+  private recordRequest(host: string): void {
+    const s = this.requestStats.get(host) ?? { requests: 0, rateLimited429: 0 };
+    s.requests += 1;
+    this.requestStats.set(host, s);
+  }
+
+  private record429(host: string): void {
+    const s = this.requestStats.get(host) ?? { requests: 0, rateLimited429: 0 };
+    s.rateLimited429 += 1;
+    this.requestStats.set(host, s);
+  }
+
+  /** Deep copy of the per-host request/429 counts so far. */
+  getRequestStats(): Record<string, HostRequestStats> {
+    const out: Record<string, HostRequestStats> = {};
+    for (const [host, s] of this.requestStats) out[host] = { requests: s.requests, rateLimited429: s.rateLimited429 };
+    return out;
   }
 
   /** Clear all per-host state (tests; also safe to call at job start). */
@@ -357,6 +401,8 @@ export class HostRateLimiter {
     state.nextAllowedAt =
       Math.max(state.nextAllowedAt, startAt) + this.intervalMs * (1 + this.randomFn() * this.jitterMax);
     state.inFlight += 1;
+    // PHASE 1 COUNTERS: one granted slot = one request start.
+    this.recordRequest(hostOf(url));
     // A granted slot is paced activity (a request is about to start).
     this.notifyActivity();
 
@@ -401,6 +447,8 @@ export class HostRateLimiter {
         const res = await fetchImpl(url, init);
         lastResponse = res;
         if (res.status === 429) {
+          // PHASE 1 COUNTERS: one 429 response observed on this host.
+          this.record429(hostOf(url));
           const retryAfterMs = parseRetryAfter(res.headers.get('retry-after'), this.now());
           if (retryAfterMs !== null && retryAfterMs > this.deferAfterMs) {
             this.pauseHost(url, this.now() + retryAfterMs);

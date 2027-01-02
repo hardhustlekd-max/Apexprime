@@ -38,6 +38,7 @@ import {
   getPersistedActiveJobId as getPersistedActiveJobIdHelper,
   persistActiveJobId as persistActiveJobIdHelper,
   pollBackgroundSyncJob,
+  SYNC_POLL_DEFAULTS,
 } from './engineSyncHelpers.js';
 import { generateUuid } from '../core/localDb.js';
 import {
@@ -1439,7 +1440,11 @@ export class EngineService {
       signal,
       pollIntervalMs: 800,
       inactivityTimeoutMs: 150_000,
-      maxDurationMs: 16 * 60 * 1000,
+      // P5 (2027-01-02): was a 16-min literal while the server watchdog
+      // allows 90 min — the poller CANCELS the server job on maxDuration,
+      // so a healthy long prediction run was killed at 16 min. The 150 s
+      // inactivity timeout stays the dead-job detector.
+      maxDurationMs: SYNC_POLL_DEFAULTS.PREDICTIONS_MAX_DURATION_MS,
       initialJob: startRes.job,
     });
 

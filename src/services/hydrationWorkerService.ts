@@ -674,7 +674,12 @@ export class HydrationWorkerService {
         return { status: 'SKIPPED', reason: `No Flashscore URL discovered for archive ${leagueCode}` };
       }
       const resultsPath = `${basePath.replace(/\/+(?:results\/?)?$/i, '')}/results/`;
-      const matches = await flashscoreScraperService.scrapeLeagueArchive(resultsPath, leagueCode, 2, false);
+      // U4 (2027-01-02): scrapeLeagueArchive now returns
+      // { matches, pagesOk }; this on-demand task uses the matches
+      // only (it does not consult/write the archive-empty markers —
+      // those gate the Full Sync backfill crawl, not a queued
+      // per-league task).
+      const { matches } = await flashscoreScraperService.scrapeLeagueArchive(resultsPath, leagueCode, 2, false);
       if (matches.length > 0 && isSqliteEnabled()) {
         db.insertHistoricalMatches(matches);
         const prevCount =

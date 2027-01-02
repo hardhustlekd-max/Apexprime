@@ -28,6 +28,7 @@ import { powerDevig2Way, powerDevig3Way, powerDevigOdds } from '../core/oddsMath
 import { formatErrorDetails, loggerService } from './loggerService.js';
 import { runtimeConstraints } from '../core/runtimeProfile.js';
 import { sharedHostRateLimiter, HostDeferredError } from './hostRateLimiter.js';
+import { recordVzipChampRow, type SyncCounters } from './syncCounters.js';
 
 const ALLOWLISTED_MELBET_ORIGINS = [
   'https://melbet.com',
@@ -49,6 +50,26 @@ const MELBET_HEADERS: Record<string, string> = {
 const LISTING_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 5 * 60 * 1000 : 3 * 60 * 1000;
 const SEARCH_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 5 * 60 * 1000 : 2 * 60 * 1000;
 const GAME_ID_CACHE_TTL_MS = runtimeConstraints.isLowMemoryMode ? 10 * 60 * 1000 : 5 * 60 * 1000;
+// FULL SYNC SPEED — Q3 (2027-01-02): the game-match cache must hold a
+// whole sync's resolutions. Lane 1 resolves ~1,000+ fixtures
+// (positives + negatives both stored), but the old cap was 800 entries
+// (150 in low-memory mode), so on Railway nearly every lane-1 negative
+// was FIFO-evicted before the second odds pass ran and the
+// honorNegativeGameCacheSinceMs fast-fail could never fire — pass 2
+// re-paid the top-listing + up to 3 searches for each of them (~2–4
+// min/sync). 2,000 entries hold a full sync with headroom in BOTH modes:
+// each entry is one short key string + a 3-field object (~150–250 B),
+// so the whole map is ~300–500 KB — negligible against the 320 MB heap
+// budget, and the cap is about FIFO eviction inside the lane, not
+// memory safety (trimIdleCaches clears the whole map on pressure
+// anyway, and no trim runs between lane 1 and pass 2: the trims sit at
+// the Step 2 / Step 3 boundaries in syncJobService). Negatives are NOT
+// persisted to SQLite: the horizon is job-scoped by design (a later
+// job's pass 2 only honours negatives from its own job start, and odds
+// can appear as kickoff approaches), so persisted negatives would only
+// help a same-job resume across a process restart — the in-process
+// watchdog resume already keeps the map.
+const GAME_MATCH_CACHE_MAX_ENTRIES = 2000;
 const REQUEST_TIMEOUT_MS = 10_000; // research §1: per-request timeout 10–30 s (was 8.5 s on Railway)
 const ORIGIN_BLOCK_COOLDOWN_MS = 2 * 60 * 1000;
 const ORIGIN_SOFT_RATE_LIMIT_COOLDOWN_MS = 8 * 1000;
@@ -64,6 +85,17 @@ export interface MelbetFixtureLookup {
   timestamp?: number;
   leagueName?: string;
   status?: string;
+}
+
+interface MelbetAlternateEvent {
+  T?: number;
+  P?: number;
+  C?: number;
+}
+
+interface MelbetAlternateGroup {
+  G?: number;
+  ME?: MelbetAlternateEvent[];
 }
 
 interface MelbetGameSummary {
@@ -85,6 +117,11 @@ interface MelbetGameSummary {
   MIO?: { TSt?: string; Loc?: string };
   isLive?: boolean;
   E?: MelbetRawEvent[];
+  // U1 (2027-01-02): alternate-lines array ([{G, ME:[{T,P,C}]}]) —
+  // the ONLY source of DNB at P=0 and OVER/UNDER 4.5 in a listing
+  // game. Slimming used to drop it entirely, so even cached games
+  // could never supply those markets.
+  AE?: MelbetAlternateGroup[];
 }
 
 interface MelbetChampSummary {
@@ -96,6 +133,20 @@ interface MelbetChampSummary {
 }
 
 function slimGameSummary(item: MelbetGameSummary, isLive: boolean): MelbetGameSummary {
+  // U1 (2027-01-02): keep AE, slimmed to {G, ME:[{T,P,C}]} per group
+  // (alternate lines only — no other per-event fields are read).
+  // Dropping it here used to silently strip DNB-at-0 and OVER_45
+  // from every cached listing game.
+  const slimAE = Array.isArray(item.AE)
+    ? item.AE.filter((g) => g && Array.isArray(g.ME) && g.ME.length > 0)
+        .map((g) => ({
+          G: g.G,
+          ME: (g.ME as MelbetAlternateEvent[])
+            .filter((ev) => ev && typeof ev.T === 'number')
+            .map((ev) => ({ T: ev.T, P: ev.P, C: ev.C })),
+        }))
+        .filter((g) => g.ME.length > 0)
+    : undefined;
   return {
     I: item.I,
     CI: item.CI,
@@ -112,6 +163,7 @@ function slimGameSummary(item: MelbetGameSummary, isLive: boolean): MelbetGameSu
     EC: item.EC,
     isLive,
     E: Array.isArray(item.E) ? item.E : undefined,
+    AE: slimAE && slimAE.length > 0 ? slimAE : undefined,
   };
 }
 
@@ -196,6 +248,28 @@ export interface ActiveMelbetLeague {
   rawTitle: string;
   country: string;
   aliases: string[];
+  /** U1 (2027-01-02): Melbet GC — games the champ is expected to
+   * hold. The harvest uses it for the ~50-item truncation flag
+   * (GC > 50 && VZip items >= 50), same rule as the ChampZip
+   * fallback. Absent for leagues hydrated from older saved JSON. */
+  expectedGames?: number;
+}
+
+/** U1 (2027-01-02): result of one harvestVzipOddsForFixtures run. */
+export interface VzipHarvestResult {
+  /** Champs whose VZip request returned data. */
+  champsFetched: number;
+  /** Champs whose VZip request failed (fixtures fall back). */
+  champsFailed: number;
+  /** Champs that tripped the ~50-item truncation flag. */
+  champsTruncated: number;
+  /** Fixtures that received harvested E+AE odds. */
+  fixturesMatched: number;
+  /** Harvest candidates (grouped to a champ, stale/missing odds)
+   * that found no game — they go through the per-fixture path. */
+  fixturesMissed: number;
+  /** VZip requests actually made. */
+  requests: number;
 }
 
 const ACTIVE_MELBET_LEAGUES_SETTING_KEY = 'active_melbet_leagues';
@@ -425,6 +499,7 @@ export class MelbetOddsService {
           rawTitle,
           country: parsed.country,
           aliases: Array.from(aliasSet),
+          expectedGames: typeof champ.GC === 'number' && champ.GC > 0 ? champ.GC : undefined,
         });
       }
     }
@@ -972,6 +1047,29 @@ export class MelbetOddsService {
     return promise;
   }
 
+  // U1 (2027-01-02): fast-ingest date guard — a listing game must be
+  // within the same kickoff tolerance the resolver uses (12 h when a
+  // kickoff time is known, else 24 h) or the fixture must not inherit
+  // its odds. Without it, a same-pair fixture days apart (e.g. a
+  // return leg next week) silently inherits today's odds from an
+  // exact team-name match. Unknown times cannot be judged and pass,
+  // as before.
+  private isFastIngestDateCompatible(
+    fixture: { matchDate?: string; kickOffTime?: string; timestamp?: number },
+    game: MelbetGameSummary
+  ): boolean {
+    const targetTsSec = parseTargetTimestampSec({
+      homeTeam: '',
+      awayTeam: '',
+      matchDate: fixture.matchDate,
+      kickOffTime: fixture.kickOffTime,
+      timestamp: fixture.timestamp,
+    });
+    if (!targetTsSec || typeof game.S !== 'number' || game.S <= 1_000_000_000) return true;
+    const maxDiffSec = fixture.kickOffTime ? 12 * 3600 : 24 * 3600;
+    return Math.abs(game.S - targetTsSec) <= maxDiffSec;
+  }
+
   private scoreCandidate(
     lookup: MelbetFixtureLookup,
     cand: MelbetGameSummary,
@@ -1155,7 +1253,12 @@ export class MelbetOddsService {
 
   private async fetchAllGamesForChampionship(
     champ: MelbetChampSummary,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    // PHASE 1 COUNTERS (2027-01-02, item 7): when provided, one
+    // per-champ VZip-coverage row is recorded (upserted by champId,
+    // so a retried champ leaves one row — the final attempt's).
+    // Omitted by non-Full-Sync callers.
+    counters?: SyncCounters
   ): Promise<{ games: MelbetGameSummary[]; usedChampZip: boolean; truncated?: boolean }> {
     const expectedCount = typeof champ.GC === 'number' ? champ.GC : 0;
     const champIdEncoded = encodeURIComponent(String(champ.LI));
@@ -1176,6 +1279,7 @@ export class MelbetOddsService {
         LE: g.LE || fallbackLeague,
         CN: g.CN || fallbackCountry,
       }));
+      recordVzipChampRow(counters, champ, enriched, true, false);
       return { games: enriched, usedChampZip: true, truncated: false };
     }
 
@@ -1192,6 +1296,7 @@ export class MelbetOddsService {
         LE: g.LE || fallbackLeague,
         CN: g.CN || fallbackCountry,
       }));
+      recordVzipChampRow(counters, champ, enriched, false, expectedCount > 50 && vzipGames.length >= 50);
       return {
         games: enriched,
         usedChampZip: false,
@@ -1216,6 +1321,10 @@ export class MelbetOddsService {
     manualFullSync?: boolean;
     shouldStop?: () => boolean;
     signal?: AbortSignal;
+    /** PHASE 1 COUNTERS (2027-01-02, item 7): when provided, one
+     * per-champ VZip-coverage row is recorded per champ fetched.
+     * Omitted by non-Full-Sync callers. */
+    counters?: SyncCounters;
   }): Promise<Fixture[]> {
     const dateFilter = options?.dateFilter;
     const filterUpper = (dateFilter || '').trim().toUpperCase();
@@ -1414,7 +1523,8 @@ export class MelbetOddsService {
           try {
             const { games, usedChampZip, truncated } = await this.fetchAllGamesForChampionship(
               champ,
-              options?.signal
+              options?.signal,
+              options?.counters
             );
             if (truncated && attempt < maxAttempts - 1) {
               lastFallbackGames = games;
@@ -1663,7 +1773,7 @@ export class MelbetOddsService {
       }
     }
 
-    const maxMatchEntries = runtimeConstraints.isLowMemoryMode ? 150 : 800;
+    const maxMatchEntries = GAME_MATCH_CACHE_MAX_ENTRIES;
     if (this.gameMatchCache.size >= maxMatchEntries) {
       const oldest = this.gameMatchCache.keys().next().value;
       if (oldest !== undefined) this.gameMatchCache.delete(oldest);
@@ -1890,6 +2000,29 @@ export class MelbetOddsService {
     for (const ev of summaryEvents) {
       if (typeof ev?.G === 'number') {
         assignFromEvent(ev.G, ev);
+      }
+    }
+
+    // U1 (2027-01-02): alternate-lines array AE ([{G, ME:[{T,P,C}]}],
+    // the listing form) carries markets E does not: DNB at P=0 and
+    // OVER/UNDER 4.5, plus alternate handicap/total lines. Flatten it
+    // into E-shaped events AFTER the E loop so E wins any conflicting
+    // line (setMarket is first-wins) and harvested values are
+    // identical to the GetGameZip values for the same fixture+market.
+    const alternateGroups: unknown[] = Array.isArray(gameZipVal?.AE) ? gameZipVal.AE : [];
+    for (const group of alternateGroups) {
+      const g = group as { G?: unknown; ME?: unknown } | null | undefined;
+      const gId = typeof g?.G === 'number' ? g.G : Number(g?.G);
+      if (!Number.isFinite(gId)) continue;
+      const meEvents: unknown[] = Array.isArray(g?.ME) ? (g.ME as unknown[]) : [];
+      for (const row of meEvents) {
+        if (Array.isArray(row)) {
+          for (const ev of row) {
+            if (ev && typeof ev === 'object') assignFromEvent(gId, ev as MelbetRawEvent);
+          }
+        } else if (row && typeof row === 'object') {
+          assignFromEvent(gId, row as MelbetRawEvent);
+        }
       }
     }
 
@@ -2418,6 +2551,400 @@ export class MelbetOddsService {
     }
   }
 
+/**
+ * U1 — champs-scoped VZip harvest (2027-01-02, GO verdict in
+ * FULL_SYNC_U1_PROBE.md; design B1 in MELBET_BULK_ENDPOINTS.md §5).
+ *
+ * One `Get1x2_VZip?sports=1&champs={LI}&count=500&lng=en&mode=4&getEmpty=true`
+ * request per championship (~175 requests, ~2-3 min pacing) replaces
+ * most of the ~3,000-request per-fixture odds lane: the response
+ * carries E+AE odds for every real game in the champ, across several
+ * days (probe: 194/194 real games vs ChampZip ground truth, E+AE on
+ * 100% of them; the short horizons are Melbet's own listing horizon,
+ * not VZip truncation — no method recovers those days yet).
+ *
+ * Shape: group the fixtures by championship (via
+ * getActiveMelbetLeagues), then PER CHAMP — fetch, slim+filter,
+ * match, parse E+AE, persist, drop. The raw payload never
+ * accumulates: only the current champ's games are in memory, plus
+ * the small pending batch (flushed at the same threshold the
+ * prefetch uses). No new large in-memory structure; the Q3
+ * 2000-entry game-match cache cap is untouched.
+ *
+ * Rules, all composed with the existing lane:
+ * - TTL: a fixture with fresh cached Melbet odds (getOddsTtlMsForFixture
+ *   tiers, same rule Q4 restores) is not a harvest candidate, and a
+ *   champ with no candidates is never fetched — so a watchdog resume
+ *   re-runs this step almost free, and harvested odds compose with
+ *   the Q4 honorOddsTtl skip in the chunks that follow.
+ * - Date guard: matching is pickBestMatch (12h/24h kickoff
+ *   tolerance) for team matches, plus isFastIngestDateCompatible for
+ *   direct-id matches — a fixture days away from the harvested game
+ *   never inherits its odds.
+ * - Filtering: TG prop subgames and Home/Away placeholders are
+ *   dropped before matching (and before the counter row counts them).
+ * - Truncation: GC > 50 && VZip items >= 50 flags the champ (same
+ *   rule as the ChampZip fallback); flagged champs are logged and
+ *   their unmatched fixtures fall through to the per-fixture path —
+ *   nothing is silently dropped.
+ * - GetGameZip stays the fallback/top-up: fixtures the harvest
+ *   misses for any reason (champ fetch failed, game not listed,
+ *   horizon tail) simply have no harvested odds, and the existing
+ *   per-fixture search + GetGameZip path picks them up. Correct
+ *   scores, combos, multigoals and win-to-nil are GE-only and stay
+ *   on that path — except that previously cached GE-only markets
+ *   for a harvested fixture are preserved across the save (see
+ *   preserveGeOnlyMarkets), so the harvest never shrinks a
+ *   fixture's stored market set.
+ * - Pacing: every request goes through fetchMelbetJsonDetailed
+ *   (1 req/s/host, origin failover) like every other Melbet call.
+ *   A HostDeferredError (Retry-After > 600 s) stops the harvest and
+ *   returns the partial result; the chunked lane's own deferral
+ *   handling takes it from there.
+ */
+public async harvestVzipOddsForFixtures(
+  upcoming: Fixture[],
+  options?: {
+    signal?: AbortSignal;
+    shouldStop?: () => boolean;
+    /** PHASE 1 COUNTERS: one per-champ VZip row per fetched champ. */
+    counters?: SyncCounters;
+  }
+): Promise<VzipHarvestResult> {
+  const zero: VzipHarvestResult = {
+    champsFetched: 0,
+    champsFailed: 0,
+    champsTruncated: 0,
+    fixturesMatched: 0,
+    fixturesMissed: 0,
+    requests: 0,
+  };
+  if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return zero;
+  const isStopped = () =>
+    Boolean(
+      options?.signal?.aborted ||
+        options?.shouldStop?.() ||
+        !isScrapingEnabled() ||
+        !isSqliteEnabled() ||
+        this.areAllOriginsHardBlocked()
+    );
+  if (isStopped()) return zero;
+
+  const leagues = await this.getActiveMelbetLeagues({ signal: options?.signal });
+  if (leagues.length === 0 || isStopped()) return zero;
+
+  // code / alias / raw-title -> champ, for fixture -> champ grouping.
+  const champByKey = new Map<string, { champId: number; expectedGames?: number }>();
+  for (const league of leagues) {
+    const entry = { champId: league.champId, expectedGames: league.expectedGames };
+    const addKey = (val?: string) => {
+      const k = cleanStr(val || '');
+      if (k && !champByKey.has(k)) champByKey.set(k, entry);
+    };
+    addKey(league.code);
+    for (const a of league.aliases || []) addKey(a);
+    addKey(league.rawTitle);
+    addKey(`${league.country}_${league.name}`);
+  }
+  const resolveChampForFixture = (f: Fixture): { champId: number; expectedGames?: number } | undefined => {
+    const direct = champByKey.get(cleanStr(f.league || ''));
+    if (direct) return direct;
+    for (const alias of getLeagueAliases(f.league || '')) {
+      const hit = champByKey.get(cleanStr(alias));
+      if (hit) return hit;
+    }
+    return (
+      champByKey.get(cleanStr(f.leagueName || '')) || champByKey.get(cleanStr((f as any).stage || ''))
+    );
+  };
+
+  const nowMs = Date.now();
+  const existingOddsMap = db.getBatchMatchOddsCache(upcoming.map((f) => f.id));
+  // Group only harvest candidates: fixtures that are playable and
+  // lack fresh cached Melbet odds (same TTL rule as the Q4 skip).
+  const byChamp = new Map<number, { expectedGames?: number; name: string; fixtures: Fixture[] }>();
+  for (const f of upcoming) {
+    if (f.status === 'FINISHED' || f.status === 'CANCELLED' || f.status === 'POSTPONED') continue;
+    const cleanId = cleanFixtureId(f.id);
+    if (!cleanId) continue;
+    if (f.status !== 'LIVE') {
+      let koMs: number | null = null;
+      if (f.timestamp && Number.isFinite(f.timestamp) && f.timestamp > 0) {
+        koMs = f.timestamp > 1e11 ? f.timestamp : f.timestamp * 1000;
+      } else if (f.matchDate && /^\d{4}-\d{2}-\d{2}$/.test(f.matchDate) && f.kickOffTime && /^\d{2}:\d{2}/.test(f.kickOffTime)) {
+        const parsed = Date.parse(`${f.matchDate}T${f.kickOffTime.slice(0, 5)}:00.000Z`);
+        if (Number.isFinite(parsed)) koMs = parsed;
+      }
+      if (koMs !== null && nowMs - koMs > 15 * 60_000) continue;
+    }
+    const existing = existingOddsMap.get(cleanId) || existingOddsMap.get(f.id);
+    const isMissing = !existing || existing.provider !== 'MELBET';
+    if (
+      !isMissing &&
+      !this.isCachedOddsExpired(existing, {
+        matchDate: f.matchDate,
+        kickOffTime: f.kickOffTime,
+        timestamp: f.timestamp,
+        status: f.status,
+      })
+    ) {
+      continue;
+    }
+    const champ = resolveChampForFixture(f);
+    if (!champ) continue;
+    let group = byChamp.get(champ.champId);
+    if (!group) {
+      const league = leagues.find((l) => l.champId === champ.champId);
+      group = { expectedGames: champ.expectedGames, name: league?.name || league?.rawTitle || String(champ.champId), fixtures: [] };
+      byChamp.set(champ.champId, group);
+    }
+    group.fixtures.push(f);
+  }
+  if (byChamp.size === 0 || isStopped()) return zero;
+
+  // Most fixtures first, so an early stop still covers the most.
+  const orderedChamps = Array.from(byChamp.entries()).sort(
+    ([, a], [, b]) =>
+      b.fixtures.length - a.fixtures.length || (b.expectedGames || 0) - (a.expectedGames || 0)
+  );
+
+  const result: VzipHarvestResult = { ...zero };
+  const batchThreshold = runtimeConstraints.isLowMemoryMode ? 32 : 24;
+  const pendingBatch: Array<{ fixtureId: string; odds: ScrapedMarketOdds }> = [];
+  const targetByCleanId = new Map<string, Fixture>();
+  const flushHarvestBatch = () => {
+    if (pendingBatch.length === 0 || !isSqliteEnabled()) return;
+    const batch = pendingBatch.splice(0, pendingBatch.length);
+    try {
+      const mergedMap = db.saveMatchOddsBatch(batch);
+      for (const [cleanId, mergedOdds] of mergedMap.entries()) {
+        const target = targetByCleanId.get(cleanId);
+        targetByCleanId.delete(cleanId);
+        if (target) target.marketOdds = mergedOdds;
+      }
+    } catch (err: any) {
+      loggerService.addLog({
+        level: 'WARN',
+        category: 'DATABASE',
+        source: 'MelbetOdds',
+        message: `Melbet VZip harvest batch save warning: ${err?.message || err}`,
+        details: formatErrorDetails(err, { batchSize: batch.length }),
+      });
+    } finally {
+      for (const item of batch) targetByCleanId.delete(item.fixtureId);
+    }
+  };
+
+  for (const [champId, group] of orderedChamps) {
+    if (isStopped()) break;
+    const champIdEncoded = encodeURIComponent(String(champId));
+    let vzipRes: {
+      data: { Value?: MelbetGameSummary[] } | null;
+      ok: boolean;
+      status: number;
+      rateLimited: boolean;
+      transient: boolean;
+    };
+    try {
+      vzipRes = await this.fetchMelbetJsonDetailed<{ Value?: MelbetGameSummary[] }>(
+        `/service-api/LineFeed/Get1x2_VZip?sports=1&champs=${champIdEncoded}&count=500&lng=en&mode=4&getEmpty=true`,
+        options?.signal
+      );
+    } catch (err: any) {
+      if (err instanceof HostDeferredError) {
+        loggerService.addLog({
+          level: 'WARN',
+          category: 'SCRAPER',
+          source: 'MelbetOdds',
+          message: `Melbet VZip harvest deferred: ${err.host} demanded Retry-After ${Math.round(err.retryAfterMs / 1000)}s (> 600s) — stopping the harvest with ${result.fixturesMatched} fixtures covered`,
+          details: { fixturesMatched: result.fixturesMatched, champsFetched: result.champsFetched },
+        });
+        break;
+      }
+      throw err;
+    }
+    result.requests++;
+
+    const rawItems = Array.isArray(vzipRes.data?.Value) ? vzipRes.data.Value : [];
+    if (!vzipRes.ok || rawItems.length === 0) {
+      // No data for this champ: record the failed row and let the
+      // per-fixture path cover its fixtures (they count as missed).
+      result.champsFailed++;
+      result.fixturesMissed += group.fixtures.length;
+      this.recordHarvestCounterRow(options?.counters, champId, group.name, group.expectedGames, [], false, true);
+      continue;
+    }
+
+    // Filter BEFORE matching and counting: TG prop subgames (E: [])
+    // and Home/Away placeholders are not real games (probe §"Results").
+    const games = rawItems
+      .filter((g) => {
+        if (!g || typeof g.I !== 'number') return false;
+        if (g.TG && String(g.TG).trim().length > 0) return false;
+        const home = String(g.O1E || g.O1 || '').trim();
+        const away = String(g.O2E || g.O2 || '').trim();
+        if (!home || !away) return false;
+        if (isSpecialOrFakeMatch(home, away)) return false;
+        return true;
+      })
+      .map((g) => slimGameSummary(g, false));
+    const truncated =
+      typeof group.expectedGames === 'number' && group.expectedGames > 50 && rawItems.length >= 50;
+    result.champsFetched++;
+    if (truncated) {
+      result.champsTruncated++;
+      loggerService.addLog({
+        level: 'WARN',
+        category: 'SCRAPER',
+        source: 'MelbetOdds',
+        message: `Melbet VZip harvest truncated: champ ${champId} (${group.name}) returned ${rawItems.length} items against GC ${group.expectedGames} — its unmatched fixtures fall back to the per-fixture path`,
+        details: { champId, expectedGames: group.expectedGames, vzipItems: rawItems.length },
+      });
+    }
+    this.recordHarvestCounterRow(options?.counters, champId, group.name, group.expectedGames, games, truncated, false);
+
+    // Match this champ's fixtures against its own games only.
+    const gameById = new Map<number, MelbetGameSummary>();
+    for (const g of games) {
+      if (typeof g.I === 'number' && g.I > 0 && !gameById.has(g.I)) gameById.set(g.I, g);
+    }
+    for (const f of group.fixtures) {
+      if (isStopped()) break;
+      const cleanId = cleanFixtureId(f.id);
+      if (!cleanId) {
+        result.fixturesMissed++;
+        continue;
+      }
+      const lookup: MelbetFixtureLookup = {
+        matchId: f.id,
+        homeTeam: f.homeTeam,
+        awayTeam: f.awayTeam,
+        matchDate: f.matchDate,
+        kickOffTime: f.kickOffTime,
+        timestamp: f.timestamp,
+        leagueName: f.leagueName || f.league,
+        status: f.status,
+      };
+      const targetTsSec = parseTargetTimestampSec(lookup);
+      let matched: MelbetGameSummary | null = null;
+      const directId = this.extractDirectMelbetGameId(f.id);
+      if (directId !== null) {
+        const byId = gameById.get(directId);
+        if (byId && this.isFastIngestDateCompatible(f, byId)) matched = byId;
+      }
+      if (!matched) {
+        matched = this.pickBestMatch(lookup, games, targetTsSec);
+      }
+      if (!matched || typeof matched.I !== 'number') {
+        result.fixturesMissed++;
+        continue;
+      }
+      let parsed: ScrapedMarketOdds | null = null;
+      try {
+        parsed =
+          Array.isArray(matched.E) && matched.E.length > 0
+            ? this.parseGameZipToOdds({ E: matched.E, AE: matched.AE }, matched.I)
+            : null;
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || !parsed.marketOddsByKey || Object.keys(parsed.marketOddsByKey).length === 0) {
+        result.fixturesMissed++;
+        continue;
+      }
+      const merged = this.preserveGeOnlyMarkets(parsed, existingOddsMap.get(cleanId) || existingOddsMap.get(f.id));
+      f.marketOdds = merged;
+      targetByCleanId.set(cleanId, f);
+      pendingBatch.push({ fixtureId: cleanId, odds: merged });
+      result.fixturesMatched++;
+      if (pendingBatch.length >= batchThreshold) flushHarvestBatch();
+    }
+    // Per-champ parse/persist/drop: `games` (and the raw payload
+    // above it) go out of scope here; nothing is retained across champs.
+    if (isStopped()) break;
+  }
+
+  flushHarvestBatch();
+  targetByCleanId.clear();
+  loggerService.addLog({
+    level: 'SUCCESS',
+    category: 'SCRAPER',
+    source: 'MelbetOdds',
+    message: `Melbet VZip harvest: ${result.fixturesMatched} fixtures covered from ${result.champsFetched} champs (${result.requests} requests, ${result.champsTruncated} truncated, ${result.champsFailed} failed, ${result.fixturesMissed} missed -> per-fixture path)`,
+    details: { ...result },
+  });
+  return result;
+}
+
+private recordHarvestCounterRow(
+  counters: SyncCounters | undefined,
+  champId: number,
+  champName: string,
+  expectedGames: number | undefined,
+  games: Array<{ O1?: string; O2?: string; S?: number }>,
+  truncated: boolean,
+  failed: boolean
+): void {
+  if (!counters) return;
+  // Discovery (Stage 2) already recorded a ChampZip row for this
+  // champ; keep its champZipGames — the harvest row replaces only
+  // the VZip side (recordVzipChampRow upserts by champId).
+  const prev = counters.vzip.champs.find((r) => r.champId === champId);
+  const prevChampZipGames = prev?.champZipGames ?? 0;
+  recordVzipChampRow(
+    counters,
+    { LI: champId, LE: champName, GC: expectedGames },
+    games,
+    false,
+    truncated,
+    failed
+  );
+  if (prevChampZipGames > 0) {
+    const row = counters.vzip.champs.find((r) => r.champId === champId);
+    if (row) row.champZipGames = Math.max(row.champZipGames, prevChampZipGames);
+  }
+}
+
+/**
+ * U1 (2027-01-02): a harvest save must never shrink a fixture's
+ * stored market set. The E+AE parse cannot carry GE-only markets
+ * (correct scores, combos, multigoals, win-to-nil), and
+ * saveMatchOddsBatch replaces the stored row — so without this,
+ * a fixture with stale cached GE odds would lose those markets
+ * when its fresh E+AE odds land (the pre-existing top-listing
+ * fast-ingest has the same shape, but the harvest must not make
+ * coverage worse). Previously cached GE-only keys are carried into
+ * the harvested odds; every shared key keeps the fresh harvested
+ * value, which is identical to the GetGameZip value for that
+ * fixture+market.
+ */
+private preserveGeOnlyMarkets(
+  harvested: ScrapedMarketOdds,
+  cached: ScrapedMarketOdds | undefined
+): ScrapedMarketOdds {
+  if (!cached || cached.provider !== 'MELBET') return harvested;
+  const harvestedKeys = harvested.marketOddsByKey || {};
+  const kept: Partial<Record<MarketKey, number>> = {};
+  let keptAny = false;
+  for (const [key, val] of Object.entries(cached.marketOddsByKey || {})) {
+    if ((harvestedKeys as Record<string, number | undefined>)[key] !== undefined) continue;
+    if (/^(COMBO_|MULTIGOALS_)/.test(key) || /_TO_NIL$/.test(key)) {
+      (kept as Record<string, number>)[key] = val as number;
+      keptAny = true;
+    }
+  }
+  const keepScores =
+    !harvested.correctScores && cached.correctScores && Object.keys(cached.correctScores).length > 0;
+  if (!keptAny && !keepScores) return harvested;
+  return {
+    ...harvested,
+    marketOddsByKey: { ...kept, ...harvestedKeys },
+    ...(keepScores
+      ? { correctScores: cached.correctScores, topCorrectScores: cached.topCorrectScores }
+      : {}),
+  };
+}
+
   /**
    * Prefetches and persists Melbet pre-match market odds across all market types into SQLite
    * (match_odds_cache & upcoming_fixtures) with tiered kickoff-proximity TTL refreshes so
@@ -2435,6 +2962,13 @@ export class MelbetOddsService {
    * or ALL Melbet origins hard-blocked (isStopped), and per-request
    * timeouts still apply. Fetched odds are still WRITTEN to
    * match_odds_cache (display / prediction read it).
+   *
+   * Q4 (2027-01-02): `honorOddsTtl` restores ONLY the TTL cache skip
+   * inside an ungated run — a fixture with cached Melbet odds inside
+   * its kickoff-proximity TTL (30 min / 2 h / 6 h, see
+   * getOddsTtlMsForFixture) is skipped because its odds are already
+   * present and current; stale fixtures are still fetched, and the
+   * ungated concurrency / breaker / cooling behaviour is untouched.
    */
   async prefetchOddsForUpcomingFixtures(
     upcoming: Fixture[],
@@ -2448,11 +2982,21 @@ export class MelbetOddsService {
       signal?: AbortSignal;
       /** Full Sync: fetch every candidate fresh, no cache skip, no breaker, no cooling stop. */
       ungated?: boolean;
+      /** Q4: in an ungated (Full Sync) run, still skip fixtures whose
+       * cached Melbet odds are within their kickoff-proximity TTL.
+       * The ungated concurrency / breaker / cooling behaviour stays. */
+      honorOddsTtl?: boolean;
       /** Job-scoped negative game-match horizon (epoch ms): fixtures
        * lane 1 proved absent from Melbet after this time fail fast
        * with zero requests in this prefetch run. Only the second odds
        * pass sets it. */
       honorNegativeGameCacheSinceMs?: number;
+      /** PHASE 1 COUNTERS (2027-01-02): when provided, the Q4 TTL
+       * skip/would-skip counts are recorded on this object.
+       * `counterLane` says which odds lane this call is (lane 1 or
+       * the second pass). Omitted by non-Full-Sync callers. */
+      counters?: SyncCounters;
+      counterLane?: 'lane1' | 'pass2';
     }
   ): Promise<number> {
     if (!isScrapingEnabled() || !isSqliteEnabled() || !upcoming || upcoming.length === 0) return 0;
@@ -2460,7 +3004,11 @@ export class MelbetOddsService {
     const existingOddsMap = db.getBatchMatchOddsCache(upcoming.map((f) => f.id));
     const nowMs = Date.now();
     const ungated = options?.ungated ?? false;
-    const forceRefreshAll = options?.forceRefreshAll || ungated;
+    // Q4: honorOddsTtl restores the TTL cache skip inside an ungated
+    // run — only cached odds that are fresh (within the
+    // kickoff-proximity TTL) skip the re-fetch. Everything else about
+    // ungated (concurrency, no breaker, no cooling stop) is untouched.
+    const forceRefreshAll = (options?.forceRefreshAll || ungated) && !options?.honorOddsTtl;
     const isStopped = () =>
       Boolean(
         options?.signal?.aborted ||
@@ -2509,7 +3057,22 @@ export class MelbetOddsService {
           timestamp: f.timestamp,
           status: f.status,
         });
-        if (!isMissing && !isExpired && !forceRefreshAll) return null;
+        // PHASE 1 COUNTERS (item 5): a fixture with fresh cached odds
+        // in an ungated run is either skipped by the Q4 honorOddsTtl
+        // rule (ttlFreshSkipped) or re-fetched despite it (the rule
+        // would have skipped it — ttlFreshWouldSkip). Gated runs do
+        // not count: their TTL skip is the normal cache behaviour,
+        // not the restored Q4 rule. Behaviour is unchanged: the
+        // return-null / fall-through decisions are exactly the old
+        // `!isMissing && !isExpired && !forceRefreshAll` test.
+        if (!isMissing && !isExpired) {
+          if (ungated && options?.counters) {
+            const bucket = options.counters.odds[options.counterLane ?? 'lane1'];
+            if (options.honorOddsTtl) bucket.ttlFreshSkipped++;
+            else bucket.ttlFreshWouldSkip++;
+          }
+          if (!forceRefreshAll) return null;
+        }
         return { fixture: f, isMissing };
       })
       .filter((x): x is { fixture: Fixture; isMissing: boolean } => Boolean(x))
@@ -2611,12 +3174,20 @@ export class MelbetOddsService {
         const key = `${cleanStr(f.homeTeam)}:::${cleanStr(f.awayTeam)}`;
         matchedGame = topGameByTeams.get(key);
       }
+      // U1 date guard: a same-pair fixture days away from the listed
+      // game must not inherit its odds (see isFastIngestDateCompatible).
+      if (matchedGame && !this.isFastIngestDateCompatible(f, matchedGame)) {
+        matchedGame = undefined;
+      }
 
       let fastIngested = false;
       if (matchedGame && matchedGame.I && Array.isArray(matchedGame.E) && matchedGame.E.length > 0) {
         try {
           const baseOdds = this.parseGameZipToOdds(
-            { E: matchedGame.E },
+            // U1: feed AE through the same fast-ingest path — the
+            // listing game already carries it, and parseGameZipToOdds
+            // merges it (DNB at 0, OVER/UNDER 4.5).
+            { E: matchedGame.E, AE: matchedGame.AE },
             matchedGame.I
           );
           if (baseOdds && baseOdds.marketOddsByKey && Object.keys(baseOdds.marketOddsByKey).length > 0) {

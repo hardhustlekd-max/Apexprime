@@ -1081,6 +1081,46 @@ function initSqliteSchemaInternal(targetDb: Database.Database): void {
       calculated_at TEXT NOT NULL
     );
 
+    -- FULL SYNC SPEED — M1 (2027-01-02): "never met" H2H markers. One
+    -- tiny row per team pair whose df_hh_1_ feed was successfully
+    -- fetched and proved empty (no meetings, no supplement), so later
+    -- syncs skip re-fetching the pair until the 7-day TTL lapses or
+    -- the teams play each other. pair_key is order-insensitive
+    -- (sorted normalized team names); marked_at is epoch ms. See
+    -- db.ts saveNeverMetH2HMarker / getNeverMetH2HMarker.
+    CREATE TABLE IF NOT EXISTS h2h_never_met_markers (
+      pair_key TEXT PRIMARY KEY,
+      home_team TEXT NOT NULL,
+      away_team TEXT NOT NULL,
+      marked_at INTEGER NOT NULL
+    );
+
+    -- FULL SYNC SPEED — U2 (2027-01-02): "empty shots" markers. One
+    -- tiny row per finished match whose df_st_1_ feed was
+    -- successfully fetched and proved empty (no shot data) or 404'd,
+    -- so later syncs skip re-fetching it until the 7-day TTL lapses
+    -- or shot data lands for the match (the write path clears the
+    -- marker). match_id is the cleaned Flashscore id; marked_at is
+    -- epoch ms. See db.ts saveEmptyShotsMarker / getEmptyShotsMarker.
+    CREATE TABLE IF NOT EXISTS shots_empty_markers (
+      match_id TEXT PRIMARY KEY,
+      marked_at INTEGER NOT NULL
+    );
+
+    -- FULL SYNC SPEED — U4 (2027-01-02): "archive attempted, 0 new
+    -- matches" markers. One tiny row per league whose archive crawl
+    -- succeeded but found nothing new to the DB, so later syncs skip
+    -- re-crawling it until the 7-day TTL lapses or its historical
+    -- count grows (hist_count at mark time, for the caller's
+    -- invalidation check). league_code is lower-cased; marked_at is
+    -- epoch ms. See db.ts saveArchiveEmptyMarker /
+    -- getArchiveEmptyMarker.
+    CREATE TABLE IF NOT EXISTS archive_empty_markers (
+      league_code TEXT PRIMARY KEY,
+      hist_count INTEGER NOT NULL,
+      marked_at INTEGER NOT NULL
+    );
+
     -- SCRAPED MARKET ODDS CACHE: Melbet all-markets odds & implied probabilities
     CREATE TABLE IF NOT EXISTS match_odds_cache (
       fixture_id TEXT PRIMARY KEY,

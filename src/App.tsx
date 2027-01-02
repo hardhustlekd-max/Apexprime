@@ -69,6 +69,7 @@ import { getUtcDateStr, matchesResolvedDateFilter, resolveDateFilter } from './c
 import { resolveFixtureAlignment } from './core/feedParser.js';
 import { LiveScore } from './providers/types.js';
 import { EngineService } from './services/engineService.js';
+import { SYNC_POLL_DEFAULTS } from './services/engineSyncHelpers.js';
 import { TerminalLogEntry } from './services/loggerService.js';
 import type { SyncJobState } from './services/syncJobService.js';
 import { applyColorTheme, getActiveColorThemeId, setThemeMode, getSavedThemeMode } from './core/themeEngine.js';
@@ -810,6 +811,67 @@ export default function App() {
         );
         await reloadAllUiDataAfterProcess(controller.signal);
         showNotification(res.message || 'Full Data Sync completed cleanly!', 'success');
+
+        // P5 (2027-01-02): the data sync is COMPLETED, but P3 chains a
+        // PREDICTIONS job right after the COMPLETED persist — re-query
+        // /active and attach polling to it instead of going idle while
+        // predictions are still calculating. The overlay then shows the
+        // chained job's own currentStep/progress ("data done, calculating
+        // predictions…") via the existing SyncLockOverlay.
+        //
+        // Race (a): the chain call is synchronous on the server, immediately
+        // after COMPLETED persists (syncJobService.ts, P3 block), so any
+        // client poll that observes COMPLETED runs after the chained job is
+        // already in the jobs map — a single re-query cannot miss it on
+        // ordering grounds. The 500 ms delay mirrors the existing attach
+        // fallback in startSyncJob/updateUpcomingPredictions and covers a
+        // slow /active read; if this query transiently fails, the
+        // focus/online resume path (checkAndResumeBackgroundJob) re-attaches
+        // to the still-active chained job as a backstop.
+        //
+        // Race (b): if no PREDICTIONS job is active (data-only run,
+        // autoCalculatePredictions=false, or the chain call threw), this
+        // behaves exactly as before — data reloaded above, UI goes idle in
+        // the finally below, no spinner, no error.
+        if (!controller.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 500));
+          const chainedJob = controller.signal.aborted
+            ? null
+            : await EngineService.getActiveSyncJob().catch(() => null);
+          if (chainedJob && chainedJob.jobType === 'PREDICTIONS' && !controller.signal.aborted) {
+            setIsSyncingData(false);
+            setIsCalculatingPredictions(true);
+            setActiveSyncJob(chainedJob);
+            const predRes = await EngineService.pollBackgroundJob(chainedJob.id, {
+              onProgress: (updatedJob) => {
+                if (!controller.signal.aborted) {
+                  setActiveSyncJob(updatedJob);
+                }
+              },
+              signal: controller.signal,
+              pollIntervalMs: 1000,
+              inactivityTimeoutMs: 150_000,
+              maxDurationMs: SYNC_POLL_DEFAULTS.PREDICTIONS_MAX_DURATION_MS,
+              initialJob: chainedJob,
+            });
+            if (controller.signal.aborted || predRes.cancelled) {
+              showNotification('Prediction calculation cancelled.', 'info');
+            } else if (predRes.success) {
+              await reloadAllUiDataAfterProcess(controller.signal);
+              showNotification(
+                predRes.job?.message || 'Predictions calculated!',
+                'success'
+              );
+            } else {
+              // Data sync already succeeded and was reloaded above; only
+              // the chained prediction run failed — surface its error
+              // without implying the data sync failed.
+              await reloadAllUiDataAfterProcess(controller.signal);
+              showNotification(predRes.error || 'Prediction calculation failed.', 'info');
+              void checkForNewErrorLogs();
+            }
+          }
+        }
       } else {
         showNotification(res.message || 'Failed to run Full Data Sync', 'info');
         void checkForNewErrorLogs();
@@ -824,6 +886,8 @@ export default function App() {
       if (syncAbortControllerRef.current === controller) {
         syncAbortControllerRef.current = null;
         setIsSyncingData(false);
+        // P5: also cleared when a chained PREDICTIONS job was attached above.
+        setIsCalculatingPredictions(false);
         setActiveSyncJob(null);
       }
     }
@@ -1929,7 +1993,12 @@ export default function App() {
         signal: resumeController.signal,
         pollIntervalMs: 900,
         inactivityTimeoutMs: 150_000,
-        maxDurationMs: isPred ? 16 * 60 * 1000 : 21 * 60 * 1000,
+        // P5 (2027-01-02): PREDICTIONS was a 16-min literal while the
+        // server watchdog allows 90 min (the poller cancels on
+        // maxDuration, so a healthy long job was killed at 16 min).
+        // FULL stays 21 min — P5 scope is predictions only; the FULL
+        // value is a separate decision (see report).
+        maxDurationMs: isPred ? SYNC_POLL_DEFAULTS.PREDICTIONS_MAX_DURATION_MS : 21 * 60 * 1000,
         initialJob: targetJob,
       });
 

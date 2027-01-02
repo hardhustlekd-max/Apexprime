@@ -130,6 +130,42 @@ providersRouter.post('/sync/start', requireAdmin, (req, res) => {
   }
 });
 
+// Starts the daily incremental sync (U6, 2027-01-02) and returns HTTP
+// 202 immediately with Job ID. The job reports syncMode
+// 'incremental' — unless a full pass is due (last full sync >7 days
+// old, a queued full pass, or no baseline), in which case a FULL pass
+// runs instead and the returned job carries syncMode 'full'.
+providersRouter.post('/sync/incremental', requireAdmin, (req, res) => {
+  invalidatePublicPerformanceCache();
+  try {
+    if (!isSqliteEnabled()) {
+      return res.status(409).json({
+        success: false,
+        sqliteBlocked: true,
+        error: 'SQLite database is switched off. Enable SQLite DB manually before starting Incremental Sync.',
+      });
+    }
+    if (!isScrapingEnabled()) {
+      return res.status(409).json({
+        success: false,
+        scrapingBlocked: true,
+        scrapingGate: getScrapingGateState(),
+        error: 'Data scraping is switched off. Enable Data Scraping manually before starting Incremental Sync.',
+      });
+    }
+    const job = syncJobService.startIncrementalJob();
+    res.status(202).json({
+      success: true,
+      jobId: job.id,
+      syncMode: job.syncMode || 'full',
+      job,
+    });
+  } catch (err: any) {
+    const status = err?.message?.includes('currently running') ? 409 : 500;
+    res.status(status).json({ success: false, error: err?.message || 'Failed to start incremental sync job' });
+  }
+});
+
 // Retrieves current state and progress for a specific job
 providersRouter.get('/sync/status/:jobId', (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');

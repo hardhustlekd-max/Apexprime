@@ -110,8 +110,19 @@ export interface EspnSyncOptions {
    * marks, no deadline, no consecutive-failure breaker. The
    * league-mismatch correctness guard and the critical-memory check
    * still apply.
+   *
+   * Q5 (2027-01-02): `honorFreshness` restores ONLY the freshness
+   * rules inside an ungated run — the standings 24h / history 7d TTL
+   * fresh-skips and the unavailable guard — without giving up the
+   * ungated shape (no deadline, no cap, no breaker, no cursor move).
+   * A league whose ESPN data is fresh is skipped because it is
+   * already present and current; a stale or unavailable league is
+   * still attempted/honoured as before.
    */
   ungated?: boolean;
+  /** Q5: in an ungated (Full Sync) run, apply the TTL fresh-skips
+   * and the unavailable guard instead of ignoring them. */
+  honorFreshness?: boolean;
 }
 
 export interface EspnSyncResult {
@@ -221,6 +232,11 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
   const shouldStop = options.shouldStop ?? (() => false);
   // Ungated (Full Sync): no deadline, no max-leagues cap, no breaker.
   const ungated = options.ungated ?? false;
+  // Q5: in an ungated run the freshness rules (TTL fresh-skips +
+  // unavailable guard) apply only when the caller restores them via
+  // honorFreshness; a gated run always applies them.
+  const honorFreshness = options.honorFreshness ?? false;
+  const freshnessApplies = !ungated || honorFreshness;
   const deadlineAtMs = ungated ? Number.POSITIVE_INFINITY : (options.deadlineAtMs ?? nowMs + 10 * 60 * 1000);
   const maxLeagues = ungated
     ? Number.POSITIVE_INFINITY
@@ -277,9 +293,10 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
     const codeLower = league.code.toLowerCase();
     if (onlyLeagueCodes && !onlyLeagueCodes.has(codeLower)) continue;
     const leagueState = state.leagues[codeLower];
-    // Ungated (Full Sync): unavailable marks are ignored — the league
-    // is attempted anyway.
-    if (!ungated && leagueState?.unavailableUntil && nowMs < leagueState.unavailableUntil) {
+    // Ungated (Full Sync) without honorFreshness: unavailable marks
+    // are ignored — the league is attempted anyway. With Q5
+    // honorFreshness (or any gated run) the mark is honoured.
+    if (freshnessApplies && leagueState?.unavailableUntil && nowMs < leagueState.unavailableUntil) {
       result.skippedUnavailable++;
       continue;
     }
@@ -337,8 +354,10 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
     const knownNames = knownNamesByCode.get(codeLower) ?? [];
 
     // ---- Standings (1 request, 24h TTL) ----
-    // Ungated (Full Sync): the TTL fresh-skip is ignored — re-fetch.
-    if (!ungated && isFresh(leagueState.standingsAt, ESPN_STANDINGS_TTL_MS, nowMs)) {
+    // Ungated (Full Sync) without honorFreshness: the TTL fresh-skip
+    // is ignored — re-fetch. With Q5 honorFreshness (or any gated
+    // run) a table saved <24h ago is kept, not re-fetched.
+    if (freshnessApplies && isFresh(leagueState.standingsAt, ESPN_STANDINGS_TTL_MS, nowMs)) {
       result.standingsSkippedFresh++;
     } else {
       try {
@@ -391,11 +410,13 @@ export async function syncEspnLeagues(options: EspnSyncOptions = {}): Promise<Es
     }
 
     // ---- History backfill (up to 2 scoreboard requests, 7-day TTL) ----
-    // Ungated (Full Sync): the TTL fresh-skip and the unavailable guard
-    // are ignored — re-fetch.
-    if (!ungated && isFresh(leagueState.historyAt, ESPN_HISTORY_TTL_MS, nowMs) && leagueState.historySeason === season) {
+    // Ungated (Full Sync) without honorFreshness: the TTL fresh-skip
+    // and the unavailable guard are ignored — re-fetch. With Q5
+    // honorFreshness (or any gated run) history saved <7d ago for
+    // this season is kept, and an unavailable league is not fetched.
+    if (freshnessApplies && isFresh(leagueState.historyAt, ESPN_HISTORY_TTL_MS, nowMs) && leagueState.historySeason === season) {
       result.historySkippedFresh++;
-    } else if (ungated || !leagueState.unavailableUntil || nowMs >= leagueState.unavailableUntil) {
+    } else if (!freshnessApplies || !leagueState.unavailableUntil || nowMs >= leagueState.unavailableUntil) {
       try {
         const years = calendarYearsForSeason(season);
         const seasonStartDate = `${years[0]}-07-01`;
